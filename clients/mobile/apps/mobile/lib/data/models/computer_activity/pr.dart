@@ -9,11 +9,6 @@ enum RemotePrAction {
   final String wireValue;
 }
 
-/// Internal result marker used when a refresh completed after newer state.
-///
-/// PR action results otherwise mirror the desktop payload, so keeping this as
-/// a reserved key avoids widening the runner contract solely for refresh
-/// reconciliation.
 const remotePrActionDiscardedKey = '_canopyDiscarded';
 
 const remotePrActionDiscardedResult = <String, dynamic>{
@@ -31,7 +26,6 @@ typedef RemotePrActionRunner =
       bool confirmUnresolvedComments,
     });
 
-/// Immutable repository identity shown when a PR action is selected.
 class RemotePrActionIdentity {
   const RemotePrActionIdentity({
     required this.baseBranch,
@@ -44,7 +38,6 @@ class RemotePrActionIdentity {
   final int? prNumber;
 }
 
-/// Eligibility is computed by the desktop, never inferred from CI colors.
 class RemotePrRepo {
   const RemotePrRepo({
     required this.repoId,
@@ -63,7 +56,6 @@ class RemotePrRepo {
   final String repoName;
   final RemoteWorktreePr? pr;
 
-  /// Branch a new PR would target. Absent on hosts that cannot resolve it.
   final String? baseBranch;
   final String? headBranch;
   final bool? published;
@@ -71,13 +63,9 @@ class RemotePrRepo {
   final bool canMerge;
   final bool mergeWarning;
 
-  /// Wire `RemoteControlPrCreateBlockedReason` / `RemoteControlPrMergeBlockedReason`. Kept as
-  /// strings so an unknown reason from a newer desktop degrades to silence
-  /// rather than a parse failure.
   final String? createBlockedReason;
   final String? mergeBlockedReason;
 
-  /// Action eligibility is a host read; displayed PR status comes from the session.
   RemotePrRepo withPr(RemoteWorktreePr? status) => RemotePrRepo(
     repoId: repoId,
     repoName: repoName,

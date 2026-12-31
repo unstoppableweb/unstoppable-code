@@ -7,7 +7,6 @@ import 'package:mobile/ui/core/desktop_app_link.dart';
 import 'package:mobile/ui/core/dispose_safe_notifier.dart';
 import 'package:mobile/ui/features/desktop_app/view_models/desktop_app_prompt_presentation.dart';
 
-/// Opens the desktop download/share sheet from the navigation drawer.
 class DesktopAppPromptController extends ChangeNotifier
     with DisposeSafeNotifier {
   DesktopAppPromptController({
@@ -29,14 +28,10 @@ class DesktopAppPromptController extends ChangeNotifier
 
   bool _presenting = false;
 
-  /// Whether the signed-in account has no paired desktop, so the drawer
-  /// offers the desktop app.
   bool get canOffer =>
       _isActive() &&
       canOfferDesktopApp(accountScope: _accountScope, pairing: _pairing);
 
-  /// Publishes the signed-in account (`null` while signed out) and what is
-  /// known about its paired desktop.
   void updateContext({
     required String? accountScope,
     required DesktopPairing pairing,
@@ -47,7 +42,6 @@ class DesktopAppPromptController extends ChangeNotifier
     notifyListenersSafe();
   }
 
-  /// Opens the prompt on request, even after the account closed it before.
   Future<void> open(BuildContext context) async {
     if (_presenting || !canOffer) return;
     await _run(context);
@@ -124,9 +118,6 @@ class DesktopAppPromptController extends ChangeNotifier
       Clipboard.setData(ClipboardData(text: text));
 }
 
-/// The prompt's share and copy as a plain [DesktopAppLink]. Provider rejects a
-/// `Listenable` as a plain provided value, so setup reads this adapter rather
-/// than the controller itself.
 final class DesktopAppPromptLink implements DesktopAppLink {
   const DesktopAppPromptLink(this._prompt);
 

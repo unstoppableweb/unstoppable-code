@@ -7,16 +7,39 @@ import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/format.dart';
+import 'package:mobile/ui/core/navigation/home_decisions_destination.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// A recent chat waiting on the person (a question to answer or a tool call
-/// to approve), lifted above Recent on a card with the warning edge. The
-/// card and its Answer button both open the chat.
 class HomeNeedsYouCard extends StatelessWidget {
-  const HomeNeedsYouCard({super.key, required this.chat, required this.onOpen});
+  HomeNeedsYouCard.chat({
+    super.key,
+    required HomeRecentChat chat,
+    required this.onOpen,
+  }) : id = chat.key,
+       label = 'Needs you',
+       glyph = CanopyGlyph.circleQuestionmark,
+       title = chat.title,
+       subtitle = chat.subtitle,
+       at = chat.activityAt;
 
-  final HomeRecentChat chat;
+  HomeNeedsYouCard.decision({
+    super.key,
+    required HomeDecision decision,
+    required this.onOpen,
+  }) : id = decision.id,
+       label = 'Decision',
+       glyph = CanopyGlyph.squareChecklist,
+       title = decision.title,
+       subtitle = decision.botName,
+       at = decision.openedAt;
+
+  final String id;
+  final String label;
+  final CanopyGlyph glyph;
+  final String title;
+  final String? subtitle;
+  final DateTime? at;
   final VoidCallback onOpen;
 
   @override
@@ -26,10 +49,10 @@ class HomeNeedsYouCard extends StatelessWidget {
     final secondary = AppTypography.bodySmall.copyWith(
       color: colors.foregroundSecondary,
     );
-    final subtitle = chat.subtitle;
-    final activityAt = chat.activityAt;
+    final subtitle = this.subtitle;
+    final at = this.at;
     return CanopyCard(
-      key: ValueKey('home-needs-you-${chat.key}'),
+      key: ValueKey('home-needs-you-$id'),
       edge: colors['line-attention'],
       onTap: onOpen,
       child: Padding(
@@ -41,22 +64,18 @@ class HomeNeedsYouCard extends StatelessWidget {
               spacing: 6,
               children: [
                 ExcludeSemantics(
-                  child: CanopyIcon(
-                    glyph: CanopyGlyph.circleQuestionmark,
-                    size: 16,
-                    tint: warning,
-                  ),
+                  child: CanopyIcon(glyph: glyph, size: 16, tint: warning),
                 ),
                 Expanded(
                   child: Text(
-                    'NEEDS YOU',
-                    semanticsLabel: 'Needs you',
+                    label.toUpperCase(),
+                    semanticsLabel: label,
                     style: AppTypography.overline.copyWith(color: warning),
                   ),
                 ),
-                if (activityAt != null)
+                if (at != null)
                   Text(
-                    formatRelativeDate(activityAt),
+                    formatRelativeDate(at),
                     style: secondary.copyWith(
                       fontSize: 12,
                       fontFeatures: [
@@ -69,7 +88,7 @@ class HomeNeedsYouCard extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             Text(
-              chat.title,
+              title,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: AppTypography.strongTitle.copyWith(
@@ -92,11 +111,9 @@ class HomeNeedsYouCard extends StatelessWidget {
                         ),
                 ),
                 const SizedBox(width: 12),
-                // The whole card is the screen reader's one button; Answer
-                // is its visible target, with the card's haptic.
                 ExcludeSemantics(
                   child: TextButton(
-                    key: ValueKey('home-needs-you-answer-${chat.key}'),
+                    key: ValueKey('home-needs-you-answer-$id'),
                     onPressed: () {
                       unawaited(AppHaptic.selection.play());
                       onOpen();

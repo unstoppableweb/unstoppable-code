@@ -1,15 +1,3 @@
-//! A scripted computer for the Flutter goldens (feature `test-desktop`,
-//! never in an Android or iOS build). [`open`] runs the real core over the
-//! real encrypted store and hosted auth; only the account relay is
-//! replaced, by one that lists a single paired computer and mints no
-//! tokens. That computer's sessions carry the session envelopes to the
-//! host instead of the secure channel: every request,
-//! `{kind: "request", id, method, params}`, goes to `requests` in order,
-//! and the host sends the responses, `{kind: "response", id, ok, value}` or
-//! `{..., ok: false, error}`, and the computer's events,
-//! `{kind: "event", name, payload}`, through [`TestDesktop::deliver`], so
-//! they reach the session in the order the host delivered them. Values are
-//! in the bridge form (`value_codec.dart`).
 use crate::{Config, Core, CoreFailure, assemble, failure, prepare};
 use cc_app::ports::{
     AuthPort, AuthSession, BoxFuture, Command, Emit, Notice, Notify, PeerSession, RelayConnector,
@@ -32,14 +20,11 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-/// Hands one request envelope (JSON) to the host.
 pub type Requests = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
-/// The computer's relay key; its device id derives from it.
 const PUBLIC_KEY: [u8; 32] = [7; 32];
 const NAME: &str = "Test computer";
 
-/// The host's side of the scripted computer.
 #[derive(Clone)]
 pub struct TestDesktop {
     computer_id: String,
@@ -47,20 +32,14 @@ pub struct TestDesktop {
 }
 
 struct Wire {
-    /// Request envelopes, handed to the host one at a time.
     requests: mpsc::UnboundedSender<String>,
-    /// The current session's inbox.
     inbox: Mutex<Option<mpsc::UnboundedSender<Value>>>,
 }
 
 impl TestDesktop {
-    /// The computer's device id, as the account lists it.
     pub fn computer_id(&self) -> String {
         self.computer_id.clone()
     }
-    /// Delivers one envelope to the computer's current session. Fails
-    /// `invalid_input` for anything but a JSON map and `not_connected`
-    /// without a session.
     pub fn deliver(&self, message_json: &str) -> std::result::Result<(), CoreFailure> {
         let message = serde_json::from_str::<Value>(message_json)
             .ok()
@@ -78,8 +57,6 @@ impl TestDesktop {
     }
 }
 
-/// [`crate::open`] with the scripted computer in place of the relay. The
-/// computer is paired before the core starts.
 pub fn open(
     config: Config,
     requests: Requests,
@@ -110,8 +87,6 @@ pub fn open(
     ))
 }
 
-/// Hosted auth, except that the relay token is a placeholder: the
-/// scripted relay takes any.
 struct TestAuth(Arc<dyn AuthPort>);
 
 impl AuthPort for TestAuth {
@@ -229,14 +204,12 @@ impl RelayConnector for TestRelays {
         });
         Box::pin(async move { Ok(relay) })
     }
-    /// The scripted relay never replaces a socket.
     fn usable(&self) -> Result<()> {
         Ok(())
     }
     fn rearm(&self) {}
 }
 
-/// An account relay that lists the one computer while it is open.
 struct TestRelay {
     computer_id: String,
     public: String,
@@ -317,8 +290,6 @@ impl RelayPort for TestRelay {
     }
 }
 
-/// One session with the computer: request envelopes out to the host,
-/// responses and events in from [`TestDesktop::deliver`].
 struct TestSession {
     peer: String,
     emit: Emit,
@@ -353,7 +324,6 @@ impl TestSession {
         id
     }
 
-    /// A response, or the end; an event is emitted here, in delivery order.
     fn read(&self, message: &Value) -> Received {
         let Some(envelope) = v8::as_map(message) else {
             return Received::Nothing;
@@ -418,7 +388,6 @@ impl PeerSession for TestSession {
     ) -> BoxFuture<'static, SessionEnd> {
         let mut session = *self;
         Box::pin(async move {
-            // Dropped unanswered, a reply fails as an ended session.
             let mut pending: HashMap<u64, (Responder, Instant)> = HashMap::new();
             let ended = loop {
                 let next = pending.values().map(|(_, deadline)| *deadline).min();
@@ -435,6 +404,12 @@ impl PeerSession for TestSession {
                         }
                         Some(Command::Visible(_)) => {}
                         Some(Command::Close { code, .. }) => break end(code, rpc::LOCAL_CLOSE),
+                        Some(Command::Preview { reply }) => {
+                            let _ = reply.send(Err(RpcFailure::local(
+                                "capability_unavailable",
+                                "The test computer serves no web preview.",
+                            )));
+                        }
                     },
                     message = session.inbox.recv() => match message.as_ref().map(|m| session.read(m)) {
                         None | Some(Received::Ended) => {

@@ -10,19 +10,14 @@ import 'package:mobile/core/design-system/settings-list/canopy_settings_section.
 import 'package:mobile/core/design-system/settings-list/canopy_settings_switch_row.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/dimens.dart';
+import 'package:mobile/ui/core/navigation/home_decisions_destination.dart';
 import 'package:mobile/ui/core/theme_controller.dart';
 import 'package:mobile/ui/core/usage_data_controller.dart';
+import 'package:mobile/ui/features/settings/view_models/account_toggle_view_model.dart';
 import 'package:mobile/ui/features/settings/view_models/notifications_view_model.dart';
 import 'package:mobile/ui/features/settings/views/widgets/server_environment_row.dart';
 import 'package:provider/provider.dart';
 
-/// Settings' App section: the appearance picker, backed by
-/// [ThemeController], the push toggle, backed by
-/// [NotificationsViewModel] (provided above the auth gate in `main.dart` so
-/// it persists across sign-out and org switches), the Crash reports and Usage
-/// analytics switches, backed by [UsageDataController] (device-local, and not
-/// narrowed by any organization policy), and the server environment while
-/// staging is active.
 class AppSettingsSection extends StatelessWidget {
   const AppSettingsSection({super.key});
 
@@ -44,7 +39,13 @@ class AppSettingsSection extends StatelessWidget {
           ],
           onSelected: (mode) => unawaited(theme.setMode(mode)),
         ),
-        const _PushNotificationsRow(),
+        _AccountToggleRow(
+          toggle: context.watch<NotificationsViewModel>(),
+          glyph: CanopyGlyph.bell,
+          title: 'Push notifications',
+        ),
+        if (HomeDecisionsDestination.maybeOf(context)?.available ?? false)
+          const _DecisionAlertsRow(),
         CanopySettingsSwitchRow(
           glyph: CanopyGlyph.bug,
           title: 'Crash reports',
@@ -64,19 +65,42 @@ class AppSettingsSection extends StatelessWidget {
   }
 }
 
-/// The push toggle, with any load or update failure and its Retry attached
-/// below it in the same card.
-class _PushNotificationsRow extends StatelessWidget {
-  const _PushNotificationsRow();
+class _DecisionAlertsRow extends StatelessWidget {
+  const _DecisionAlertsRow();
+
+  @override
+  Widget build(BuildContext context) => _AccountToggleRow(
+    toggle: context.watch<DecisionAlertsViewModel>(),
+    glyph: CanopyGlyph.squareChecklist,
+    title: 'Decision alerts',
+    unavailableReason: context.watch<NotificationsViewModel>().enabled
+        ? null
+        : 'Turn on push notifications to get decision alerts',
+  );
+}
+
+class _AccountToggleRow extends StatelessWidget {
+  const _AccountToggleRow({
+    required this.toggle,
+    required this.glyph,
+    required this.title,
+    this.unavailableReason,
+  });
+
+  final AccountToggleViewModel toggle;
+  final CanopyGlyph glyph;
+  final String title;
+  final String? unavailableReason;
 
   @override
   Widget build(BuildContext context) {
-    final vm = context.watch<NotificationsViewModel>();
+    final vm = toggle;
+    final available = unavailableReason == null;
     if (vm.isLoading) {
-      return const CanopySettingsRow(
-        glyph: CanopyGlyph.bell,
-        title: 'Push notifications',
-        value: CanopySettingsValue.loading(),
+      return CanopySettingsRow(
+        glyph: glyph,
+        title: title,
+        value: const CanopySettingsValue.loading(),
       );
     }
     final colors = AppColors.of(context);
@@ -84,12 +108,13 @@ class _PushNotificationsRow extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         CanopySettingsSwitchRow(
-          glyph: CanopyGlyph.bell,
-          title: 'Push notifications',
-          value: vm.pushEnabled,
-          onChanged: vm.isMutating
+          glyph: glyph,
+          title: title,
+          subtitle: unavailableReason,
+          value: vm.enabled && available,
+          onChanged: vm.isMutating || !available
               ? null
-              : (value) => unawaited(vm.setPushEnabled(value)),
+              : (value) => unawaited(vm.setEnabled(value)),
         ),
         if (vm.error != null)
           Padding(

@@ -4,10 +4,6 @@ import 'package:mobile/data/repositories/incoming_invitations_repository.dart';
 import 'package:mobile/data/services/api_client.dart';
 import 'package:mobile/ui/core/dispose_safe_notifier.dart';
 
-/// Manages the current user's pending incoming team invitations for a surface
-/// with no active organization (the no-organization screen), so a first-time
-/// invitee can accept or decline an invite before any org is resolved. Backed
-/// by the user-scoped [IncomingInvitationsRepository].
 final class IncomingInvitationsViewModel extends ChangeNotifier
     with DisposeSafeNotifier {
   IncomingInvitationsViewModel({
@@ -17,11 +13,6 @@ final class IncomingInvitationsViewModel extends ChangeNotifier
 
   final IncomingInvitationsRepository repository;
 
-  /// Upper bound on a single invitations fetch.
-  ///
-  /// `ApiClient` sets no request timeout, and this list now reloads on resume
-  /// and on pull — without a bound, a stalled socket would leave the screen
-  /// loading indefinitely.
   final Duration loadTimeout;
 
   int _loadGeneration = 0;
@@ -36,40 +27,21 @@ final class IncomingInvitationsViewModel extends ChangeNotifier
   List<IncomingInvitation> get invitations => List.unmodifiable(_invitations);
   Object? get error => _error;
 
-  /// User-presentable copy for the most recent load failure, or null when
-  /// only generic copy is honest (5xx, transport). Never a raw exception dump.
   String? get errorMessage => presentableErrorMessage(_error);
 
   bool get isBusy => _isBusy;
   Object? get actionError => _actionError;
 
-  /// User-presentable copy for the most recent mutation failure, or null when
-  /// only generic copy is honest (5xx, transport). Never a raw exception dump.
   String? get actionErrorMessage => presentableErrorMessage(_actionError);
 
-  /// Whether there is at least one pending invitation to act on.
   bool get hasInvitations => _invitations.isNotEmpty;
 
-  /// True once a load has settled, successfully or not.
-  ///
-  /// Callers use this to tell a first load (nothing to show yet) from a
-  /// refresh (keep showing what is already there).
   bool get hasLoaded => _hasLoaded;
 
-  /// Loads the pending invitations addressed to the current user.
-  ///
-  /// Four things can trigger this — the eager load at creation, pull to
-  /// refresh, returning to the foreground, and Retry — so results are matched
-  /// to the request that started LAST. Otherwise a slow earlier failure
-  /// resolving after a newer success would replace a visible invitation with
-  /// "we couldn't check for pending invitations".
   Future<void> load() async {
     final generation = ++_loadGeneration;
     _isLoading = true;
     _error = null;
-    // A fresh list check is the recovery path after a refused accept. Do not
-    // leave a prior refusal latched over the newly loaded invitation; the
-    // user must be able to try it again.
     _actionError = null;
     notifyListenersSafe();
     try {
@@ -91,12 +63,9 @@ final class IncomingInvitationsViewModel extends ChangeNotifier
     }
   }
 
-  /// Accepts [inviteId], dropping it from [invitations]. Rethrows on failure so
-  /// the caller can surface an error and skip any post-accept navigation.
   Future<void> accept(String inviteId) =>
       _respond(inviteId: inviteId, accept: true);
 
-  /// Declines [inviteId], dropping it from [invitations]. Rethrows on failure.
   Future<void> decline(String inviteId) =>
       _respond(inviteId: inviteId, accept: false);
 

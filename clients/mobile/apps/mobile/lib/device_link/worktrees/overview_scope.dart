@@ -2,16 +2,11 @@ import 'package:mobile/data/models/remote_overview_sections.dart';
 import '../chats/models.dart';
 import 'models.dart';
 
-/// One workspace context's slice of a computer's inventory: what the project
-/// browser, search, Home and Recents may list and open. The Dart
-/// `DeviceContextScope` and the Rust-backed scope both implement it.
 abstract interface class DeviceOverviewScope {
   List<DeviceProject> get projects;
 
-  /// Visible worktrees: the project browser, search and Recents.
   List<DeviceWorktree> get worktrees;
 
-  /// Hidden worktrees too, for attention.
   List<DeviceWorktree> get allWorktrees;
   bool get hasUnknownOwners;
   AttentionSectionsData get attention;
@@ -20,8 +15,6 @@ abstract interface class DeviceOverviewScope {
   List<DeviceChatRef> chats(Iterable<DeviceChatRef> catalog);
 }
 
-/// A scope that lists nothing: while ownership is pending, or for a
-/// computer that is not the active one.
 final class EmptyOverviewScope implements DeviceOverviewScope {
   const EmptyOverviewScope();
   @override

@@ -1,5 +1,3 @@
-/// Display-only Portal watcher projection. Unknown triggers and statuses stay
-/// intact so newer desktops remain readable without a mobile release.
 library;
 
 class RemoteWatcher {

@@ -4,7 +4,6 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/data/models/remote_progress_phases.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 
-/// One checklist row.
 class CanopyProgressChecklistStep {
   const CanopyProgressChecklistStep({
     required this.label,
@@ -17,7 +16,6 @@ class CanopyProgressChecklistStep {
 
 enum CanopyProgressBadgeTone { progress, success, error }
 
-/// Status pill rendered above the rows.
 class CanopyProgressBadge {
   const CanopyProgressBadge({required this.label, required this.tone});
 
@@ -25,10 +23,6 @@ class CanopyProgressBadge {
   final CanopyProgressBadgeTone tone;
 }
 
-/// Display-only progress checklist: a badge plus one icon-and-label row per
-/// step. Mirrors `ProgressChecklist` in
-/// `packages/ui-shared/src/components/ProgressChecklist.tsx` so desktop, web,
-/// and mobile cannot drift visually.
 class CanopyProgressChecklist extends StatelessWidget {
   const CanopyProgressChecklist({
     super.key,
@@ -132,7 +126,6 @@ class _StepIcon extends StatelessWidget {
       height: 12,
       child: CircularProgressIndicator(strokeWidth: 2, color: colors.active),
     ),
-    // pending — static hollow dot, deliberately not a spinner.
     RemoteProgressStepStatus.pending => Container(
       key: const ValueKey('progress-icon-pending'),
       width: 7,

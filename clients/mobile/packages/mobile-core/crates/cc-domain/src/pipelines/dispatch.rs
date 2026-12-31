@@ -1,9 +1,3 @@
-//! The pipelines a worktree can run and the form that starts one:
-//! `RemotePipelineDescriptor`, `RemotePipelineInputDefinition` and
-//! `RemotePipelineDispatchForm` (`data/models/computer_activity/
-//! pipeline_dispatch.dart`), and the form rules of
-//! `ui/core/pipelines/pipeline_input_form.dart` (both shared with Remote
-//! Control).
 use crate::dart::{Dv, DvMap, double_to_string, is_space};
 
 fn non_empty(value: &Dv) -> Option<String> {
@@ -17,7 +11,6 @@ fn strings(value: &Dv) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `RemotePipelineOrigin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Bundled,
@@ -28,7 +21,6 @@ pub enum Origin {
 }
 
 impl Origin {
-    /// `origin.name`.
     pub fn name(self) -> &'static str {
         match self {
             Self::Bundled => "bundled",
@@ -40,7 +32,6 @@ impl Origin {
     }
 }
 
-/// `RemotePipelineDescriptor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Descriptor {
     pub pipeline_id: String,
@@ -52,7 +43,6 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
-    /// `RemotePipelineDescriptor.fromJson`.
     pub fn from_json(value: &Dv) -> Option<Self> {
         let Dv::Map(value) = value else {
             return None;
@@ -80,7 +70,6 @@ impl Descriptor {
         })
     }
 
-    /// `isDispatchable`.
     pub fn is_dispatchable(&self) -> bool {
         self.trigger_types.iter().any(|t| t == "dispatch")
             && self
@@ -92,7 +81,6 @@ impl Descriptor {
     }
 }
 
-/// `RemotePipelineInputType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputType {
     String,
@@ -101,8 +89,6 @@ pub enum InputType {
     Choice,
 }
 
-/// A `num` from the wire, keeping Dart's `int`/`double` distinction for
-/// printing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Number {
     pub value: f64,
@@ -124,7 +110,6 @@ impl Number {
             _ => None,
         }
     }
-    /// `'$n'`.
     pub fn dart_string(self) -> String {
         if self.integer {
             #[allow(clippy::cast_possible_truncation)]
@@ -134,7 +119,6 @@ impl Number {
     }
 }
 
-/// `RemotePipelineInputDefinition`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputDefinition {
     pub name: String,
@@ -149,7 +133,6 @@ pub struct InputDefinition {
 }
 
 impl InputDefinition {
-    /// `RemotePipelineInputDefinition.fromJson(name, value)`.
     pub fn from_json(name: &str, value: &Dv) -> Option<Self> {
         let Dv::Map(value) = value else {
             return None;
@@ -180,7 +163,6 @@ impl InputDefinition {
     }
 }
 
-/// `RemotePipelineDispatchForm`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DispatchForm {
     pub inputs: Vec<InputDefinition>,
@@ -189,7 +171,6 @@ pub struct DispatchForm {
 }
 
 impl DispatchForm {
-    /// `RemotePipelineDispatchForm.fromGetResult(result)`.
     pub fn from_get_result(result: &DvMap) -> Self {
         Self {
             inputs: match result.get("dispatchInputs") {
@@ -203,15 +184,11 @@ impl DispatchForm {
             unsupported_reason: non_empty(result.get("dispatchUnsupportedReason")),
         }
     }
-    /// `canDispatch`.
     pub fn can_dispatch(&self) -> bool {
         !self.inputs_omitted && self.unsupported_reason.is_none()
     }
 }
 
-// ---- Form rules (`pipeline_input_form.dart`) ----
-
-/// `visiblePipelineInputs`: indexes of the inputs the form shows.
 pub fn visible_inputs(inputs: &[InputDefinition]) -> Vec<usize> {
     inputs
         .iter()
@@ -221,8 +198,6 @@ pub fn visible_inputs(inputs: &[InputDefinition]) -> Vec<usize> {
         .collect()
 }
 
-/// `initialPipelineInputValues`: `(name, value)` in input order, a later
-/// input with the same name replacing the value.
 pub fn initial_values(inputs: &[InputDefinition]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for input in inputs {
@@ -235,12 +210,10 @@ pub fn initial_values(inputs: &[InputDefinition]) -> Vec<(String, String)> {
     out
 }
 
-/// Dart's `String.trim()`.
 fn trim(text: &str) -> &str {
     text.trim_matches(is_space)
 }
 
-/// What a form rule renders (`cc-app::copy::pipelines`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputError {
     Required,
@@ -250,9 +223,6 @@ pub enum InputError {
     OneOf(Vec<String>),
 }
 
-/// `validatePipelineInputs`: `(name, error)` for every invalid value, in
-/// the map order Dart builds (a later input with the same name replaces
-/// the error in place).
 pub fn validate(
     inputs: &[InputDefinition],
     values: &[(String, String)],
@@ -301,7 +271,6 @@ pub fn validate(
     errors
 }
 
-/// `buildPipelineInputPayload`: trimmed, non-empty values, in input order.
 pub fn payload(inputs: &[InputDefinition], values: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for input in inputs {
@@ -321,8 +290,6 @@ pub fn payload(inputs: &[InputDefinition], values: &[(String, String)]) -> Vec<(
     out
 }
 
-/// `num.tryParse(text)`: `int.tryParse` (decimal or `0x` hex, an optional
-/// sign, surrounding whitespace) then `double.tryParse`.
 pub fn num_try_parse(text: &str) -> Option<f64> {
     let t = trim(text);
     let (negative, digits) = match t.as_bytes().first() {
@@ -349,8 +316,6 @@ pub fn num_try_parse(text: &str) -> Option<f64> {
     double_try_parse(t)
 }
 
-/// `double.tryParse(text)`: a decimal literal with an optional exponent,
-/// `Infinity` or `NaN`, an optional sign and surrounding whitespace.
 fn double_try_parse(text: &str) -> Option<f64> {
     let t = trim(text);
     let (sign, body) = match t.as_bytes().first() {

@@ -91,7 +91,6 @@ class _DeviceFileDiffScreenState extends State<DeviceFileDiffScreen> {
               child: const Text('Try again'),
             ),
           ),
-          // The header's counts are the list's: the diff carries them too.
           core.DiffPhase_Shown() => FileDiffView(
             padding: padding,
             file: widget.file,

@@ -1,7 +1,3 @@
-// CAN-2847 pull-to-refresh indicator capture. Seeded mocks, bundled fonts,
-// reduced motion, and no network keep the evidence deterministic.
-// From apps/mobile: REFRESH_INDICATOR_STAGE=before (or after) flutter test
-// tool/design_system/refresh_indicator_capture_test.dart --update-goldens
 import 'dart:io';
 
 import 'package:flutter/material.dart';

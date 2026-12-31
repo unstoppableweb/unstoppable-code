@@ -1,13 +1,8 @@
-//! `device_link/pipelines/display.dart`: the desktop execution row
-//! projected onto the shared mobile run shape, as a [`Dv`] map that
-//! [`super::Run::from_json`] then reads (`RemotePipelineRun.fromJson`), and
-//! `pipelineOutputTail` (`existing_ipc.dart`).
 use crate::chat::Thrown;
 use crate::dart::{Dv, DvMap};
 
 static EMPTY: std::sync::LazyLock<DvMap> = std::sync::LazyLock::new(DvMap::new);
 
-/// `_object(value)`: a map, else `{}`.
 fn object(value: &Dv) -> &DvMap {
     match value {
         Dv::Map(map) => map,
@@ -15,7 +10,6 @@ fn object(value: &Dv) -> &DvMap {
     }
 }
 
-/// `_rows(value)`: a list's map elements; nothing when it is not a list.
 fn rows(value: &Dv) -> Vec<&DvMap> {
     value
         .elements()
@@ -31,7 +25,6 @@ fn rows(value: &Dv) -> Vec<&DvMap> {
         .unwrap_or_default()
 }
 
-/// `(value as num?)?.toInt()`.
 fn cast_int(value: &Dv) -> Result<Option<i64>, Thrown> {
     match value {
         Dv::Null => Ok(None),
@@ -45,7 +38,6 @@ fn cast_int(value: &Dv) -> Result<Option<i64>, Thrown> {
     }
 }
 
-/// `(value as List?)?.length`.
 fn cast_length(value: &Dv) -> Result<Option<i64>, Thrown> {
     match value {
         Dv::Null => Ok(None),
@@ -56,19 +48,16 @@ fn cast_length(value: &Dv) -> Result<Option<i64>, Thrown> {
     }
 }
 
-/// `pipelineAttempt(job)`.
 pub fn attempt(job: &DvMap) -> Result<i64, Thrown> {
     Ok(cast_int(job.get("retry_count"))?
         .unwrap_or(0)
         .max(cast_length(job.get("retry_history"))?.unwrap_or(0)))
 }
 
-/// `pipelineIteration(job)`.
 pub fn iteration(job: &DvMap) -> Result<i64, Thrown> {
     Ok(cast_int(job.get("iteration_count"))?.unwrap_or(1).max(1))
 }
 
-/// `value ?? fallback`.
 fn or(value: &Dv, fallback: Dv) -> Dv {
     if value.is_null() {
         fallback
@@ -85,7 +74,6 @@ fn map(entries: Vec<(&str, Dv)>) -> DvMap {
     out
 }
 
-/// `physical(id, fallback)`.
 fn physical(
     id: &str,
     fallback: &DvMap,
@@ -114,8 +102,6 @@ fn physical(
             step_ids.push(key.to_owned());
         }
     }
-    // Dart reads the attempt and iteration per step, so a job without steps
-    // never casts them.
     let (attempt, iteration) = if step_ids.is_empty() {
         (0, 0)
     } else {
@@ -155,10 +141,8 @@ fn physical(
     ]))
 }
 
-/// The settled step statuses the progress counts.
 const SETTLED: [&str; 4] = ["success", "failure", "cancelled", "skipped"];
 
-/// `pipelineDisplay(row)`. Throws where Dart's casts threw.
 pub fn display(row: &DvMap) -> Result<DvMap, Thrown> {
     let snapshot = object(row.get("pipeline_snapshot"));
     let logical_jobs = object(snapshot.get("jobs"));
@@ -304,8 +288,6 @@ pub fn display(row: &DvMap) -> Result<DvMap, Thrown> {
     Ok(out)
 }
 
-/// `pipelineOutputTail(text)`: the last 2,048 UTF-8 bytes, starting at a
-/// character boundary.
 pub fn output_tail(text: &str) -> String {
     let bytes = text.as_bytes();
     if bytes.len() <= 2048 {

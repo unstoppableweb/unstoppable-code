@@ -32,6 +32,7 @@ futures-util = "0.3"
 flate2 = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 url = "2"
+httparse = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
 jni = { version = "0.22", default-features = false }

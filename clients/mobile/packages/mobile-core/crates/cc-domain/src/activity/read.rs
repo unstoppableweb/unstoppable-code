@@ -1,6 +1,3 @@
-//! `DeviceActivityRepository._load`: the activity reads of one worktree
-//! read into its activity. A read that failed is `Dv::Null`, as Dart's
-//! `read` returned `null`.
 use super::{
     Plan, Run, ScriptDescriptor, ScriptRun, Summary, Thrown, cast_int, cast_string, cast_string_or,
     maps, string_or, string_or_null,
@@ -11,36 +8,23 @@ use crate::{
     files::ChangedFile,
 };
 
-/// The words the readers put where the desktop sent none.
 #[derive(Debug, Clone)]
 pub struct Fallbacks {
-    /// A plan without a title (`'Untitled plan'`).
     pub untitled_plan: String,
-    /// A hook run without a trigger name (`'Hook'`).
     pub hook: String,
-    /// A multi-repo hook outside a repository (`'Workspace root'`).
     pub workspace_root: String,
-    /// A pull request row without a repository name (`'Repository'`).
     pub repository: String,
 }
 
-/// The replies of one load, in Dart's `first` and `next` order.
 #[derive(Debug, Clone)]
 pub struct ReadValues {
-    /// `activity:changed-files`.
     pub changed: Dv,
-    /// `worktree-summary:load`.
     pub summary: Dv,
-    /// `tracked-plans:list`.
     pub plans: Dv,
-    /// `script:load-worktree-runs`.
     pub script_runs: Dv,
-    /// `hook:load-worktree-runs`.
     pub hook_runs: Dv,
 }
 
-/// One configured script `_scripts` found: an entry with an effective
-/// command. `label` is the desktop's display name, or the entry's name.
 #[derive(Debug, Clone)]
 pub struct ScriptRow {
     pub name: String,
@@ -49,8 +33,6 @@ pub struct ScriptRow {
     pub target: &'static str,
 }
 
-/// What a load read. `changed_files` is `None` when the changed files were
-/// not read (Dart keeps the previous list and reports the failure).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loaded {
     pub changed_files: Option<Vec<ChangedFile>>,
@@ -61,7 +43,6 @@ pub struct Loaded {
     pub hook_runs: Vec<Run>,
 }
 
-/// `_nameFromKey`.
 fn name_from_key(key: &str) -> String {
     match key.rsplit(':').next() {
         Some(last) if !last.is_empty() => last.to_owned(),
@@ -69,7 +50,6 @@ fn name_from_key(key: &str) -> String {
     }
 }
 
-/// `RemoteScriptDescriptor.fromJson`.
 fn descriptor(row: &DvMap) -> ScriptDescriptor {
     let key = string_or_null(row.get("scriptKey"))
         .or_else(|| string_or_null(row.get("scriptId")))
@@ -83,8 +63,6 @@ fn descriptor(row: &DvMap) -> ScriptDescriptor {
     }
 }
 
-/// The configured scripts' rows (`_scripts` then `deviceLinkString` of
-/// each field).
 pub fn script_rows(rows: &[ScriptRow]) -> Result<Vec<ScriptDescriptor>, Thrown> {
     let valid = |s: &str| !s.is_empty() && s.encode_utf16().count() <= 4096;
     rows.iter()
@@ -106,7 +84,6 @@ pub fn script_rows(rows: &[ScriptRow]) -> Result<Vec<ScriptDescriptor>, Thrown> 
         .collect()
 }
 
-/// The end of `_load`: every value read into the worktree's activity.
 pub fn read_activity(
     values: &ReadValues,
     scripts: Result<Vec<ScriptDescriptor>, Thrown>,

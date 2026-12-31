@@ -2,8 +2,6 @@ import 'package:flutter/widgets.dart';
 import '../app_route_observer.dart';
 import 'home_navigation_scope.dart';
 
-/// Route-aware screens subscribe to their nearest navigator, with the root
-/// observer retained for screens outside the authenticated detail pane.
 class AppRouteScope extends InheritedWidget {
   const AppRouteScope({
     super.key,
@@ -33,7 +31,6 @@ class AppRouteScope extends InheritedWidget {
       parentIsCurrent != oldWidget.parentIsCurrent;
 }
 
-/// Hidden compact panes retain drafts without acknowledging unseen messages.
 class HomeDetailVisibility extends InheritedWidget {
   const HomeDetailVisibility({
     super.key,

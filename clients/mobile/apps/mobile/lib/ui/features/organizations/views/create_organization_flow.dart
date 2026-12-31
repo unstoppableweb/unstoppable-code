@@ -3,8 +3,6 @@ import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:mobile/ui/features/organizations/view_models/org_view_model.dart';
 import 'package:provider/provider.dart';
 
-/// Prompts for an organization name, returning the entered text or null when
-/// cancelled. [initialValue] pre-fills the field (used by rename).
 Future<String?> promptForOrganizationName(
   BuildContext context, {
   required String title,
@@ -19,12 +17,6 @@ Future<String?> promptForOrganizationName(
   ),
 );
 
-/// The name dialog, stateful purely so it owns its [TextEditingController].
-///
-/// Disposing the controller off `showDialog(...).whenComplete` instead would
-/// free it while the dialog's exit transition is still building the field that
-/// depends on it. Tying it to this element's lifetime disposes it once the
-/// route is actually gone.
 class _OrganizationNameDialog extends StatefulWidget {
   const _OrganizationNameDialog({
     required this.title,
@@ -78,15 +70,6 @@ class _OrganizationNameDialogState extends State<_OrganizationNameDialog> {
   );
 }
 
-/// Prompts for a name, creates the organization, and switches to it. Returns
-/// true only when an organization was actually created.
-///
-/// Shared by the Members screen overflow menu and the no-organization tab, so
-/// an org-less user creating their first org lands in exactly the same state
-/// as an existing member creating their second.
-///
-/// The return value matters to callers: a cancelled dialog must not be
-/// mistaken for a completed create and trigger follow-up work.
 Future<bool> promptCreateOrganization(BuildContext context) async {
   final name = await promptForOrganizationName(
     context,
@@ -111,17 +94,9 @@ Future<bool> promptCreateOrganization(BuildContext context) async {
   }
   await auth.reloadOrganizations();
   if (auth.status == AuthStatus.unauthenticated) {
-    // The reload answered 401 and signed the user out, which also cleared
-    // `organizationsLoadFailed` — so check for the signed-out status first, or
-    // the branch below is skipped and "Organization created" renders over the
-    // sign-in screen. Tested against `unauthenticated` specifically rather than
-    // "not authenticated": signOut is what produces it.
     return true;
   }
   if (auth.organizationsLoadFailed) {
-    // The organization exists, but the refresh that would surface it did not
-    // land. Claiming plain success here would contradict the "couldn't load
-    // your organizations" shell the user is about to be shown.
     messenger.showSnackBar(
       const SnackBar(
         content: Text("Organization created, but we couldn't refresh it yet."),

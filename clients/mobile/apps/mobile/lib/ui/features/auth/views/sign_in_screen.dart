@@ -14,54 +14,19 @@ import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:mobile/ui/features/auth/views/sign_in_methods.dart';
 import 'package:mobile/ui/features/auth/views/welcome_preview.dart';
 
-/// Social sign-in and server-gated native email authentication.
-///
-/// The email/password `AuthRepository.signIn` plumbing is retained for seeded
-/// test accounts and is surfaced only through a deliberately obscure gesture:
-/// tapping the brand logo [DemoMode.activationTapCount] times reveals a
-/// reviewer email/password form and puts the app into [DemoMode] (mock-backed,
-/// no network). This is the App Store / Google Play reviewer path for the
-/// org-gated app — invisible to normal users and disclosed only in the store
-/// review notes. See [DemoMode].
-///
-/// Reads [AuthViewModel] for the in-flight/loading state and the last error;
-/// the root auth gate swaps this screen out once [AuthStatus.authenticated].
 class SignInScreen extends StatefulWidget {
   const SignInScreen({super.key});
 
-  /// Hold time that opens the hidden environment chooser.
-  ///
-  /// This is a real [LongPressGestureRecognizer] deadline, not a wall-clock
-  /// timer, so it does not need to be padded out to several seconds to stay
-  /// obscure: the recognizer competes in the gesture arena, which means a
-  /// scroll drag beats it outright and an ordinary tap never reaches it. A
-  /// slightly-longer-than-standard press is enough to keep it undiscoverable
-  /// while still being reachable on the first try.
-  ///
-  /// It must stay well under the point where a user assumes the gesture is not
-  /// working and lets go — an aborted press falls through to the tap
-  /// recognizer, and five of those trip the [DemoMode] reviewer gesture
-  /// instead, which is what made the old multi-second hold feel broken.
   static const Duration environmentPickerHoldDuration = Duration(
     milliseconds: 700,
   );
 
-  /// Longest press that still counts toward the [DemoMode] reviewer taps.
-  ///
-  /// Presses between this and [environmentPickerHoldDuration] deliberately do
-  /// nothing at all: someone in that window was reaching for the hidden
-  /// environment hold and let go early, and must not be silently pushed toward
-  /// the reviewer form instead. Only a genuinely quick tap counts.
   static const Duration maxReviewerTapDuration = Duration(milliseconds: 400);
 
-  /// Padding added around the logo purely to enlarge the touch target.
   static const double logoTouchPadding = 16;
 
-  /// The least height that shows the feature preview above the sign-in
-  /// actions; below it the actions would start off screen.
   static const double previewMinHeight = 700;
 
-  /// Rendered size of the brand logo.
   static const double logoSize = 48;
 
   @override
@@ -92,16 +57,8 @@ class _SignInScreenState extends State<SignInScreen> {
     unawaited(context.read<AuthViewModel>().signInWithApple());
   }
 
-  /// Counts logo taps; the Nth tap activates the reviewer login (and demo mode).
-  /// Taps are ignored once demo mode is on (the logo is no longer visible then).
-  ///
-  /// A press that becomes a long press never arrives here: the long-press
-  /// recognizer wins the gesture arena and rejects the tap recognizer, so
-  /// opening the environment picker cannot also advance this counter.
   void _handleLogoTap() {
     if (DemoMode.enabled.value) return;
-    // A press long enough to have been an attempt at the environment hold is
-    // not a reviewer tap, even though the arena still reports it as one.
     if (!_lastLogoPressWasQuick) {
       _logoTapCount = 0;
       return;
@@ -109,11 +66,6 @@ class _SignInScreenState extends State<SignInScreen> {
     _advanceReviewerTapCount();
   }
 
-  /// Counts a semantic activation without applying the physical press timer.
-  ///
-  /// Accessibility services dispatch tap actions directly, without the pointer
-  /// events observed by [_handleLogoPointerDown], so they need a separate path
-  /// into the same reviewer-tap counter.
   void _handleLogoSemanticTap() {
     if (DemoMode.enabled.value) return;
     _advanceReviewerTapCount();
@@ -127,13 +79,6 @@ class _SignInScreenState extends State<SignInScreen> {
     }
   }
 
-  // Classifies how long the current press has lasted. These observe only — the
-  // gesture arena still decides which gesture fires; this just tells
-  // [_handleLogoTap] whether the press was quick enough to have been a tap.
-  //
-  // A timer rather than pointer-event timestamps, deliberately: this shares the
-  // clock that drives [LongPressGestureRecognizer], so the tap window and the
-  // hold deadline can never disagree about how long a press lasted.
   void _handleLogoPointerDown(PointerDownEvent _) {
     _quickTapWindow?.cancel();
     _lastLogoPressWasQuick = true;
@@ -144,7 +89,6 @@ class _SignInScreenState extends State<SignInScreen> {
   }
 
   void _handleLogoPointerUp(PointerUpEvent _) {
-    // Freezes whatever the window decided at the moment the finger lifted.
     _quickTapWindow?.cancel();
   }
 
@@ -154,9 +98,6 @@ class _SignInScreenState extends State<SignInScreen> {
   }
 
   void _handleLogoLongPress() {
-    // Deliberately silent: no haptic, no visual acknowledgement. This is a
-    // hidden gesture, so a stray long press by an ordinary user must give away
-    // nothing. The dialog appearing is the only signal it exists.
     unawaited(_showEnvironmentPicker());
   }
 
@@ -214,8 +155,7 @@ class _SignInScreenState extends State<SignInScreen> {
       );
       if (selected == null || selected == AppConfig.environment) return;
 
-      await authViewModel.signOut();
-      if (!mounted) return;
+      if (!await authViewModel.signOut() || !mounted) return;
       await AppConfig.selectEnvironment(selected);
     } catch (_) {
       if (!mounted) return;
@@ -227,7 +167,6 @@ class _SignInScreenState extends State<SignInScreen> {
     }
   }
 
-  /// Leaves the reviewer login and returns to the OAuth-only screen.
   void _closeReviewerLogin() {
     _logoTapCount = 0;
     _emailController.clear();
@@ -273,16 +212,11 @@ class _SignInScreenState extends State<SignInScreen> {
                           slivers: [
                             SliverPadding(
                               padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
-                              // Fills the screen so the sign-in actions sit at
-                              // the bottom, within reach, and scroll when text
-                              // is large.
                               sliver: SliverFillRemaining(
                                 hasScrollBody: false,
                                 child: _buildOAuth(
                                   context,
                                   viewModel,
-                                  // A short screen keeps its room for the
-                                  // sign-in actions.
                                   showPreview:
                                       viewport.maxHeight >=
                                       SignInScreen.previewMinHeight,
@@ -310,16 +244,12 @@ class _SignInScreenState extends State<SignInScreen> {
       excludeSemantics: true,
       onTap: isBusy ? null : _handleLogoSemanticTap,
       child: Listener(
-        // Observes press duration only; see [_handleLogoPointerDown].
         onPointerDown: _handleLogoPointerDown,
         onPointerUp: _handleLogoPointerUp,
         onPointerCancel: _handleLogoPointerCancel,
         child: RawGestureDetector(
           behavior: HitTestBehavior.opaque,
           excludeFromSemantics: true,
-          // Both recognizers share one arena, so the long press that opens
-          // the environment picker rejects the tap instead of also counting
-          // toward the reviewer tap gesture, and a scroll drag beats both.
           gestures: <Type, GestureRecognizerFactory>{
             TapGestureRecognizer:
                 GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
@@ -341,14 +271,9 @@ class _SignInScreenState extends State<SignInScreen> {
                 ),
           },
           child: Padding(
-            // Enlarges the touch target past the artwork: a hold needs more
-            // forgiveness than a tap, and the bare logo box left none.
             padding: const EdgeInsets.all(SignInScreen.logoTouchPadding),
             child: Image.asset(
               'assets/splash/splash_logo.png',
-              // Both dimensions are explicit on purpose. With only a height,
-              // the render box is zero-width until the PNG decodes, and a
-              // zero-width box fails hit-testing outright.
               width: SignInScreen.logoSize,
               height: SignInScreen.logoSize,
               errorBuilder: (context, error, stackTrace) => Icon(
@@ -376,8 +301,6 @@ class _SignInScreenState extends State<SignInScreen> {
       children: [
         Row(
           children: [
-            // The touch padding sits outside the artwork's edge, so the
-            // mark lines up with the title below.
             Transform.translate(
               offset: const Offset(-SignInScreen.logoTouchPadding, 0),
               child: _buildLogo(context, isBusy: isBusy),
@@ -424,9 +347,6 @@ class _SignInScreenState extends State<SignInScreen> {
         ],
         const Spacer(),
         const SizedBox(height: 20),
-        // One screen for new and returning users: the first OAuth sign-in
-        // with any provider creates the account (CAN-4424). Under closed
-        // sign-up only an invite creates one, in a browser (CAN-8123).
         Text(
           viewModel.signInOptions.signUpClosed
               ? 'Sign in'

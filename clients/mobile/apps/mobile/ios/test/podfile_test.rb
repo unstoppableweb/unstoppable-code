@@ -1,4 +1,3 @@
-# Run with the Ruby environment used by CocoaPods: ruby test/podfile_test.rb
 require 'cocoapods'
 require 'tmpdir'
 

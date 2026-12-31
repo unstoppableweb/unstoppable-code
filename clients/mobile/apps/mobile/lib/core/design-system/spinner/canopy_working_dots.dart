@@ -4,9 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/motion.dart';
 
-/// Three dots that rise and brighten in turn while an agent works, the
-/// list rows' quieter cousin of [CometSpinner]. Under Reduce Motion the dots
-/// hold still at a middle step, so the row still says it is working.
 class CanopyWorkingDots extends StatefulWidget {
   const CanopyWorkingDots({
     super.key,
@@ -17,7 +14,6 @@ class CanopyWorkingDots extends StatefulWidget {
 
   final String semanticsLabel;
 
-  /// Defaults to the primary foreground, the ink activity uses.
   final Color? color;
   final double dotSize;
 
@@ -27,7 +23,6 @@ class CanopyWorkingDots extends StatefulWidget {
 
 class _CanopyWorkingDotsState extends State<CanopyWorkingDots>
     with SingleTickerProviderStateMixin {
-  /// Under Reduce Motion: three even dots, an ellipsis that holds still.
   bool _still = false;
   late final AnimationController _controller = AnimationController(
     vsync: this,
@@ -74,8 +69,6 @@ class _CanopyWorkingDotsState extends State<CanopyWorkingDots>
     );
   }
 
-  /// One dot at [phase] of its cycle: up and solid at the crest, down and
-  /// faint for the rest.
   Widget _dot(Color ink, double size, double phase) {
     final crest = _still
         ? 0.5

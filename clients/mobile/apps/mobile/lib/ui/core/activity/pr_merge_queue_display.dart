@@ -1,16 +1,8 @@
-/// Shared with Remote Control. Computer Connect uses the Rust port in
-/// cc-domain::activity (display) with its words in cc-app copy::activity;
-/// keep both in step until cleanup C5.
 library;
 
 import 'package:mobile/data/models/computer_activity/pr_merge_queue.dart';
 import 'package:mobile/data/models/computer_activity/pr_status.dart';
 
-/// Pure presentation rules for a PR in GitHub's merge queue (CAN-4454),
-/// matching the shared desktop/web worktree row (`WorktreeRow.tsx`,
-/// `sidebar-model.ts`). Queue membership never reads as merged.
-
-/// The shared row's phase copy; none for an unknown or absent phase.
 String? mergeQueuePhaseLabel(RemotePrMergeQueuePhase? phase) => switch (phase) {
   RemotePrMergeQueuePhase.queued => 'Waiting in queue',
   RemotePrMergeQueuePhase.awaitingChecks => 'Awaiting queue checks',
@@ -20,9 +12,6 @@ String? mergeQueuePhaseLabel(RemotePrMergeQueuePhase? phase) => switch (phase) {
   RemotePrMergeQueuePhase.unknown || null => null,
 };
 
-/// The row's queue state. One PR carries its own position and phase. With
-/// several repositories, the row is queued only when every open PR is, and
-/// the summary has no position or phase because those are per PR.
 RemotePrMergeQueue? worktreeRowMergeQueue(List<RemoteWorktreePr> statuses) {
   final open = statuses.where(
     (pr) => pr.state == 'open' || pr.state == 'draft',
@@ -33,11 +22,9 @@ RemotePrMergeQueue? worktreeRowMergeQueue(List<RemoteWorktreePr> statuses) {
       : const RemotePrMergeQueue(inQueue: true);
 }
 
-/// Appended to the row's `PR #N` badge.
 String mergeQueueBadgeLabel(RemotePrMergeQueue queue) =>
     queue.position == null ? 'Queued' : 'Queued #${queue.position}';
 
-/// Tooltip and screen-reader label for the row's queue glyph.
 String mergeQueueSemanticsLabel(RemotePrMergeQueue queue) {
   final position = queue.position == null
       ? 'In merge queue'
@@ -46,7 +33,6 @@ String mergeQueueSemanticsLabel(RemotePrMergeQueue queue) {
   return phase == null ? position : '$position. $phase';
 }
 
-/// The Pull Requests card's detail line, without the unknown parts.
 String? mergeQueueDetail(RemotePrMergeQueue queue) {
   final parts = [
     if (queue.position case final position?) 'Position #$position',
@@ -55,8 +41,6 @@ String? mergeQueueDetail(RemotePrMergeQueue queue) {
   return parts.isEmpty ? null : parts.join(' · ');
 }
 
-/// `get_actions` statuses carry no queue fields, so an action's PR reads its
-/// queue state from the live worktree row's matching PR.
 RemotePrMergeQueue? mergeQueueForActionPr(
   RemoteWorktreePr pr,
   List<RemoteWorktreePr> rowStatuses,
@@ -66,8 +50,6 @@ RemotePrMergeQueue? mergeQueueForActionPr(
   return row != null && row.isInMergeQueue ? row.mergeQueue : null;
 }
 
-/// Feedback for a Merge whose result added PRs to the merge queue
-/// (`mergedRepos[].status == 'enqueued'`); null when it added none.
 String? mergeEnqueuedMessage(Map<String, dynamic> result) {
   final repos = result['mergedRepos'];
   if (repos is! List) return null;

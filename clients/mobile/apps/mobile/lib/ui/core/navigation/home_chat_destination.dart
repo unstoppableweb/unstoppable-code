@@ -1,6 +1,5 @@
 import 'package:flutter/widgets.dart';
 
-/// App composition supplies the chat home without coupling navigation to I/O.
 class HomeChatDestination extends InheritedWidget {
   const HomeChatDestination({
     super.key,

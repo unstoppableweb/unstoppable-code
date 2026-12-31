@@ -6,13 +6,6 @@ import '../icon/canopy_glyph.dart';
 import '../icon/canopy_icon.dart';
 import '../text-field/canopy_text_field.dart';
 
-/// Shared search input: a filled, rounded field with a leading magnifier and
-/// a trailing Clear action while it holds text.
-///
-/// It replaces per-screen search fields that each picked their own border,
-/// icon and tint. The field has no underline or outline in any state; focus
-/// tints the fill with the focus color instead. The caller owns [controller]
-/// and decides what a change or submit means — the field only edits text.
 class CanopySearchField extends StatelessWidget {
   const CanopySearchField({
     super.key,
@@ -25,16 +18,13 @@ class CanopySearchField extends StatelessWidget {
     this.focusNode,
   });
 
-  /// Magnifier size: reads alongside the 16px body text without outgrowing it.
   static const double glyphSize = 20;
 
   final TextEditingController controller;
   final String hintText;
 
-  /// Called on each edit, and with an empty string when Clear is tapped.
   final ValueChanged<String>? onChanged;
 
-  /// Called when the keyboard action key is pressed.
   final ValueChanged<String>? onSubmitted;
   final TextInputAction textInputAction;
   final bool autofocus;
@@ -53,7 +43,6 @@ class CanopySearchField extends StatelessWidget {
         onChanged: onChanged,
         onSubmitted: onSubmitted,
         hintText: hintText,
-        // Center the glyph so the 48px slot cannot stretch it.
         prefixIcon: Center(
           widthFactor: 1,
           heightFactor: 1,

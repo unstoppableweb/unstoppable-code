@@ -1,16 +1,3 @@
-//! Golden: Computer Connect wire contract (Rust), messages.
-//!
-//! Desktop messages recorded from the desktop's own encoder (Node
-//! `v8.serialize`, deflate, fragments) read as the pinned bridge values; the
-//! messages the core writes match the bytes the desktop decoder accepted when
-//! the fixture was recorded; fragmentation and size bounds hold; desktop
-//! refusals keep their code and a bounded message. Lost requests and
-//! timeouts are what a session reports, so they run in `cc-infra`'s
-//! `session_close_golden`: which request a closing session fails how, a
-//! withheld answer timing out and a refusal reaching its caller.
-//! Fixture:
-//! `tests/fixtures/v8_vectors.json`, regenerated only on an intended
-//! contract change.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cc_protocol::{
     FailureKind,
@@ -21,17 +8,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
-/// The largest fragment body (`MAX_FRAGMENT_BYTES` on the desktop).
 const FRAGMENT: usize = 65_470;
 
-/// The fixture nests deeper than serde's default recursion limit.
 fn vectors() -> Value {
     let mut de = serde_json::Deserializer::from_str(include_str!("fixtures/v8_vectors.json"));
     de.disable_recursion_limit();
     serde::Deserialize::deserialize(&mut de).expect("fixture parses")
 }
 
-/// Decoding 128-deep values recurses; debug builds need a larger stack.
 fn with_stack(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(256 << 20)
@@ -78,7 +62,6 @@ fn desktop_messages_read_as_bridge_values() {
         for case in cases {
             let name = case["name"].as_str().expect("name");
             let result = read(&frames(case));
-            // As text: V8 integers and doubles are distinct bridge values.
             match case.get("result_json") {
                 Some(expected) => {
                     assert_eq!(serde_json::to_string(&result).unwrap(), *expected, "{name}")
@@ -103,7 +86,6 @@ fn phone_messages_are_written_as_the_desktop_reads_them() {
             let name = case["name"].as_str().expect("name");
             let written = encode(&case["bridge"]).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             assert_eq!(written, frames(case), "{name}");
-            // Every fragment but the last is full; only the last is final.
             for (i, fragment) in written.iter().enumerate() {
                 let last = i + 1 == written.len();
                 assert_eq!(fragment[0], u8::from(last), "{name} flags");
@@ -125,8 +107,6 @@ fn deflate(bytes: &[u8]) -> Vec<u8> {
 fn fragment_and_size_bounds() {
     let small = encode(&json!({"v": 1})).expect("encodes");
     let body = &small[0][1..];
-    // Empty fragments, unknown flags (including transport control) and short
-    // non-final fragments are malformed.
     for bad in [
         vec![],
         [vec![4], body.to_vec()].concat(),
@@ -137,10 +117,6 @@ fn fragment_and_size_bounds() {
             Some("malformed_v8".to_owned())
         );
     }
-    // A message keeps one compression flag across its fragments. The
-    // desktop's two-fragment compressed message reads; with only its first
-    // fragment marked uncompressed, the same bytes would still inflate as one
-    // deflate stream, so only the flag check refuses them.
     let compressed = vectors()["decode"]
         .as_array()
         .expect("decode cases")
@@ -157,15 +133,12 @@ fn fragment_and_size_bounds() {
     let mut mixed = compressed.clone();
     mixed[0][0] = 0;
     assert_eq!(read(&mixed)["error"], "malformed_v8", "mixed flags refused");
-    // A compressed message reads; one that inflates past 12 MiB does not.
     assert_eq!(
         Assembler::default()
             .push(&[vec![3u8], deflate(body)].concat())
             .expect("compressed message"),
         Some(json!({"v": 1}))
     );
-    // Zero padding after a value decodes, so only the size limit refuses the
-    // padded message below.
     let padded = deflate(&[body, &vec![0u8; 1024]].concat());
     assert_eq!(
         Assembler::default()
@@ -180,14 +153,11 @@ fn fragment_and_size_bounds() {
             .push(&[vec![3u8], bomb].concat())
             .is_err()
     );
-    // The core refuses to write a message over 16 MiB.
     assert!(encode(&json!({"v": "x".repeat(17 * 1024 * 1024)})).is_err());
 }
 
 #[test]
 fn refusals_envelopes_and_versions() {
-    // A refusal keeps the desktop's code and the first 4096 UTF-16 units of
-    // its message, never splitting a surrogate pair.
     let long = format!("{}🦀tail", "a".repeat(4095));
     let refused = rpc::refusal(&json!({"code": "remote_channel_unavailable", "message": long}));
     assert_eq!(refused.kind, FailureKind::Refused);
@@ -200,7 +170,6 @@ fn refusals_envelopes_and_versions() {
         Some("The desktop refused the request.")
     );
 
-    // Relay frame envelope: version, peer id length, peer, kind, session.
     let session = [7u8; 16];
     let frame = rpc::envelope("AAAAAAAAAAAAAAAAAAAAAA", &session, 32, b"body").expect("frame");
     assert_eq!(&frame[..2], &[1, 22]);
@@ -211,11 +180,22 @@ fn refusals_envelopes_and_versions() {
     assert!(rpc::envelope("short", &session, 32, b"").is_err());
     assert!(rpc::envelope("AAAAAAAAAAAAAAAAAAAAAA", &session, 32, &[0; 65_500]).is_err());
 
-    // Hello negotiation: the client asks for its minimum, accepts newer.
     assert_eq!(
         rpc::hello_params(MIN_PROTOCOL),
-        json!({"version": {"protocolVersion": 7, "appVersion": "mobile-prototype"}})
+        json!({
+            "version": {"protocolVersion": 7, "appVersion": "mobile-prototype"},
+            "webPreview": {"version": 1},
+        })
     );
+    let offered =
+        |v: Value| json!({"version": {"protocolVersion": 22}, "features": {"webPreview": v}});
+    assert!(rpc::offers_web_preview(&offered(
+        json!({"version": 1, "maxStreams": 256})
+    )));
+    assert!(!rpc::offers_web_preview(&offered(json!({"version": 0}))));
+    assert!(!rpc::offers_web_preview(
+        &json!({"version": {"protocolVersion": 22}, "features": {}})
+    ));
     let hello = |v: Value| json!({"version": {"protocolVersion": v}});
     assert_eq!(rpc::read_version(&hello(json!(22))).expect("version"), 22);
     let old = rpc::read_version(&hello(json!(6))).expect_err("too old");

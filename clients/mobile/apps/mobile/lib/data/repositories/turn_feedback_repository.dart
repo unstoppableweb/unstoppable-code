@@ -5,14 +5,6 @@ import 'package:mobile/data/services/api_client.dart';
 import 'package:mobile/data/services/feedback_outbox_store.dart';
 import 'package:mobile/data/services/turn_feedback_api_service.dart';
 
-/// Denormalized technical context stored alongside a rating so the warehouse
-/// can slice it without joining a transcript row.
-///
-/// [eventType] must be one of the server's closed `TELEMETRY_EVENT_TYPES`
-/// values — the same value desktop sends for the chat's scope
-/// (`eventTypeForTarget` in the desktop turn-feedback slice). The server
-/// silently drops anything it does not recognize, so an unknown scope omits
-/// it rather than inventing a mobile-specific value.
 final class TurnFeedbackContext {
   const TurnFeedbackContext({
     this.provider,
@@ -29,12 +21,6 @@ final class TurnFeedbackContext {
   final String? eventType;
 }
 
-/// Outcome of a write — a rating, a detail, or a retraction.
-///
-/// `synced: false` on its own means the operation is durably QUEUED, not
-/// lost: the caller keeps its optimistic state. [dropped] means it was
-/// refused outright (a 4xx other than 401, 408 or 429) or could not be
-/// queued, so nothing will ever retry it and the caller rolls back.
 final class TurnFeedbackWriteResult {
   const TurnFeedbackWriteResult({
     required this.synced,
@@ -47,9 +33,6 @@ final class TurnFeedbackWriteResult {
   final bool dropped;
 }
 
-/// A rating that reached the server for the first time during an outbox
-/// flush, with the `feedbackId` the server answered with. Without it the
-/// caller could never retract a rating it queued offline.
 final class TurnFeedbackReplayedRating {
   const TurnFeedbackReplayedRating({
     required this.clientChatId,
@@ -62,9 +45,6 @@ final class TurnFeedbackReplayedRating {
   final String feedbackId;
 }
 
-/// Raised when the signed-in account changed between a write being opened and
-/// its request reaching the wire. Retryable: the entry stays queued for the
-/// account that authored it.
 final class TurnFeedbackAccountChanged implements Exception {
   const TurnFeedbackAccountChanged();
 
@@ -74,9 +54,6 @@ final class TurnFeedbackAccountChanged implements Exception {
       'request was sent';
 }
 
-/// A request the server refused for good: a 4xx other than 401 (the session
-/// may come back), 408 or 429 (transient by definition). Retrying it would
-/// fail identically and block the queue.
 bool isRejectedTurnFeedbackRequest(Object error) =>
     error is ApiException &&
     error.statusCode >= 400 &&
@@ -88,8 +65,6 @@ bool isRejectedTurnFeedbackRequest(Object error) =>
 abstract interface class TurnFeedbackRepository {
   Future<List<TurnFeedbackSummary>> listForChat(String clientChatId);
 
-  /// The signed-in account's still-queued entries for one chat, oldest
-  /// first. Hydration lets these win over the server's list.
   Future<List<FeedbackOutboxEntry>> pendingForChat(String clientChatId);
 
   Future<TurnFeedbackWriteResult> rate({
@@ -113,30 +88,11 @@ abstract interface class TurnFeedbackRepository {
     String? feedbackId,
   });
 
-  /// Replays the signed-in account's queued entries in order.
   Future<List<TurnFeedbackReplayedRating>> flushOutbox();
 }
 
 typedef _TurnKey = (String account, String clientUserMessageId);
 
-/// The networked repository and its durable outbox.
-///
-/// Rules:
-///
-/// - Every entry carries the environment-qualified account that queued it
-///   ([FeedbackOutboxEntry.accountId]); only the signed-in account's entries
-///   are read or sent. An entry without one belongs to nobody; the flush
-///   discards it.
-/// - One entry per `(account, turn)`: a newer action replaces the older one.
-///   A detail merges into a still-queued rating. A retraction of a rating the
-///   server never saw just removes the queued rating.
-/// - Writes against one turn run one at a time (rate, then detail, then
-///   clear), so a retraction can address the row a just-finished rating
-///   created. Flushed entries take the same per-turn slot.
-/// - The flush sends in queue order. A network failure stops it and keeps
-///   everything left; a 5xx, 408 or 429 keeps that entry and moves on; any
-///   other 4xx drops the entry; a 401 stops the flush and keeps everything.
-///   Only one flush runs at a time.
 final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
   HttpTurnFeedbackRepository({
     required this.service,
@@ -150,26 +106,17 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
   final TurnFeedbackApiService service;
   final FeedbackOutboxStore outbox;
 
-  /// The signed-in account's environment-qualified scope
-  /// (`<environment>:<userId>`), or null without an account. Read live.
   final String? Function() accountScope;
 
-  /// Wall clock for [FeedbackOutboxEntry.queuedAtMs] and the age prune only;
-  /// ordering uses the monotonic sequence.
   final DateTime Function() now;
 
-  /// Bounds every request: `ApiClient` sets no timeout of its own.
   final Duration requestTimeout;
 
-  /// Bounds every store touch, so a stalled platform channel degrades to a
-  /// failed store instead of wedging every later write.
   final Duration storeTimeout;
 
   Future<void> _storeChain = Future<void>.value();
   final Map<_TurnKey, Future<void>> _turnChains = {};
 
-  /// Server ids learned this session, so a retraction or detail can address
-  /// a row whose id the caller has not seen yet. Bounded.
   final Map<_TurnKey, String> _knownIds = {};
   static const int _knownIdCapacity = 500;
 
@@ -198,8 +145,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
   Future<T> _bounded<T>(Future<T> Function() request) =>
       request().timeout(requestTimeout);
 
-  /// Re-checks the account immediately before a write opens: the request
-  /// carries the live session's bearer.
   Future<T> _send<T>(String account, Future<T> Function() request) {
     if (accountScope() != account) {
       return Future<T>.error(const TurnFeedbackAccountChanged());
@@ -218,8 +163,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
   Future<void> _write(List<FeedbackOutboxEntry> entries) =>
       outbox.write(entries).timeout(storeTimeout);
 
-  /// Applies [change] to the stored queue under the store lock. Returns
-  /// false when the store failed; the write then reports itself dropped.
   Future<bool> _mutate(
     List<FeedbackOutboxEntry> Function(List<FeedbackOutboxEntry> entries)
     change,
@@ -239,14 +182,10 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
     }
   }
 
-  /// A sequence above everything stored, including entries an earlier run
-  /// queued (this counter restarts at zero with the process).
   Future<int> _issueSeq() async {
     try {
       await _locked(_read);
-    } on Object catch (_) {
-      // A failed read leaves the counter where it was.
-    }
+    } on Object catch (_) {}
     return ++_seq;
   }
 
@@ -261,9 +200,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
   bool _isTurn(FeedbackOutboxEntry entry, _TurnKey key) =>
       entry.accountId == key.$1 && entry.clientUserMessageId == key.$2;
 
-  /// Removes this turn's entries queued before [seq] (the write that just
-  /// reached the server supersedes them). Entries queued while the request
-  /// was in flight are newer and stay.
   Future<void> _settle(_TurnKey key, int seq) async {
     await _mutate(
       (entries) => [
@@ -344,9 +280,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
           feedbackId: summary.feedbackId,
         );
       } on Object catch (error) {
-        // A FormatException means the server accepted the rating but its id
-        // was unreadable; the queued replay is an idempotent upsert that
-        // recovers it.
         if (isRejectedTurnFeedbackRequest(error)) {
           return const TurnFeedbackWriteResult(synced: false, dropped: true);
         }
@@ -399,7 +332,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
           );
           return const TurnFeedbackWriteResult(synced: true);
         } on FormatException {
-          // The PATCH landed; only its body was unreadable.
           return const TurnFeedbackWriteResult(synced: true);
         } on Object catch (error) {
           if (isRejectedTurnFeedbackRequest(error)) {
@@ -407,8 +339,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
           }
         }
       }
-      // Merge into a queued rating; otherwise queue a detail for a row whose
-      // id is known. A queued retraction, or nothing to attach to, refuses.
       final queued = await _enqueue(
         key,
         (existing, seq) => switch (existing) {
@@ -464,8 +394,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
     return _onTurn(key, () async {
       final id = feedbackId ?? _knownIds[key];
       if (id == null) {
-        // The server holds no row this phone knows of: dropping the queued
-        // rating (and any detail riding on it) is the whole retraction.
         final stored = await _mutate(
           (entries) => [
             for (final entry in entries)
@@ -474,8 +402,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
                 entry,
           ],
         );
-        // A failed write leaves the queued rating to replay; report it
-        // dropped so the thumb is restored rather than claiming a retraction.
         return stored
             ? const TurnFeedbackWriteResult(synced: true)
             : const TurnFeedbackWriteResult(synced: false, dropped: true);
@@ -484,7 +410,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
       try {
         await _send(account, () => service.clear(id));
       } on Object catch (error) {
-        // 404: the row is already gone, which is what a retraction wants.
         final gone = error is ApiException && error.statusCode == 404;
         if (!gone) {
           if (isRejectedTurnFeedbackRequest(error)) {
@@ -524,7 +449,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
       } on Object catch (_) {
         return replayed;
       }
-      // An entry with no account belongs to nobody and can never be sent.
       if (snapshot.any((entry) => entry.accountId == null)) {
         await _mutate(
           (entries) => [
@@ -551,8 +475,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
     return replayed;
   }
 
-  /// Sends one queued entry, unless a newer write for its turn replaced it
-  /// while the flush waited for the turn's slot.
   Future<_ReplayOutcome> _replay(
     String account,
     FeedbackOutboxEntry entry,
@@ -567,7 +489,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
     } on Object catch (_) {
       return _ReplayOutcome.stop;
     }
-    // The entry to store in place of this one, when part of it landed.
     FeedbackOutboxEntry? remainder;
     try {
       switch (entry.kind) {
@@ -644,7 +565,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
       await _replace(same, null);
       return _ReplayOutcome.next;
     } on FormatException {
-      // Accepted by the server; resending would not change the body.
       await _replace(same, null);
       return _ReplayOutcome.next;
     } on ApiException catch (error) {
@@ -659,7 +579,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
       if (remainder != null) await _replace(same, remainder);
       return _ReplayOutcome.next;
     } on Object catch (_) {
-      // Offline, timed out, or the account changed: keep it and stop.
       if (remainder != null) await _replace(same, remainder);
       return _ReplayOutcome.stop;
     }
@@ -678,7 +597,6 @@ final class HttpTurnFeedbackRepository implements TurnFeedbackRepository {
 
 enum _ReplayOutcome { next, stop }
 
-/// In-memory repository for mock mode and builds without API config.
 class MockTurnFeedbackRepository implements TurnFeedbackRepository {
   MockTurnFeedbackRepository();
 

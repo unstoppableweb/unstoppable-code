@@ -1,14 +1,3 @@
-//! HTTP transport with the Dart `ApiClient` / `fetchMobileRelayToken` wire
-//! contract. Every request the auth layer sends goes through [`Http::send`].
-//!
-//! Header profiles mirror the three Dart clients:
-//! - [`Profile::App`]: the app-wide `ApiClient` (`lib/main.dart`), which adds
-//!   `Content-Type: application/json` to every request, `x-canopy-client`,
-//!   `x-canopy-client-version` when valid, and the stored bearer/2FA proof.
-//! - [`Profile::Bare`]: `ComputerConnectAccess.revokeLegacyKey`'s `ApiClient`,
-//!   which has no default headers and no version provider.
-//! - [`Profile::RelayToken`]: `_fetchRelayToken`'s raw `http.Client`, which
-//!   sends only the bearer, the proof and `Content-Type`.
 use crate::error::{Error, Kind};
 use reqwest::{
     Client, Method, Response,
@@ -27,7 +16,6 @@ pub(crate) type AuthResult<T> = crate::error::Result<T>;
 pub(crate) fn local(code: &str) -> Error {
     Error::new(code)
 }
-/// Transport failure before any status (DNS, TLS, reset, redirect loop).
 pub(crate) fn network() -> Error {
     Error {
         kind: Kind::Http,
@@ -40,7 +28,6 @@ pub(crate) fn timeout() -> Error {
         ..Error::new("timeout")
     }
 }
-/// The synthetic 500 Dart raises for a 2xx body missing a required field.
 pub(crate) fn malformed() -> Error {
     Error::http(500, "malformed_response")
 }
@@ -52,7 +39,6 @@ pub(crate) enum Profile {
     RelayToken,
 }
 
-/// Stored credentials attached to a request.
 #[derive(Clone, Default)]
 pub(crate) struct Credentials {
     pub token: Option<String>,
@@ -66,25 +52,17 @@ impl std::fmt::Debug for Credentials {
 
 pub(crate) struct Call<'a> {
     pub method: Method,
-    /// Origin-relative path, optionally with a query string.
     pub path: &'a str,
-    /// JSON body; `None` sends no body (Dart `postJson(body: null)`).
     pub body: Option<&'a Value>,
     pub profile: Profile,
-    /// Overall deadline for receiving response headers (Dart `.timeout` on
-    /// the call, or `client.send(...).timeout` for the relay token).
     pub timeout: Option<Duration>,
-    /// Idle deadline between body chunks (relay token: 15 s per chunk).
     pub chunk_timeout: Option<Duration>,
-    /// Body byte limit; exceeding it fails the call.
     pub limit: usize,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct RawResponse {
     pub status: u16,
-    /// Lower-case header names; repeated headers joined with `, ` as
-    /// package:http does.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -98,8 +76,6 @@ impl RawResponse {
     pub(crate) fn ok(&self) -> bool {
         (200..300).contains(&self.status)
     }
-    /// Dart `ApiClient._decode`: empty body -> `{}`, non-JSON -> error,
-    /// a non-object JSON value -> `{}`.
     pub(crate) fn decode_object(&self) -> AuthResult<Value> {
         if self.body.is_empty() {
             return Ok(Value::Object(Default::default()));
@@ -112,8 +88,6 @@ impl RawResponse {
             Value::Object(Default::default())
         })
     }
-    /// The `ApiException` mapping callers use: status, the body's `code`
-    /// (`[A-Za-z_]{1,64}`, else `http_error`), `error` text and Retry-After.
     pub(crate) fn failure(&self) -> Error {
         let json: Value = serde_json::from_slice(&self.body).unwrap_or(Value::Null);
         let code = json["code"]
@@ -138,29 +112,18 @@ pub(crate) fn error_text(json: &Value) -> Option<String> {
         .map(|s| s.chars().take(4096).collect())
 }
 
-/// The three redirect behaviors of Dart's clients.
 pub(crate) struct Http {
-    /// GET/HEAD: dart:io follows 301/302/303/307/308 up to 5 hops.
     follow: Client,
-    /// POST: dart:io follows only 303 (then as GET).
     post: Client,
-    /// PUT/PATCH/DELETE and the relay token (`followRedirects = false`).
     none: Client,
-    /// dart:io's `HttpClient.userAgent` (`Dart/<version> (dart:io)`), given
-    /// by the host so requests carry the header the Dart clients send.
     user_agent: std::sync::RwLock<Option<HeaderValue>>,
 }
 
-/// The single place every HTTP client is configured, so the TLS trust
-/// decision (see `w2-wiring.md`, OS trust store) changes in one spot.
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    // dart:io's HttpClient ignores proxy environment variables by default and
-    // trusts the OS store; bundled roots remain the pre-init Android fallback.
     crate::tls::reqwest_builder().unwrap_or_else(|_| Client::builder().no_proxy())
 }
 
 fn post_policy(attempt: Attempt) -> reqwest::redirect::Action {
-    // The first hop is the original POST; afterwards the request is a GET.
     if attempt.previous().len() > 5 {
         attempt.error("too many redirects")
     } else if attempt.previous().len() == 1 && attempt.status().as_u16() != 303 {
@@ -221,9 +184,6 @@ impl Http {
             agent.and_then(|a| HeaderValue::from_str(a).ok());
     }
 
-    /// Sends one request and reads its body. Non-2xx statuses are returned,
-    /// not raised; only transport failures, timeouts and the body limit are
-    /// errors.
     pub(crate) async fn send(
         &self,
         origin: &url::Url,
@@ -240,8 +200,6 @@ impl Http {
         read(response, limit, chunk, remaining).await
     }
 
-    /// Sends one request and returns once headers arrive (within
-    /// `call.timeout`); the caller decides whether to read the body.
     pub(crate) async fn start(
         &self,
         origin: &url::Url,
@@ -257,7 +215,6 @@ impl Http {
             _ => &self.none,
         };
         let mut headers = HeaderMap::new();
-        // dart:io sends both on every request (`autoUncompress`).
         if let Some(agent) = self
             .user_agent
             .read()
@@ -327,7 +284,6 @@ fn surface(headers: &mut HeaderMap, version: Option<&str>) {
     }
 }
 
-/// `^[0-9A-Za-z.+-]{1,32}$`, the shape the server accepts.
 pub(crate) fn valid_client_version(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 32
@@ -335,7 +291,6 @@ pub(crate) fn valid_client_version(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
 }
 
-/// Origin-relative resolution that can never leave the configured origin.
 pub(crate) fn resolve(origin: &url::Url, path: &str) -> AuthResult<url::Url> {
     if !path.starts_with('/')
         || path.starts_with("//")
@@ -373,8 +328,6 @@ pub(crate) async fn read(
     let mut body = Vec::new();
     let started = tokio::time::Instant::now();
     loop {
-        // Per-chunk idle deadline (relay token), or the remaining overall
-        // deadline a Dart `.timeout(...)` would also apply to the body read.
         let wait = match (chunk_timeout, overall) {
             (Some(chunk), _) => Some(chunk),
             (None, Some(total)) => Some(total.saturating_sub(started.elapsed())),
@@ -394,7 +347,6 @@ pub(crate) async fn read(
         }
         body.extend_from_slice(&chunk);
     }
-    // dart:io inflates a gzip body transparently; the limit applies to it.
     if headers
         .iter()
         .any(|(k, v)| k == "content-encoding" && v.eq_ignore_ascii_case("gzip"))
@@ -417,9 +369,6 @@ pub(crate) async fn read(
     })
 }
 
-/// `Retry-After` as seconds from now, only when positive. Accepts what the
-/// Dart email service accepts (`int.tryParse`, `DateTime.tryParse`, i.e.
-/// ISO 8601) plus the RFC 9110 IMF-fixdate form servers actually send.
 pub(crate) fn parse_retry_after(raw: &str) -> Option<u64> {
     parse_retry_after_at(raw, SystemTime::now())
 }
@@ -431,7 +380,6 @@ pub(crate) fn parse_retry_after_at(raw: &str, now: SystemTime) -> Option<u64> {
     }
     let at = parse_iso8601(raw).or_else(|| parse_imf_fixdate(raw))?;
     let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-    // Dart: `date.difference(now).inSeconds` truncates toward zero.
     u64::try_from(at - now).ok().filter(|s| *s > 0)
 }
 
@@ -458,8 +406,6 @@ fn num(s: &str) -> Option<i64> {
         .flatten()
 }
 
-/// `YYYY-MM-DD[(T| )HH:MM[:SS[.fff]]][Z|±HH[:]MM]`; no zone = local time in
-/// Dart, treated as UTC here (mobile servers send UTC).
 fn parse_iso8601(raw: &str) -> Option<i64> {
     let (date, rest) = raw.split_at(raw.len().min(10));
     let mut d = date.split('-');
@@ -494,7 +440,6 @@ fn parse_iso8601(raw: &str) -> Option<i64> {
     Some(epoch(y, mo, da, h, mi, s)? - offset)
 }
 
-/// `Sun, 06 Nov 1994 08:49:37 GMT`.
 fn parse_imf_fixdate(raw: &str) -> Option<i64> {
     let parts: Vec<&str> = raw.split_whitespace().collect();
     if parts.len() != 6 || parts[5] != "GMT" {

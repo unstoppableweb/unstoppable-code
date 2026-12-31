@@ -1,30 +1,34 @@
-//! Adapters that implement the `cc-app` ports: hosted auth over HTTPS
-//! (`auth`, `http`, `tls`), the encrypted SQLite store (`store`), the account
-//! relay WebSocket (`relay`) and the per-computer session actor (`session`).
 mod adapters;
 mod app_auth_http;
 mod auth;
 mod error;
 mod http;
+mod live_share;
+mod preview;
 mod relay;
 mod session;
 mod store;
 mod tls;
+
+#[cfg(cc_scratch)]
+#[rustfmt::skip]
+#[path = "__scratch__/mod.rs"]
+mod scratch;
 
 pub use app_auth_http::{AppAuthHttp, AppAuthRequest, AppAuthResponse};
 pub use store::{Store, identity::Identity};
 #[cfg(target_os = "android")]
 pub use tls::android_init;
 
-use cc_app::ports::{AuthPort, RelayConnector, StorePort};
+use cc_app::ports::{AuthPort, LiveShareConnector, RelayConnector, StorePort};
 use cc_protocol::{RpcFailure, secure};
 use std::sync::Arc;
 
-/// The adapters one core uses.
 pub struct Connectors {
     pub auth: Arc<dyn AuthPort>,
     pub store: Arc<dyn StorePort>,
     pub relays: Arc<dyn RelayConnector>,
+    pub live_share: Arc<dyn LiveShareConnector>,
 }
 
 fn required(value: &str) -> Result<&str, RpcFailure> {
@@ -34,9 +38,6 @@ fn required(value: &str) -> Result<&str, RpcFailure> {
     Ok(value)
 }
 
-/// Opens the hosted auth client for `origin` and the encrypted store at
-/// `database_path` with `wrapping_key` (unpadded base64url, 32 bytes).
-/// The store is scoped to the origin; a wrong key opens it locked.
 pub fn open(
     origin: &str,
     database_path: &str,
@@ -46,19 +47,22 @@ pub fn open(
 ) -> Result<Connectors, RpcFailure> {
     let auth = auth::Auth::with_client_version(required(origin)?, client_version)?;
     auth.set_user_agent(user_agent);
-    // The profile identifies an app environment, NOT a caller-chosen account.
-    // Auth confirms the account before any peer state is addressed.
     let scope = auth.origin.to_string();
     let store = Arc::new(Store::open(
         required(database_path)?,
         secure::decode(required(wrapping_key)?)?,
         scope,
     )?);
+    let auth: Arc<dyn AuthPort> = Arc::new(adapters::HostedAuth {
+        auth,
+        store: store.clone(),
+    });
     Ok(Connectors {
-        auth: Arc::new(adapters::HostedAuth {
-            auth,
+        live_share: Arc::new(live_share::LiveShareViewers {
+            auth: auth.clone(),
             store: store.clone(),
         }),
+        auth,
         store,
         relays: Arc::new(adapters::WebSocketRelays::default()),
     })

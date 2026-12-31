@@ -1,13 +1,3 @@
-// New chat tabs on a Computer connect chat, light and dark evidence.
-// REMOTE_TAB_CREATION_STAGE=after flutter test
-// tool/chat_tabs/creation_capture_test.dart --update-goldens, from apps/mobile.
-// Replaces the Portal-era tool/remote_tabs/creation_capture_test.dart and
-// keeps its output slug. Fixed tabs, bundled fonts, no network or live agents.
-//
-// The tab is created from the conversations sheet's "New chat" action; the
-// fake computer applies the command and pushes `tab.upserted`, as the desktop
-// does. The capture is of the screen right after the sheet dismisses, showing
-// the new empty conversation open.
 import 'dart:io';
 
 import 'package:flutter/material.dart';

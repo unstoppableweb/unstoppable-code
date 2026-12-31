@@ -1,8 +1,3 @@
-//! Changed-file diffs (`DeviceFileDiffRepository`): a read-through cache
-//! of at most 30 entries and 4 MiB (`ObservableLru`) whose watched entries
-//! stay resident, refreshes deduplicated per file, stale marking on
-//! connection changes and file pushes, and the bounded LCS in
-//! `cc-domain::files`. No disk storage or extra desktop interest.
 use super::{Actor, Fail, Msg, Outcome, TimerKind, Waiter, worktree_key};
 use crate::{
     copy::activity::{self as copy, CopyKey},
@@ -18,10 +13,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const MAX_ENTRIES: usize = 30;
 const MAX_WEIGHT: usize = 4 * 1024 * 1024;
-/// The refresh after a file push.
 const PUSH_REFRESH: Duration = Duration::from_millis(150);
 
-/// `DeviceFileDiffKey`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DiffKey {
     pub(crate) project_id: String,
@@ -31,7 +24,6 @@ pub(crate) struct DiffKey {
     pub(crate) committed: bool,
 }
 
-/// A file whose diff is read: its key and the list's line counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) key: DiffKey,
@@ -39,7 +31,6 @@ pub(crate) struct Target {
     pub(crate) deletions: Option<i64>,
 }
 
-/// `DeviceFileDiffState`; `patch` is the diff's (`RemoteFileDiff.patch`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiffState {
     pub(crate) patch: Option<Arc<String>>,
@@ -62,7 +53,6 @@ impl Default for DiffState {
 }
 
 impl DiffState {
-    /// `pending({error, refreshing})`: the same diff, stale.
     fn pending(&self, error: Option<String>, refreshing: bool) -> Self {
         Self {
             patch: self.patch.clone(),
@@ -72,14 +62,12 @@ impl DiffState {
             truncated: self.truncated,
         }
     }
-    /// `256 + payloadWeight(diff?.patch) + payloadWeight(error)`.
     fn weight(&self) -> usize {
         let text = |s: Option<&str>| s.map_or(8, |s| 32 + s.encode_utf16().count() * 2);
         256 + text(self.patch.as_deref().map(String::as_str)) + text(self.error.as_deref())
     }
 }
 
-/// `ObservableLru`: least recently used first; retained entries stay.
 #[derive(Default)]
 struct Lru {
     entries: Vec<(DiffKey, Arc<DiffState>, usize)>,
@@ -155,7 +143,6 @@ pub(crate) struct Diffs {
     lru: Lru,
     reads: HashMap<DiffKey, u64>,
     ops: HashMap<u64, Read>,
-    /// Watched files: the latest target and the watch count.
     watching: HashMap<DiffKey, (Target, usize)>,
     tokens: HashMap<u64, DiffKey>,
     invalidation: u64,
@@ -176,7 +163,6 @@ impl Diffs {
 }
 
 impl Actor {
-    /// `diffs.watch(ref, file)`.
     pub(super) fn watch_diff(&mut self, target: Target, token: u64) {
         if self.disposed {
             return;
@@ -208,7 +194,6 @@ impl Actor {
         self.diffs.lru.release(&key);
     }
 
-    /// `diffs.setConnected`.
     pub(super) fn diffs_connected(&mut self, connected: bool) {
         if self.disposed {
             return;
@@ -239,7 +224,6 @@ impl Actor {
         }
     }
 
-    /// `diffs.refresh(ref, file)`.
     pub(super) fn refresh_diff(&mut self, target: &Target, waiter: Option<Waiter>) {
         if self.disposed {
             return self.settle(waiter, Outcome::Done);
@@ -302,7 +286,6 @@ impl Actor {
         });
     }
 
-    /// `_load`'s end, then `refresh`'s `whenComplete`.
     pub(super) fn diff_read(&mut self, key: DiffKey, op: u64, result: Result<Value>) {
         let Some(read) = self.diffs.ops.remove(&op) else {
             return;
@@ -378,8 +361,6 @@ impl Actor {
                 truncated: raw.get("truncated").is_true(),
             },
         );
-        // The computer sends no push when a change is committed or
-        // discarded, so the list that offered the file is out of date.
         if empty {
             let worktree = worktree_key(&key.project_id, &key.worktree_id);
             if let Some(chat) = self.watching.get(&worktree).cloned() {
@@ -388,8 +369,6 @@ impl Actor {
         }
     }
 
-    /// A file push (`_event`): every cached diff is stale; watched ones
-    /// refresh after 150 ms.
     pub(super) fn invalidate_diffs(&mut self) {
         if self.disposed || !self.connected {
             return;

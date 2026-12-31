@@ -1,13 +1,7 @@
-//! Identity-first slash search and the capped first view
-//! (`composer_command_search.dart`, itself a port of
-//! `packages/ui-rich/src/plugins/commandSearch.ts`). The shared vectors in
-//! `apps/mobile/test/fixtures/slash-search-vectors.json` pin all three.
-//! Strings are measured and cut in UTF-16 code units, as Dart does.
 use super::utf16::{Units, contains, units};
 use crate::chat::trim;
 use std::cmp::Ordering;
 
-/// The searchable fields of one row (`ComposerSearchFields`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fields {
     pub name: String,
@@ -19,9 +13,7 @@ pub struct Fields {
     pub available: bool,
 }
 
-/// `kSlashResultLimit`.
 pub const RESULT_LIMIT: usize = 8;
-/// `kSlashGroupLimit`.
 pub const GROUP_LIMIT: usize = 5;
 
 const MEMBER: i32 = 3;
@@ -34,7 +26,6 @@ const STOPWORDS: [&str; 22] = [
     "or", "this", "that", "it", "is", "be", "do", "please",
 ];
 
-/// JavaScript `\s` (Dart's `RegExp` without `unicode`).
 fn js_space(unit: u16) -> bool {
     matches!(
         unit,
@@ -52,13 +43,10 @@ fn js_space(unit: u16) -> bool {
     )
 }
 
-/// `[\s:/_\-.,()]`.
 fn token_separator(unit: u16) -> bool {
     js_space(unit) || b":/_-.,()".iter().any(|b| u16::from(*b) == unit)
 }
 
-/// `normalizeSearchText`: trims, lowercases and strips one leading `/` or
-/// `$`.
 pub fn normalize(value: Option<&str>) -> String {
     let Some(value) = value else {
         return String::new();
@@ -93,7 +81,6 @@ fn query_tokens(normalized: &[u16]) -> Vec<Units> {
     }
 }
 
-/// `[^\p{L}\p{N}]+` splits a lowercased description into words.
 fn description_words(value: Option<&str>) -> Vec<Units> {
     let Some(value) = value else {
         return Vec::new();
@@ -114,7 +101,6 @@ fn description_words(value: Option<&str>) -> Vec<Units> {
     words
 }
 
-/// `\p{L}` or `\p{N}`.
 fn letter_or_number(c: char) -> bool {
     use icu_properties::{CodePointMapData, props::GeneralCategory as G};
     matches!(
@@ -199,8 +185,6 @@ fn identities(fields: &Fields) -> Vec<Identity> {
     out
 }
 
-/// `isOneEditApart`: one insertion, deletion, substitution or adjacent
-/// transposition.
 pub fn one_edit_apart(a: &[u16], b: &[u16]) -> bool {
     if a == b {
         return false;
@@ -233,7 +217,6 @@ pub fn one_edit_apart(a: &[u16], b: &[u16]) -> bool {
     rest(longer, start + 1) == rest(shorter, start)
 }
 
-/// The shortest span holding `query` as an ordered subsequence of `text`.
 fn subsequence_span(text: &[u16], query: &[u16]) -> Option<usize> {
     if query.is_empty() {
         return None;
@@ -367,8 +350,6 @@ fn match_row(fields: &Fields, query: &Query) -> Option<Match> {
     best
 }
 
-/// `searchComposerItems`: the indices of the matching rows, ranked. An
-/// empty query keeps every row in order.
 pub fn search(rows: &[Fields], query: &str) -> Vec<usize> {
     let full = units(&normalize(Some(query)));
     if full.is_empty() {
@@ -405,8 +386,6 @@ pub fn search(rows: &[Fields], query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// `limitSlashResults`: the visible rows' positions and how many were
-/// hidden.
 pub fn limit(
     groups: &[String],
     total: Option<usize>,
@@ -435,7 +414,6 @@ pub fn limit(
     (visible, hidden)
 }
 
-/// `groupContiguousRuns`: `(key, occurrence, positions)`.
 pub fn runs(groups: &[String]) -> Vec<(String, usize, Vec<usize>)> {
     let mut out: Vec<(String, usize, Vec<usize>)> = Vec::new();
     let mut occurrences: Vec<(String, usize)> = Vec::new();

@@ -3,7 +3,6 @@ import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:mobile/core/design-system/search-field/canopy_search_field.dart';
 
-/// Interactive reference for the shared search field's states.
 class SearchFieldScreen extends StatefulWidget {
   const SearchFieldScreen({super.key});
 

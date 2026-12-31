@@ -1,9 +1,3 @@
-//! The composer work drawer of one mounted chat
-//! (`DeviceWorkDrawerRepository`): six sequential reads (one drawer read
-//! in flight keeps the session's request slots for the chat), quiet
-//! retries after 1, 2 and 4 s, push invalidation with a dirty pass, the
-//! stop, queue and watcher actions, and the observations its `state`
-//! remembers.
 use super::{Actor, LoadWaiter, Msg, Outcome, TimerKind, Waiter, scope_of};
 use crate::chats::Peer;
 use crate::{
@@ -28,41 +22,34 @@ use std::{
     time::Duration,
 };
 
-/// Reads fail transiently while chat hydration fills the session's
-/// request slots; retry quietly before reporting.
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
 
-/// What the host asks of a drawer.
 pub(crate) enum DrawerIntent {
-    /// `update(chat, online, ready)`. Resolves when applied.
     Update {
         token: u64,
         chat: ChatRef,
         online: bool,
         ready: bool,
     },
-    /// `retry()`. Resolves when settled: the read it started or joined
-    /// finished.
-    Retry { token: u64 },
-    /// `act(item, action, notifySubscriber)`. Resolves when settled: the
-    /// action and the read after it finished.
+    Retry {
+        token: u64,
+    },
     Act {
         token: u64,
         item: String,
         action: WorkAction,
         notify_subscriber: bool,
     },
-    /// `dispose()`. Resolves when applied.
-    Close { token: u64 },
+    Close {
+        token: u64,
+    },
 }
 
-/// Why an action failed.
 pub(crate) enum ActFail {
-    /// A `DeviceLinkException` with its message.
     Link(String),
     Other,
 }
@@ -82,17 +69,14 @@ pub(crate) enum DrawerMsg {
     },
 }
 
-/// What a drawer shows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct DrawerShown {
-    /// The key of the chat it shows.
     pub(crate) chat: Option<String>,
     pub(crate) items: Vec<WorkItem>,
     pub(crate) errors: Vec<String>,
     pub(crate) busy: Vec<String>,
 }
 
-/// What the spawned reads check between their awaits.
 #[derive(Default)]
 struct DrawerShared {
     generation: AtomicU64,
@@ -110,10 +94,8 @@ impl DrawerShared {
     }
 }
 
-/// What waits for a drawer read.
 enum Cont {
     Host(Waiter),
-    /// An action's `finally`, after its `await refresh()`.
     Act(u64),
 }
 
@@ -121,11 +103,7 @@ struct ReadOp {
     generation: u64,
     chat: ChatRef,
     retry_after: Option<Duration>,
-    /// What this read settles: host refreshes, and actions that finished
-    /// before it started, so it can reflect them.
     conts: Vec<Cont>,
-    /// Actions that finished while this read was in flight. It may predate
-    /// their effect, so they settle on the read after it.
     late: Vec<u64>,
 }
 
@@ -137,7 +115,6 @@ struct ActOp {
 
 pub(crate) struct Drawer {
     chat: Option<ChatRef>,
-    /// The chat's state from the read path (`_chat`).
     state: Option<Arc<ChatState>>,
     online: bool,
     ready: bool,
@@ -152,7 +129,6 @@ pub(crate) struct Drawer {
     agents: Vec<DvMap>,
     queue: Vec<DvMap>,
     errors: Vec<String>,
-    /// `_actionErrors`, in insertion order.
     action_errors: Vec<(String, String)>,
     observations: Observations,
     busy: Vec<String>,
@@ -160,7 +136,6 @@ pub(crate) struct Drawer {
     shared: Arc<DrawerShared>,
     reads: std::collections::HashMap<u64, ReadOp>,
     acts: std::collections::HashMap<u64, ActOp>,
-    /// The last projected items, for actions by id.
     items: Vec<WorkItem>,
 }
 
@@ -199,7 +174,6 @@ impl Drawer {
         self.shared.online.store(self.online, Ordering::SeqCst);
         self.shared.ready.store(self.ready, Ordering::SeqCst);
     }
-    /// `_cancelRetry()`.
     fn cancel_retry(&mut self) {
         self.retry = None;
         self.attempt = 0;
@@ -230,8 +204,6 @@ async fn invoke(
         .map(|v| dto::desktop_value(&v))
 }
 
-/// `refresh()`'s `readSnapshot`: one read at a time, each skipped once the
-/// drawer moved on.
 async fn read_snapshot(
     inner: &Inner,
     computer: &Peer,
@@ -290,7 +262,6 @@ async fn read_snapshot(
     (values, failed, unavailable)
 }
 
-/// The action's desktop call.
 async fn act_call(
     inner: &Inner,
     computer: &Peer,
@@ -388,7 +359,6 @@ impl Actor {
         }
     }
 
-    /// `update(chat, online, ready)`.
     fn drawer_update(&mut self, token: u64, chat: ChatRef, online: bool, ready: bool) {
         let state = self.chat_state(&chat);
         let drawer = self.drawers.entry(token).or_insert_with(Drawer::new);
@@ -422,8 +392,6 @@ impl Actor {
             drawer.observations = Observations::default();
             release = drawer.pipeline_watch.take();
         }
-        // Same-chat transcript recovery pauses reads without invalidating
-        // actions already sent to this connection.
         if online && !ready && drawer.read.is_some() {
             drawer.dirty = true;
         }
@@ -444,8 +412,6 @@ impl Actor {
         }
     }
 
-    /// The mounted chat changed on the read path: drawers on it re-read
-    /// their chat state.
     pub(super) fn drawers_chat_changed(&mut self) {
         let Some(state) = self.chat.clone() else {
             return;
@@ -461,7 +427,6 @@ impl Actor {
         }
     }
 
-    /// `retry()`.
     fn drawer_retry(&mut self, token: u64, waiter: Option<Waiter>) {
         let Some(drawer) = self.drawers.get_mut(&token) else {
             self.settle(waiter, Outcome::Done);
@@ -476,7 +441,6 @@ impl Actor {
         self.drawer_refresh(token, waiter.map(Cont::Host));
     }
 
-    /// `refresh()`: joins the read in flight, else starts one.
     fn drawer_refresh(&mut self, token: u64, cont: Option<Cont>) {
         let Some(drawer) = self.drawers.get_mut(&token) else {
             self.resolve(token, cont);
@@ -493,9 +457,6 @@ impl Actor {
         if let Some(read) = drawer.read
             && let Some(op) = drawer.reads.get_mut(&read)
         {
-            // That read started before this action took effect: read again
-            // once it lands, so the action's result shows (a stopped task
-            // leaves the list), and settle the action on that read.
             match cont {
                 Some(Cont::Act(act)) => {
                     drawer.dirty = true;
@@ -505,8 +466,6 @@ impl Actor {
             }
             return;
         }
-        // A fresh read supersedes a scheduled retry; its own failure
-        // reschedules.
         drawer.retry = None;
         self.ops += 1;
         let op = self.ops;
@@ -536,7 +495,6 @@ impl Actor {
         });
     }
 
-    /// Answers what waited for a read that did not run.
     fn resolve(&mut self, token: u64, cont: Option<Cont>) {
         match cont {
             Some(Cont::Host(waiter)) => self.settle(Some(waiter), Outcome::Done),
@@ -545,7 +503,6 @@ impl Actor {
         }
     }
 
-    /// `refresh()`'s `.then`.
     fn drawer_read(
         &mut self,
         token: u64,
@@ -596,9 +553,6 @@ impl Actor {
                 .find(|row| chat.matches_scope(row) && row.get("chatId").is_str(&chat.id));
             drawer.queue = work::rows(row.as_ref().map_or(&Dv::Null, |r| r.get("queue")));
         }
-        // Unavailable channels need a desktop update, so retrying can't
-        // help. Other failures report once their retries run out, and a
-        // failure already shown stays until a read settles it.
         let failed_message = copy::text(CopyKey::LoadFailed).to_owned();
         let retrying = failed && drawer.attempt < RETRY_DELAYS.len();
         let shown = drawer.errors.contains(&failed_message);
@@ -622,8 +576,6 @@ impl Actor {
         if let Some(read) = drawer.reads.get_mut(&op) {
             read.retry_after = retry_after;
         }
-        // The drawer combines pipeline errors with its own observations.
-        // Retry a failed pipeline read too, after releasing the drawer RPC.
         if self.errors.contains_key(&scope_of(&chat)) {
             self.load(&chat, Some(LoadWaiter::Drawer(token, op)));
             return;
@@ -631,12 +583,10 @@ impl Actor {
         self.drawer_read_done(token, op);
     }
 
-    /// A load a drawer read awaited finished.
     pub(super) fn drawer_load_finished(&mut self, token: u64, op: u64) {
         self.drawer_read_done(token, op);
     }
 
-    /// `refresh()`'s `.whenComplete`.
     fn drawer_read_done(&mut self, token: u64, op: u64) {
         let Some(drawer) = self.drawers.get_mut(&token) else {
             return;
@@ -654,7 +604,6 @@ impl Actor {
                 drawer.dirty = false;
                 refresh = true;
             } else if let Some(delay) = read.retry_after {
-                // A newer generation or read cancels it (`retry` cleared).
                 let timer = self.timer(TimerKind::DrawerRetry(token), delay);
                 if let Some(drawer) = self.drawers.get_mut(&token) {
                     drawer.retry = Some(timer);
@@ -665,11 +614,6 @@ impl Actor {
         let mut conts = read.conts;
         let late = read.late.into_iter().map(Cont::Act);
         if refresh {
-            // An action that finished during this read settles on the read
-            // again, which starts after it and so sees its result: its Stop
-            // settles once the stopped task has left the list. What this
-            // read covers settles on it, even when an unrelated change
-            // asks for the read again.
             self.drawer_refresh(token, None);
             let again = self.drawers.get_mut(&token).and_then(|drawer| {
                 let read = drawer.read?;
@@ -677,13 +621,9 @@ impl Actor {
             });
             match again {
                 Some(again) => again.conts.extend(late),
-                // No read can start (transcript recovery paused reads):
-                // the action settles now, as one that finishes while
-                // paused does, and the drawer reads once it is ready.
                 None => conts.extend(late),
             }
         } else {
-            // A newer generation dropped this read's results.
             conts.extend(late);
         }
         for cont in conts {
@@ -702,7 +642,6 @@ impl Actor {
         self.drawer_refresh(token, None);
     }
 
-    /// `act(item, action, notifySubscriber)`.
     fn drawer_act(
         &mut self,
         token: u64,
@@ -787,7 +726,6 @@ impl Actor {
         }
     }
 
-    /// `act`'s `finally`.
     fn drawer_act_finished(&mut self, token: u64, op: u64) {
         let Some(drawer) = self.drawers.get_mut(&token) else {
             return;
@@ -802,7 +740,6 @@ impl Actor {
         self.settle(act.waiter, Outcome::Done);
     }
 
-    /// `dispose()`.
     pub(super) fn drawer_dispose(&mut self, token: u64) {
         let Some(mut drawer) = self.drawers.remove(&token) else {
             return;
@@ -827,7 +764,6 @@ impl Actor {
         }
     }
 
-    /// `_event` for the drawers' channels.
     pub(super) fn drawer_push(&mut self, channel: &str, payload: &Dv) {
         let args = payload.get("args");
         let first = args
@@ -877,7 +813,6 @@ impl Actor {
         }
     }
 
-    /// Pushes were dropped: every drawer reads again.
     pub(super) fn drawers_lagged(&mut self) {
         let mut tokens: Vec<u64> = self.drawers.keys().copied().collect();
         tokens.sort_unstable();
@@ -893,8 +828,6 @@ impl Actor {
         }
     }
 
-    /// `state`: the projection with the remembered observations, and the
-    /// drawer's errors.
     pub(super) fn drawer_shown(&mut self, token: u64) -> DrawerShown {
         let Some(drawer) = self.drawers.get(&token) else {
             return DrawerShown::default();
@@ -945,7 +878,6 @@ impl Actor {
     }
 }
 
-/// `act`'s result checks.
 fn checked(action: WorkAction, result: Dv) -> Result<Dv, ActFail> {
     if let Dv::Map(map) = &result
         && matches!(map.get("ok"), Dv::Bool(false))

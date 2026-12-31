@@ -15,9 +15,6 @@ import 'package:mobile/ui/core/format.dart';
 import 'package:mobile/ui/core/navigation/home_back_handlers.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
 
-/// Mobile rendering of ComposerWorkDrawer, floating just above the composer.
-/// Hosts supply facts and actions; rows never decide which machine or
-/// transport owns the work.
 class ComposerWorkDrawer extends StatefulWidget {
   const ComposerWorkDrawer({
     super.key,
@@ -40,7 +37,6 @@ class ComposerWorkDrawer extends StatefulWidget {
 }
 
 class _ComposerWorkDrawerState extends State<ComposerWorkDrawer> {
-  /// Fully rounded while collapsed, like the tabs button beside it.
   static const double _radius = CanopyOverlayAction.tapTargetSize / 2;
 
   bool _expanded = false;
@@ -96,8 +92,6 @@ class _ComposerWorkDrawerState extends State<ComposerWorkDrawer> {
       },
       child: CallbackShortcuts(
         bindings: {const SingleActivator(LogicalKeyboardKey.escape): _collapse},
-        // It floats over the transcript's overlay row, beside the tabs
-        // button, so its arrival never moves the composer or the messages.
         child: Material(
           key: const ValueKey('composer-work-drawer'),
           color: colors.surfaceRaised,
@@ -149,8 +143,6 @@ class _ComposerWorkDrawerState extends State<ComposerWorkDrawer> {
                                       ),
                                     ),
                                   ),
-                                  // Match the shared desktop drawer: history
-                                  // belongs to the active Running group.
                                   if (group == WorkGroup.running &&
                                       finished.isNotEmpty)
                                     CanopyButton(
@@ -206,7 +198,6 @@ class _ComposerWorkDrawerState extends State<ComposerWorkDrawer> {
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(14, 6, 12, 6),
                     child: ConstrainedBox(
-                      // The overlay row's height, matching the tabs button.
                       constraints: const BoxConstraints(
                         minHeight: CanopyOverlayAction.tapTargetSize - 12,
                       ),
@@ -226,8 +217,6 @@ class _ComposerWorkDrawerState extends State<ComposerWorkDrawer> {
                             ),
                             const SizedBox(width: 8),
                           ],
-                          // One line, so the bar keeps the overlay row's
-                          // height however much work it lists.
                           Expanded(
                             child: Text.rich(
                               TextSpan(

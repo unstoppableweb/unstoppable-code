@@ -2,14 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Interactive card for one awaiting AskUserQuestion request. Mirrors the
-/// shared desktop/web card (`@canopy/ui-shared` `AskUserQuestionCard`): each
-/// question is a radio group (checkboxes when `multiSelect`) of full-width,
-/// wrapping option rows, with "Other" as an explicitly selectable peer choice
-/// whose text field only appears once it is picked, and Submit/Dismiss below.
-///
-/// Transport-neutral: the host decides what an answer means (Remote Control
-/// sends `portal.chat.answer_question`).
 class PendingQuestionCard extends StatefulWidget {
   const PendingQuestionCard({
     super.key,
@@ -20,7 +12,6 @@ class PendingQuestionCard extends StatefulWidget {
 
   final AskUserQuestionState request;
 
-  /// Null holds Submit while the host cannot send yet; the answers stay.
   final void Function(List<AskUserQuestionAnswer> answers)? onSubmit;
   final VoidCallback onDismiss;
 
@@ -29,9 +20,6 @@ class PendingQuestionCard extends StatefulWidget {
 }
 
 class _PendingQuestionCardState extends State<PendingQuestionCard> {
-  /// Selected concrete option indices, per question. "Other" is tracked in
-  /// [_otherSelected] instead of as a magic option value, so it can never
-  /// collide with a genuine option (desktop keeps the same separation).
   final Map<int, Set<int>> _selected = {};
   final Set<int> _otherSelected = {};
   final Map<int, TextEditingController> _otherText = {};
@@ -53,9 +41,6 @@ class _PendingQuestionCardState extends State<PendingQuestionCard> {
     return text == null || text.isEmpty ? null : text;
   }
 
-  /// Every answerable question needs a picked option or freeform text before
-  /// submit; a question with neither options nor an "other" field cannot block
-  /// submission. Selecting "Other" without typing is not yet an answer.
   bool get _canSubmit {
     if (widget.request.questions.isEmpty) return false;
     for (final (index, question) in widget.request.questions.indexed) {
@@ -89,7 +74,6 @@ class _PendingQuestionCardState extends State<PendingQuestionCard> {
         selections
           ..clear()
           ..add(option);
-        // Radio semantics: a concrete pick clears "Other".
         _otherSelected.remove(index);
       }
     });
@@ -98,7 +82,6 @@ class _PendingQuestionCardState extends State<PendingQuestionCard> {
   void _toggleOther(int index, AskUserQuestion question) {
     setState(() {
       if (!_otherSelected.remove(index)) _otherSelected.add(index);
-      // Radio semantics: picking "Other" clears the concrete selections.
       if (!question.multiSelect) _selected[index]?.clear();
     });
   }
@@ -108,8 +91,6 @@ class _PendingQuestionCardState extends State<PendingQuestionCard> {
     final theme = Theme.of(context);
     final requestId = widget.request.requestId;
     return Container(
-      // Horizontal insets come from the transcript's own padding — this card
-      // is a transcript row, so it lines up with the message bubbles above it.
       margin: const EdgeInsets.only(top: 8, bottom: 4),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       decoration: BoxDecoration(
@@ -169,8 +150,6 @@ class _PendingQuestionCardState extends State<PendingQuestionCard> {
   }
 }
 
-/// One question of a [PendingQuestionCard]: optional header, the question
-/// text, its option rows, and the "Other" row plus its conditional field.
 class _QuestionBlock extends StatelessWidget {
   const _QuestionBlock({
     required this.requestId,
@@ -194,8 +173,6 @@ class _QuestionBlock extends StatelessWidget {
   final VoidCallback onToggleOther;
   final VoidCallback onOtherChanged;
 
-  /// "Other" shares the question's radio group, one slot past the last real
-  /// option, so choosing it deselects whichever option was picked.
   int get _otherValue => question.options.length;
 
   @override
@@ -229,8 +206,6 @@ class _QuestionBlock extends StatelessWidget {
               key: ValueKey('question-other-field-$requestId-$index'),
               controller: otherController,
               obscureText: question.secret,
-              // A secret is a single-line credential; everything else gets
-              // desktop's multi-line answer box.
               minLines: question.secret ? 1 : 3,
               maxLines: question.secret ? 1 : 6,
               onChanged: (_) => onOtherChanged(),
@@ -268,9 +243,6 @@ class _QuestionBlock extends StatelessWidget {
             ),
           ),
         ),
-        // Checkbox questions have no single selection, so they stay outside a
-        // radio group; single-select rows share one so the framework enforces
-        // mutual exclusion for us.
         if (question.multiSelect)
           ...rows
         else
@@ -295,9 +267,6 @@ class _QuestionBlock extends StatelessWidget {
   }
 }
 
-/// One tappable option row: a radio (or checkbox) plus a wrapping label and
-/// optional helper text. The whole row is the hit target, so a long label is
-/// as tappable as the control itself.
 class _ChoiceRow extends StatelessWidget {
   const _ChoiceRow({
     required this.value,

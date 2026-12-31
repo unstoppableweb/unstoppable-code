@@ -1,7 +1,3 @@
-//! Pipeline copy (P7), from `device_link/pipelines/{repository,
-//! existing_ipc}.dart` and the run words of `ui/core/activity/
-//! pipeline_run_display.dart` and `ui/core/pipelines/pipeline_input_form.dart`
-//! (shared with Remote Control, which keeps the Dart copies).
 use cc_domain::pipelines::{
     InputError,
     presentation::{StatusLabel, Trigger},
@@ -9,31 +5,18 @@ use cc_domain::pipelines::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CopyKey {
-    /// A request while the computer is not connected.
     ConnectFirst,
-    /// A reply arrived after the connection changed.
     ConnectionChanged,
-    /// A failure that is not a link failure (`errorMessage`).
     RequestUnconfirmed,
-    /// The desktop has no such pipeline channel.
     Unavailable,
-    /// A parsed run belongs to another worktree.
     DifferentWorktreeState,
-    /// A start of the same pipeline is still unconfirmed.
     StartUnconfirmed,
-    /// `success: false` without an error.
     RequestFailed,
-    /// Neither `success: true` nor `false`.
     InvalidReply,
-    /// An execution row of another worktree.
     DifferentWorktree,
-    /// The connection changed before a mutation was sent.
     LinkChanged,
-    /// A control's reply belongs to another worktree.
     ControlChanged,
-    /// A log read of a step the execution no longer has.
     StepGone,
-    /// `deviceLinkObject` / `deviceLinkString`.
     InvalidMessage,
 }
 
@@ -61,7 +44,6 @@ pub(crate) fn text(key: CopyKey) -> &'static str {
     }
 }
 
-/// `pipelineRunStatusLabel(status)`.
 pub(crate) fn status_label(label: StatusLabel, status: &str) -> String {
     match label {
         StatusLabel::Running => "Running",
@@ -78,7 +60,6 @@ pub(crate) fn status_label(label: StatusLabel, status: &str) -> String {
     .to_owned()
 }
 
-/// `pipelineTriggerLabel(trigger)`.
 pub(crate) fn trigger_label(trigger: Trigger) -> &'static str {
     match trigger {
         Trigger::Hook => "Started by a hook",
@@ -88,7 +69,6 @@ pub(crate) fn trigger_label(trigger: Trigger) -> &'static str {
     }
 }
 
-/// `validatePipelineInputs`'s messages.
 pub(crate) fn input_error(error: &InputError) -> String {
     match error {
         InputError::Required => "This field is required".into(),

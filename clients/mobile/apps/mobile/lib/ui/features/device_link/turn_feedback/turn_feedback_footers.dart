@@ -10,8 +10,6 @@ import 'package:mobile/ui/core/chat/widgets/turn_feedback_row.dart';
 import 'package:mobile/ui/core/chat/widgets/turn_feedback_sheet.dart';
 import 'package:provider/provider.dart';
 
-/// The `eventType` desktop sends for a chat's scope (`eventTypeForTarget` in
-/// the desktop turn-feedback slice), or null when this phone cannot tell.
 String? deviceTurnFeedbackEventType(String projectId, String? workspaceKind) {
   if (projectId == 'app-advisor' || projectId.startsWith('bot--')) {
     return 'app_advisor';
@@ -26,8 +24,6 @@ String? deviceTurnFeedbackEventType(String projectId, String? workspaceKind) {
   return null;
 }
 
-/// Adds turn feedback to existing turn footers. Where a turn already has
-/// one, both stack, the existing footer first.
 Map<String, Widget> mergeTurnFooters(
   Map<String, Widget> footers,
   Map<String, Widget> feedback,
@@ -44,9 +40,6 @@ Map<String, Widget> mergeTurnFooters(
     },
 };
 
-/// Binds the thumbs row to a Computer connect chat. Same builder shape as
-/// `DevicePipelineChatActivity`; with no [TurnFeedbackController] in scope
-/// it passes [footers] through unchanged.
 class DeviceTurnFeedbackFooters extends StatefulWidget {
   const DeviceTurnFeedbackFooters({
     super.key,
@@ -121,8 +114,6 @@ class _DeviceTurnFeedbackFootersState extends State<DeviceTurnFeedbackFooters> {
     TurnFeedbackEntry? shown,
   ) {
     final chatId = widget.ref.id;
-    // Recorded first and independently of the sheet, so skipping or
-    // dismissing the sheet never undoes the rating.
     unawaited(
       controller.setRating(
         chatId: chatId,

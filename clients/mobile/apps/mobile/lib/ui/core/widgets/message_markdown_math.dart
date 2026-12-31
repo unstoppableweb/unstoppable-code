@@ -1,11 +1,3 @@
-/// TeX math for the transcript Markdown renderer.
-///
-/// Follows the delimiters desktop and web render with KaTeX
-/// (`packages/ui-shared/src/components/markdown-math.ts`): `$…$`, `\(…\)`,
-/// `$$…$$` and `\[…\]`, plus fenced `math`, `latex` and `tex` blocks.
-/// Single-dollar math uses the same rules that keep prices as text: the
-/// opening `$` is not followed by a space, and the closing `$` is not
-/// preceded by a space or followed by a digit.
 library;
 
 import 'package:flutter/material.dart';
@@ -16,23 +8,15 @@ import 'package:flutter_math_fork/tex.dart';
 
 const Set<String> messageMathFenceLanguages = {'math', 'latex', 'tex'};
 
-/// Longer expressions stay as written, like desktop's
-/// `MAX_MATH_EXPRESSION_LENGTH`.
 const int _maxMathLength = 20000;
 
-/// A display block that hasn't closed within this many lines stays text, so
-/// each unclosed `$$` costs a bounded scan on every streaming update.
 const int _maxMathBlockLines = 200;
 
-/// Desktop's `MAX_MATH_EXPRESSIONS_PER_DOCUMENT`: past it, math in the
-/// message stays as written.
 const int _maxMathExpressions = 1000;
 
-/// How many more expressions one message may render as math.
 final class MessageMathBudget {
   int _remaining = _maxMathExpressions;
 
-  /// Spends one expression; false once the message has used them all.
   bool take() {
     if (_remaining == 0) return false;
     _remaining--;
@@ -40,52 +24,33 @@ final class MessageMathBudget {
   }
 }
 
-/// Inline math. Group 1 is `$$…$$`, group 2 is `\(…\)` and group 3 is
-/// `$…$`. Each body is bounded and excludes its own delimiter, so a long
-/// line of unmatched delimiters scans linearly. The 2,000-character bound is
-/// tighter than the 20,000 a display block allows because it is applied at
-/// every candidate position of a line; longer inline math stays as written.
 final RegExp _inlineMathPattern = RegExp(
   r'(?<!\\)\$\$([^$\n]{1,2000}?)\$\$'
   r'|(?<!\\)\\\(([^\n]{1,2000}?)\\\)'
   r'|(?<![\\$])\$(?![\s$])([^$\n]{0,2000}?[^\s$\\])\$(?![$0-9])',
 );
 
-// Bare links are never searched for math, as on desktop, so a `$` in a URL's
-// query stays part of the URL.
-// A URL ends at whitespace or `)`, so the `)` closing a link target (and
-// math right after it) isn't taken into the URL.
 final RegExp _bareUrlPattern = RegExp(r'(?:https?://|www\.)[^\s)]+');
 
-// Marks one masked expression; the private-use characters never appear in
-// agent output, and text that contains them is not masked at all.
 const String _maskStart = '\uE000';
 const String _maskEnd = '\uE001';
 final RegExp _maskPattern = RegExp('$_maskStart(\\d+)$_maskEnd');
 
-/// One inline expression found in text.
 typedef MessageMathSource = ({String source, String tex, bool display});
 
-/// Text with its inline math swapped for placeholders, so link and emphasis
-/// parsing can wrap an expression without splitting it, the way desktop's
-/// `prepareMarkdownMath` protects math before parsing Markdown.
 final class MaskedMessageMath {
   MaskedMessageMath._(this.text, this._expressions);
 
-  /// [text] with each expression replaced by a placeholder.
   final String text;
   final List<MessageMathSource> _expressions;
 
   bool get isEmpty => _expressions.isEmpty;
 
-  /// [masked] with every placeholder turned back into its source.
   String restore(String masked) => masked.replaceAllMapped(
     _maskPattern,
     (match) => _expressions[int.parse(match.group(1)!)].source,
   );
 
-  /// [masked] split, in order, into text runs and expressions; a piece with
-  /// a `math` source is an expression.
   List<({String text, MessageMathSource? math})> split(String masked) {
     final pieces = <({String text, MessageMathSource? math})>[];
     var cursor = 0;
@@ -104,18 +69,12 @@ final class MaskedMessageMath {
   }
 }
 
-/// Masks the inline math in [text], spending one [budget] unit per
-/// expression.
 MaskedMessageMath maskMessageMath(String text, MessageMathBudget budget) {
   final empty = MaskedMessageMath._(text, const []);
-  // Text that already holds a placeholder character renders its math as
-  // written rather than risk restoring the wrong text; agents never emit them.
   if (text.contains(_maskStart) || text.contains(_maskEnd)) return empty;
   final expressions = <MessageMathSource>[];
   final masked = StringBuffer();
   var cursor = 0;
-  // Only the text between bare URLs is searched, so a URL can neither hold
-  // math nor swallow math that follows it.
   final segments = <(int, int)>[];
   var from = 0;
   for (final url in _bareUrlPattern.allMatches(text)) {
@@ -144,13 +103,6 @@ MaskedMessageMath maskMessageMath(String text, MessageMathBudget budget) {
   return MaskedMessageMath._(masked.toString(), expressions);
 }
 
-/// Display math on its own lines: an opening line that is just `$$` or `\[`
-/// through a line ending in the closing delimiter, or one line holding the
-/// whole `$$…$$` or `\[…\]`. Returns the TeX and the index of the line after
-/// the closing delimiter, or null when it isn't such a block: an unclosed
-/// block (a streaming message keeps it as text until it closes), text after
-/// the closing delimiter (that line is inline math), or prose that merely
-/// starts with `$$`.
 (String, int)? parseMessageMathBlock(List<String> lines, int start) {
   final first = lines[start].trim();
   final String close;
@@ -189,8 +141,6 @@ MaskedMessageMath maskMessageMath(String text, MessageMathBudget budget) {
 }
 
 SyntaxTree? _parseTex(String tex) {
-  // Like flutter_math's own `Math.tex`, any parser error means "show the
-  // source": malformed TeX can raise more than ParseException.
   try {
     return SyntaxTree(
       greenRoot: TexParser(tex, const TexParserSettings()).parse(),
@@ -200,17 +150,10 @@ SyntaxTree? _parseTex(String tex) {
   }
 }
 
-/// Inline TeX parsed once, or null when it doesn't parse.
 SyntaxTree? parseInlineMath(String tex) => _parseTex(tex);
 
-/// An inline formula scales down to fit the line only this far; one still
-/// too wide stays at this scale and pans sideways under a drag instead of
-/// becoming unreadable.
 const double _minInlineScale = 0.6;
 
-/// An inline expression from [parseInlineMath]. One wider than the line
-/// scales down to fit, since flutter_math can't wrap it, and pans sideways
-/// past [_minInlineScale]. [source] shows if the expression fails to build.
 class MessageInlineMath extends StatelessWidget {
   const MessageInlineMath({
     super.key,
@@ -223,7 +166,6 @@ class MessageInlineMath extends StatelessWidget {
 
   final SyntaxTree tree;
 
-  /// The expression's TeX, read by screen readers.
   final String tex;
   final String source;
   final bool display;
@@ -246,9 +188,6 @@ class MessageInlineMath extends StatelessWidget {
   );
 }
 
-/// Renders one display expression, or [source] as written when it doesn't
-/// parse. The expression is parsed once per [tex], not on every rebuild of
-/// a streaming message.
 class MessageMathView extends StatefulWidget {
   const MessageMathView({
     super.key,
@@ -259,7 +198,6 @@ class MessageMathView extends StatefulWidget {
 
   final String tex;
 
-  /// Shown when [tex] can't be rendered.
   final String source;
   final TextStyle? style;
 
@@ -302,8 +240,6 @@ class _MessageMathViewState extends State<MessageMathView> {
   }
 }
 
-/// A display equation, centered like desktop's KaTeX blocks. One wider than
-/// the column scrolls sideways in place instead of being clipped.
 class MessageMathBlockView extends StatelessWidget {
   const MessageMathBlockView({
     super.key,
@@ -314,7 +250,6 @@ class MessageMathBlockView extends StatelessWidget {
 
   final String tex;
 
-  /// The block as written, shown when [tex] doesn't render.
   final String source;
   final TextStyle? style;
 
@@ -336,18 +271,6 @@ class MessageMathBlockView extends StatelessWidget {
   }
 }
 
-/// Lays an expression out once at its natural width and fits it to the
-/// space it gets, since flutter_math's line renderer overflows rather than
-/// wrapping. A wider expression scales down, baseline and all, to
-/// [minScale]; past that it keeps [minScale], is clipped to the line, and
-/// pans sideways under a horizontal drag. Everything is decided in one
-/// layout from the laid-out size, so nothing switches modes between frames.
-///
-/// It also answers dry baseline queries, which that renderer can't. Text
-/// measures inline math that way when an ancestor sizes it without laying it
-/// out, such as the table grid finding its column widths; the measurement
-/// treats the bottom of the expression as its baseline, and real layout
-/// still uses the true baseline.
 class _FitMath extends SingleChildRenderObjectWidget {
   const _FitMath({required super.child, this.minScale = 0});
 
@@ -375,14 +298,12 @@ class _RenderFitMath extends RenderProxyBox {
 
   double _scale = 1;
 
-  /// Whether the expression is wider than the line even at [_minScale].
   bool _pans = false;
   double _panOffset = 0;
 
   late final HorizontalDragGestureRecognizer _drag =
       HorizontalDragGestureRecognizer()..onUpdate = _onDrag;
 
-  /// The scale for [natural] in [constraints], and whether it pans.
   (double, bool) _fit(BoxConstraints constraints, Size natural) {
     if (!constraints.hasBoundedWidth || natural.width <= constraints.maxWidth) {
       return (1, false);

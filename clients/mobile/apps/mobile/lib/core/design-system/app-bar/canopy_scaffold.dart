@@ -3,10 +3,6 @@ import 'package:flutter/services.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'canopy_app_bar.dart';
 
-/// Edge-to-edge screen with floating chrome. The body fills the viewport.
-/// Apply [contentPaddingOf] INSIDE a scroll view (as its padding or slivers),
-/// so content starts clear of chrome and can then scroll underneath it.
-/// For non-scrolling bodies apply those insets with Padding instead.
 class CanopyScaffold extends StatelessWidget {
   const CanopyScaffold({
     super.key,

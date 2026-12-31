@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:computer_connect_core/computer_connect_core.dart' as core;
 import 'package:mobile/data/models/chat_message.dart';
+import 'package:mobile/data/models/chat_visual.dart';
 import 'package:mobile/data/models/turn_timer.dart';
 import 'package:mobile/device_link/chats/dto.dart';
 import 'package:mobile/device_link/chats/models.dart';
@@ -20,21 +21,18 @@ import 'package:mobile/ui/core/chat/view_models/transcript_projection.dart';
 import 'package:mobile/ui/core/chat/view_models/turn_grouping.dart';
 
 import '../chat_feed_model.dart';
+import 'rust_chat_visuals.dart';
 import 'same_name.dart';
 import 'view_revisions.dart';
 
-/// How many chats the reader and its feed keep, to show a reopened chat at
-/// once (the core's cache bound).
 const _cachedChats = 20;
 
-/// A desktop value in bridge form, as Dart's DTO reader holds it.
 Object? _decode(String json) =>
     deviceChatDto(decodeRustValue(jsonDecode(json)));
 
 Map<String, dynamic> _object(String json) =>
     _decode(json) as Map<String, dynamic>? ?? {};
 
-/// What the Dart implementation throws for [failure].
 Object chatFailure(core.ChatFailure failure) => switch (failure.kind) {
   core.ChatFailureKind.link => DeviceLinkException(failure.message),
   core.ChatFailureKind.refused => DesktopIpcRefusal(
@@ -48,15 +46,6 @@ Object chatFailure(core.ChatFailure failure) => switch (failure.kind) {
   core.ChatFailureKind.other => StateError(failure.message),
 };
 
-/// The chat read path of one computer on the core's [core.ChatsService]
-/// (P5a). The core owns the selection, the chat states and their cache,
-/// hydration, revision recovery, older pages, read receipts and the grouped
-/// feed; this model applies its frames. Selection changes take effect here
-/// at once (the generation is bumped before the first await, as Dart's
-/// reader did) and the core's frames confirm them. [state] is the core's
-/// desktop state of the selected chat, for the Dart features not yet
-/// ported (sends, settings, activity, pipelines) to read.
-///
 final class RustChatReader implements DeviceChatReader {
   RustChatReader(this.service) {
     _frames = service.watch().listen(
@@ -85,9 +74,6 @@ final class RustChatReader implements DeviceChatReader {
   @override
   Stream<void> get updates => _updates.stream;
 
-  /// The selected chat's feed: it shows only rows built for [state]'s chat,
-  /// so a selection that is ahead of the core's frames never shows the
-  /// previous chat's rows.
   late final RustChatFeed feed = RustChatFeed(service, () => state?.ref.key);
   @override
   late final RustReadMarker readReceipts = RustReadMarker(service);
@@ -95,21 +81,14 @@ final class RustChatReader implements DeviceChatReader {
   core.ChatFrame? _frame;
   DeviceChatState? _state;
 
-  /// What was last shown per chat (the core's cache bound), so an open
-  /// shows a cached chat at once, as Dart's reader did, until its frame.
   final _seen =
       <String, ({DeviceChatState state, core.ComposerView? composer})>{};
   core.ComposerView? _composer;
 
-  /// Whether the last frame's chat is [state]'s: false while a newly
-  /// selected chat waits for its frame.
   bool get _framed => _state?.ref.key == state?.ref.key;
 
-  /// [state]'s header: the last frame's, or what was last shown of a newly
-  /// selected chat until its frame, never the previous chat's.
   core.ChatHeaderView? get header => state?.header;
 
-  /// [state]'s composer as the core last sent it (P5c), as [header].
   core.ComposerView? get composer =>
       _framed ? _composer : _seen[state?.ref.key]?.composer;
 
@@ -124,7 +103,6 @@ final class RustChatReader implements DeviceChatReader {
   bool _disposed = false;
   final _revisions = ViewRevisions(current: -1);
 
-  /// What this model already did that no frame shows yet.
   ({DeviceChatState? state, bool loading, bool hydrating})? _ahead;
   bool get _behind => (_frame?.generation ?? -1) < _generation;
 
@@ -157,7 +135,6 @@ final class RustChatReader implements DeviceChatReader {
 
   core.ChatRefView _ref(DeviceChatRef ref) => chatRefView(ref);
 
-  /// [ref] as the core names it.
   static core.ChatRefView chatRefView(DeviceChatRef ref) => core.ChatRefView(
     projectId: ref.projectId,
     worktreeId: ref.worktreeId,
@@ -165,8 +142,6 @@ final class RustChatReader implements DeviceChatReader {
     title: ref.title,
   );
 
-  /// Waits for [intent]'s outcome and the frame that shows it; throws its
-  /// failure as the Dart implementation would.
   Future<core.ChatSettled> settle(core.ChatIntent intent) async {
     if (_disposed) throw StateError('Chat reader disposed.');
     final core.ChatSettled settled;
@@ -183,13 +158,10 @@ final class RustChatReader implements DeviceChatReader {
 
   Future<void> _request(core.ChatIntent intent) => settle(intent);
 
-  /// The core's last frame (the writes read their part of it).
   core.ChatFrame? get frame => _frame;
 
-  /// The computer's drafts by chat key, as the core holds them.
   final drafts = <String, String>{};
 
-  /// The last draft write of this host the core applied.
   int draftSeq = 0;
 
   @override
@@ -347,8 +319,6 @@ final class RustChatReader implements DeviceChatReader {
   }
 }
 
-/// Read receipts on the core: the visible chat's flag goes to it; it marks
-/// reads at most once per revision, with its retries.
 final class RustReadMarker implements DeviceChatReadMarker {
   RustReadMarker(this.service);
   final core.ChatsService service;
@@ -375,17 +345,14 @@ final class RustReadMarker implements DeviceChatReadMarker {
 
 const ComputerTranscript _noFeed = (messages: [], rows: []);
 
-/// The Rust-grouped feed: applies the core's keyed feed ops to an immutable
-/// row list, keeping each unchanged row (and message) the same object so
-/// the feed's row cache keeps working, and hands those rows to [ChatFeed].
-///
-/// It shows rows only for the chat [_selected] names (the reader's state,
-/// which moves before the core's frame for a new selection): the rows last
-/// built for that chat, or none, never another chat's.
 final class RustChatFeed implements ComputerChatFeed {
   RustChatFeed(this.service, this._selected);
+  bool _visuals = false;
   final core.ChatsService service;
   final String? Function() _selected;
+
+  @override
+  late final ChatVisualSource visuals = RustChatVisuals(service.visuals());
 
   final _messages = <int, ChatMessage>{};
   List<ChatMessage> _order = const [];
@@ -395,46 +362,37 @@ final class RustChatFeed implements ComputerChatFeed {
   List<TranscriptRow> _rows = const [];
   Set<String> _footers = const {};
   String _chatId = '';
+  DeviceChatRef? _chat;
 
-  /// The chat the rows above were built for.
   String? _key;
 
-  /// The last view of each recent chat, by key.
   final _shown = <String, ComputerTranscript>{};
 
-  /// What the phone saved of recent chats before this launch, by key: each
-  /// chat read from the core and built, apart from the selection's rows, only
-  /// when it is first asked for.
   final _saved = <String, ComputerTranscript?>{};
 
-  /// Chats shown live with messages this launch: their saved copy is older
-  /// than what was shown, even once [_shown] evicts them.
   final _shownLive = <String>{};
 
   ComputerTranscript? _savedTranscript(String chatKey) =>
       _shownLive.contains(chatKey) ? null : _savedEntry(chatKey);
 
-  ComputerTranscript? _savedEntry(String chatKey) => _saved.putIfAbsent(
-    chatKey,
-    () {
-      final saved = service.savedTranscript(chatKey: chatKey);
-      if (saved == null) return null;
-      final chat = DeviceChatRef(
-        projectId: saved.chat.projectId,
-        worktreeId: saved.chat.worktreeId,
-        id: saved.chat.id,
-        title: saved.chat.title,
-      );
-      final transcript = (RustChatFeed(
-        service,
-        () => chat.key,
-      ).._apply(saved.feed, chat))._shown[chat.key];
-      return transcript == null || transcript.rows.isEmpty ? null : transcript;
-    },
-  );
+  ComputerTranscript? _savedEntry(
+    String chatKey,
+  ) => _saved.putIfAbsent(chatKey, () {
+    final saved = service.savedTranscript(chatKey: chatKey, visuals: _visuals);
+    if (saved == null) return null;
+    final chat = DeviceChatRef(
+      projectId: saved.chat.projectId,
+      worktreeId: saved.chat.worktreeId,
+      id: saved.chat.id,
+      title: saved.chat.title,
+    );
+    final transcript = (RustChatFeed(
+      service,
+      () => chat.key,
+    ).._apply(saved.feed, chat))._shown[chat.key];
+    return transcript == null || transcript.rows.isEmpty ? null : transcript;
+  });
 
-  /// What this launch showed of [chatKey], once it has rows: a hydrating
-  /// chat's empty feed never replaces the saved copy.
   ComputerTranscript? _shownRows(String chatKey) => switch (_shown[chatKey]) {
     final shown? when shown.rows.isNotEmpty => shown,
     _ => null,
@@ -455,6 +413,14 @@ final class RustChatFeed implements ComputerChatFeed {
   @override
   void toggleTurn(String key) =>
       service.send(intent: core.ChatIntent.toggleTurn(key: key));
+
+  @override
+  void showVisuals(bool shown) {
+    if (shown == _visuals) return;
+    _visuals = shown;
+    _saved.clear();
+    service.showVisuals(shown: shown);
+  }
 
   @override
   List<TranscriptRow> project({Set<String> footerTurns = const {}}) {
@@ -486,6 +452,7 @@ final class RustChatFeed implements ComputerChatFeed {
     if (frame.reset || chat.key != _key) _clear();
     _key = chat.key;
     _chatId = chat.id;
+    _chat = chat;
     _build(frame, chat.id);
     _shown
       ..remove(chat.key)
@@ -519,7 +486,6 @@ final class RustChatFeed implements ComputerChatFeed {
     }
     for (final op in frame.ops) {
       if (frame.reset) {
-        // A reset upserts every row in order.
         if (op case core.FeedOp_Upsert(:final item)) _items.add(item);
         continue;
       }
@@ -545,8 +511,6 @@ final class RustChatFeed implements ComputerChatFeed {
     ]);
   }
 
-  /// The id only: [ChatFeed] anchors scrolling by message ids, and rows
-  /// carry their messages.
   ChatMessage _placeholder(core.MessageRef ref, String chatId) => ChatMessage(
     messageId: ref.id,
     chatId: chatId,
@@ -633,12 +597,14 @@ final class RustChatFeed implements ComputerChatFeed {
       :final results,
       :final streamingSpinner,
       :final parts,
+      :final words,
     ) =>
       TranscriptMessageRow(
         _named(uid),
         toolResults: _toolResults(results),
         streamingSpinner: streamingSpinner,
         parts: parts,
+        words: words,
       ),
     core.FeedRow_Run(
       :final runKey,
@@ -692,11 +658,19 @@ final class RustChatFeed implements ComputerChatFeed {
           atMessageId: atMessageId,
         ),
       ),
+    core.FeedRow_Visual(:final messageId, :final toolUseId, :final visual) =>
+      TranscriptVisualRow(
+        rustChatVisual(
+          projectId: _chat?.projectId ?? '',
+          worktreeId: _chat?.worktreeId ?? '',
+          chatId: _chatId,
+          messageId: messageId,
+          toolUseId: toolUseId,
+          visual: visual,
+        ),
+      ),
   };
 
   @override
   void dispose() {}
 }
-
-/// [ChatFeed]'s row source: the mirrored rows; it passes back the footer
-/// turns, which the core needs for its rows.

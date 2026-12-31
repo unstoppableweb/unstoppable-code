@@ -1,8 +1,3 @@
-//! A computer's Recents in one context (`buildDeviceRecentChats` and
-//! `buildComputerRecentChatInventory`): the snapshot's chat summaries, then
-//! the tabs the roster read for chats the summaries miss. The desktop's
-//! snapshot leaves Orchestrator chats out, so [`orchestrator_recents`]
-//! reads them from the search catalog.
 use super::model::{Catalog, ChatRef, Owner, Project, RecentSnapshot, SnapshotWorktree, Worktree};
 use crate::dart::parse_millis;
 use std::{
@@ -10,16 +5,13 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-/// Why a recent chat carries the attention dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecentAttention {
     None,
     Unread,
-    /// It needs the person: a question to answer or a tool call to approve.
     AwaitingAnswer,
 }
 
-/// Where a recent chat lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecentKind {
     Worktree,
@@ -31,15 +23,11 @@ pub enum RecentKind {
 pub struct RecentChat {
     pub chat: ChatRef,
     pub kind: RecentKind,
-    /// The worktree's name; `None` for Cowork and Orchestrator chats.
     pub worktree_name: Option<String>,
-    /// Milliseconds since the epoch, when the computer says.
     pub activity_at_ms: Option<i64>,
     pub attention: RecentAttention,
 }
 
-/// Rows keyed by chat key: the first occurrence keeps its position, the
-/// last one its value (a Dart map literal).
 #[derive(Default)]
 struct Rows {
     order: Vec<String>,
@@ -147,7 +135,6 @@ fn summary_rows(owner: &Owner, snapshot: &RecentSnapshot) -> Vec<RecentChat> {
         }
     }
     for chat in &snapshot.standalone_chats {
-        // A chat with no project is Personal's; one in another context is not.
         let included = if chat.project_local_id.is_empty() {
             *owner == Owner::Personal
         } else {
@@ -169,8 +156,6 @@ fn summary_rows(owner: &Owner, snapshot: &RecentSnapshot) -> Vec<RecentChat> {
             (Some(s), Some(r)) if s > r => Some(s),
             _ => row,
         };
-        // A Cowork chat's scope is its work entry; migrated chats without
-        // one use the chat id.
         let entry = chat
             .work_entry_id
             .clone()
@@ -198,9 +183,6 @@ fn summary_rows(owner: &Owner, snapshot: &RecentSnapshot) -> Vec<RecentChat> {
     rows
 }
 
-/// Recents in `owner`'s context: snapshot summaries first, then tabs of
-/// the context's visible worktrees the summaries miss, without activity or
-/// attention (a worktree's aggregate status is not a chat's).
 pub fn recent_chats(
     owner: &Owner,
     snapshot: Option<&RecentSnapshot>,
@@ -235,10 +217,6 @@ pub fn recent_chats(
     rows.into_vec()
 }
 
-/// The Orchestrator's recent chats in the search catalog: one row per Work
-/// Entry, its latest chat. `project` is the Orchestrator's project id. They
-/// belong to the computer, not to a context, so every context lists them.
-/// The catalog says nothing about questions or approvals.
 pub fn orchestrator_recents(catalog: &Catalog, project: &str) -> Vec<RecentChat> {
     let mut entries: Vec<RecentChat> = Vec::new();
     for chat in catalog.chats.iter().filter(|c| c.project_id == project) {
@@ -264,18 +242,12 @@ pub fn orchestrator_recents(catalog: &Catalog, project: &str) -> Vec<RecentChat>
     entries
 }
 
-/// A recent row as ordering reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecentOrderKey {
     pub activity_at_ms: Option<i64>,
-    /// [`RecentAttention::AwaitingAnswer`]: the row needs the person.
     pub needs_you: bool,
 }
 
-/// Indexes into the flattened groups: rows that need the person first (the
-/// overview's attention rule pins decisions, not unread or running work),
-/// then newest first, with a cap per computer. Unknown dates sort last.
-/// Stable sorting keeps computer and row order for ties.
 pub fn interleave_recents(computers: Vec<Vec<RecentOrderKey>>, limit: usize) -> Vec<usize> {
     let rank = |key: &RecentOrderKey| (Reverse(key.needs_you), Reverse(key.activity_at_ms));
     let mut offset = 0;

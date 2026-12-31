@@ -10,8 +10,6 @@ import 'package:mobile/ui/features/stats/views/widgets/stats_palette.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_share_list.dart';
 
-/// Tokens over time by provider or model: a stacked chart of total tokens
-/// per bucket, then each key's share with its input and output.
 class TokensTab extends StatefulWidget {
   const TokensTab({super.key, required this.usage});
 

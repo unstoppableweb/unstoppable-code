@@ -7,16 +7,12 @@ import 'account_model.dart';
 import 'computer_chat_row.dart';
 import 'controller.dart';
 
-/// Recents from connected computers and saved copies, needs-you first.
-/// Rows follow the phone's selected context, whatever context each computer
-/// has selected.
 final class ComputerRecentChats implements HomeRecentChatsSource {
   ComputerRecentChats(this.account, {required this.order})
     : rows = ComputerChatRows(account);
   final ComputerAccountModel account;
   final ComputerRecentOrder order;
 
-  /// Builds rows that open their chat; push taps open chats through it too.
   final ComputerChatRows rows;
 
   @override
@@ -30,8 +26,6 @@ final class ComputerRecentChats implements HomeRecentChatsSource {
     await Future.wait([
       for (final computer in account.connectedComputers)
         if (account.sessions.sessions[computer.id] case final controller?)
-          // Also update ownership evidence so newly listed worktrees can open.
-          // refresh() reads inventory without changing the active chat scopes.
           controller.refresh(),
     ]);
   }
@@ -45,7 +39,6 @@ final class ComputerRecentChats implements HomeRecentChatsSource {
         (id: computer.id, name: computer.name, controller: controller),
   ], context);
 
-  /// [computerId]'s Recents only, as Home lists them.
   HomeRecentChatsSnapshot readComputer(
     String computerId,
     WorkspaceContext context,

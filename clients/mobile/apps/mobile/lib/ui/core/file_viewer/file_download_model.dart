@@ -7,20 +7,12 @@ import 'package:mime/mime.dart';
 import 'package:mobile/services/downloads_platform.dart';
 import 'package:mobile/ui/core/file_viewer/file_viewer_source.dart';
 
-/// The most a download pulls in one read: 1 MiB, which the computer caps.
 const fileDownloadChunkBytes = 1024 * 1024;
 
-/// The largest file the phone downloads. The computer refuses bigger files
-/// too; this stops a download whose size it reports past the cap.
 const fileDownloadMaxBytes = 100 * 1024 * 1024;
 
 enum FileDownloadPhase { idle, downloading, saved, failed }
 
-/// Downloads one file from the computer to the phone's Downloads, then
-/// opens it in the phone's app for its type. The pieces are written to a
-/// temporary file as they arrive, so a large file is never held in memory.
-/// Closing the viewer ([dispose]) stops the download and deletes the
-/// partial file.
 class FileDownloadModel extends ChangeNotifier {
   FileDownloadModel({
     required this.source,
@@ -33,7 +25,6 @@ class FileDownloadModel extends ChangeNotifier {
 
   final FileViewerSource source;
 
-  /// The normalized root-relative path; null when the path was unsafe.
   final String? path;
   final String fileName;
   final DownloadsPlatform platform;
@@ -51,16 +42,12 @@ class FileDownloadModel extends ChangeNotifier {
   FileDownloadPhase get phase => _phase;
   int get received => _received;
 
-  /// The file's size, once the first piece reports it.
   int? get total => _total;
 
-  /// Why the last download failed.
   FileViewerProblem? get problem => _problem;
 
-  /// The file saved, but no app on the phone opens it.
   bool get noApp => _noApp;
 
-  /// Whole percent downloaded, once the size is known.
   int? get percent {
     final total = _total;
     if (total == null) return null;
@@ -70,7 +57,6 @@ class FileDownloadModel extends ChangeNotifier {
 
   String get mimeType => lookupMimeType(fileName) ?? 'application/octet-stream';
 
-  /// Downloads the file, or opens it again once it is saved.
   Future<void> start() async {
     if (_disposed || _phase == FileDownloadPhase.downloading) return;
     if (_saved case final saved?) return _open(saved);
@@ -109,7 +95,6 @@ class FileDownloadModel extends ChangeNotifier {
         _received += chunk.bytes.length;
         notifyListeners();
         if (_received >= chunk.sizeBytes) break;
-        // A piece that moves nothing forward would loop forever.
         if (chunk.bytes.isEmpty) {
           throw const FileViewerException(FileViewerProblem.unavailable);
         }
@@ -125,8 +110,6 @@ class FileDownloadModel extends ChangeNotifier {
           mimeType: mimeType,
         );
       } on PlatformException catch (error) {
-        // Not a network problem: the phone is out of space, or its
-        // Downloads refused the file.
         debugPrint('Saving a download failed: ${error.code} ${error.message}');
         throw const FileViewerException(FileViewerProblem.notSaved);
       }
@@ -140,13 +123,11 @@ class FileDownloadModel extends ChangeNotifier {
     } catch (_) {
       _fail(FileViewerProblem.unavailable);
     } finally {
-      // Best effort: Android copies the download into Downloads and iOS
-      // moves it, so whatever is left here is temporary.
       try {
         await sink?.close();
         if (partial != null && await partial.exists()) await partial.delete();
-      } on FileSystemException {
-        // The OS clears its temporary folder.
+      } on FileSystemException catch (error) {
+        debugPrint('Download cleanup failed: ${error.osError?.errorCode}');
       }
     }
   }

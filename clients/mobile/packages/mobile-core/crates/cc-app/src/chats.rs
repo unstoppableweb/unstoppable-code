@@ -1,23 +1,3 @@
-//! One computer's chat read path (architecture §3.4, P5a). Ported from
-//! `device_link/chats/dart_reader.dart` (the read half of the former
-//! `DeviceChatsRepository`), `cache.dart` with `cache/observable_lru.dart`,
-//! `read_receipts.dart` and `navigation.dart`; comments cite the Dart rule
-//! they keep.
-//!
-//! One actor task owns the selection, the LRU of chat states, the hydrate
-//! buffer, revision recovery, older pages and read receipts. Intents,
-//! `chat:state-changed` pushes from the fan-out, timer fires and the
-//! results of the reads it spawns apply in order on one inbox; every
-//! applied message publishes one [`Published`] snapshot, from which each
-//! subscriber's pump (`api::chats`) diffs its frames. The feed is
-//! projected here (`cc-domain::feed`) from the selected chat, the open
-//! turns and the footer turns the host names.
-//!
-//! Since P5b the actor also owns the writes (`sends`): sends with the
-//! pending and confirmed attempt, chat and tab creation, stop, attachment
-//! imports and the computer's chat drafts (`drafts`). The Dart repository
-//! keeps the catalog; it drives `set_connected` and the selection
-//! generations, so its own checks keep their order.
 mod composer;
 mod connection;
 mod drafts;
@@ -68,17 +48,9 @@ use tokio::{
 
 const STATE_CHANGED: &str = "chat:state-changed";
 const INVENTORY_CHANGED: &str = "invocable-inventory:changed";
-/// The computer's cue that a Bot's name or avatar may have changed
-/// (CAN-10020), such as a picture whose upload just finished.
 const BOTS_CHANGED: &str = "bots:changed";
-/// A phone hears only the next prompt suggestions of the chat it has open
-/// on this channel; the computer withholds every other chat event.
 const CHAT_EVENT: &str = "chat:event";
-/// The computer's payloadless cue that its preferences changed, the next
-/// prompt suggestions switch among them.
 const PREFERENCES_CHANGED: &str = "preferences:changed";
-/// A saved preferences change; a phone hears only its
-/// `promptSuggestionsEnabled`.
 const PREFERENCES_SYNCED: &str = "preferences:synced";
 const OBSERVED: [&str; 6] = [
     STATE_CHANGED,
@@ -88,19 +60,13 @@ const OBSERVED: [&str; 6] = [
     PREFERENCES_CHANGED,
     PREFERENCES_SYNCED,
 ];
-/// `_scheduleRecovery`'s delay.
 const RECOVERY: Duration = Duration::from_millis(150);
-/// Events buffered while a snapshot is read; past it, recover.
 const BUFFER: usize = 128;
-/// `DeviceChatCache` bounds.
 const MAX_ENTRIES: usize = 20;
 const MAX_WEIGHT: usize = 8 * 1024 * 1024;
-/// Suggestions-switch reads retried after a failed one (1, 2, 4, 8 s).
 const SWITCH_RETRIES: u32 = 4;
-/// Read-receipt retries (1, 2, 4 s).
 const RECEIPT_RETRIES: u32 = 3;
 
-/// What the host asks of the read path.
 pub(crate) enum Intent {
     SetConnected {
         connected: bool,
@@ -121,6 +87,7 @@ pub(crate) enum Intent {
     },
     ToggleTurn(String),
     SetFooterTurns(Vec<String>),
+    SetVisuals(bool),
     SetReadReceipts(bool),
     InvalidateReadReceipts,
     RetryReadReceipts,
@@ -136,8 +103,6 @@ pub(crate) enum Intent {
     BindPipelines(crate::pipelines::Handle),
     TrackTurns(bool),
     Close,
-    // Writes (P5b).
-    /// Stores the drafts now instead of after the debounce.
     FlushDrafts,
     Send(SendIntent),
     Stop(ChatRef),
@@ -170,31 +135,22 @@ pub(crate) enum Intent {
         scope: ChatRef,
         filename: String,
     },
-    // The composer (P5c).
     Composer(ComposerIntent),
 }
 
-/// What the Dart caller rethrows a failure as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailKind {
-    /// A `DeviceLinkException` with the message.
     Link,
-    /// A `DesktopIpcRefusal`: the desktop answered with a refusal.
     Refused,
-    /// A `DesktopIpcNotSent`: nothing reached the desktop.
     NotSent,
-    /// A `DeviceChatCreationNotSent`: no task mutation was sent.
     CreationNotSent,
-    /// Another error; the caller words it.
     Other,
 }
 
-/// A failure the Dart caller rethrows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Failure {
     pub(crate) message: String,
     pub(crate) kind: FailKind,
-    /// A refusal's desktop code.
     pub(crate) code: Option<String>,
 }
 
@@ -202,7 +158,6 @@ impl Failure {
     pub(crate) fn link(key: CopyKey) -> Self {
         Self::link_text(copy::text(key))
     }
-    /// A `DeviceLinkException` with `message`.
     pub(crate) fn link_text(message: &str) -> Self {
         Self {
             message: message.into(),
@@ -212,44 +167,40 @@ impl Failure {
     }
 }
 
-/// What the Dart transport throws for a raw call's `error`.
 pub(crate) fn transport_failure(error: &Error) -> Failure {
     sends::transport(error)
 }
 
-/// What a settled intent produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// The requested selection survived its reads.
-    Opened { selected: bool, generation: u64 },
-    /// A send was made: the computer accepted it, or it may have.
-    Sent { accepted: bool },
-    /// A chat or tab was created; the host opens it.
+    Opened {
+        selected: bool,
+        generation: u64,
+    },
+    Sent {
+        accepted: bool,
+    },
     Created(ChatRef),
-    /// A file was stored on the computer.
     Stored {
         filename: String,
         path: String,
         size: i64,
     },
-    /// A settings pick was saved for the shown chat (`applied`) or not.
-    Changed { applied: bool },
-    /// A settings command or decision was applied at `revision`.
-    Saved { revision: i64 },
-    /// A fork was created; the host opens it.
+    Changed {
+        applied: bool,
+    },
+    Saved {
+        revision: i64,
+    },
     Forked(ChatRef),
-    /// The invocable rows and whether a later load can change them.
     Inventory {
         commands: Vec<CommandRow>,
         unsettled: bool,
     },
-    /// The plugin picker's catalog, in bridge-form JSON.
     Catalog(String),
-    /// The chat's plugin selections, in bridge-form JSON.
     Selections(Option<String>),
 }
 
-/// How an intent ended, and the snapshot revision that shows it.
 #[derive(Debug, Clone)]
 pub(crate) struct Settled {
     pub(crate) revision: u64,
@@ -260,13 +211,11 @@ pub(crate) struct Settled {
 pub(crate) type Waiter = oneshot::Sender<Settled>;
 type Done = Vec<(Waiter, Option<Failure>, Option<Outcome>)>;
 
-/// Why an open failed.
 enum OpenError {
     Rpc(Error),
     Thrown(Thrown),
 }
 
-/// `_describe` of the read path.
 fn describe(error: &OpenError) -> Failure {
     match error {
         OpenError::Rpc(e) => match failures::read_failure(e) {
@@ -294,19 +243,14 @@ fn describe(error: &OpenError) -> Failure {
     }
 }
 
-/// Why a tab command failed (`DeviceChatSettings.command`).
 pub(crate) enum CommandError {
     Rpc(Error),
     Invalid,
-    /// `DeviceChatSettingsRejected`.
     Rejected(String),
-    /// A `FormatException`: no outcome or revision.
     Format,
 }
 
 impl CommandError {
-    /// The message a `DeviceLinkException` carried (the work drawer's
-    /// queued-message actions); `None` for any other failure.
     pub(crate) fn link_message(&self) -> Option<String> {
         match self {
             CommandError::Rpc(e) => crate::failures::read_failure(e),
@@ -391,19 +335,13 @@ enum Msg {
     },
     DraftsFlush(u64),
     DraftsWritten(bool),
-    /// The transcript tails' save timer fired.
     TailsFlush(u64),
     Composer(composer::Event),
-    /// The suggestions switch read after dropped pushes, for the switch
-    /// revision it was read at; `None` when the read failed.
     SuggestionsSwitch {
         rev: u64,
         enabled: Option<bool>,
     },
-    /// A failed switch read's retry is due, for the revision it failed at.
     SwitchRetry(u64),
-    /// The open Bot chat's identity, read again on `bots:changed`; `None`
-    /// when the read failed.
     BotRead {
         key: String,
         bot: Option<Option<chat::bot::BotIdentity>>,
@@ -411,8 +349,6 @@ enum Msg {
 }
 
 impl Msg {
-    /// Draft edits and failed draft writes still apply when queued as the
-    /// account is left, so the close stores them in its record.
     fn saves_drafts(&self) -> bool {
         matches!(
             self,
@@ -422,18 +358,12 @@ impl Msg {
     }
 }
 
-/// The selected chat's feed as projected.
 #[derive(Debug, Default)]
 pub(crate) struct FeedSnapshot {
-    /// Presented messages, oldest first.
     pub(crate) order: Vec<Arc<Presented>>,
-    /// Rows with their feed keys; `keyed` is false for a row Dart drew
-    /// without a key (a synthetic key stands in).
     pub(crate) rows: Vec<FeedEntry>,
     pub(crate) feedback_turns: Vec<(String, String)>,
     latest_timer: Option<turns::LatestTimer>,
-    /// Each turn's tool results by its first row's uid, with their
-    /// revision.
     pub(crate) results: HashMap<u64, (u64, Arc<Vec<ToolResult>>)>,
 }
 
@@ -442,11 +372,9 @@ pub(crate) struct FeedEntry {
     pub(crate) key: String,
     pub(crate) keyed: bool,
     pub(crate) row: Row,
-    /// The revision of the results the row shows.
     pub(crate) results_rev: Option<u64>,
 }
 
-/// A chat tab as the chat screen lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TabRow {
     pub(crate) id: String,
@@ -456,7 +384,6 @@ pub(crate) struct TabRow {
     pub(crate) needs_input: bool,
 }
 
-/// The selection in a [`Published`] snapshot.
 #[derive(Debug)]
 pub(crate) struct Selected {
     pub(crate) chat: ChatRef,
@@ -468,11 +395,9 @@ pub(crate) struct Selected {
     pub(crate) runtime_error: Option<String>,
     pub(crate) tabs: Vec<TabRow>,
     pub(crate) feed: Arc<FeedSnapshot>,
-    /// The next prompt suggestion the composer offers.
     pub(crate) prompt_suggestion: Option<String>,
 }
 
-/// Everything the read path shows, once per applied message.
 #[derive(Debug)]
 pub(crate) struct Published {
     pub(crate) revision: u64,
@@ -484,26 +409,18 @@ pub(crate) struct Published {
     pub(crate) hydrating: bool,
     pub(crate) ready: bool,
     pub(crate) error: Option<String>,
-    /// Bumped by every write of `error`, a clear included.
     pub(crate) error_revision: u64,
     pub(crate) selected: Option<Selected>,
-    // Writes (P5b).
     pub(crate) sending: bool,
     pub(crate) pending: Option<PendingSend>,
     pub(crate) confirmed: Option<PendingSend>,
     pub(crate) successful_turns: Vec<String>,
     pub(crate) drafts: Arc<DraftsShown>,
     pub(crate) drafts_rev: u64,
-    /// The host's last applied draft write.
     pub(crate) draft_seq: u64,
-    // The composer (P5c).
     pub(crate) composer: ComposerShown,
 }
 
-/// The session and surface a service talks to: a computer's main surface
-/// (its chats, overview, Home and the rest), or its Orchestrator chat on
-/// `app-advisor` (P9). Requests reach only a session of `scope`, the
-/// account scope the service was started in ([`Inner::request`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Peer {
     pub(crate) computer: String,
@@ -526,14 +443,12 @@ impl Peer {
             scope,
         }
     }
-    /// The same computer and scope on `surface`.
     pub(crate) fn on(&self, surface: &'static str) -> Self {
         Self {
             surface,
             ..self.clone()
         }
     }
-    /// The drafts record of this surface's chats.
     fn drafts(&self) -> DraftsRecord {
         if self.surface == APP_ADVISOR {
             DraftsRecord::Orchestrator
@@ -541,8 +456,6 @@ impl Peer {
             DraftsRecord::Chat
         }
     }
-    /// `repository.dart` `_surfaceEvents`: a push for another surface is
-    /// hidden; one without a surface reaches both.
     pub(crate) fn sees(&self, message: &Dv) -> bool {
         let Dv::Map(message) = message else {
             return true;
@@ -555,17 +468,14 @@ impl Peer {
     }
 }
 
-/// The service's handle: its inbox and published snapshot.
 #[derive(Clone)]
 pub(crate) struct Handle {
     inbox: mpsc::UnboundedSender<Msg>,
     view: View<Published>,
     peer: Peer,
-    /// The transcript tails as read when the read path started.
     saved: Arc<crate::saved::Tails>,
 }
 
-/// A recent chat as the phone saved it, with its feed (CAN-10068).
 pub(crate) struct SavedFeed {
     pub(crate) chat: ChatRef,
     pub(crate) transcript_revision: i64,
@@ -573,8 +483,6 @@ pub(crate) struct SavedFeed {
 }
 
 impl Handle {
-    /// Starts the read path of `computer` on `surface` in the current
-    /// account scope.
     pub(crate) fn start(
         inner: &Arc<Inner>,
         runtime: &Runtime,
@@ -589,8 +497,6 @@ impl Handle {
         };
         let (inbox, rx) = mpsc::unbounded_channel();
         let computer = peer.computer.clone();
-        // A service closing on the same record stores it before this one
-        // reads it.
         let records = format!("chats/{computer}/{}", peer.surface);
         let earlier = inner.flushed(Some(&records));
         inner.flushes(Flusher::new(records, &inbox, |tx| {
@@ -640,11 +546,9 @@ impl Handle {
             saved: Arc::new(saved),
         }
     }
-    /// Chat `key` as the phone saved it when this read path started,
-    /// projected now (only when asked) and apart from the actor's own feed,
-    /// which shows only the selection.
-    pub(crate) fn saved(&self, key: &str) -> Option<SavedFeed> {
+    pub(crate) fn saved(&self, key: &str, visuals: bool) -> Option<SavedFeed> {
         let mut feeds = Actor::new(Weak::new(), self.inbox.clone(), self.peer.clone());
+        feeds.visuals = visuals;
         let state = self.saved.state(key, &mut feeds.uids)?;
         Some(SavedFeed {
             feed: feeds.project(&state),
@@ -658,11 +562,9 @@ impl Handle {
     pub(crate) fn scope(&self) -> &Scope {
         self.view.scope()
     }
-    /// The computer and surface this read path talks to, in its scope.
     pub(crate) fn peer(&self) -> &Peer {
         &self.peer
     }
-    /// Queues `intent` in call order; `waiter` gets its outcome.
     pub(crate) fn send(&self, intent: Intent, waiter: Option<Waiter>) -> Result<()> {
         self.scope().check()?;
         self.inbox
@@ -671,29 +573,16 @@ impl Handle {
     }
 }
 
-/// What the spawned reads check between their awaits.
 #[derive(Default)]
 struct Shared {
     reads: AtomicU64,
     connected: AtomicBool,
 }
 
-/// Read receipts (`DeviceChatReadReceipts`).
 #[derive(Default)]
 struct Receipts {
     enabled: bool,
-    /// Set by an invalidation: nothing is marked until the host opens or
-    /// leaves a chat, reconnects, enables receipts again or retries. Dart's
-    /// next `observe` after `invalidate` comes through the host's readiness
-    /// gate, so it never marks the chat being left; here the invalidation
-    /// and the open that follows are separate intents.
     held: bool,
-    /// Per chat key, the newest revision a mark-read was sent for, kept
-    /// across invalidations while it is in flight (`pending`) and, once
-    /// the desktop applied it, until the chat shows a newer revision. No
-    /// read goes out at or below it: the desktop does not check a mark's
-    /// revision, so a duplicate landing after a newer reply would clear
-    /// that reply's unread marker.
     marks: HashMap<String, Mark>,
     latest: Option<(String, ChatRef, i64)>,
     attempted: Option<(String, i64)>,
@@ -705,14 +594,12 @@ struct Receipts {
     timers: u64,
 }
 
-/// A mark-read sent for `revision`.
 struct Mark {
     revision: i64,
     pending: bool,
 }
 
 impl Receipts {
-    /// The mark-read for `revision` settled, whichever generation sent it.
     fn settle(&mut self, key: &str, revision: i64, applied: bool) {
         let Some(mark) = self.marks.get_mut(key) else {
             return;
@@ -727,13 +614,10 @@ impl Receipts {
         }
     }
 
-    /// Whether a mark-read sent before covers `revision`.
     fn covered(&self, key: &str, revision: i64) -> bool {
         self.marks.get(key).is_some_and(|m| revision <= m.revision)
     }
 
-    /// Forgets applied marks the chat `key` has since moved past, and
-    /// beyond the cache's bound, applied marks of the other chats.
     fn prune(&mut self, selected: Option<(&str, i64)>) {
         if let Some((key, revision)) = selected
             && self
@@ -750,14 +634,11 @@ impl Receipts {
     }
 }
 
-/// The chat states (`DeviceChatCache` over `ObservableLru`): least
-/// recently used first; the selection stays resident.
 #[derive(Default)]
 struct Cache {
     entries: Vec<(String, ChatState, usize)>,
 }
 
-/// `payloadWeight`, without Dart's identity sharing.
 fn weigh(value: &Dv) -> usize {
     match value {
         Dv::Null => 8,
@@ -812,7 +693,6 @@ impl Cache {
         let i = self.position(key)?;
         Some(&mut self.entries[i].1)
     }
-    /// `read`: marks `key` most recently used.
     fn read(&mut self, key: &str) -> bool {
         match self.position(key) {
             Some(i) => {
@@ -826,8 +706,6 @@ impl Cache {
     fn keys(&self) -> Vec<String> {
         self.entries.iter().map(|(k, _, _)| k.clone()).collect()
     }
-    /// `put`: stores (or re-weighs) `key` as most recently used, then
-    /// evicts least recently used entries except `retained`.
     fn put(&mut self, key: &str, state: Option<ChatState>, retained: Option<&str>) {
         let state = match (state, self.position(key)) {
             (Some(state), Some(i)) => {
@@ -858,15 +736,16 @@ impl Cache {
     }
 }
 
-/// The feed projection's inputs, to skip an unchanged projection.
 #[derive(PartialEq, Default)]
 struct FeedInputs {
     key: String,
     uids: Vec<u64>,
     running: bool,
+    visuals: bool,
     expanded: Vec<String>,
     footers: Vec<String>,
     end_reasons: BTreeMap<String, String>,
+    bot_chat: bool,
 }
 
 struct Actor {
@@ -875,13 +754,11 @@ struct Actor {
     peer: Peer,
     text: FeedText,
     pushes: Option<push::Subscription>,
-    /// A `bots:changed` identity read runs; `.1`: another cue came meanwhile.
     bot_read: (bool, bool),
     shared: Arc<Shared>,
     uids: Uids,
     revision: u64,
     disposed: bool,
-    // `DeviceChatReader`.
     connected: bool,
     completions: turns::Completions,
     closing_tab: Option<(u64, String)>,
@@ -893,13 +770,8 @@ struct Actor {
     loading_older: bool,
     hydrating: bool,
     overflow: bool,
-    /// The host's selection generation, published; only host intents
-    /// advance it.
     generation: u64,
-    /// Tracks selection changes made inside the actor as well as host intents.
     selection_epoch: u64,
-    /// Bumped whenever the reads in flight go stale, the internal
-    /// re-reads included.
     reads: u64,
     error: Option<String>,
     error_revision: u64,
@@ -909,38 +781,25 @@ struct Actor {
     recovery: Option<u64>,
     timers: u64,
     receipts: Receipts,
-    // The feed.
+    visuals: bool,
     expanded: HashSet<String>,
     footers: HashSet<String>,
     inputs: FeedInputs,
     feed: Arc<FeedSnapshot>,
-    presented: HashMap<u64, Option<Arc<Presented>>>,
+    presented: HashMap<u64, (feed::ReplyContext, Option<Arc<Presented>>)>,
     results: HashMap<u64, (u64, Arc<Vec<ToolResult>>)>,
     results_revs: u64,
-    // Writes (P5b).
     sending: bool,
     pending: Option<PendingSend>,
     confirmed: Option<PendingSend>,
     workspaces: Vec<String>,
     drafts: drafts::Drafts,
-    /// Holds the account's sign-out until the drafts are stored.
     writes: Option<Writes>,
-    // The composer (P5c).
     composer: composer::Composer,
-    /// The transcript tails the phone saves (CAN-10068).
     tails: tails::Tails,
-    /// Each chat's latest next prompt suggestion, in memory only.
     suggestions: Suggestions,
-    /// The computer's suggestions switch as last read on this connection;
-    /// `None` until read, and again after a disconnect or dropped pushes.
-    /// While off no suggestion is kept, a late one included; while unknown
-    /// one is held until the switch is read.
     suggestions_enabled: Option<bool>,
-    /// Bumped by every switch update and connection change, so an older
-    /// `preferences:load` answer can't overwrite a newer value.
     suggestions_rev: u64,
-    /// Retries of a failed switch read made at a revision: the revision and
-    /// how many, so a newer revision starts with none.
     switch_retries: (u64, u32),
 }
 
@@ -979,6 +838,7 @@ impl Actor {
             recovery: None,
             timers: 0,
             receipts: Receipts::default(),
+            visuals: false,
             expanded: HashSet::new(),
             footers: HashSet::new(),
             inputs: FeedInputs::default(),
@@ -1001,7 +861,6 @@ impl Actor {
         }
     }
 
-    /// Records the computer's suggestions switch; off drops what is held.
     fn set_suggestions_enabled(&mut self, enabled: bool) {
         self.suggestions_enabled = Some(enabled);
         if !enabled {
@@ -1016,8 +875,6 @@ impl Actor {
         scope: Scope,
         settled: impl Future<Output = ()>,
     ) {
-        // What the scopes before this one, and the services closing on the
-        // same record, still wrote is stored first.
         settled.await;
         self.load_drafts(&scope).await;
         self.revision += 1;
@@ -1044,16 +901,11 @@ impl Actor {
         }
         self.pushes = None;
         if !rx.live() {
-            // The account was left: nothing it read stays published.
             let mut left = Actor::new(self.inner.clone(), self.inbox.clone(), self.peer.clone());
             publish.send_replace(Arc::new(left.published()));
         }
     }
 
-    /// The computer's stored drafts, before any intent applies. They and
-    /// every later write belong to `scope`'s account, also when auth took
-    /// another account meanwhile; none are read while auth reports another
-    /// account and the scope lasts.
     async fn load_drafts(&mut self, scope: &Scope) {
         let Some(inner) = self.inner.upgrade() else {
             return;
@@ -1095,14 +947,11 @@ impl Actor {
         self.error = error;
         self.error_revision += 1;
     }
-    /// Bumps the selection generation; `given` is the host's own count.
     fn bump(&mut self, given: u64) {
         self.generation = (self.generation + 1).max(given);
         self.selection_epoch += 1;
         self.retire_reads();
     }
-    /// Makes the reads in flight stale without moving the host's
-    /// generation.
     fn retire_reads(&mut self) {
         self.refresh_after_open = false;
         self.reads += 1;
@@ -1114,7 +963,6 @@ impl Actor {
         }
     }
 
-    /// Runs `work` on the runtime and posts its message.
     fn spawn<F>(&self, work: impl FnOnce(Arc<Inner>, Peer) -> F + Send + 'static)
     where
         F: std::future::Future<Output = Msg> + Send + 'static,
@@ -1135,13 +983,10 @@ impl Actor {
             Msg::Intent(intent, waiter) => self.intent(intent, waiter, done),
             Msg::Push(push) => self.push(&push.message),
             Msg::Lagged => {
-                // A dropped push may have switched suggestions either way.
                 self.suggestions.clear();
                 self.suggestions_enabled = None;
                 self.suggestions_rev += 1;
                 self.read_suggestions_switch();
-                // Pushes were dropped: only a fresh snapshot repairs the
-                // selection.
                 if self.connected && self.selected.is_some() && !self.hydrating {
                     self.schedule_recovery();
                 }
@@ -1208,7 +1053,6 @@ impl Actor {
                 if let Some(chat) = chat
                     && self.connected
                 {
-                    // `open(ref).catchError(...)`: a failure only shows.
                     self.open(chat, None, None, done);
                 }
             }
@@ -1289,7 +1133,6 @@ impl Actor {
                 }
             }
             Msg::DraftsWritten(written) => {
-                // Kept in memory; retried with the next change.
                 if !written {
                     self.drafts.dirty = true;
                 }
@@ -1302,8 +1145,6 @@ impl Actor {
                 }
             }
         }
-        // A recovery open takes over matching continuations. Any still on
-        // the completed read need to settle if recovery was superseded.
         if let Some(read) = self.deferred_composer_read
             && (read != self.reads || self.recovery.is_none())
         {
@@ -1329,13 +1170,11 @@ impl Actor {
                 }
                 self.receipts.held = false;
                 if !connected {
-                    // What the desktop applied shows in the next snapshot.
                     self.receipts.marks.retain(|_, m| m.pending);
                 }
                 self.connected = connected;
                 self.shared.connected.store(connected, Ordering::SeqCst);
                 if !connected {
-                    // The setting may change while the phone is away.
                     self.suggestions.clear();
                     self.suggestions_enabled = None;
                     self.suggestions_rev += 1;
@@ -1378,6 +1217,10 @@ impl Actor {
             }
             Intent::SetFooterTurns(keys) => {
                 self.footers = keys.into_iter().collect();
+                settle(None, waiter);
+            }
+            Intent::SetVisuals(shown) => {
+                self.visuals = shown;
                 settle(None, waiter);
             }
             Intent::SetReadReceipts(enabled) => {
@@ -1487,10 +1330,6 @@ impl Actor {
         }
     }
 
-    // ---- Open, hydrate and recovery (`open`, `_scheduleRecovery`) ----
-
-    /// Opens `chat`. When `host` is absent, keep the route's generation
-    /// and invalidate only outstanding reads.
     fn open(&mut self, chat: ChatRef, host: Option<u64>, waiter: Option<Waiter>, done: &mut Done) {
         if !self.connected {
             if let Some(waiter) = waiter {
@@ -1501,8 +1340,6 @@ impl Actor {
         let key = chat.key();
         if self.selected.as_deref() != Some(key.as_str()) {
             self.store_tails();
-            // A suggestion holds only while its chat stays open, so every
-            // later user message reaches the page it is checked against.
             self.suggestions.clear();
         }
         match host {
@@ -1550,7 +1387,6 @@ impl Actor {
         });
     }
 
-    /// The reads finished; returns the open's failure.
     fn opened(
         &mut self,
         read: u64,
@@ -1589,8 +1425,6 @@ impl Actor {
         failure
     }
 
-    /// `DeviceChatState.hydrate`, the buffered events, `cache.hydrate`;
-    /// whether to recover.
     fn hydrate(
         &mut self,
         chat: ChatRef,
@@ -1631,8 +1465,6 @@ impl Actor {
         });
     }
 
-    /// Reads the computer's suggestions switch again, after pushes that may
-    /// have changed it were dropped. A newer value wins over the answer.
     fn read_suggestions_switch(&mut self) {
         if !self.connected || self.disposed {
             return;
@@ -1652,11 +1484,6 @@ impl Actor {
         });
     }
 
-    /// After a switch read made at `rev` failed: while that is still the
-    /// switch's revision, it is unknown and a chat is open, the read is made
-    /// again after a backoff, up to [`SWITCH_RETRIES`] times. Unknown, every
-    /// suggestion is held; the next chat open, reconnect or dropped pushes
-    /// read it again anyway.
     pub(super) fn retry_suggestions_switch(&mut self, rev: u64) {
         if rev != self.suggestions_rev
             || self.suggestions_enabled.is_some()
@@ -1683,12 +1510,6 @@ impl Actor {
         });
     }
 
-    // ---- Bot identity (CAN-10020) ----
-
-    /// Reads the open chat's Bot identity again, when it is a Bot's chat: a new
-    /// avatar, a Reset or a picture whose upload finished shows in its header
-    /// and voice mode without reopening the chat. Only the `bot` is taken
-    /// from the reply; the chat's state stays the pushes'. One read at a time.
     fn read_bot(&mut self) {
         if !self.connected || self.disposed {
             return;
@@ -1700,7 +1521,6 @@ impl Actor {
         let (Some(key), Some(state)) = (self.selected.clone(), self.state()) else {
             return;
         };
-        // A Bot's chat, even one opened before its identity could be read.
         if state.scope.bot.is_none() && !chat::bot::is_bot_project(&state.chat.project_id) {
             return;
         }
@@ -1733,8 +1553,6 @@ impl Actor {
         }
     }
 
-    // ---- Pushes (`_receive`) ----
-
     fn push(&mut self, message: &Value) {
         if self.disposed {
             return;
@@ -1743,7 +1561,6 @@ impl Actor {
         if !self.peer.sees(&message) {
             return;
         }
-        // `DeviceComposerSources`: any inventory change, connected or not.
         if message.get("payload").get("channel").as_str() == Some(INVENTORY_CHANGED) {
             self.inventory_changed();
             return;
@@ -1752,8 +1569,6 @@ impl Actor {
             self.read_bot();
             return;
         }
-        // Switched off, the computer sends no more suggestions; the ones
-        // held go too, and a computer still offering them sends the next.
         if message.get("payload").get("channel").as_str() == Some(PREFERENCES_CHANGED) {
             self.suggestions.clear();
             return;
@@ -1774,13 +1589,6 @@ impl Actor {
                 && self.suggestions_enabled != Some(false)
                 && self.selected.as_deref() == Some(key.as_str())
             {
-                // Only a page in step judges it: there, one behind a newer
-                // user message is stale already, and one an idle page shows
-                // its turn for is current. A page still being read, a switch
-                // not read yet, or a page that doesn't confirm its turn (not
-                // yet idle, or without its user row, which a resync may have
-                // trimmed off a newer turn's) can't place it: it waits, as a
-                // held one does (`selected_view`).
                 match self.cache.peek(&key) {
                     Some(state) if self.ready() && suggestion::superseded(&next, state) => {}
                     Some(state)
@@ -1799,8 +1607,6 @@ impl Actor {
         let Some(event) = push_event(&message, STATE_CHANGED) else {
             return;
         };
-        // Only events the host delivered apply; cached chats stay stale
-        // until reopened, and caching never widens interest.
         let selected = self.selected.clone();
         for key in self.cache.keys() {
             if Some(&key) == selected.as_ref() {
@@ -1845,8 +1651,6 @@ impl Actor {
             Err(_) => self.schedule_recovery(),
         }
     }
-
-    // ---- Older pages (`loadOlder`) ----
 
     fn load_older(&mut self, waiter: Option<Waiter>, done: &mut Done) {
         let ready = self.ready();
@@ -1909,8 +1713,6 @@ impl Actor {
         Ok(())
     }
 
-    // ---- Leaving (`clearSelection`) ----
-
     fn leave(
         &mut self,
         expected: Option<u64>,
@@ -1962,8 +1764,6 @@ impl Actor {
         });
     }
 
-    // ---- Read receipts (`DeviceChatReadReceipts`) ----
-
     fn observe_receipts(&mut self) {
         let selected = self.state().map(|s| (s.chat.key(), s.revision));
         self.receipts
@@ -1984,8 +1784,6 @@ impl Actor {
         if id(&self.receipts.latest) != id(&next) {
             self.receipts.retry = None;
             self.receipts.retries = 0;
-            // Returning to a chat can retry a failed read at the same
-            // revision; successful reads wait for the desktop.
             if self.receipts.failed {
                 self.receipts.attempted = None;
             }
@@ -1995,8 +1793,6 @@ impl Actor {
         self.flush_receipts();
     }
 
-    /// `invalidate`. The marks in flight keep their entry in `marks`; their
-    /// results only settle it.
     fn invalidate_receipts(&mut self) {
         let r = &mut self.receipts;
         r.generation += 1;
@@ -2059,8 +1855,6 @@ impl Actor {
         if let Err(error) = result {
             let r = &mut self.receipts;
             r.failed = true;
-            // Canonical refusals need a refresh; admission failures and
-            // uncertain delivery retry this idempotent marker.
             let latest = r.latest.as_ref().map(|(k, _, rev)| (k.as_str(), *rev));
             if !matches!(error, CommandError::Rejected(_))
                 && latest == Some((key, revision))
@@ -2081,8 +1875,6 @@ impl Actor {
         self.receipts.busy = false;
         self.flush_receipts();
     }
-
-    // ---- The snapshot ----
 
     fn published(&mut self) -> Published {
         let selected = self.selected_view();
@@ -2139,13 +1931,7 @@ impl Actor {
             })
             .collect();
         let key = state.chat.key();
-        // Only a page in step with the computer places or judges a
-        // suggestion; a cached one being read again may predate its turn.
         if self.ready() && self.suggestions_enabled == Some(true) {
-            // A held one goes once a newer user message shows, is placed
-            // once an idle page confirms its turn, and otherwise waits: a
-            // page without its user row (a long agent turn, a trimmed page)
-            // can neither confirm nor refute it.
             let (stale, current) = self
                 .suggestions
                 .pending(&key)
@@ -2162,8 +1948,6 @@ impl Actor {
                 self.suggestions
                     .set(key.clone(), suggestion::anchor(pending, &state));
             }
-            // A newer user message makes the suggestion stale for good,
-            // whatever page is read later.
             if self
                 .suggestions
                 .get(&key)
@@ -2188,7 +1972,6 @@ impl Actor {
         })
     }
 
-    /// The feed of `state`; unchanged inputs keep the previous snapshot.
     fn project(&mut self, state: &ChatState) -> Arc<FeedSnapshot> {
         let mut expanded: Vec<String> = self.expanded.iter().cloned().collect();
         expanded.sort();
@@ -2198,27 +1981,51 @@ impl Actor {
             key: state.chat.key(),
             uids: state.messages.iter().map(|m| m.uid).collect(),
             running: state.running(),
+            visuals: self.visuals,
             expanded,
             footers,
             end_reasons: feed::end_reasons(&state.tab),
+            bot_chat: state.scope.bot.is_some()
+                || chat::bot::is_bot_project(&state.chat.project_id),
         };
         if inputs == self.inputs {
             return self.feed.clone();
         }
-        if inputs.end_reasons != self.inputs.end_reasons {
+        if inputs.end_reasons != self.inputs.end_reasons || inputs.visuals != self.inputs.visuals {
             self.presented.clear();
         }
         let text = &self.text;
         let end_reasons = &inputs.end_reasons;
+        let contexts = feed::reply_contexts(&state.messages, inputs.bot_chat, inputs.running);
         let presented = &mut self.presented;
+        let uids = &mut self.uids;
         let order: Vec<Arc<Presented>> = state
             .messages
             .iter()
-            .filter_map(|m| {
-                presented
+            .zip(contexts)
+            .filter_map(|(m, context)| {
+                let show = || {
+                    let message = feed::present(m, text, end_reasons, context)?;
+                    Some(if inputs.visuals {
+                        message
+                    } else {
+                        message.without_visuals()
+                    })
+                };
+                let (shown_in, shown) = presented
                     .entry(m.uid)
-                    .or_insert_with(|| feed::present(m, text, end_reasons).map(Arc::new))
-                    .clone()
+                    .or_insert_with(|| (context, show().map(Arc::new)));
+                if *shown_in != context {
+                    *shown_in = context;
+                    if let (Some(old), Some(mut new)) = (shown.as_mut(), show()) {
+                        new.uid = old.uid;
+                        if new != **old {
+                            new.uid = uids.issue();
+                            *old = Arc::new(new);
+                        }
+                    }
+                }
+                shown.clone()
             })
             .collect();
         let kept: HashSet<u64> = inputs.uids.iter().copied().collect();
@@ -2285,7 +2092,6 @@ impl Actor {
     }
 }
 
-/// A stand-in key for a row Dart drew without one.
 fn synthetic(row: &Row) -> String {
     match row {
         Row::Steps { counts, .. } => format!("steps-{}", counts.len()),
@@ -2294,8 +2100,6 @@ fn synthetic(row: &Row) -> String {
     }
 }
 
-/// Keeps the previous entry (and its uid) of each message a fresh read
-/// left unchanged, so the feed and the host's mirror keep them.
 fn reuse_unchanged(next: &mut ChatState, previous: &ChatState) {
     let by_id: HashMap<&str, &Message> = previous
         .messages
@@ -2312,8 +2116,6 @@ fn reuse_unchanged(next: &mut ChatState, previous: &ChatState) {
     }
 }
 
-/// `_receive`'s checks: an `ipc.push` of `channel` (on the actor's
-/// surface, [`Peer::sees`]) whose first argument is an object.
 fn push_event(message: &Dv, channel: &str) -> Option<DvMap> {
     let Dv::Map(message) = message else {
         return None;
@@ -2350,10 +2152,6 @@ async fn call(inner: &Inner, peer: &Peer, channel: &str, args: Vec<Value>) -> Re
         .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
 }
 
-/// Writes `args` while the selection that asks is `current()`; `None` when
-/// a newer one superseded it first. The check and the send are one step
-/// under the arbiter's lock, so a superseded open or leave never replaces
-/// the newer selection's scope or focus on the desktop.
 async fn write(
     inner: &Inner,
     peer: &Peer,
@@ -2370,8 +2168,6 @@ async fn write(
         .map(Some)
 }
 
-/// `open`'s reads: the scope and focus, the snapshot, the newest page.
-/// `None` when a newer selection superseded it.
 async fn read_chat(
     inner: &Inner,
     peer: &Peer,
@@ -2379,14 +2175,6 @@ async fn read_chat(
     current: impl Fn() -> bool,
 ) -> std::result::Result<Option<(Dv, Dv)>, OpenError> {
     let rpc = OpenError::Rpc;
-    // Three rounds instead of four. The scope and the focus go out
-    // together (the arbiter keeps their order on the wire; the desktop
-    // applies each declaration on its own), so the desktop has the interest
-    // before state is read. The page is read only after the state: the
-    // desktop serves the two reads concurrently, and a page older than the
-    // state would miss a message whose push the state's revision already
-    // covers. A page at or past the state's revision loses nothing: the
-    // buffered pushes after it apply on top.
     let scope = json!({"kind": "scopes", "scopes": [scope_of(chat)]});
     let Some(scoped) = inner
         .write_interest_while(peer, Holder::Chats, SCOPES, vec![scope], &current)
@@ -2428,7 +2216,6 @@ async fn read_chat(
     Ok(Some((snapshot, page)))
 }
 
-/// `clearSelection`'s writes.
 async fn clear_interest(inner: &Inner, peer: &Peer, current: impl Fn() -> bool) -> Result<()> {
     let focus = json!({"focused": [], "warm": []});
     if write(inner, peer, INTEREST, focus, &current)
@@ -2441,8 +2228,7 @@ async fn clear_interest(inner: &Inner, peer: &Peer, current: impl Fn() -> bool) 
     Ok(())
 }
 
-/// A UUID v4 (`chatId()`).
-fn uuid() -> String {
+pub(crate) fn uuid() -> String {
     let mut bytes: [u8; 16] = rand::random();
     bytes[6] = (bytes[6] & 15) | 64;
     bytes[8] = (bytes[8] & 63) | 128;
@@ -2457,7 +2243,6 @@ fn uuid() -> String {
     )
 }
 
-/// `DeviceChatSettings.command`: one `chat:command` on the chat's scope.
 pub(crate) async fn command_call(
     inner: &Inner,
     peer: &Peer,
@@ -2502,7 +2287,6 @@ pub(crate) async fn command_call(
     Ok(())
 }
 
-/// `text.substring(0, min(length, units))` in UTF-16 units.
 fn utf16_prefix(text: &str, units: usize) -> String {
     let encoded: Vec<u16> = text.encode_utf16().take(units).collect();
     String::from_utf16_lossy(&encoded)

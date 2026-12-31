@@ -1,14 +1,5 @@
-/// Mobile projection of the portal `background_process` entity
-/// (`RemoteControlBackgroundProcessEntity` in `packages/protocol/src/remote-control/shell/index.ts`):
-/// one agent background task of a worktree chat (CAN-5253).
-///
-/// Rows reach the device two ways, the worktree `/state` slices and
-/// `background_process` state deltas, and both use the same payload shape, so
-/// one parser serves both.
 library;
 
-/// What kind of work the process runs. [unknown] stands for a kind a newer
-/// desktop sends that this build does not know.
 enum RemoteBackgroundProcessKind {
   agent('agent'),
   bash('bash'),
@@ -28,8 +19,6 @@ enum RemoteBackgroundProcessKind {
   }
 }
 
-/// The process lifecycle. [unknown] stands for a status a newer desktop
-/// sends that this build does not know.
 enum RemoteBackgroundProcessStatus {
   queued('queued'),
   running('running'),
@@ -68,9 +57,6 @@ class RemoteBackgroundProcess {
     this.lastDescription,
   });
 
-  /// The row, or null when it names no process, worktree or chat. Unknown
-  /// kinds and statuses parse as `unknown`; other missing fields fall back.
-  /// [localId] is the entity envelope id, which wins over the payload's.
   static RemoteBackgroundProcess? fromJson(Object? value, {String? localId}) {
     if (value is! Map<String, dynamic>) return null;
     final id = localId ?? _nonEmpty(value['localId']);
@@ -106,29 +92,22 @@ class RemoteBackgroundProcess {
   final String worktreeLocalId;
   final String chatId;
 
-  /// The tool call that started the process.
   final String toolUseId;
 
-  /// The provider's task id, when it has one.
   final String? taskId;
   final RemoteBackgroundProcessKind kind;
   final String description;
   final RemoteBackgroundProcessStatus status;
 
-  /// Epoch milliseconds; null when the row left them out.
   final int? startedAt;
   final int? updatedAt;
 
-  /// The final summary of a finished process.
   final String? summary;
 
-  /// The latest progress line of a running process.
   final String? lastDescription;
 
-  /// Whether the desktop offers Stop for this process.
   final bool canStop;
 
-  /// The wire shape [fromJson] reads, for the held worktree slices.
   Map<String, dynamic> toJson() => {
     'localId': localId,
     'workspaceLocalId': workspaceLocalId,

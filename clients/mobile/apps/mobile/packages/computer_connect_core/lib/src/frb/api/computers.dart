@@ -6,11 +6,13 @@
 import '../frb_generated.dart';
 import 'chats.dart';
 import 'core.dart';
+import 'decisions.dart';
 import 'files.dart';
 import 'home.dart';
 import 'orchestrator.dart';
 import 'overview.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+import 'preview.dart';
 import 'projects.dart';
 import 'voice.dart';
 import 'worktrees.dart';
@@ -60,6 +62,8 @@ abstract class AccountService implements RustOpaqueInterface {
     required String computerId,
     required int binding,
   });
+
+  DecisionsService decisions({required String computerId});
 
   /// Saves `reconnect: false` first, then disconnects.
   ///
@@ -114,6 +118,9 @@ abstract class AccountService implements RustOpaqueInterface {
     required String computerId,
     required String locale,
   });
+
+  /// The computer's web previews of its localhost servers (CAN-11031).
+  PreviewService preview({required String computerId});
 
   /// The computer's project clones (P8). Lives until its
   /// `ProjectsIntent.close`.
@@ -307,6 +314,8 @@ class ConnectionView {
   /// The computer's active custom Bots, which the menu lists under Agents
   /// beside the Orchestrator; none from a computer that predates them.
   final List<CustomBotView> customBots;
+  final DecisionsSupport decisions;
+  final int botsChanges;
 
   const ConnectionView({
     required this.computerId,
@@ -322,6 +331,8 @@ class ConnectionView {
     this.orchestratorName,
     this.orchestratorGlyph,
     required this.customBots,
+    required this.decisions,
+    required this.botsChanges,
   });
 
   @override
@@ -338,7 +349,9 @@ class ConnectionView {
       voiceCall.hashCode ^
       orchestratorName.hashCode ^
       orchestratorGlyph.hashCode ^
-      const DeepCollectionEquality().hash(customBots);
+      const DeepCollectionEquality().hash(customBots) ^
+      decisions.hashCode ^
+      botsChanges.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -357,7 +370,9 @@ class ConnectionView {
           voiceCall == other.voiceCall &&
           orchestratorName == other.orchestratorName &&
           orchestratorGlyph == other.orchestratorGlyph &&
-          const DeepCollectionEquality().equals(customBots, other.customBots);
+          const DeepCollectionEquality().equals(customBots, other.customBots) &&
+          decisions == other.decisions &&
+          botsChanges == other.botsChanges;
 }
 
 /// A custom Bot of a computer, as the menu lists it.

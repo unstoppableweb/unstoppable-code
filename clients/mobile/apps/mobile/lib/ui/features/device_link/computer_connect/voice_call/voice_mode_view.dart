@@ -20,12 +20,6 @@ import 'voice_mode_presentation.dart';
 import 'voice_mode_state.dart';
 import 'voice_mode_turn_line.dart';
 
-/// Voice mode over the whole chat on a phone, always dark like a phone
-/// call: a header with Minimize, the chat's title, the timer and the
-/// computer; the focal aura and who is talking; what the agent says and the
-/// person's live words; whose turn it is; a proposed handoff; and the dock
-/// with Mute, End and Audio. A labelled region drawn in the route's overlay,
-/// so it also covers the chat's app bar and status bar.
 class VoiceModeView extends StatefulWidget {
   const VoiceModeView({
     super.key,
@@ -39,10 +33,8 @@ class VoiceModeView extends StatefulWidget {
   final VoiceModeController controller;
   final String title;
 
-  /// Who the person talks to, named while it speaks.
   final String agentName;
 
-  /// The chat's glyph, large.
   final Widget identity;
   final VoidCallback onMinimize;
 
@@ -53,7 +45,6 @@ class VoiceModeView extends StatefulWidget {
 class _VoiceModeViewState extends State<VoiceModeView> {
   final _portal = OverlayPortalController();
 
-  /// Voice mode keeps the dark theme whatever the app's appearance.
   static final _dark = AppTheme.dark;
 
   @override
@@ -65,8 +56,6 @@ class _VoiceModeViewState extends State<VoiceModeView> {
   @override
   Widget build(BuildContext context) => OverlayPortal(
     controller: _portal,
-    // The view covers the chat route, including its app bar, so screen
-    // readers must not reach the controls underneath it either.
     overlayChildBuilder: (context) => Positioned.fill(
       child: BlockSemantics(
         child: Theme(
@@ -141,8 +130,6 @@ class _Immersive extends StatelessWidget {
                       computerName: controller.computerName,
                       onMinimize: onMinimize,
                     ),
-                    // Everything between the header and the dock scrolls
-                    // when large text leaves too little room.
                     Expanded(
                       child: LayoutBuilder(
                         builder: (context, constraints) =>
@@ -157,8 +144,6 @@ class _Immersive extends StatelessWidget {
                                   crossAxisAlignment:
                                       CrossAxisAlignment.stretch,
                                   children: [
-                                    // A fixed top: captions arriving or
-                                    // growing never move the focal.
                                     Column(
                                       children: [
                                         SizedBox(
@@ -168,7 +153,6 @@ class _Immersive extends StatelessWidget {
                                           controller: controller,
                                           identity: identity,
                                           backdrop: colors.background,
-                                          // A proposal needs the room.
                                           size: state.proposal == null
                                               ? (constraints.maxHeight * 0.24)
                                                     .clamp(72.0, 132.0)
@@ -256,7 +240,6 @@ class _Header extends StatelessWidget {
                 spacing: 6,
                 children: [
                   if (startedAt != null) ...[
-                    // The call is live.
                     Container(
                       width: 6,
                       height: 6,
@@ -281,15 +264,12 @@ class _Header extends StatelessWidget {
             ],
           ),
         ),
-        // Balances Minimize so the title stays centered.
         const SizedBox(width: 48),
       ],
     );
   }
 }
 
-/// Who has the floor, under the focal in the speaker's color. Keeps its
-/// line while nobody talks, so nothing below it moves.
 class _Talker extends StatelessWidget {
   const _Talker({required this.state, required this.agentName});
 
@@ -315,16 +295,11 @@ class _Talker extends StatelessWidget {
   }
 }
 
-/// The live line of whoever talks now in display type, and the other
-/// side's words still on screen above it, smaller and faded. The live
-/// line's height is reserved, so a caption arriving doesn't shift the prompt
-/// below it.
 class _Captions extends StatelessWidget {
   const _Captions({required this.state, required this.agentName});
 
   final VoiceModeState state;
 
-  /// Who the phone calls, named here until the call is answered.
   final String agentName;
 
   static const _liveLines = 3;
@@ -342,48 +317,44 @@ class _Captions extends StatelessWidget {
     Key keyOf({required bool agent}) =>
         ValueKey(agent ? 'voice-mode-agent-text' : 'voice-mode-live-text');
     return ConstrainedBox(
-      // Room for the live line unless a proposal needs it.
       constraints: BoxConstraints(
         minHeight: state.proposal == null ? lineOf(liveStyle) * _liveLines : 0,
       ),
-      // While the call is placed, the name and its status; the greeting
-      // takes their place once it is answered.
       child: state.outgoing
           ? VoiceCallingTitle(state: state, agentName: agentName)
           : Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          spacing: 8,
-          children: [
-            if (captions.previous case final previous?)
-              _NewestLines(
-                key: keyOf(agent: !captions.liveIsAgent),
-                text: previous,
-                lines: _previousLines,
-                style: previousStyle.copyWith(color: colors.foregroundMuted),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 8,
+                children: [
+                  if (captions.previous case final previous?)
+                    _NewestLines(
+                      key: keyOf(agent: !captions.liveIsAgent),
+                      text: previous,
+                      lines: _previousLines,
+                      style: previousStyle.copyWith(
+                        color: colors.foregroundMuted,
+                      ),
+                    ),
+                  if (captions.live case final live?)
+                    _NewestLines(
+                      key: keyOf(agent: captions.liveIsAgent),
+                      text: live,
+                      lines: _liveLines,
+                      style: liveStyle.copyWith(
+                        color: captions.liveIsAgent
+                            ? colors.foreground
+                            : colors.foregroundSecondary,
+                      ),
+                    ),
+                ],
               ),
-            if (captions.live case final live?)
-              _NewestLines(
-                key: keyOf(agent: captions.liveIsAgent),
-                text: live,
-                lines: _liveLines,
-                style: liveStyle.copyWith(
-                  // The person's words aren't final yet.
-                  color: captions.liveIsAgent
-                      ? colors.foreground
-                      : colors.foregroundSecondary,
-                ),
-              ),
-          ],
-        ),
-      ),
+            ),
     );
   }
 }
 
-/// [text] clipped to its last [lines] lines, its top edge fading when
-/// earlier words are cut off.
 class _NewestLines extends StatelessWidget {
   const _NewestLines({
     super.key,
@@ -437,7 +408,6 @@ class _NewestLines extends StatelessWidget {
   }
 }
 
-/// Whose turn it is as a quiet hint, and a proposed handoff to answer.
 class _Prompt extends StatelessWidget {
   const _Prompt({required this.controller, required this.state});
 
@@ -455,7 +425,6 @@ class _Prompt extends StatelessWidget {
           child: Semantics(
             liveRegion: true,
             child: Text(
-              // Placing the call, its status shows under the name instead.
               state.outgoing
                   ? ''
                   : voiceModeTurnLine(
@@ -482,8 +451,6 @@ class _Prompt extends StatelessWidget {
   }
 }
 
-/// Mute, End and Audio: large labelled controls with End, the way out, in
-/// the middle.
 class _Dock extends StatelessWidget {
   const _Dock({required this.controller, required this.state});
 
@@ -501,7 +468,6 @@ class _Dock extends StatelessWidget {
           key: const ValueKey('voice-mode-view-mute'),
           glyph: muted ? CanopyGlyph.microphoneOff : CanopyGlyph.microphone,
           label: muted ? 'Unmute' : 'Mute',
-          // Filled while on, as a call's mute.
           fill: muted ? colors.foreground : colors['bg-muted'],
           tint: muted ? colors.background : colors.foreground,
           haptic: AppHaptic.selection,

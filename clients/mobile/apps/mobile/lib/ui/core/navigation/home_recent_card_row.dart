@@ -11,9 +11,6 @@ import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'home_recent_chat_row.dart';
 import 'home_recent_chats.dart';
 
-/// Home's recent row, inside the Recent card: the chat's kind on a tile in
-/// its project's color, its title (strong while unread) over its project,
-/// and when it was last active over its attention mark.
 class HomeRecentCardRow extends StatelessWidget {
   const HomeRecentCardRow({required this.entry, this.onTap, super.key});
 
@@ -24,11 +21,8 @@ class HomeRecentCardRow extends StatelessWidget {
   static const double tileSize = 36;
   static const double horizontalPadding = 12;
 
-  /// Where the text starts, for the card's inset dividers.
   static const double textInset = horizontalPadding + tileSize + 12;
 
-  /// A row's height at the current text size; Home reserves this much per
-  /// row so rows arriving never move what follows.
   static double heightOf(BuildContext context) {
     final scaler = MediaQuery.textScalerOf(context);
     double line(TextStyle style) =>
@@ -40,8 +34,6 @@ class HomeRecentCardRow extends StatelessWidget {
         2 * _verticalPadding;
   }
 
-  /// A read row's title; unread rows use [AppTypography.strongTitle], which
-  /// has the same metrics.
   static final titleStyle = AppTypography.emphasis.copyWith(
     fontSize: 15,
     height: 20 / 15,
@@ -134,8 +126,6 @@ class HomeRecentCardRow extends StatelessWidget {
   }
 }
 
-/// The chat's kind on its project's tint; an Orchestrator chat shows its
-/// avatar, or its default mark, in a circle the tile's size.
 class _KindTile extends StatelessWidget {
   const _KindTile({required this.entry});
   final HomeRecentChat entry;
@@ -156,8 +146,6 @@ class _KindTile extends StatelessWidget {
   }
 }
 
-/// Unread or Needs you, as a dot the size of the time's x-height; an empty
-/// slot of the same size otherwise, so the time does not move.
 class _AttentionMark extends StatelessWidget {
   const _AttentionMark({required this.attention});
   final RecentChatAttention attention;

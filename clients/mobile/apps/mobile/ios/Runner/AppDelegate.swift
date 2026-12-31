@@ -3,6 +3,7 @@ import FirebaseCore
 import Flutter
 import MediaPlayer
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -16,6 +17,25 @@ import UIKit
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
+  override func application(
+    _ application: UIApplication,
+    didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+    fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+  ) {
+    guard userInfo["type"] as? String == "bot_decision_clear",
+      let decisionId = userInfo["decisionId"] as? String,
+      let through = DeliveredDecisionAlerts.since(userInfo)
+    else {
+      super.application(
+        application, didReceiveRemoteNotification: userInfo,
+        fetchCompletionHandler: completionHandler)
+      return
+    }
+    DeliveredDecisionAlerts.remove(where: { $0.decisionId == decisionId && $0.since <= through }) {
+      completionHandler(.newData)
+    }
+  }
+
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "FoldRegionsPlugin") {
@@ -26,6 +46,9 @@ import UIKit
     }
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "DownloadsChannel") {
       DownloadsChannel.shared.register(messenger: registrar.messenger())
+    }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "DecisionAlerts") {
+      DeliveredDecisionAlerts.register(messenger: registrar.messenger())
     }
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NoBackupDirectory") {
       FlutterMethodChannel(
@@ -49,7 +72,6 @@ import UIKit
     }
   }
 
-  /// An Application Support folder excluded from iCloud and Finder backups.
   private static func noBackupDirectory() throws -> URL {
     var url = try FileManager.default.url(
       for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
@@ -62,19 +84,12 @@ import UIKit
   }
 }
 
-/// `com.unstoppabledomains.canopy/voice_call`: while a voice mode call runs,
-/// a Now Playing card with the call's state and timer whose controls end
-/// it, the screen kept awake, and voice mode's short cues. The call's audio
-/// (WebRTC's play-and-record session) keeps running in the background
-/// through the `audio` background mode. The card never names the chat or
-/// the computer. No mute requests come from here.
 final class VoiceCallSession {
   static let shared = VoiceCallSession()
 
   private var channel: FlutterMethodChannel?
   private var targets: [(MPRemoteCommand, Any)] = []
   private var cuePlayers: [AVAudioPlayer] = []
-  /// The call's ringback while it rings; one at a time.
   private var ringback: AVAudioPlayer?
   private var title = ""
 
@@ -124,8 +139,6 @@ final class VoiceCallSession {
   private func begin(title: String, text: String) {
     end()
     let center = MPRemoteCommandCenter.shared()
-    // Lock-screen pause and stop end the call. A headset or AirPods tap
-    // sends togglePlayPause, left unhandled so a reflex tap never hangs up.
     for command in [center.pauseCommand, center.stopCommand] {
       command.isEnabled = true
       let target = command.addTarget { [weak self] _ in
@@ -138,13 +151,7 @@ final class VoiceCallSession {
     update(state: text, startedAtMs: nil)
   }
 
-  /// The state as the artist line, and the time since the call first
-  /// connected as elapsed time at playback rate 1, so the system runs the
-  /// timer and a state change never restarts it (each update recomputes it
-  /// from the start). No timer before the first connect. Not marked a live
-  /// stream, which would hide the timer.
   private func update(state: String, startedAtMs: Double?) {
-    // Rate 1 throughout, so the card offers pause (which hangs up).
     var info: [String: Any] = [
       MPMediaItemPropertyTitle: title,
       MPMediaItemPropertyArtist: state,
@@ -165,13 +172,9 @@ final class VoiceCallSession {
     }
     targets.removeAll()
     MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-    // Every end lets the screen sleep again, even if Dart's own release
-    // never arrives.
     UIApplication.shared.isIdleTimerDisabled = false
   }
 
-  /// Loops the ringback on the call's current route until stopped,
-  /// replacing one already playing.
   private func startRingback(_ wav: Data) {
     stopRingback()
     guard let player = try? AVAudioPlayer(data: wav) else { return }
@@ -180,8 +183,6 @@ final class VoiceCallSession {
     player.play()
   }
 
-  /// Fades the ringback out over 80 ms, so a stop mid-tone doesn't click,
-  /// then stops it.
   private func stopRingback() {
     guard let player = ringback else { return }
     ringback = nil
@@ -189,11 +190,53 @@ final class VoiceCallSession {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { player.stop() }
   }
 
-  /// Plays on the call's current route, mixed with the call audio.
   private func playCue(_ wav: Data) {
     guard let player = try? AVAudioPlayer(data: wav) else { return }
     cuePlayers.removeAll { !$0.isPlaying }
     cuePlayers.append(player)
     player.play()
+  }
+}
+
+enum DeliveredDecisionAlerts {
+  typealias Alert = (decisionId: String, computerId: String?, since: Int64)
+
+  static func since(_ userInfo: [AnyHashable: Any]) -> Int64? {
+    (userInfo["since"] as? String).flatMap { Int64($0) }
+  }
+
+  static func register(messenger: FlutterBinaryMessenger) {
+    FlutterMethodChannel(
+      name: "com.unstoppabledomains.canopy/decision_alerts", binaryMessenger: messenger
+    ).setMethodCallHandler { call, result in
+      guard call.method == "keepOnly",
+        let arguments = call.arguments as? [String: Any],
+        let computerId = arguments["computerId"] as? String,
+        let waiting = arguments["waiting"] as? [String]
+      else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      remove(where: { $0.computerId == computerId && !waiting.contains($0.decisionId) }) {
+        result(nil)
+      }
+    }
+  }
+
+  static func remove(
+    where settled: @escaping (Alert) -> Bool, completion: @escaping () -> Void
+  ) {
+    let center = UNUserNotificationCenter.current()
+    center.getDeliveredNotifications { delivered in
+      let identifiers = delivered.map(\.request).filter { request in
+        let userInfo = request.content.userInfo
+        guard userInfo["type"] as? String == "bot_decision",
+          let decisionId = userInfo["decisionId"] as? String
+        else { return false }
+        return settled((decisionId, userInfo["computerId"] as? String, since(userInfo) ?? 0))
+      }.map(\.identifier)
+      center.removeDeliveredNotifications(withIdentifiers: identifiers)
+      DispatchQueue.main.async(execute: completion)
+    }
   }
 }

@@ -5,9 +5,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/account/view_models/usage_limits_policy.dart';
 import 'package:mobile/ui/features/account/views/widgets/usage_limit_meter.dart';
 
-/// One plan limit window: its label, bar and used percentage, reset time and
-/// any reported credits. Once the reset time has passed the values are stale
-/// until the desktop reads again, so an overlay says so, as on the desktop.
 class UsageLimitWindowCard extends StatelessWidget {
   const UsageLimitWindowCard({
     required this.window,

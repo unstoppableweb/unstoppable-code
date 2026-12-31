@@ -1,5 +1,3 @@
-/// Transient surfaces consume back before the shell changes destinations.
-/// A handler returns true only when it handled this press.
 final class HomeBackHandlers {
   final List<bool Function()> _handlers = [];
 

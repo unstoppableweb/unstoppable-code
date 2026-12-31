@@ -1,8 +1,3 @@
-// Edge-to-edge app bar reference and the Computer connect home app bar on a
-// fake connected computer. Bundled fonts, no network.
-// From apps/mobile: APP_BAR_STAGE=before (or after) flutter test
-// tool/design_system/app_bar_capture_test.dart --update-goldens
-// Both appearances are captured on each run; after is the default.
 import 'dart:io';
 import 'package:mobile/ui/features/developer_options/views/app_bars_screen.dart';
 import 'package:flutter/material.dart';

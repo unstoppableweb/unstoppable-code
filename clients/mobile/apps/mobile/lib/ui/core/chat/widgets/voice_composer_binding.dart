@@ -6,8 +6,6 @@ import 'package:mobile/ui/core/navigation/app_route_scope.dart';
 import '../view_models/voice_dictation_controller.dart';
 import 'voice_dictation_dialog.dart';
 
-/// Owns local dictation for one visible draft. Speech never belongs to the
-/// computer transport, and a late recognizer result cannot follow navigation.
 class VoiceComposerBinding extends StatefulWidget {
   const VoiceComposerBinding({
     super.key,

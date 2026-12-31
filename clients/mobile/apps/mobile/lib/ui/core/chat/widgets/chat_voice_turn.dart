@@ -8,12 +8,8 @@ import 'package:mobile/ui/core/typography.dart';
 import 'transcript_inset.dart';
 import 'user_message_bubble.dart';
 
-/// One side of a voice mode turn the computer saved in the chat, from
-/// desktop voice mode or a phone's call.
 typedef VoiceTurn = ({bool agent, String text});
 
-/// The voice turn [message] holds: a system message whose `voice_turn` part
-/// names its speaker and words. Null for any other message.
 VoiceTurn? voiceTurnOf(ChatMessage message) {
   if (message.role != ChatRole.system) return null;
   for (final part in message.parts) {
@@ -27,9 +23,6 @@ VoiceTurn? voiceTurnOf(ChatMessage message) {
   return null;
 }
 
-/// A saved voice turn, as desktop and web draw it (`ChatVoiceTurn`): the
-/// person's words in the same [UserMessageBubble] as a typed message, the
-/// voice agent's as open text after the voice mode glyph.
 class ChatVoiceTurn extends StatelessWidget {
   const ChatVoiceTurn({super.key, required this.messageId, required this.turn});
 

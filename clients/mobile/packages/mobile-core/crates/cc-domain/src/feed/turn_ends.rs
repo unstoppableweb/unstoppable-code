@@ -1,14 +1,7 @@
-//! How a desktop chat tab's turns ended (`device_link/chats/turn_ends.dart`).
-
 use std::collections::BTreeMap;
 
 use crate::dart::{Dv, DvMap};
 
-/// How each abnormally ended turn ended, keyed by the turn's user message id:
-/// `failed`, `cancelled` or `interrupted` (`deviceTurnEndReasons`). The
-/// recorded `turnEnds` outcome, else the `unacceptedTurnEnds` entry, when
-/// either is failed or cancelled; else `interrupted` when an app restart
-/// interrupted the turn. Malformed maps contribute nothing.
 pub fn end_reasons(tab: &DvMap) -> BTreeMap<String, String> {
     let ends = tab.get("turnEnds");
     let unaccepted = tab.get("unacceptedTurnEnds");

@@ -1,25 +1,11 @@
-/// The line a phone's call opens with: chosen on the phone from authored
-/// lines, never generated, so it costs no round trip and says nothing the
-/// person didn't expect.
-///
-/// Precedence: a call to the same chat that ended under
-/// [voiceGreetingReturnWindow] ago opens with a returning line; otherwise
-/// the phone's local hour picks a part of the day (morning 05:00–11:59,
-/// afternoon 12:00–16:59, evening 17:00–21:59, late night 22:00–04:59),
-/// whose lines share the pool with the neutral ones. Within the pool the
-/// local date and the count of answered calls pick the line, so the choice
-/// is stable for the same inputs and the next call never repeats it.
 library;
 
-/// Bumped when the catalog's lines or the selection change.
 const voiceGreetingCatalogVersion = 1;
 
-/// A call to the same chat that ended this recently is picked up again.
 const voiceGreetingReturnWindow = Duration(minutes: 20);
 
 enum VoiceDayPart { morning, afternoon, evening, lateNight }
 
-/// The part of the day at local [hour] (0–23).
 VoiceDayPart voiceDayPart(int hour) => switch (hour) {
   >= 5 && < 12 => VoiceDayPart.morning,
   >= 12 && < 17 => VoiceDayPart.afternoon,
@@ -27,8 +13,6 @@ VoiceDayPart voiceDayPart(int hour) => switch (hour) {
   _ => VoiceDayPart.lateNight,
 };
 
-/// One authored line, and the same line with `{name}` where a first name
-/// reads naturally (null when it doesn't).
 typedef VoiceGreetingLine = ({String plain, String? named});
 
 const List<VoiceGreetingLine> _morning = [
@@ -229,7 +213,6 @@ const List<VoiceGreetingLine> _returning = [
   (plain: 'Welcome back. What can I help with now?', named: null),
 ];
 
-/// Every authored line by situation, for tests and the catalog's size.
 const Map<String, List<VoiceGreetingLine>> voiceGreetingCatalog = {
   'morning': _morning,
   'afternoon': _afternoon,
@@ -246,11 +229,6 @@ List<VoiceGreetingLine> _dayPart(VoiceDayPart part) => switch (part) {
   VoiceDayPart.lateNight => _lateNight,
 };
 
-/// The greeting for one call. [localNow] is the phone's local time;
-/// [answered] counts the calls answered this app session, before this one;
-/// [returning] says a call to the same chat ended within
-/// [voiceGreetingReturnWindow]; [firstName] comes from
-/// [voiceGreetingFirstName] and is used on every third answered call.
 String selectVoiceGreeting({
   required DateTime localNow,
   required int answered,
@@ -260,7 +238,6 @@ String selectVoiceGreeting({
   final pool = returning
       ? _returning
       : [..._dayPart(voiceDayPart(localNow.hour)), ..._neutral];
-  // The local date's day number, so the lines move from day to day.
   final day =
       DateTime.utc(
         localNow.year,
@@ -269,8 +246,6 @@ String selectVoiceGreeting({
       ).millisecondsSinceEpoch ~/
       Duration.millisecondsPerDay;
   final count = answered < 0 ? 0 : answered;
-  // A step that shares no factor with the pool's size visits every line
-  // before any repeats.
   final step = const [
     7,
     11,
@@ -279,9 +254,6 @@ String selectVoiceGreeting({
   ].firstWhere((prime) => pool.length % prime != 0);
   final index = (day * 5 + count * step) % pool.length;
   if (firstName != null && count % 3 == 0) {
-    // A call that names the person takes the nearest line with a named
-    // form: no run of unnamed lines is as long as the step, so it never
-    // lands on the next call's line.
     for (var offset = 0; offset < step; offset++) {
       final named = pool[(index + offset) % pool.length].named;
       if (named != null) return named.replaceFirst('{name}', firstName);
@@ -296,12 +268,6 @@ final _latinWord = RegExp(
 );
 final _letter = RegExp(r'\p{L}', unicode: true);
 
-/// A first name to greet the person by, from the account's display name, or
-/// null when it isn't safe to tell. The account has no given name field, so
-/// only a display name of two or more Latin-script words qualifies, the
-/// first being 2–20 letters: single words (often handles), other scripts
-/// (whose order and spacing vary), and anything with digits, `@` or
-/// underscores get no name. Never a guest's.
 String? voiceGreetingFirstName(String? displayName, {required bool guest}) {
   if (guest || displayName == null) return null;
   final words = displayName.trim().split(RegExp(r'\s+'));
@@ -312,9 +278,6 @@ String? voiceGreetingFirstName(String? displayName, {required bool guest}) {
   return first;
 }
 
-/// What voice greetings remember for one account in this app session:
-/// how many calls were answered, and when each chat's last answered call
-/// ended. Nothing is stored on the device.
 final class VoiceGreetingMemory {
   VoiceGreetingMemory({String? Function()? firstName})
     : _firstName = firstName ?? (() => null);
@@ -323,11 +286,8 @@ final class VoiceGreetingMemory {
   int _answered = 0;
   final _lastEnded = <String, int>{};
 
-  /// Chats remembered at most; the oldest goes first.
   static const _chats = 32;
 
-  /// The greeting for a call to [chatKey] starting at [nowMs] (epoch
-  /// milliseconds, read in the phone's local time zone).
   String choose({required String chatKey, required int nowMs}) {
     final ended = _lastEnded[chatKey];
     return selectVoiceGreeting(
@@ -341,10 +301,8 @@ final class VoiceGreetingMemory {
     );
   }
 
-  /// A call was answered: the next one says something else.
   void answered() => _answered++;
 
-  /// An answered call to [chatKey] ended at [nowMs].
   void ended({required String chatKey, required int nowMs}) {
     _lastEnded
       ..remove(chatKey)

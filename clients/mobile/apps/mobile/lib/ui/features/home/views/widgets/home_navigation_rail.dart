@@ -9,6 +9,7 @@ import 'package:mobile/ui/features/home/home_tab.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 
 import 'home_navigation_drawer.dart';
+import 'home_waiting_count.dart';
 
 class HomeNavigationRail extends StatelessWidget {
   const HomeNavigationRail({
@@ -20,6 +21,7 @@ class HomeNavigationRail extends StatelessWidget {
     required this.onToggleList,
     required this.onSearch,
     this.onNewChat,
+    this.decisionsWaiting = 0,
   });
   final List<HomeTab> tabs;
   final HomeTab? selectedTab;
@@ -27,6 +29,7 @@ class HomeNavigationRail extends StatelessWidget {
   final bool listVisible;
   final VoidCallback onToggleList, onSearch;
   final VoidCallback? onNewChat;
+  final int decisionsWaiting;
 
   @override
   Widget build(BuildContext context) {
@@ -34,7 +37,7 @@ class HomeNavigationRail extends StatelessWidget {
     final destinations = [
       if (tabs.contains(HomeTab.chat)) HomeTab.chat,
       if (tabs.contains(HomeTab.advisor)) HomeTab.advisor,
-      for (final tab in contextHomeTabs)
+      for (final tab in [...contextHomeTabs, ...accountHomeTabs])
         if (tabs.contains(tab)) tab,
       if (tabs.contains(HomeTab.account)) HomeTab.account,
     ];
@@ -43,6 +46,7 @@ class HomeNavigationRail extends StatelessWidget {
       String label,
       VoidCallback? press, {
       bool selected = false,
+      int count = 0,
     }) => Semantics(
       selected: selected,
       child: DecoratedBox(
@@ -50,12 +54,28 @@ class HomeNavigationRail extends StatelessWidget {
           color: selected ? colors.background : null,
           borderRadius: BorderRadius.circular(24),
         ),
-        child: CanopyIconButton(
-          shape: CanopyIconButtonShape.circular,
-          glyph: glyph,
-          tooltip: label,
-          onPressed: press,
-          tint: selected ? colors.foreground : colors.foregroundSecondary,
+        child: Stack(
+          children: [
+            CanopyIconButton(
+              shape: CanopyIconButtonShape.circular,
+              glyph: glyph,
+              tooltip: count == 0 ? label : '$label, $count waiting',
+              onPressed: press,
+              tint: selected ? colors.foreground : colors.foregroundSecondary,
+            ),
+            if (count > 0)
+              PositionedDirectional(
+                end: 0,
+                top: 0,
+                child: IgnorePointer(
+                  child: ExcludeSemantics(
+                    child: MediaQuery.withNoTextScaling(
+                      child: HomeWaitingCount(count: count),
+                    ),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -125,6 +145,9 @@ class HomeNavigationRail extends StatelessWidget {
                                       ),
                                 () => onSelected(tab),
                                 selected: selectedTab == tab,
+                                count: tab == HomeTab.decisions
+                                    ? decisionsWaiting
+                                    : 0,
                               ),
                             ],
                           ],

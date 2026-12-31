@@ -1,24 +1,3 @@
-//! Encrypted records. The host supplies only an OS-keystore wrapping key and an
-//! app-private directory; token serialization stays in Rust.
-//!
-//! Layout (v2, table `sealed`):
-//! - Every record has a logical location, a JSON array such as
-//!   `["origin", <origin>, "session"]`, `["installation", "device_link_desktop.v1"]`,
-//!   `["app", <origin>, <accountId>, <key>]` or `["saved", <origin>, <accountId>]`.
-//! - The row id is HMAC-SHA256(index key, location), so account ids, computer
-//!   ids and key names are not readable from the database or its WAL.
-//! - `secure_delete` zeroes deleted and replaced content, so the migrated v1
-//!   rows and cleared records leave nothing readable in free pages.
-//! - The value is AES-256-GCM with a random nonce and the location as AAD.
-//! - `meta.check` holds a sealed canary. A wrong wrapping key locks the store:
-//!   every operation fails with `storage_corrupt` and nothing is overwritten.
-//!
-//! The v1 table `records(scope, key, value)` (plaintext scope/key) is migrated
-//! into `sealed` on the first open with the right key; see [`Store::open`].
-//!
-//! Table `cached` holds what the phone shows before its computers answer
-//! (`["cached", origin, account, kind, computer]`, sealed the same way):
-//! its own table, so signing out clears every row at once.
 use crate::error::{Error, Result};
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
@@ -49,16 +28,11 @@ pub struct Store {
     locked: bool,
 }
 
-/// How a v1 (origin-scoped, plaintext-keyed) record name maps onto v2.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Route<'a> {
-    /// Legacy `identity` = `{"seed"}`: now the installation identity.
     Identity,
-    /// Legacy `account/<id>/pins/<peer>`: now the installation pin set.
     Pin(&'a str),
-    /// Legacy `account/<id>/<key>`: now the app-state namespace.
     App(&'a str, &'a str),
-    /// Anything else (`session`, `user`): an origin-scoped internal record.
     Plain,
 }
 pub(crate) fn route(key: &str) -> Route<'_> {
@@ -88,7 +62,6 @@ pub(crate) fn loc_app(origin: &str, account: &str, key: &str) -> String {
     json!(["app", origin, account, key]).to_string()
 }
 
-/// The tables of sealed records.
 #[derive(Clone, Copy)]
 pub(crate) enum Table {
     Sealed,
@@ -108,10 +81,6 @@ fn corrupt() -> Error {
 }
 
 impl Store {
-    /// Opens (creating if needed) the database. `scope` is the configured
-    /// origin; it scopes the session, the user and app state. Identity and
-    /// pins are per installation. A wrong key does not fail here: the store
-    /// opens locked and every later operation fails with `storage_corrupt`.
     pub fn open(path: &str, key: [u8; 32], scope: String) -> Result<Self> {
         let db = Connection::open(path).map_err(|_| Error::new("storage_open"))?;
         db.execute_batch(
@@ -141,8 +110,6 @@ impl Store {
         &self.scope
     }
 
-    /// Verifies the key against the canary, then migrates v1 rows. Returns
-    /// false (locked) when the key cannot open existing data.
     fn unlock_and_migrate(&self) -> Result<bool> {
         let mut db = self.db.lock().map_err(|_| Error::new("storage_read"))?;
         let tx = db.transaction().map_err(|_| Error::new("storage_read"))?;
@@ -180,7 +147,6 @@ impl Store {
         for (scope, key, bytes) in rows {
             let aad = serde_json::to_vec(&(&scope, &key)).map_err(|_| corrupt())?;
             let Some(plain) = self.open_bytes(&bytes, &aad) else {
-                // Wrong key (or tampering): preserve v1 rows, lock the store.
                 return Ok(false);
             };
             let value: Value = serde_json::from_slice(&plain).map_err(|_| corrupt())?;
@@ -204,8 +170,6 @@ impl Store {
     }
 
     fn migrate_v1(&self, db: &Connection, mut rows: Vec<(String, String, Value)>) -> Result<()> {
-        // The current origin's identity wins; other origins' identities and
-        // pins paired under them are archived, never dropped.
         rows.sort_by_key(|(scope, key, _)| (*scope != self.scope, key != "identity"));
         let mut same_identity = std::collections::HashSet::new();
         let mut pins = Vec::new();
@@ -335,12 +299,6 @@ impl Store {
         Ok(())
     }
 
-    // ---- v1-compatible keyed API (kept for the current core) ----
-    //
-    // Keys keep their v1 meaning, but reach the v2 owners: `identity` is the
-    // installation identity, `account/<id>/pins/<peer>` the installation pin
-    // set and `account/<id>/<key>` app state. New callers use the typed APIs.
-
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
         let db = self.conn()?;
         match route(key) {
@@ -386,15 +344,10 @@ impl Store {
         }
     }
 
-    // ---- Session and user (origin-scoped internal records) ----
-
-    /// The stored session `{token, twoFactorProof?}`, if any.
     pub fn session(&self) -> Result<Option<Value>> {
         let db = self.conn()?;
         self.raw_get(&db, &loc_origin(&self.scope, "session"))
     }
-    /// Replaces the session. A missing or empty proof removes any stored
-    /// proof (Dart `SessionStore.save(token, twoFactorProof: null)`).
     pub fn put_session(&self, token: &str, proof: Option<&str>) -> Result<()> {
         let mut record = json!({ "token": token });
         if let Some(proof) = proof.filter(|p| !p.is_empty()) {
@@ -403,7 +356,6 @@ impl Store {
         let db = self.conn()?;
         self.raw_put(&db, &loc_origin(&self.scope, "session"), &record)
     }
-    /// Deletes the session and the last validated user.
     pub fn clear_session(&self) -> Result<()> {
         let mut db = self.conn()?;
         let tx = db.transaction().map_err(|_| Error::new("storage_write"))?;
@@ -420,17 +372,11 @@ impl Store {
         self.raw_put(&db, &loc_origin(&self.scope, "user"), user)
     }
 
-    // ---- App-facing state namespace ----
-    //
-    // `["app", origin, account, key]` can never address the session, user,
-    // identity, pins or saved-computer records, whatever the key.
-
     pub fn app_state_get(&self, account: &str, key: &str) -> Result<Option<Value>> {
         check_app_key(account, key)?;
         let db = self.conn()?;
         self.raw_get(&db, &loc_app(&self.scope, account, key))
     }
-    /// Writing JSON `null` deletes the entry.
     pub fn app_state_put(&self, account: &str, key: &str, value: &Value) -> Result<()> {
         check_app_key(account, key)?;
         let db = self.conn()?;

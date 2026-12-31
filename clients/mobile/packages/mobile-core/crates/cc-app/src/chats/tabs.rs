@@ -73,7 +73,6 @@ impl Actor {
         };
         if state.chat.id != chat.id {
             if self.hydrating {
-                // Reconcile the archive after the pending open acknowledges its selection.
                 self.refresh_after_open = true;
                 done.extend(waiter.map(|waiter| (waiter, None, None)));
                 return;
@@ -95,8 +94,6 @@ impl Actor {
         }
     }
 
-    // Internal selections keep the route's generation so it can leave
-    // before the host receives the new frame.
     pub(super) fn select_chat(&mut self, chat: ChatRef, waiter: Option<Waiter>, done: &mut Done) {
         self.composer_intent(ComposerIntent::InvalidatePicks, None, done);
         self.invalidate_receipts();

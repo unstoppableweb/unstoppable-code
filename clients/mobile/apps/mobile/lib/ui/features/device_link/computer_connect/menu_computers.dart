@@ -3,8 +3,6 @@ import 'package:mobile/ui/core/navigation/home_computers.dart';
 import 'account_model.dart';
 import 'computer_status_dot.dart';
 
-/// The menu's computers over the account: the computers the header's
-/// switcher offers, each with its connection.
 final class ComputerMenuComputers implements HomeComputersSource {
   ComputerMenuComputers(this.account);
   final ComputerAccountModel account;
@@ -32,7 +30,6 @@ final class ComputerMenuComputers implements HomeComputersSource {
                   ?.chats
                   .connection
                   .phase,
-              // The offline grace is the selected computer's.
               offline: computer.id == selectedId && account.offline,
             ),
             selected: computer.id == selectedId,

@@ -1,27 +1,14 @@
-//! Migration-only: the relay and session operations the Dart product layer
-//! still drives (deleted in cleanup C3). Desktop values are bridge JSON
-//! (`$bytes`, `$date`, `$ref`, ...) for `value_codec.dart`.
-//!
-//! Session calls ([`TransportBridge::submit`]) are answered on
-//! [`TransportBridge::messages`] with every core event, in emission order.
-//! Every other call resolves after the events it caused were added to that
-//! stream.
 use super::{core::CoreFailure, handler};
 use crate::frb_generated::StreamSink;
 use flutter_rust_bridge::frb;
 use std::sync::{Arc, Mutex};
 
 pub enum SessionCall {
-    /// Pairs if needed (`allow_pairing`, default true), opens the control
-    /// session and replies with the hello. `visible` is the caller's
-    /// Orchestrator state for the new session.
     Connect {
         computer_id: String,
         allow_pairing: Option<bool>,
         visible: Option<bool>,
     },
-    /// A desktop IPC request: `args_json` a JSON array, `surface` `main`
-    /// (default) or `app-advisor`, `timeout_ms` 1..=900000 (default 15000).
     Invoke {
         computer_id: String,
         channel: String,
@@ -32,7 +19,6 @@ pub enum SessionCall {
     HostInfo {
         computer_id: String,
     },
-    /// Replies `null`.
     SetOrchestratorVisible {
         computer_id: String,
         visible: bool,
@@ -52,12 +38,10 @@ pub enum BridgeEvent {
         computer_id: String,
         code: String,
     },
-    /// A desktop event message (bridge JSON), in session order.
     Message {
         computer_id: String,
         message_json: String,
     },
-    /// A connected session ended (once per session).
     Closed {
         computer_id: String,
         code: String,
@@ -66,8 +50,6 @@ pub enum BridgeEvent {
     RelayOpened {
         peers_json: String,
     },
-    /// The account relay ended. `cause` is a stable, payload-free code for
-    /// diagnostics, such as `read_failed_io_connection_reset`.
     RelayClosed {
         reason: String,
         cause: String,
@@ -90,8 +72,9 @@ pub struct Pin {
 }
 
 pub enum IdentityImport {
-    /// The Dart `device_link_desktop.v1` record.
-    DartRecord { record: String },
+    DartRecord {
+        record: String,
+    },
     Seed {
         seed: String,
         pins_json: Option<String>,
@@ -202,7 +185,6 @@ type Pending = Arc<Mutex<Option<cc_core::Subscription<cc_core::BridgeMessage>>>>
 #[derive(Clone)]
 pub struct TransportBridge {
     inner: cc_core::TransportBridge,
-    /// The subscription taken at open, until Dart listens.
     pending: Pending,
 }
 
@@ -211,9 +193,6 @@ impl TransportBridge {
         Self { inner, pending }
     }
 
-    /// Replies to [`TransportBridge::submit`] and every core event, in
-    /// emission order. Listen once; listening again ends the previous
-    /// stream.
     pub fn messages(&self, sink: StreamSink<BridgeMessage>) {
         let taken = self
             .pending
@@ -223,14 +202,12 @@ impl TransportBridge {
         let mut messages = taken.unwrap_or_else(|| self.inner.messages());
         handler::runtime().spawn(async move {
             while let Some(message) = messages.next().await {
-                // Dart stopped listening: dropping the subscription ends it.
                 if sink.add(message.into()).is_err() {
                     break;
                 }
             }
         });
     }
-    /// Starts session call `id`; never blocks on work.
     #[frb(sync)]
     pub fn submit(&self, id: i64, call: SessionCall) {
         self.inner.submit(id, call.into());
@@ -261,7 +238,6 @@ impl TransportBridge {
             replaced: r.replaced,
         })
     }
-    /// Paired computers, reachable or not.
     pub async fn pins(&self) -> Result<Vec<Pin>, CoreFailure> {
         Ok(self
             .inner
@@ -274,7 +250,6 @@ impl TransportBridge {
             })
             .collect())
     }
-    /// Opens the relay when needed; its peers as JSON, each with `paired`.
     pub async fn computers(&self) -> Result<String, CoreFailure> {
         Ok(self.inner.computers().await?)
     }

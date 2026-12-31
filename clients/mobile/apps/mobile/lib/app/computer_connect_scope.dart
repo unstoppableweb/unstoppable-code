@@ -21,15 +21,19 @@ import 'package:mobile/ui/core/navigation/home_computers.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/menu_computers.dart';
 import 'package:mobile/ui/core/navigation/home_chat_open_request.dart';
+import 'package:mobile/ui/core/navigation/push_decision_resolver.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/push_chat_router.dart';
 import 'package:mobile/ui/core/orchestrator_name.dart';
 
+import 'package:mobile/ui/core/navigation/home_decisions_destination.dart';
+import 'package:mobile/ui/features/decisions/decisions_screen.dart';
+import 'package:mobile/ui/features/home/home_tab.dart';
+import 'package:mobile/ui/features/home/home_tab_controller.dart';
+
 import 'computer_connect_transport.dart';
+import 'computer_decisions.dart';
 import 'space_notifications_provider.dart';
 
-/// Account-scoped composition for the Computer Connect Home.
-/// The installation identity keeps old desktop pairings; credentials
-/// and remembered computers are account/server scoped.
 class ComputerConnectScope extends StatefulWidget {
   const ComputerConnectScope({
     super.key,
@@ -45,8 +49,6 @@ class ComputerConnectScope extends StatefulWidget {
   final String? accountId, sessionToken, twoFactorProof;
   final bool enabled;
 
-  /// The account's display name and whether it is a guest, for voice
-  /// greetings' first name.
   final String? displayName;
   final bool guest;
   @override
@@ -60,12 +62,10 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
   ComputerMenuComputers? _menuComputers;
   PushChatRouter? _pushChatRouter;
   ComputerUsageModel? _usage;
+  ComputerDecisions? _decisions;
 
-  /// Voice mode's background and lock-screen hold, one for the account's
-  /// chats; a call in progress keeps the computer's session open.
   final _voiceCalls = MethodChannelVoiceCallPlatform();
 
-  /// What voice greetings remember for this account, this app session.
   late final _voiceGreetings = VoiceGreetingMemory(
     firstName: () =>
         voiceGreetingFirstName(widget.displayName, guest: widget.guest),
@@ -93,11 +93,9 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
       account: account,
       rows: _recentChats!.rows,
     );
+    _decisions = ComputerDecisions(account: account, rows: _recentChats!.rows);
     WidgetsBinding.instance.addObserver(this);
     _voiceCalls.callActive.addListener(_reportLifecycle);
-    // The observer reports only later changes: an account created while the
-    // app is not resumed starts in the app's state, so its restore does not
-    // act as if the app were in the foreground.
     _reported = AppLifecycleState.resumed;
     _lifecycle = WidgetsBinding.instance.lifecycleState;
     _reportLifecycle();
@@ -107,13 +105,15 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _lifecycle = state;
+    _decisions?.setForeground(switch (state) {
+      AppLifecycleState.resumed || AppLifecycleState.inactive => true,
+      _ => false,
+    });
     _reportLifecycle();
   }
 
   AppLifecycleState? _reported;
 
-  /// The app's state as the account sees it: a voice mode call holds it in
-  /// the foreground, as a phone call holds the line, until the call ends.
   void _reportLifecycle() {
     final actual = _lifecycle;
     if (actual == null) return;
@@ -130,6 +130,7 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
     WidgetsBinding.instance.removeObserver(this);
     _voiceCalls.callActive.removeListener(_reportLifecycle);
     _voiceCalls.dispose();
+    _decisions?.dispose();
     _account?.dispose();
     _usage?.dispose();
     super.dispose();
@@ -143,9 +144,6 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
     );
   }
 
-  /// The selected computer's custom Bots that have a Primary chat to open,
-  /// while it is online to open them, led by its Orchestrator; none without
-  /// a custom Bot.
   static List<HomeBotDestination> _botDestinations(
     ComputerAccountModel account,
     ComputerChatRows rows,
@@ -171,35 +169,49 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
     );
   }
 
+  void _openDecisions() =>
+      context.read<HomeTabController>().select(HomeTab.decisions);
+
+  Widget _decisionsScreen(BuildContext context, bool active) {
+    final decisions = _decisions;
+    final inbox = decisions?.selected;
+    return decisions == null || inbox == null
+        ? const DecisionsWithoutComputer()
+        : DecisionsScreen(
+            key: ObjectKey(inbox),
+            inbox: inbox,
+            active: active,
+            onOpen: decisions.open,
+          );
+  }
+
   Widget _buildDestinations(BuildContext context) {
     final account = _account;
     final recentChats = _recentChats;
     final menuComputers = _menuComputers;
     final pushChatRouter = _pushChatRouter;
+    final decisions = _decisions;
     if (!_enabled ||
         account == null ||
         recentChats == null ||
         menuComputers == null ||
-        pushChatRouter == null) {
+        pushChatRouter == null ||
+        decisions == null) {
       return widget.child;
     }
     return MultiProvider(
       providers: [
-        // Read by account-wide bindings, such as the desktop app prompt.
         ListenableProvider<ComputerAccountModel>.value(value: account),
         Provider<ComputerPickerBuilder>.value(
           value: (title) =>
               ComputerDetailsPicker(account: account, title: title),
         ),
         ListenableProvider<HomeRecentChatsSource>.value(value: recentChats),
-        // Read by the menu, which switches Home's computer.
         ListenableProvider<HomeComputersSource>.value(value: menuComputers),
-        // Read by the notification-tap binding to open a chat on its computer.
         Provider<PushChatRouter>.value(value: pushChatRouter),
-        // Read by voice mode in the computer's chat composers.
+        Provider<PushDecisionResolver>.value(value: decisions.resolveDecision),
         Provider<VoiceCallPlatform>.value(value: _voiceCalls),
         Provider<VoiceGreetingMemory>.value(value: _voiceGreetings),
-        // Read by worktree and Cowork rows for their notification choices.
         spaceNotificationsProvider(
           sessionToken: () => widget.sessionToken,
           twoFactorProof: () => widget.twoFactorProof,
@@ -229,7 +241,19 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
             glyph:
                 account.sessions.selected?.chats.connection.orchestratorGlyph,
             bots: _botDestinations(account, recentChats.rows),
-            child: child!,
+            child: ListenableBuilder(
+              listenable: decisions,
+              child: child,
+              builder: (_, child) => HomeDecisionsDestination(
+                builder: _decisionsScreen,
+                available: decisions.selected?.available ?? false,
+                waitingCount: decisions.selected?.waitingCount ?? 0,
+                waiting: decisions.waiting,
+                open: decisions.open,
+                openAll: _openDecisions,
+                child: child!,
+              ),
+            ),
           ),
         ),
       ),

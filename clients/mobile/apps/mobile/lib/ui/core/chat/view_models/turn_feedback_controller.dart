@@ -5,19 +5,6 @@ import 'package:mobile/data/models/turn_feedback.dart';
 import 'package:mobile/data/repositories/turn_feedback_repository.dart';
 import 'package:mobile/data/services/feedback_outbox_store.dart';
 
-/// Per-chat turn rating state for a chat transcript. Transport-neutral: it
-/// knows chat ids and turn keys, not which host the chat lives on.
-///
-/// Writes are optimistic: the thumb selects on tap and settles to `synced` or
-/// `failed` when the repository answers. A `failed` (queued) rating keeps its
-/// selection, because it will still land. A dropped write was refused outright
-/// and is rolled back.
-///
-/// Hydration precedence, highest first: a queued outbox entry, a rating the
-/// user set after the server read was sent, the server's list, then the seed
-/// the host supplies (a desktop tab's persisted `turnFeedback`). A local write
-/// made after the read was sent also outranks a queued entry, because it is
-/// the newer intent.
 final class TurnFeedbackController extends ChangeNotifier {
   TurnFeedbackController({required this.repository});
 
@@ -25,44 +12,26 @@ final class TurnFeedbackController extends ChangeNotifier {
 
   final Map<String, Map<String, TurnFeedbackEntry>> _byChat = {};
 
-  /// Open chats, counted, so a late server read for a chat that closed is
-  /// discarded.
   final Map<String, int> _attached = {};
 
-  /// Open chats whose server list has been applied since they were opened.
   final Set<String> _hydrated = {};
   final Set<String> _hydrating = {};
 
-  /// Synced seeds shown while a chat's server list was still on its way.
-  /// Only these can be contradicted by that list: a synced seed first seen
-  /// after it (a rating made on desktop since) is newer than the read.
   final Map<String, Set<_SeedKey>> _seedsBeforeRead = {};
 
-  /// Synced seeds the chat's last server list contradicted (cleared
-  /// elsewhere). Kept across a reopen, so they stay hidden while it re-reads.
   final Map<String, Set<_SeedKey>> _contradictedSeeds = {};
 
-  /// Bumped by [resetHydration], so work started under a previous account
-  /// cannot touch the next account's state.
   int _generation = 0;
 
-  /// Monotonic stamp for local writes. Each write records its stamp, so
-  /// hydration can tell a rating set after its read was sent, and a settling
-  /// write can tell whether a newer one replaced it.
   int _clock = 0;
   final Map<(String, String), ({int stamp, int generation})> _writes = {};
   static const int writeCapacity = 500;
 
   bool _disposed = false;
 
-  /// The controller's own entry for a turn, without the host seed.
   TurnFeedbackEntry? entryFor(String chatId, String clientUserMessageId) =>
       _byChat[chatId]?[clientUserMessageId];
 
-  /// What a turn's thumbs show: the controller's entry, else the host
-  /// [seed]'s, unless this account already wrote the turn (a cleared
-  /// rating stays cleared) or the server list, which outranks a synced seed
-  /// shown before it arrived, was applied without it.
   TurnFeedbackEntry? resolve(
     String chatId,
     String clientUserMessageId,
@@ -83,16 +52,11 @@ final class TurnFeedbackController extends ChangeNotifier {
     );
     final contradicted = _contradictedSeeds[chatId]?.contains(key) ?? false;
     if (!_hydrated.contains(chatId)) {
-      // Recorded while building, without notifying: the read this seed
-      // preceded decides whether it is contradicted.
       _seedsBeforeRead.putIfAbsent(chatId, () => {}).add(key);
     }
     return contradicted ? null : seeded;
   }
 
-  /// Marks [chatId] open and pulls its ratings each time it opens, so a
-  /// rating changed elsewhere while it was closed shows. Never notifies
-  /// synchronously, so a widget may call it while building.
   void attach(String chatId) {
     final count = _attached[chatId] ?? 0;
     _attached[chatId] = count + 1;
@@ -109,8 +73,6 @@ final class TurnFeedbackController extends ChangeNotifier {
     }
   }
 
-  /// Clears cached ratings when the signed-in account changes, and re-reads
-  /// any chat still open.
   void resetHydration() {
     _generation++;
     _byChat.clear();
@@ -140,16 +102,12 @@ final class TurnFeedbackController extends ChangeNotifier {
     try {
       server = await repository.listForChat(chatId);
     } on Object catch (_) {
-      // A failed read keeps the seed and shows no error; the next open
-      // retries.
       server = null;
     }
     List<FeedbackOutboxEntry> pending;
     try {
       pending = await repository.pendingForChat(chatId);
     } on Object catch (_) {
-      // An unreadable outbox must not hide the server's ratings; its queued
-      // entries still flush, and the next open reads it again.
       pending = const [];
     }
     if (_disposed || generation != _generation) return;
@@ -191,7 +149,6 @@ final class TurnFeedbackController extends ChangeNotifier {
           );
         case FeedbackOutboxKind.clear:
           chat.remove(turn);
-          // Keeps a synced seed for this turn from showing.
           _stamp(chatId, turn);
         case FeedbackOutboxKind.detail:
           if (current != null && entry.reason != null) {
@@ -205,7 +162,6 @@ final class TurnFeedbackController extends ChangeNotifier {
   int _stamp(String chatId, String turn) {
     final stamp = ++_clock;
     final key = (chatId, turn);
-    // Re-inserted so insertion order is least-recently-written first.
     _writes.remove(key);
     _writes[key] = (stamp: stamp, generation: _generation);
     while (_writes.length > writeCapacity) {
@@ -217,12 +173,6 @@ final class TurnFeedbackController extends ChangeNotifier {
   bool _isLatest(String chatId, String turn, int stamp) =>
       _writes[(chatId, turn)]?.stamp == stamp;
 
-  /// Records (or, with a null [rating], retracts) one turn's rating.
-  /// [fallback] is the entry the user saw when the controller had none of its
-  /// own (the host seed), so a retraction can still address its row.
-  ///
-  /// Returns whether the write stands: false when it was dropped (and rolled
-  /// back) or a newer write for the same turn replaced it.
   Future<bool> setRating({
     required String chatId,
     required String clientUserMessageId,
@@ -297,9 +247,6 @@ final class TurnFeedbackController extends ChangeNotifier {
     return true;
   }
 
-  /// Attaches a reason and/or comment to one turn's rating. Returns whether
-  /// the detail stands (synced or queued); a dropped detail rolls back its
-  /// optimistic reason.
   Future<bool> submitDetail({
     required String chatId,
     required String clientUserMessageId,
@@ -329,8 +276,6 @@ final class TurnFeedbackController extends ChangeNotifier {
     return false;
   }
 
-  /// Replays the outbox and adopts the server id of every rating it created,
-  /// so a later retraction can address the row.
   Future<void> flushOutbox() async {
     final generation = _generation;
     final List<TurnFeedbackReplayedRating> replayed;

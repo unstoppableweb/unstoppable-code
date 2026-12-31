@@ -5,9 +5,6 @@ import 'package:mobile/core/design-system/composer/canopy_effort_control.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Reference for the composer's Effort trigger and panel with synthetic
-/// levels. The chat feature owns the real levels; Developer Options does not
-/// import it.
 class EffortScreen extends StatelessWidget {
   const EffortScreen({super.key});
 
@@ -54,7 +51,6 @@ class EffortScreen extends StatelessWidget {
   );
 }
 
-/// One interactive trigger and panel pair.
 class _Example extends StatefulWidget {
   const _Example({
     required this.id,
@@ -78,8 +74,6 @@ class _ExampleState extends State<_Example> {
   late String _level = widget.level;
   late CanopyEffortSpeed? _speed = widget.speed;
 
-  /// The panel over this example's state; [onChanged] also rebuilds the
-  /// sheet that shows it.
   Widget _panel({VoidCallback? onChanged}) {
     final speed = _speed;
     void update(VoidCallback change) {

@@ -8,17 +8,6 @@ import 'package:mobile/ui/core/motion.dart';
 import '../icon/canopy_glyph.dart';
 import '../icon/canopy_icon.dart';
 
-/// One row of a [CanopySettingsSection]: an optional leading glyph, a title,
-/// an optional subtitle and value, and a trailing accessory.
-///
-/// The title wraps and never truncates. A [value] that does not fit beside
-/// it moves below the title and ellipsizes. A null [onTap] makes a read-only
-/// row; [enabled] false dims the row and ignores taps.
-///
-/// Screen readers get one node with the title, subtitle and value, announced
-/// as a button when the row has an [onTap]. A row with an [onTap] merges its
-/// trailing accessory into that node. A read-only row keeps its trailing
-/// control as a separate node, so the control announces its own action.
 class CanopySettingsRow extends StatelessWidget {
   const CanopySettingsRow({
     super.key,
@@ -33,8 +22,6 @@ class CanopySettingsRow extends StatelessWidget {
     this.announcesButton = true,
   }) : _destructive = false;
 
-  /// A destructive action, such as Sign out: glyph and title use the error
-  /// color, with no value or trailing accessory.
   const CanopySettingsRow.destructive({
     super.key,
     required this.title,
@@ -51,22 +38,16 @@ class CanopySettingsRow extends StatelessWidget {
   final String title;
   final CanopyGlyph? glyph;
 
-  /// Secondary text under the title, such as metadata or an explanation.
   final String? subtitle;
 
-  /// The current value, usually a [CanopySettingsValue].
   final Widget? value;
 
-  /// An accessory such as [CanopySettingsChevron], a switch or an action.
   final Widget? trailing;
   final VoidCallback? onTap;
   final bool enabled;
 
-  /// Focus node for the row's ink, for overlays that return focus to it.
   final FocusNode? focusNode;
 
-  /// Whether a row with an [onTap] is announced as a button. A row whose
-  /// trailing control carries its role, such as a switch, sets this false.
   final bool announcesButton;
   final bool _destructive;
 
@@ -151,8 +132,6 @@ class CanopySettingsRow extends StatelessWidget {
                 const SizedBox(width: CanopySettingsGlyphTile.gap),
               ],
               Expanded(
-                // A read-only row merges only its text, so a trailing
-                // control stays a separate node with its own action.
                 child: interactive
                     ? details
                     : MergeSemantics(
@@ -178,11 +157,6 @@ class CanopySettingsRow extends StatelessWidget {
   }
 }
 
-/// A settings row's glyph on a small tile: a neutral wash of [ink] unless
-/// the row carries a meaning, such as a destructive action's [fill]. The
-/// tile is wider than the bare glyph slot, so it starts closer to the card
-/// edge and keeps row titles on the navigation grid's title column
-/// ([AppDimens.navRowTitleInset]).
 class CanopySettingsGlyphTile extends StatelessWidget {
   const CanopySettingsGlyphTile({
     super.key,
@@ -223,16 +197,13 @@ class CanopySettingsGlyphTile extends StatelessWidget {
   }
 }
 
-/// A row's current value: one line, ellipsized, in the secondary color.
 class CanopySettingsValue extends StatelessWidget {
   const CanopySettingsValue(String this.text, {super.key});
 
-  /// A quiet placeholder while the value loads. It does not animate.
   const CanopySettingsValue.loading({super.key}) : text = null;
 
   final String? text;
 
-  /// Placeholder geometry: about one short word of body text.
   static const Size _placeholderSize = Size(40, 12);
 
   @override
@@ -255,7 +226,6 @@ class CanopySettingsValue extends StatelessWidget {
   }
 }
 
-/// Trailing disclosure chevron for a row that opens another screen.
 class CanopySettingsChevron extends StatelessWidget {
   const CanopySettingsChevron({super.key});
 

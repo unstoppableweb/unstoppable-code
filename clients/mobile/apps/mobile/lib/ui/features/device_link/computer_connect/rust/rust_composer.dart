@@ -23,16 +23,12 @@ import 'rust_chats.dart';
 Object? _decode(String json) =>
     deviceChatDto(decodeRustValue(jsonDecode(json)));
 
-/// No cached invocation text is safe without the host's chat-aware resolver.
-/// See the CAN-5792 audit for the missing effective-selection boundary.
 const _invocableUnavailable =
     'Choose this skill or command in the desktop app.';
 
-/// The existing tunneled settings patch lacks an atomic selection guard.
 const _pluginSelectionsReadOnly =
     'Catalog only. Change selections in the desktop app.';
 
-/// [row] as the shared composer widgets read it.
 ModelOption modelOption(core.ModelRowView row) => ModelOption(
   id: row.id,
   label: row.label,
@@ -89,7 +85,6 @@ ModelOption modelOption(core.ModelRowView row) => ModelOption(
 
 final _models = Expando<List<ModelOption>>('models');
 
-/// [rows] as shared catalog rows, mapped once per list the core sent.
 List<ModelOption> modelOptions(List<core.ModelRowView> rows) =>
     _models[rows] ??= List.unmodifiable(rows.map(modelOption));
 
@@ -105,8 +100,6 @@ ProviderAvailability? availabilityOf(core.AvailabilityView? v) => v == null
 
 final _questions = Expando<List<AskUserQuestionState>>('questions');
 
-/// The core's questions as the shared question card reads them, mapped once
-/// per view.
 List<AskUserQuestionState> askStates(List<core.QuestionView> views) =>
     _questions[views] ??= List.unmodifiable([
       for (final q in views)
@@ -139,7 +132,6 @@ List<AskUserQuestionState> askStates(List<core.QuestionView> views) =>
         ),
     ]);
 
-/// The settings catalog the core read (P5c).
 final class RustChatSettingsCatalog implements DeviceChatSettingsCatalog {
   RustChatSettingsCatalog(this.reader);
   final RustChatReader reader;
@@ -209,12 +201,6 @@ final class RustChatSettingsCatalog implements DeviceChatSettingsCatalog {
   );
 }
 
-/// The selected chat's composer on the core's [core.ChatsService] (P5c):
-/// the core reads the settings catalog when the chat changes (in order
-/// with the open's own reads), queues and saves the picks, computes the
-/// controls and the picker, answers questions, forks and reads the
-/// composer catalogs. This model sends the intents and passes the core's
-/// views through.
 final class RustComputerChatComposer implements ComputerChatComposer {
   RustComputerChatComposer(this.reader)
     : settings = RustChatSettingsCatalog(reader) {
@@ -229,11 +215,8 @@ final class RustComputerChatComposer implements ComputerChatComposer {
   @override
   String? get catalogError => _view?.catalogError;
 
-  /// The last shown state this listener reported.
   (String, String, String, bool)? _synced;
 
-  /// Reports the shown state; the core decides whether to read, as of the
-  /// moment that state showed.
   @override
   void sync(DeviceChatState? state, {required bool online}) {
     if (!online || state == null) return;
@@ -276,7 +259,6 @@ final class RustComputerChatComposer implements ComputerChatComposer {
     null => null,
   };
 
-  /// Picks issued here whose frame has not come yet.
   int _issued = 0;
   @override
   bool get saving => _issued > 0 || (_view?.saving ?? false);
@@ -306,7 +288,6 @@ final class RustComputerChatComposer implements ComputerChatComposer {
   void invalidatePicks() =>
       service.send(intent: const core.ChatIntent.invalidatePicks());
 
-  /// The core releases picks as the chat's revision reaches them.
   @override
   void syncPicks() {}
 
@@ -376,9 +357,6 @@ final class RustComputerChatComposer implements ComputerChatComposer {
   void dispose() {}
 }
 
-/// One chat screen's composer catalogs on the core: the core checks the
-/// captured chat, reads and decodes; this keeps the shared sources'
-/// synchronous answers.
 final class RustComposerSources extends ChangeNotifier
     implements ComputerComposerSources {
   RustComposerSources(this.model, this.composer) {

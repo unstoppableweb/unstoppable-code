@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:mobile/data/services/api_client.dart';
 
-/// Shows a destructive confirmation dialog; returns true when confirmed.
 Future<bool> confirmDestructive(
   BuildContext context, {
   required String title,
@@ -33,14 +32,6 @@ Future<bool> confirmDestructive(
   return result ?? false;
 }
 
-/// Runs [action], showing a SnackBar on failure so 403 / 409 (last-owner)
-/// errors are surfaced, never swallowed.
-///
-/// Prefers the server's own 4xx sentence over [failureMessage]: those are
-/// deliberate, user-facing copy — "You do not have permission to view usage
-/// statistics" says far more than "Could not load stats." A 5xx or transport failure falls back to
-/// [failureMessage], because the server's words there describe an internal
-/// fault. The raw exception is never rendered.
 Future<void> guardAction(
   BuildContext context,
   Future<void> Function() action,

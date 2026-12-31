@@ -1,7 +1,5 @@
-# Uncomment this line to define a global platform for your project
 platform :ios, '15.0'
 
-# CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
 
 project 'Runner', {
@@ -39,8 +37,6 @@ end
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     flutter_additional_ios_build_settings(target)
-    # Xcode 27 rejects the legacy iOS 13 target in Flutter's CocoaPods shim.
-    # Match Runner's existing minimum without lowering a plugin's requirement.
     target.build_configurations.each do |config|
       minimum = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET']
       if minimum && Gem::Version.new(minimum) < Gem::Version.new('15.0')

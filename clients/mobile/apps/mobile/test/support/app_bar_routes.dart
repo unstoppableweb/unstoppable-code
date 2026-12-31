@@ -47,9 +47,6 @@ import 'device_chat_harness.dart';
 import 'fake_attachment_picker.dart';
 import 'fake_desktop_computer.dart';
 
-/// A route's screen, or for a screen that reads a connected computer, the
-/// async setup that builds it. [setUp] runs inside the capture test, so it can
-/// register teardowns.
 final class AppBarRoute {
   const AppBarRoute(Widget this.screen) : setUp = null;
   const AppBarRoute.setUp(
@@ -137,6 +134,14 @@ Widget appBarRouteHost({required Widget screen, required bool dark}) =>
         ),
         ChangeNotifierProvider(
           create: (_) => NotificationsViewModel(
+            repository: MockNotificationPreferencesRepository(
+              latency: Duration.zero,
+            ),
+            isConfigured: () => true,
+          )..load(),
+        ),
+        ChangeNotifierProvider(
+          create: (_) => DecisionAlertsViewModel(
             repository: MockNotificationPreferencesRepository(
               latency: Duration.zero,
             ),

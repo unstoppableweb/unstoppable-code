@@ -1,12 +1,3 @@
-//! Hosted sign-in, session validation and authenticated HTTP with the Dart
-//! wire and failure semantics (`lib/data/services/{auth_api_service,
-//! email_auth_api_service,api_client}.dart`,
-//! `lib/data/repositories/auth_repository.dart`,
-//! `lib/device_link/desktop/relay.dart`, `lib/app/computer_connect_access.dart`).
-//!
-//! `Auth` is `Send + Sync`; every method takes `&self` so concurrent tasks can
-//! share it. No lock is held across an await except the validation
-//! single-flight, which only serializes session validations.
 use crate::{
     error::{Error, Kind, Result, field},
     http::{self, Call, Credentials, Http, Profile, RawResponse, local, malformed},
@@ -23,21 +14,13 @@ use std::{
 use url::Url;
 use zeroize::Zeroizing;
 
-/// Dart `HttpAuthRepository.validationTimeout`, per get-session attempt.
 pub(crate) const VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
-/// Dart email POST and availability timeouts.
 pub(crate) const EMAIL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const EMAIL_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// `fetchMobileRelayToken`: send and per-chunk read deadlines, body cap.
 pub(crate) const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const RELAY_BODY_LIMIT: usize = 16 * 1024;
-/// `ComputerConnectAccess.revokeLegacyKey`.
 pub(crate) const LEGACY_REVOKE_TIMEOUT: Duration = Duration::from_secs(20);
-/// Dart awaits sign-out revocation without a deadline; local credentials are
-/// cleared only afterwards. Bounded here so an unreachable server cannot hold
-/// sign-out open; the outcome (credentials cleared) is the same.
 pub(crate) const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Response cap for `ApiClient`-equivalent calls (Dart has none).
 pub(crate) const API_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 pub(crate) fn secure_url(raw: &str, websocket: bool) -> Result<Url> {
@@ -58,7 +41,6 @@ pub(crate) fn secure_url(raw: &str, websocket: bool) -> Result<Url> {
     Ok(url)
 }
 
-/// Dart `Uri.encodeComponent`: keeps `A-Za-z0-9-_.!~*'()`.
 pub(crate) fn encode_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
@@ -90,8 +72,6 @@ fn with_message(mut e: Error, message: &str) -> Error {
     e
 }
 
-/// `AuthUser.fromJson` type checks: `id` a non-empty string; the optional
-/// fields, when present and non-null, of the declared type.
 pub(crate) fn valid_user(user: &Value) -> bool {
     let Some(map) = user.as_object() else {
         return false;
@@ -125,25 +105,15 @@ struct Pending {
 struct Validated {
     user: Value,
     token: [u8; 32],
-    /// Adopted from the app with its account id: the app owns validation.
     app_owned: bool,
 }
 
 #[derive(Default)]
 struct State {
-    /// Bumped by every sign-in start, cancel, adopt and sign-out. A sign-in
-    /// whose generation is stale never persists its exchange.
     generation: u64,
-    /// Bumped by every session write; a validation that observes a change
-    /// is inconclusive.
     epoch: u64,
     pending: Option<Pending>,
-    /// The process cache of the last validated user and its token.
     validated: Option<Validated>,
-    /// The app's session from [`Auth::adopt_app_session`], used instead of
-    /// the stored one. Memory only: the app adopts it again before relay
-    /// work, so it ends with the core (a runtime switch closes the core) and
-    /// no app sign-out has to reach the store to remove it.
     app: Option<AppSession>,
 }
 
@@ -174,8 +144,6 @@ impl Auth {
             validating: tokio::sync::Mutex::new(()),
         })
     }
-    /// `x-canopy-client-version` source (the app version). A value outside
-    /// `^[0-9A-Za-z.+-]{1,32}$` is dropped, as Dart drops it.
     pub(crate) fn with_client_version(origin: &str, version: Option<&str>) -> Result<Self> {
         let auth = Self::new(origin)?;
         auth.set_client_version(version);
@@ -197,13 +165,9 @@ impl Auth {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// The session requests carry: the app's adopted one while held, else
-    /// the stored one.
     fn credentials(&self, store: &Store) -> Result<Credentials> {
         Self::credentials_in(&self.state(), store)
     }
-    /// The credentials in use, only while they are `account`'s validated
-    /// session.
     fn credentials_of(&self, store: &Store, account: &str) -> Result<Option<Credentials>> {
         let state = self.state();
         let credentials = Self::credentials_in(&state, store)?;
@@ -241,10 +205,6 @@ impl Auth {
             .send(&self.origin, call, credentials, version.as_deref())
             .await
     }
-    /// A JSON call through the app `ApiClient` profile: the stored bearer and
-    /// proof are attached whenever present (this is what merges a guest into
-    /// the signing-in account), non-2xx fails with status, code, message and
-    /// Retry-After, and 2xx decodes like `ApiClient._decode`.
     async fn api(
         &self,
         store: &Store,
@@ -274,27 +234,16 @@ impl Auth {
         response.decode_object()
     }
 
-    // ---- Session validation ----
-
-    /// Dart `restoreSession`/`_validate`: no token -> signed out without a
-    /// request. A 401 or JSON `null` is confirmed once more; two in a row
-    /// clear the session. A 2FA user without a stored proof is cleared. Any
-    /// other failure (network, timeout, 5xx, other 4xx, malformed body) keeps
-    /// the credentials and fails, so the host can offer Retry.
     pub(crate) async fn restore(&self, store: &Store) -> Result<Session> {
         let _single = self.validating.lock().await;
         self.validate_locked(store).await
     }
 
-    /// The process-cached session when the stored token is the one this
-    /// process validated; otherwise [`Auth::restore`]. Use before relay or
-    /// connect work so a successful validation is not repeated per call.
     pub(crate) async fn ensure_valid(&self, store: &Store) -> Result<Session> {
         if let Some(session) = self.cached(store)? {
             return Ok(session);
         }
         let _single = self.validating.lock().await;
-        // Another task may have validated while this one waited.
         if let Some(session) = self.cached(store)? {
             return Ok(session);
         }
@@ -314,9 +263,6 @@ impl Auth {
         })
     }
 
-    /// `{status: signedIn|unverified|signedOut, user?, hasAccount}` without
-    /// any network request. `unverified` means credentials are stored but
-    /// this process has not validated them (or validation failed).
     pub(crate) fn status(&self, store: &Store) -> Result<Value> {
         if let Some(Session::SignedIn(s)) = self.cached(store)? {
             return Ok(s.to_json());
@@ -329,12 +275,6 @@ impl Auth {
         })
     }
 
-    /// `revalidateSessionAfterAuthenticationFailure`: after a resource-level
-    /// 401/403 (for example the relay token), one authoritative check. An
-    /// invalid session is signed out (server call plus local clear); a
-    /// transient failure keeps the session and returns the error. A sign-in,
-    /// adopt or sign-out started meanwhile supersedes the sign-out (Dart
-    /// `_isCurrent(generation)`).
     pub(crate) async fn revalidate_after_auth_failure(&self, store: &Store) -> Result<Session> {
         let generation = self.state().generation;
         let session = self.restore(store).await?;
@@ -374,7 +314,6 @@ impl Auth {
                 if !response.ok() {
                     return Err(response.failure());
                 }
-                // `getNullableJson`: only JSON null means absence.
                 let body: Value = serde_json::from_slice(&response.body)
                     .map_err(|_| local("malformed_response"))?;
                 if !body.is_null() {
@@ -385,8 +324,6 @@ impl Auth {
                     break;
                 }
             }
-            // One edge or proxy anomaly must not erase the only copy of the
-            // bearer: confirm once before clearing.
             if attempt == 0 {
                 continue;
             }
@@ -426,12 +363,6 @@ impl Auth {
         store.clear_session()
     }
 
-    // ---- Session writes ----
-
-    /// Adopts a session the normal app's sign-in produced (`auth.adopt`):
-    /// stores it, supersedes any sign-in in progress, then validates it with
-    /// the restore rules (an invalid token is cleared). The token never
-    /// leaves Rust afterwards.
     pub(crate) async fn adopt(
         &self,
         store: &Store,
@@ -453,14 +384,6 @@ impl Auth {
         self.restore(store).await
     }
 
-    /// Adopts the app's session for `account_id` without a request. The
-    /// app's own auth repository validated it, as Dart's Computer Connect
-    /// trusts the session the app hands it (`ComputerConnectAccess`): the
-    /// core neither re-validates it nor checks it again after a relay-token
-    /// 401/403, and the relay-token route decides account eligibility.
-    ///
-    /// The token and proof stay in memory and replace any stored session;
-    /// only the account id is stored, to detect an account change.
     pub(crate) fn adopt_app_session(
         &self,
         store: &Store,
@@ -494,15 +417,11 @@ impl Auth {
         });
         Ok(Session::SignedIn(SignedIn::new(user, previous)))
     }
-    /// Whether the session in use is one the app owns (see
-    /// [`Auth::adopt_app_session`]).
     pub(crate) fn app_owned(&self, store: &Store) -> bool {
         let token = self.credentials(store).ok().and_then(|c| c.token);
         let state = self.state();
         matches!((&state.validated, token), (Some(v), Some(t)) if v.app_owned && v.token == token_hash(&t))
     }
-    /// Drops the local session without a request (the app signed out or its
-    /// account scope ended). Identity, pins and app state are kept.
     pub(crate) fn forget_if_token(&self, store: &Store, token: &str) -> Result<bool> {
         let mut state = self.state();
         if Self::credentials_in(&state, store)?.token.as_deref() != Some(token) {
@@ -527,16 +446,9 @@ impl Auth {
         store.clear_session()
     }
 
-    /// Dart `signOut`: supersede sign-ins, attempt `POST /api/auth/sign-out`
-    /// (no body; bearer only when held), ignore its outcome, then always
-    /// clear the local session. Identity, pins, saved computers and app
-    /// state are kept. A session adopted or stored while the request is in
-    /// flight supersedes this sign-out and is kept.
     pub(crate) async fn sign_out(&self, store: &Store) -> Result<()> {
         self.sign_out_from(store, None).await
     }
-    /// [`Auth::sign_out`], skipped when `generation` is given and no longer
-    /// current.
     async fn sign_out_from(&self, store: &Store, generation: Option<u64>) -> Result<()> {
         let (epoch, credentials) = {
             let mut state = self.state();
@@ -570,8 +482,6 @@ impl Auth {
         }
     }
 
-    /// Exchange, fence, persist (before validation, so a transient
-    /// get-session failure never re-consumes the code), validate.
     async fn exchange_and_persist(
         &self,
         store: &Store,
@@ -610,8 +520,6 @@ impl Auth {
         }
     }
 
-    // ---- Sign-in flows ----
-
     fn start(
         &self,
         callback: Option<Url>,
@@ -628,9 +536,6 @@ impl Auth {
         });
         (state.generation, verifier)
     }
-    /// Drops any pending verifier, challenge or nonce and supersedes an
-    /// in-flight exchange (Dart `cancelEmailSignIn`, 2FA cancel, a cancelled
-    /// browser or Apple sheet).
     pub(crate) fn cancel_sign_in(&self) {
         let mut state = self.state();
         state.generation += 1;
@@ -649,11 +554,7 @@ impl Auth {
         }
     }
 
-    /// Starts a browser sign-in. Does not touch the current session or its
-    /// connections. Returns `{authorizeUrl, callbackUrl}`; the URL matches
-    /// Dart's `_oauthStartUrl` byte for byte.
     pub(crate) fn begin_oauth(&self, provider: &str, callback_url: &str) -> Result<Value> {
-        // Apple uses only the native sheet in Dart.
         if !matches!(provider, "google" | "github" | "unstoppable-domains") {
             return Err(Error::new("invalid_provider"));
         }
@@ -668,15 +569,6 @@ impl Auth {
         Ok(json!({"authorizeUrl": url, "callbackUrl": callback_url}))
     }
 
-    /// Completes a browser sign-in from the intercepted callback URL.
-    /// - `error=access_denied` -> [`SignInStep::Cancelled`] (silent).
-    /// - `error=two_factor_required` with a non-empty `challenge` ->
-    ///   [`SignInStep::TwoFactor`]; without one -> error `two_factor_required`.
-    /// - any other `error=` -> error whose code is that value
-    ///   (`provider_unavailable`, `invalid_flow`, `no_session`, ...; values
-    ///   outside `[a-z0-9_]{1,64}` become `oauth_error`).
-    /// - missing or empty `code` -> error `sign_in_incomplete`.
-    /// - exchange failures keep their HTTP status for the 401/403 mapping.
     pub(crate) async fn oauth_callback(&self, store: &Store, url: &str) -> Result<SignInStep> {
         let received = Url::parse(url).map_err(|_| Error::new("invalid_callback"))?;
         let pending = self.take_pending()?;
@@ -693,7 +585,6 @@ impl Auth {
             self.restore_pending(pending);
             return Err(Error::new("invalid_callback"));
         }
-        // Dart `queryParameters`: the last value of a repeated key wins.
         let mut params = std::collections::HashMap::new();
         for (k, v) in received.query_pairs() {
             params.insert(k.into_owned(), v.into_owned());
@@ -729,8 +620,6 @@ impl Auth {
         ))
     }
 
-    /// Starts native Sign in with Apple: `{nonceHash}` (lowercase hex
-    /// SHA-256 of a raw nonce kept in Rust) for the OS sheet.
     pub(crate) fn apple_begin(&self) -> Value {
         let nonce = random_verifier();
         let hash: String = Sha256::digest(nonce.as_bytes())
@@ -741,9 +630,6 @@ impl Auth {
         json!({"nonceHash": hash})
     }
 
-    /// `POST /api/mobile/oauth-apple-native`. `name` is trimmed and omitted
-    /// when empty (Apple sends it only on first consent). A cancelled sheet
-    /// is [`Auth::cancel_sign_in`].
     pub(crate) async fn apple_complete(
         &self,
         store: &Store,
@@ -791,8 +677,6 @@ impl Auth {
         Err(malformed())
     }
 
-    /// `POST /api/mobile/two-factor/verify` then the exchange. The pending
-    /// verifier survives a failed attempt so the user can retry the code.
     pub(crate) async fn two_factor(
         &self,
         store: &Store,
@@ -828,12 +712,6 @@ impl Auth {
         ))
     }
 
-    // ---- Email ----
-
-    /// `EmailAuthApiService._post` mapping: 404 -> `EMAIL_AUTH_UNAVAILABLE`,
-    /// 429 -> `RATE_LIMITED`, else body `code` ?? `error` (identifier-shaped)
-    /// ?? `AUTH_UNAVAILABLE`; transport and timeout -> `AUTH_UNAVAILABLE`.
-    /// Status, `error` text and Retry-After are kept.
     async fn email_post(&self, store: &Store, path: &str, body: &Value) -> Result<Value> {
         let credentials = self.credentials(store)?;
         let response = self
@@ -878,8 +756,6 @@ impl Auth {
         Err(error)
     }
 
-    /// `GET /api/mobile/email-auth` (10 s): `enabled == true`; any failure,
-    /// including an older server's 404, is `false`.
     pub(crate) async fn email_available(&self, store: &Store) -> bool {
         let Ok(credentials) = self.credentials(store) else {
             return false;
@@ -901,7 +777,6 @@ impl Auth {
         matches!(response, Ok(r) if r.ok() && r.decode_object().is_ok_and(|v| v["enabled"] == true))
     }
 
-    /// Email and password sign-in with a fresh PKCE verifier.
     pub(crate) async fn email_sign_in(
         &self,
         store: &Store,
@@ -976,9 +851,6 @@ impl Auth {
             .await
             .map(drop)
     }
-    /// `auth.email.request {action, body}`: Dart bodies are built here from
-    /// `body.email`, `body.password` and `body.otp` (or `body.code`).
-    /// `available` returns `{enabled}`; the others `{}`.
     pub(crate) async fn email_action(
         &self,
         store: &Store,
@@ -1011,27 +883,30 @@ impl Auth {
         Ok(json!({}))
     }
 
-    // ---- Relay token ----
-
-    /// `fetchMobileRelayToken`: `POST /api/v1/device-relay/token`
-    /// `{deviceId, kind:"mobile"}` with only bearer, proof and Content-Type;
-    /// no redirects; 15 s to headers and per body chunk; 16 KiB body cap.
-    /// - no session: 401 `unauthorized` without a request.
-    /// - 401/403/404: `{status, code}` where code is the body's `code` when
-    ///   it matches `^[a-z_]{1,64}$` (so `entitlement_denied` survives), else
-    ///   `relay_access_denied`.
-    /// - any other non-200 (including other 2xx): `relay_unavailable`.
-    /// - bad body, `token` or `relayUrl` (must be `wss` or loopback `ws`,
-    ///   no userinfo, query or fragment): `relay_auth_failed`.
-    ///
-    /// Returns `{token, relayUrl}`.
     pub(crate) async fn relay_token(&self, store: &Store, device_id: &str) -> Result<Value> {
+        self.mint_relay_token(store, &json!({"deviceId": device_id, "kind": "mobile"}))
+            .await
+    }
+
+    pub(crate) async fn live_share_relay_token(
+        &self,
+        store: &Store,
+        device_id: &str,
+        grant_id: &str,
+    ) -> Result<Value> {
+        self.mint_relay_token(
+            store,
+            &json!({"deviceId": device_id, "kind": "mobile", "liveShare": {"grantId": grant_id}}),
+        )
+        .await
+    }
+
+    async fn mint_relay_token(&self, store: &Store, body: &Value) -> Result<Value> {
         let credentials = self.credentials(store)?;
         if credentials.token.is_none() {
             return Err(Error::http(401, "unauthorized"));
         }
         let failed = "Could not authenticate with the device relay.";
-        let body = json!({"deviceId": device_id, "kind": "mobile"});
         let response = self
             .http
             .start(
@@ -1039,7 +914,7 @@ impl Auth {
                 Call {
                     method: Method::POST,
                     path: "/api/v1/device-relay/token",
-                    body: Some(&body),
+                    body: Some(body),
                     profile: Profile::RelayToken,
                     timeout: Some(RELAY_TIMEOUT),
                     chunk_timeout: None,
@@ -1086,15 +961,6 @@ impl Auth {
         Ok(json!({"token": token, "relayUrl": relay_url}))
     }
 
-    // ---- Authenticated passthrough for Dart API services ----
-
-    /// `http.request {method, path, body?, retryTransient?, timeoutMs?}`
-    /// through the app `ApiClient` profile, so the bearer stays in Rust.
-    /// Returns `{status, headers, body}` for every status (the Dart side
-    /// raises `ApiException` itself); only transport failures are errors.
-    /// GETs retry 408/429/500/502/503/504 and transport failures twice
-    /// (250 ms, 500 ms) unless `retryTransient` is false, as `ApiClient`
-    /// does. Paths that mint or reveal credentials are refused.
     pub(crate) async fn http_request(&self, store: &Store, request: &Value) -> Result<Value> {
         let method = match field(request, "method")? {
             "GET" => Method::GET,
@@ -1164,11 +1030,6 @@ impl Auth {
         }))
     }
 
-    // ---- Legacy API key cleanup ----
-
-    /// `ComputerConnectAccess.revokeLegacyKey`: `DELETE
-    /// /api/account/api-keys/<id>` with the bare `ApiClient` profile, 20 s;
-    /// 404 and 410 count as done.
     async fn revoke_legacy_api_key(&self, credentials: &Credentials, id: &str) -> Result<()> {
         let path = format!("/api/account/api-keys/{}", encode_component(id));
         let response = self
@@ -1192,14 +1053,6 @@ impl Auth {
         }
     }
 
-    /// `LegacyComputerConnectKeyCleanup.run` against the saved-computers
-    /// record of `account`: revoke the recorded key, then clear `credential`
-    /// and `creatingCredential` only if the record still names that key.
-    /// The key is revoked only with `account`'s own credentials, so a 404
-    /// cannot come from another account's view of it: while `account` is not
-    /// the validated account in use this fails `account_changed`. A failed
-    /// revocation or save keeps the record for a later retry.
-    /// Returns `{revoked, cleared}`.
     pub(crate) async fn cleanup_legacy_key(&self, store: &Store, account: &str) -> Result<Value> {
         let Some(saved) = store.saved_computers(account)? else {
             return Ok(json!({"revoked": false, "cleared": false}));

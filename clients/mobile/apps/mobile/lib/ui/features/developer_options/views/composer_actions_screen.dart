@@ -5,9 +5,6 @@ import 'package:mobile/core/design-system/composer/canopy_composer_action_sheet.
 import 'package:mobile/core/design-system/composer/canopy_composer_plugins_sheet.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 
-/// Reference for the composer's `+` sheet and plugins sheet with synthetic
-/// rows. The chat feature owns the real sheets' data; Developer Options does
-/// not import it.
 class ComposerActionsScreen extends StatefulWidget {
   const ComposerActionsScreen({super.key});
 
@@ -106,8 +103,6 @@ class _ComposerActionsScreenState extends State<ComposerActionsScreen> {
   );
 }
 
-/// An interactive plugins sheet: toggles flip locally, and the last row
-/// always fails to show its error.
 class _PluginsPreview extends StatefulWidget {
   const _PluginsPreview();
 

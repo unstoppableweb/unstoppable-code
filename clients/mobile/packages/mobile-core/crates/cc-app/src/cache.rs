@@ -1,8 +1,3 @@
-//! Byte-bounded LRU shared by concurrent tasks (`&self`, interior lock).
-//! Keys are JSON `[accountId, computerId, key]` (see [`Cache::key`]); entries
-//! are never shared between accounts, and one computer's entries can be
-//! cleared without touching the others.
-// Without `diagnostics`, only clearing is reachable.
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 use serde_json::Value;
 use std::{
@@ -16,7 +11,6 @@ pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
 struct Entry {
     value: Value,
     size: usize,
-    /// `(account, computer)` when the key is a [`Cache::key`].
     owner: Option<(String, String)>,
 }
 
@@ -41,12 +35,10 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    /// The canonical entry key.
     pub(crate) fn key(account: &str, computer: &str, key: &str) -> String {
         serde_json::to_string(&(account, computer, key)).expect("strings serialize")
     }
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        // A panic while holding the lock leaves only cache state; recover it.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn get(&self, key: &str) -> Option<Value> {
@@ -56,13 +48,9 @@ impl Cache {
         inner.order.push_back(key.into());
         Some(value)
     }
-    /// Inserts; a value larger than the whole cache is dropped (see
-    /// [`Cache::try_put`] to learn about that).
     pub(crate) fn put(&self, key: String, value: Value) {
         let _ = self.try_put(key, value);
     }
-    /// `false` when the entry alone exceeds [`MAX_BYTES`] and was not stored
-    /// (any previous value under `key` is removed either way).
     pub(crate) fn try_put(&self, key: String, value: Value) -> bool {
         let mut inner = self.lock();
         inner.remove(&key);
@@ -89,11 +77,9 @@ impl Cache {
     pub(crate) fn remove(&self, key: &str) {
         self.lock().remove(key);
     }
-    /// Drops one computer's entries for one account; others stay.
     pub(crate) fn clear_computer(&self, account: &str, computer: &str) {
         self.retain(|owner| owner != Some((account, computer)));
     }
-    /// Drops every entry of one account.
     pub(crate) fn clear_account(&self, account: &str) {
         self.retain(|owner| owner.map(|(a, _)| a) != Some(account));
     }

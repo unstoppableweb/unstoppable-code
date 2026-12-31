@@ -1,10 +1,3 @@
-//! One mounted Home composer's choices, ported from
-//! `computer_connect/home_model.dart` (`ComputerChatHomeModel`). The model
-//! resolves remembered choices against the context's inventory, as the
-//! host's controller last showed it, and against the project's launcher
-//! options. The store never supplies authorization, paths, model policy or
-//! project ownership. The actor (`super`) runs the reads and writes; this
-//! module holds the state and Dart's rules, with comments citing them.
 use crate::{
     api::{HomeChoicesView, HomeModelView, ModelRowView, ProviderAvailabilityView, model_row},
     copy::home::{CopyKey, text},
@@ -17,7 +10,6 @@ use cc_domain::{
     home::{Inventory, remembered_harness},
 };
 
-/// The launcher options one read returned, as the model applies them.
 pub(crate) struct Options {
     pub(crate) branches_supported: bool,
     pub(crate) branches: Vec<String>,
@@ -33,7 +25,6 @@ pub(crate) struct Model {
     pub(crate) context: String,
     pub(crate) inv: Inventory,
     pub(crate) loaded: bool,
-    /// `_loadingSaved`: a `load` is reading the saved choices.
     pub(crate) loading_saved: bool,
     choices_valid: bool,
     reload_choices: bool,
@@ -68,7 +59,6 @@ impl Model {
             provider_availability: None,
             options_revision: 0,
             branches: Vec::new(),
-            // `loading = true` until the first read settles.
             loading: true,
             branches_supported: false,
             disposed: false,
@@ -77,7 +67,6 @@ impl Model {
         }
     }
 
-    /// `project`: the chosen project, if the context still owns it.
     pub(crate) fn project_kind(&self) -> Option<&str> {
         self.inv
             .project(self.c.project_id.as_deref())
@@ -102,7 +91,6 @@ impl Model {
         )
     }
 
-    /// `effort`.
     pub(crate) fn effort(&self) -> Effort {
         let selected = self.selected();
         resolve_effort(
@@ -116,7 +104,6 @@ impl Model {
         )
     }
 
-    /// `canStart`.
     pub(crate) fn can_start(&self) -> bool {
         !self.disposed
             && self.inv.active
@@ -129,9 +116,6 @@ impl Model {
             && (self.c.worktree_id.is_none() || self.has_worktree(self.c.worktree_id.as_deref()))
     }
 
-    /// What `load` restores from the saved `choices`, once it may (the
-    /// caller checked `scopePending` and `online` after the read, against
-    /// the inventory as it is then).
     pub(crate) fn restore(&mut self, saved: &HomeChoicesView) {
         self.loaded = true;
         let selected = saved.project_id.as_deref();
@@ -152,7 +136,6 @@ impl Model {
         self.c.thinking_level.clone_from(&saved.thinking_level);
     }
 
-    /// What `_inventoryChanged` decides once the inventory is applied.
     pub(crate) fn inventory_changed(&mut self, inv: Inventory) -> Changed {
         self.inv = inv;
         if self.disposed {
@@ -172,7 +155,6 @@ impl Model {
                 Changed::Load
             };
         }
-        // Wait for fresh owner evidence before resolving stale selections.
         if !self.inv.loading {
             if self.c.project_id.is_some() && self.project_kind().is_none() {
                 self.choices_valid = false;
@@ -196,9 +178,6 @@ impl Model {
         Changed::Nothing
     }
 
-    /// The synchronous start of `refreshChoices`: the generation it runs
-    /// under and the project to read, or `None` when it already finished
-    /// (no project, offline or pending).
     pub(crate) fn begin_refresh(&mut self) -> (u64, Option<(String, String)>) {
         self.generation += 1;
         let generation = self.generation;
@@ -220,15 +199,12 @@ impl Model {
         (generation, target)
     }
 
-    /// The `finally` of `refreshChoices`.
     fn finish_refresh(&mut self, generation: u64) {
         if !self.disposed && generation == self.generation {
             self.loading = false;
         }
     }
 
-    /// The rest of `refreshChoices`, once the options read of `generation`
-    /// for a project of `kind` returned.
     pub(crate) fn apply_options(
         &mut self,
         generation: u64,
@@ -256,9 +232,6 @@ impl Model {
     }
 
     fn apply(&mut self, kind: &str, options: Options) {
-        // The protocol lists only a reference repository's branches. A
-        // shared base is unsafe for multi-repo projects without
-        // per-repository evidence.
         self.branches_supported = kind == "single-repo" && options.branches_supported;
         self.branches = if self.branches_supported {
             options.branches
@@ -321,8 +294,6 @@ impl Model {
         self.options_revision += 1;
     }
 
-    /// `selectProject`: `false` when it changes nothing. Then the caller
-    /// refreshes and saves.
     pub(crate) fn select_project(&mut self, id: &str) -> bool {
         if !self.inv.owns(id) || self.c.project_id.as_deref() == Some(id) {
             return false;
@@ -334,8 +305,6 @@ impl Model {
         true
     }
 
-    /// `selectWorktree`: `false` when it changes nothing; then the caller
-    /// saves.
     pub(crate) fn select_worktree(&mut self, id: Option<&str>) -> bool {
         if id.is_some() && !self.has_worktree(id) {
             return false;
@@ -372,7 +341,6 @@ impl Model {
         true
     }
 
-    /// The save's result (`save`).
     pub(crate) fn saved(&mut self, stored: bool) {
         self.save_error = if stored {
             None
@@ -402,12 +370,9 @@ impl Model {
     }
 }
 
-/// What an inventory change asks of the actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Changed {
     Nothing,
-    /// `unawaited(load())`.
     Load,
-    /// `unawaited(refreshChoices())`.
     Refresh,
 }

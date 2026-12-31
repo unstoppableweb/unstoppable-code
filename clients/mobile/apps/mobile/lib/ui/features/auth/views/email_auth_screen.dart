@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:mobile/core/design-system/button/canopy_button.dart';
 import 'package:mobile/data/models/sign_in_options.dart';
 import 'package:mobile/data/repositories/email_auth_repository.dart';
+import 'package:mobile/data/services/email_auth_api_service.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
@@ -13,16 +14,8 @@ import 'package:mobile/ui/features/auth/views/auth_header.dart';
 import 'package:provider/provider.dart';
 
 class EmailAuthScreen extends StatefulWidget {
-  const EmailAuthScreen({
-    required this.repository,
-    required this.signUpClosed,
-    super.key,
-  });
+  const EmailAuthScreen({required this.repository, super.key});
   final EmailAuthRepository repository;
-
-  /// Under closed sign-up only an invite, opened in a browser, creates an
-  /// account, so this screen offers sign-in only (CAN-8123).
-  final bool signUpClosed;
 
   @override
   State<EmailAuthScreen> createState() => _EmailAuthScreenState();
@@ -33,6 +26,8 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
   late final AuthViewModel _auth = context.read<AuthViewModel>();
   late final EmailAuthViewModel _model = EmailAuthViewModel(
     repository: widget.repository,
+    onRequest: _auth.dismissSignInOptionsFailure,
+    onRefused: _refused,
     onAuthenticated: _auth.acceptEmailSignIn,
     onSignInFailure: _auth.handleEmailSignInFailure,
   );
@@ -42,16 +37,22 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
   final _newPassword = TextEditingController();
   final _code = TextEditingController();
   final _codeFocus = FocusNode();
+  EmailAuthStep _step = EmailAuthStep.signIn;
   bool _visible = false;
   bool _left = false;
+  bool _checking = false;
+  int _checkGeneration = 0;
+
+  bool get _available => _model.busy || _auth.signInOptions.emailEnabled;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _auth.addListener(_leaveOnceComplete);
+    _auth.addListener(_sync);
     _model.addListener(_sync);
-    unawaited(_model.resume());
+    unawaited(_check());
   }
 
   void _leaveOnceComplete() {
@@ -66,8 +67,29 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
     }
   }
 
+  Future<void> _check() async {
+    final generation = ++_checkGeneration;
+    _model.cancel();
+    setState(() => _checking = true);
+    await _auth.loadEmailEntry();
+    if (!mounted || generation != _checkGeneration) return;
+    setState(() => _checking = false);
+  }
+
+  void _refused() {
+    ++_checkGeneration;
+    _checking = false;
+    _auth.refuseEmailEntry();
+  }
+
   void _sync() {
     if (!mounted) return;
+    if (_auth.signInOptions.signUpClosed) _model.closeSignUp();
+    if (!_available) _model.clearAttempt();
+    if (_step != _model.step) {
+      _step = _model.step;
+      _visible = false;
+    }
     for (final (controller, value) in [
       (_password, _model.password),
       (_newPassword, _model.newPassword),
@@ -85,7 +107,7 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
       _model.suspend();
       _visible = false;
     } else if (state == AppLifecycleState.resumed) {
-      unawaited(_model.resume());
+      unawaited(_check());
     }
   }
 
@@ -93,6 +115,7 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _auth.removeListener(_leaveOnceComplete);
+    _auth.removeListener(_sync);
     _model.removeListener(_sync);
     _model.dispose();
     for (final controller in [_email, _password, _newPassword, _code]) {
@@ -112,11 +135,6 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
         }
       }),
     );
-  }
-
-  void _go(EmailAuthStep step) {
-    _visible = false;
-    _model.goTo(step);
   }
 
   Widget _passwordField({bool replacement = false, bool creating = false}) {
@@ -176,6 +194,10 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
   @override
   Widget build(BuildContext context) {
     final step = _model.step;
+    final signUpClosed = _auth.signInOptions.signUpClosed;
+    final checkError = _auth.signInOptionsFailed
+        ? signInOptionsFailedMessage
+        : null;
     final pending = step == EmailAuthStep.verify || step == EmailAuthStep.reset;
     final title = switch (step) {
       EmailAuthStep.signUp => 'Create your account',
@@ -216,16 +238,21 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                         Semantics(liveRegion: true, child: Text(notice)),
                         const SizedBox(height: 16),
                       ],
-                      if (!_model.available) ...[
+                      if (!_available) ...[
                         Semantics(
                           liveRegion: true,
                           child: Text(
-                            _model.error ?? 'Email sign-in is unavailable.',
+                            checkError ??
+                                const EmailAuthException(
+                                  'EMAIL_AUTH_UNAVAILABLE',
+                                ).message,
                           ),
                         ),
                         TextButton(
-                          onPressed: () => unawaited(_model.resume()),
-                          child: const Text('Try again'),
+                          onPressed: _checking
+                              ? null
+                              : () => unawaited(_check()),
+                          child: Text(_checking ? 'Checking…' : 'Try again'),
                         ),
                         TextButton(
                           onPressed: () => Navigator.of(context).pop(),
@@ -310,7 +337,7 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                             'Enter your password to get a new code, or verify without it and sign in afterward.',
                           ),
                         ],
-                        if (_model.error case final error?) ...[
+                        if (_model.error ?? checkError case final error?) ...[
                           const SizedBox(height: 16),
                           AuthError(error),
                         ],
@@ -340,7 +367,7 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                           ),
                         if (step == EmailAuthStep.signIn ||
                             step == EmailAuthStep.verified) ...[
-                          if (widget.signUpClosed)
+                          if (signUpClosed)
                             Padding(
                               padding: const EdgeInsets.symmetric(vertical: 8),
                               child: Text(
@@ -356,27 +383,27 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                             TextButton(
                               onPressed: _model.busy
                                   ? null
-                                  : () => _go(EmailAuthStep.signUp),
+                                  : () => _model.goTo(EmailAuthStep.signUp),
                               child: const Text('Create an account'),
                             ),
                           TextButton(
                             onPressed: _model.busy
                                 ? null
-                                : () => _go(EmailAuthStep.forgot),
+                                : () => _model.goTo(EmailAuthStep.forgot),
                             child: const Text('Forgot password?'),
                           ),
                         ] else ...[
                           TextButton(
                             onPressed: _model.busy
                                 ? null
-                                : () => _go(EmailAuthStep.signIn),
+                                : () => _model.goTo(EmailAuthStep.signIn),
                             child: const Text('Back to sign in'),
                           ),
                           if (step == EmailAuthStep.verify) ...[
                             TextButton(
                               onPressed: _model.busy
                                   ? null
-                                  : () => _go(EmailAuthStep.forgot),
+                                  : () => _model.goTo(EmailAuthStep.forgot),
                               child: const Text('Reset password'),
                             ),
                             TextButton(
@@ -385,8 +412,8 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                                   : () {
                                       _email.clear();
                                       _model.changeEmail('');
-                                      _go(
-                                        widget.signUpClosed
+                                      _model.goTo(
+                                        signUpClosed
                                             ? EmailAuthStep.signIn
                                             : EmailAuthStep.signUp,
                                       );

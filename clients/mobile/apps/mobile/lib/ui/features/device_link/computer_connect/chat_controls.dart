@@ -7,7 +7,6 @@ import '../chats_view_model.dart';
 import 'rust/rust_composer.dart';
 import 'rust/same_name.dart';
 
-/// The same model picker, effort panel, Plan action and Stop as Remote Control.
 ComposerControlsData deviceComposerControls(
   DeviceChatsViewModel model,
   DeviceChatRef? displayedChat,
@@ -39,7 +38,6 @@ ComposerControlsData deviceComposerControls(
   );
 }
 
-/// The controls the core computed (P5c), with the screen's callbacks.
 ComposerControlsData _coreControls(
   DeviceChatsViewModel model,
   core.ControlsView c,
@@ -130,9 +128,6 @@ ComposerControlsData _coreControls(
   );
 }
 
-/// An online computer loads the chat's catalog as it opens, so a catalog that
-/// is still absent is on its way: the composer shows a placeholder rather
-/// than a raw model id. Offline, nothing is coming.
 ModelCatalogStatus _expectedStatus(
   ModelCatalogStatus status,
   DeviceChatsViewModel model,

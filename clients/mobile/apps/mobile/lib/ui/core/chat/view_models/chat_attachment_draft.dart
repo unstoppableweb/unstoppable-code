@@ -1,14 +1,9 @@
-/// A file staged for a chat send, and its upload state. Pure Dart, so the
-/// Remote Control engine can retain drafts across a send without depending
-/// on the Flutter picker controller that stages them.
 library;
 
 import 'dart:typed_data';
 
 import 'package:mobile/data/models/chat_attachment.dart';
 
-/// [staged] holds a pick that waits for an uploader: a new chat's draft has
-/// no chat to upload to until its first send creates one.
 enum ChatAttachmentStatus { staged, uploading, ready, failed }
 
 class ChatAttachmentDraft {

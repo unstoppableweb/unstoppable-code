@@ -4,10 +4,6 @@ import 'package:flutter/foundation.dart';
 
 import 'voice_peer.dart';
 
-/// Polls a call's audio levels about every [interval] while [running], so
-/// the voice view can follow who is talking. A reading still in flight skips
-/// the next tick rather than stacking another; a reading that fails, or one
-/// that settles after [stop], is dropped and the levels rest at 0.
 final class VoiceLevelMeter {
   VoiceLevelMeter({
     required this._read,
@@ -22,17 +18,13 @@ final class VoiceLevelMeter {
   Timer? _timer;
   bool _reading = false;
 
-  /// Each start gets a new generation; a reading from an earlier one is
-  /// dropped.
   int _generation = 0;
 
   double _input = 0;
   double _output = 0;
 
-  /// The person's microphone, from 0 to 1.
   double get inputLevel => _input;
 
-  /// The computer's voice, from 0 to 1.
   double get outputLevel => _output;
 
   bool get running => _timer != null;
@@ -43,7 +35,6 @@ final class VoiceLevelMeter {
     _timer = _periodic(interval, (_) => _tick(generation));
   }
 
-  /// Stops polling and rests both levels at 0.
   void stop() {
     _timer?.cancel();
     _timer = null;

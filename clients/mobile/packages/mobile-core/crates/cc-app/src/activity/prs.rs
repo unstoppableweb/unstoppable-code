@@ -1,7 +1,3 @@
-//! Pull requests (`DevicePrRepository`): saved and pushed observations,
-//! progress feeds, refreshes through `get_actions` and the guarded create
-//! and merge calls. Cached observations do not imply fresh action
-//! eligibility.
 use super::{Actor, DEBOUNCE, Fail, Msg, Outcome, TimerKind, Waiter, key_of};
 use crate::{copy::activity::CopyKey, error::Result};
 use cc_domain::{
@@ -19,7 +15,6 @@ use std::{
     sync::Arc,
 };
 
-/// `RemotePrAction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrAction {
     Refresh,
@@ -27,7 +22,6 @@ pub(crate) enum PrAction {
     Merge,
 }
 
-/// `RemotePrActionIdentity`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PrIdentity {
     pub(crate) base_branch: String,
@@ -35,14 +29,12 @@ pub(crate) struct PrIdentity {
     pub(crate) pr_number: Option<i64>,
 }
 
-/// `RemotePrProgressState`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Progress {
     pub(crate) creation: Option<CreationProgress>,
     pub(crate) merge: Option<MergeProgress>,
 }
 
-/// `DevicePrState`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PrState {
     pub(crate) repos: Option<Vec<PrRepo>>,
@@ -51,12 +43,8 @@ pub(crate) struct PrState {
     pub(crate) error: Option<String>,
 }
 
-/// Who waits for a PR operation.
 enum Subscriber {
-    /// A host caller: the result, the discard marker or the failure.
     Waiter(Waiter),
-    /// `_reload`: a failure becomes the worktree's error when the
-    /// connection and the worktree's version are unchanged.
     Reload { generation: u64, version: u64 },
 }
 
@@ -71,7 +59,6 @@ struct Op {
     rows: Vec<Dv>,
 }
 
-/// A step of a running operation.
 pub(crate) enum Step {
     Workspace(Result<Value>),
     FastRefreshed(Result<Value>),
@@ -105,7 +92,6 @@ impl Prs {
             .map(|s| (**s).clone())
             .unwrap_or_default()
     }
-    /// `_forgetPr`.
     fn forget(&mut self, key: &str) {
         self.observations.forget(key);
         self.branch_names.remove(key);
@@ -122,14 +108,11 @@ impl Prs {
 }
 
 impl Actor {
-    /// `prs.setConnected`.
     pub(super) fn prs_connected(&mut self, connected: bool) {
         self.prs.reads.clear();
         self.prs.mutations.clear();
         self.prs.refresh = None;
         if connected {
-            // Checkouts can be missed offline: rehydrate observations and
-            // progress for this connection instead of reusing them.
             self.prs.states.clear();
             self.prs.observations.clear();
             self.prs.branch_names.clear();
@@ -146,7 +129,6 @@ impl Actor {
         }
     }
 
-    /// `_reload(ref)`.
     pub(super) fn reload_pr(&mut self, chat: &ChatRef) {
         let key = key_of(chat);
         let subscriber = Subscriber::Reload {
@@ -156,7 +138,6 @@ impl Actor {
         self.start_pr(chat, PrAction::Refresh, None, None, false, subscriber);
     }
 
-    /// The host's `run(ref, action, ...)`.
     pub(super) fn run_pr(
         &mut self,
         chat: &ChatRef,
@@ -168,7 +149,6 @@ impl Actor {
     ) {
         let subscriber = match waiter {
             Some(waiter) => Subscriber::Waiter(waiter),
-            // A sent (not requested) action still runs.
             None => Subscriber::Reload {
                 generation: u64::MAX,
                 version: u64::MAX,
@@ -325,7 +305,6 @@ impl Actor {
         }
     }
 
-    /// `_invoke`'s `get_actions` after its `projects:load`.
     fn pr_workspace(&mut self, op: u64, reply: &Dv) {
         let Some(running) = self.prs.ops.get(&op) else {
             return;
@@ -396,8 +375,6 @@ impl Actor {
         if let Some(running) = self.prs.ops.get_mut(&op) {
             running.rows = rows;
         }
-        // Establish branch identity before a fast refresh can push a
-        // partial observation.
         self.spawn(move |inner, computer, _| async move {
             let result = super::flows::call(
                 &inner,
@@ -410,7 +387,6 @@ impl Actor {
         });
     }
 
-    /// `_run` after `_invoke`.
     fn continue_pr(&mut self, op: u64, result: &Dv) {
         let Some(running) = self.prs.ops.get(&op) else {
             return;
@@ -458,7 +434,6 @@ impl Actor {
         self.finish_pr(op, Ok(Some(Dv::Map(result))));
     }
 
-    /// The operation's end: `None` is the discard marker.
     fn finish_pr(&mut self, op: u64, outcome: std::result::Result<Option<Dv>, Fail>) {
         let Some(running) = self.prs.ops.remove(&op) else {
             return;
@@ -486,7 +461,6 @@ impl Actor {
         }
     }
 
-    /// `DevicePrRepository._event`.
     pub(super) fn pr_push(&mut self, channel: &str, payload: &Dv) {
         if !self.connected || self.disposed {
             return;
@@ -509,7 +483,6 @@ impl Actor {
             {
                 return;
             }
-            // A checkout also invalidates a multi-repo worktree's PRs.
             self.prs.bump(&key);
             self.prs.reads.remove(&key);
             self.prs.forget(&key);
@@ -523,13 +496,11 @@ impl Actor {
         }
         self.prs.bump(&key);
         if channel == "github:pr-status-event" {
-            // A live null is a confirmed clear.
             let observed = if row.get("status").is_null() {
                 Some(self.prs.observations.confirm_clear(&key))
             } else {
                 match self.prs.observations.observe(&key, row.get("status"), true) {
                     Ok(observed) => observed,
-                    // Dart threw in the listener.
                     Err(_) => return,
                 }
             };

@@ -8,7 +8,6 @@ import '../chats_view_model.dart';
 import '../pipelines/run_screen.dart';
 import 'pipelines_model.dart';
 
-/// Owns work observations for the visible chat, shown above its composer.
 class DeviceWorkComposer extends StatefulWidget {
   const DeviceWorkComposer({
     super.key,

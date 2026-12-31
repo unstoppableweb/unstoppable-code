@@ -17,6 +17,7 @@ import 'package:mobile/device_link/chats/state.dart';
 import 'package:mobile/device_link/protocol.dart';
 import 'computer_link_model.dart';
 import 'package:mobile/device_link/chats/settings_catalog.dart';
+import 'computer_connect/preview/preview_ports.dart';
 import 'computer_connect/composer_model.dart';
 import 'computer_connect/chat_feed_model.dart';
 
@@ -33,6 +34,7 @@ final class DeviceChatsViewModel extends ChangeNotifier {
     required ComputerActivity Function() createActivity,
     required this.createFiles,
     required this.composer,
+    this.preview,
   }) : activity = createActivity() {
     _questionSubscription = questionSource?.updates.listen((_) {
       if (!_disposed) notifyListeners();
@@ -73,17 +75,16 @@ final class DeviceChatsViewModel extends ChangeNotifier {
 
   final ComputerFiles Function() createFiles;
 
+  final ComputerPreview? preview;
+
   final ComputerActivity activity;
   final ComputerChatComposer composer;
 
-  /// The settings catalog (Home's new task reads it too).
   DeviceChatSettingsCatalog get settings => composer.settings;
 
-  /// The connection's revision, bumped by every online change.
   int get connectionRevision => _connectionRevision;
   DeviceChatReadMarker get readReceipts => chats.reader.readReceipts;
 
-  /// The selected chat's feed: its messages, rows and open turns.
   final ComputerChatFeed feed;
   void toggleTurn(String key) {
     feed.toggleTurn(key);
@@ -93,7 +94,6 @@ final class DeviceChatsViewModel extends ChangeNotifier {
   DeviceChatAttachments get attachments => chats.attachments;
   late final ComputerFiles files = createFiles();
 
-  /// Previews of images this phone sent, keyed by their computer paths.
   final attachmentThumbnails = AttachmentThumbnailCache();
   final _answering = <String>{};
   bool get deciding => _answering.isNotEmpty;
@@ -108,7 +108,6 @@ final class DeviceChatsViewModel extends ChangeNotifier {
         ),
   ];
 
-  /// Files the computer has open in this worktree, such as agent reports.
   List<ComputerFileTab> get fileTabs => files.tabs(state);
 
   Future<void> answer(String id, List<AskUserQuestionAnswer> answers) =>
@@ -219,7 +218,6 @@ final class DeviceChatsViewModel extends ChangeNotifier {
     return true;
   }
 
-  /// The composer drafts of this computer's chats.
   final DeviceChatDrafts drafts;
 
   String? _lastConfirmed;
@@ -366,9 +364,6 @@ final class DeviceChatsViewModel extends ChangeNotifier {
     }
   }
 
-  /// Sends the draft with [attachments], which must be uploaded. Returns
-  /// whether the computer has or may have the message: its files are then
-  /// spent, and a retry resends their paths.
   Future<bool> send({
     required DeviceChatRef chat,
     bool retry = false,
@@ -438,7 +433,6 @@ final class DeviceChatsViewModel extends ChangeNotifier {
   Future<void> loadSettings() =>
       _restoration ?? (_disposed ? Future.value() : composer.load());
 
-  /// Shows [pick] at once and saves it after the picks before it.
   Future<bool> changeSetting(DeviceChatRef ref, core.SettingsPick pick) =>
       canChangeSettings ? composer.change(ref, pick) : Future.value(false);
 

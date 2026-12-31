@@ -5,10 +5,6 @@ import 'package:mobile/ui/core/typography.dart';
 import '../icon/canopy_glyph.dart';
 import '../icon/canopy_icon.dart';
 
-/// Compact text action for section headers and small toolbars, with an
-/// optional leading icon.
-/// Keeps a 48px touch target around a 32px visual control. Text scaling can
-/// increase the control height without clipping the label.
 class CanopyMiniButton extends StatelessWidget {
   const CanopyMiniButton({
     super.key,

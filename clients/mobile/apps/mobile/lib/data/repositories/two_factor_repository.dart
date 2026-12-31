@@ -1,31 +1,19 @@
 import 'package:mobile/data/models/two_factor.dart';
 import 'package:mobile/data/services/two_factor_api_service.dart';
 
-/// Contract for reading and managing the account's TOTP two-factor state.
 abstract interface class TwoFactorRepository {
-  /// Reads the current enabled/disabled status.
   Future<TwoFactorStatus> fetchStatus();
 
-  /// Begins enrollment (provisions the secret + backup codes).
   Future<TwoFactorEnrollment> beginEnrollment({
     required String issuer,
     String? password,
   });
 
-  /// Confirms enrollment by verifying the first TOTP [code].
   Future<void> verifyEnrollment({required String code});
 
-  /// Disables two-factor authentication.
   Future<void> disable({String? password});
 }
 
-/// In-memory [TwoFactorRepository] for mock mode (no API config) and tests.
-///
-/// Starts disabled unless [initiallyEnabled] is set. [beginEnrollment] returns
-/// a deterministic sample secret and backup codes; [verifyEnrollment] accepts
-/// [validCode] and then reports enabled; [disable] flips back to disabled. The
-/// mock deliberately does not enforce the bearer re-auth wall — that constraint
-/// is server-side only.
 final class MockTwoFactorRepository implements TwoFactorRepository {
   MockTwoFactorRepository({
     this.validCode = '123456',
@@ -82,7 +70,6 @@ final class MockTwoFactorRepository implements TwoFactorRepository {
 
 const String _mockSecret = 'JBSWY3DPEHPK3PXP';
 
-/// Live [TwoFactorRepository] backed by [TwoFactorApiService].
 final class HttpTwoFactorRepository implements TwoFactorRepository {
   const HttpTwoFactorRepository({required this.service});
 

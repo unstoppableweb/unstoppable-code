@@ -3,7 +3,6 @@ import 'package:mobile/services/app_build_info.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/dimens.dart';
 
-/// Installed app metadata at the end of Settings.
 class AppVersionFooter extends StatefulWidget {
   const AppVersionFooter({super.key});
 

@@ -6,17 +6,13 @@ import 'package:mobile/services/analytics/product_analytics.dart';
 import 'package:mobile/services/app_build_info.dart';
 import 'package:posthog_flutter/posthog_flutter.dart';
 
-/// PostHog-backed [ProductAnalytics]. Anonymous only: the SDK's own anonymous
-/// distinct id, never `identify()`, no person profiles, no GeoIP.
 final class PostHogProductAnalytics implements ProductAnalytics {
   PostHogProductAnalytics._(this._buildInfo, this._isStaging);
 
   final Future<AppBuildInfo?> _buildInfo;
 
-  /// Read at capture time: the API environment can change after launch.
   final bool Function() _isStaging;
 
-  /// Everything except explicit [capture] calls is switched off.
   static PostHogConfig sdkConfig(ProductAnalyticsConfig config) =>
       PostHogConfig(config.projectKey)
         ..host = config.resolvedHost
@@ -44,10 +40,6 @@ final class PostHogProductAnalytics implements ProductAnalytics {
     );
   }
 
-  /// The final property map for one event: the caller's [properties], build
-  /// context when [info] loaded, then the fixed GeoIP opt-out and environment
-  /// tag. The last two are applied after the caller's values so they cannot
-  /// be overridden.
   @visibleForTesting
   static Map<String, Object> eventProperties(
     Map<String, Object> properties,
@@ -69,8 +61,6 @@ final class PostHogProductAnalytics implements ProductAnalytics {
     unawaited(_send(event, properties));
   }
 
-  /// Turns the SDK on or off for the Usage analytics choice in Settings.
-  /// Events the SDK queued before [enabled] went false may still flush.
   Future<void> setEnabled(bool enabled) async {
     try {
       if (enabled) {

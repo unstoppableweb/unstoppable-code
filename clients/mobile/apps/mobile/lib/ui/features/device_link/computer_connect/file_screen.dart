@@ -9,9 +9,6 @@ import 'package:path_provider/path_provider.dart';
 import '../chats_view_model.dart';
 import 'files_model.dart';
 
-/// [FileViewerScreen] for a file the computer has open in a worktree, read
-/// over the computer connection. Reads are stateless, so a reconnect resumes
-/// them; while offline the viewer shows its offline notice.
 class DeviceFileScreen extends StatefulWidget {
   const DeviceFileScreen({
     super.key,
@@ -23,7 +20,6 @@ class DeviceFileScreen extends StatefulWidget {
   final DeviceChatsViewModel model;
   final ComputerFileLocation location;
 
-  /// Where downloads of files the viewer cannot preview go.
   final DownloadsPlatform downloads;
 
   @override

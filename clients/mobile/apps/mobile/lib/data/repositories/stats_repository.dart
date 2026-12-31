@@ -1,18 +1,7 @@
 import 'package:mobile/data/protocol/generated/usage.dart';
 import 'package:mobile/data/services/stats_api_service.dart';
 
-/// Abstraction over the organization usage/statistics backend.
-///
-/// [MockStatsRepository] backs the Overview UI today; a real implementation
-/// (hitting `GET /api/account/organizations/{orgId}/usage`) will implement
-/// this same interface once the endpoint is wired.
 abstract interface class StatsRepository {
-  /// Fetches the usage dashboard for the trailing [window] at [granularity];
-  /// both default to 7 days / daily when null.
-  ///
-  /// [scope] selects org-wide vs a specific sub-team; when
-  /// [TelemetryUsageScope.team], [teamId] (the sub-team externalId) must be
-  /// supplied. Both default to org scope when null.
   Future<TeamUsageResponse> fetchUsage({
     Duration? window,
     TelemetryTimeGranularity? granularity,
@@ -21,11 +10,6 @@ abstract interface class StatsRepository {
   });
 }
 
-/// In-memory [StatsRepository] returning a representative sample payload.
-///
-/// All tab collections are populated (`headline`, `mostExpensiveRuns`,
-/// cost/token buckets, tool categories, event status counts, impact,
-/// leaderboard, and pipelines) so every stats tab has data to render.
 final class MockStatsRepository implements StatsRepository {
   MockStatsRepository({this.latency = const Duration(milliseconds: 600)});
 
@@ -43,7 +27,6 @@ final class MockStatsRepository implements StatsRepository {
   }
 }
 
-/// Live [StatsRepository] backed by [StatsApiService].
 final class HttpStatsRepository implements StatsRepository {
   const HttpStatsRepository({required this.service, required this.orgId});
 
@@ -66,7 +49,6 @@ final class HttpStatsRepository implements StatsRepository {
 }
 
 const TeamUsageResponse _sampleUsage = TeamUsageResponse(
-  // Mirrors the six server-hard-coded Overview headline cards, in order.
   headline: [
     TelemetryHeadlineCard(
       key: 'totalCostUsd',

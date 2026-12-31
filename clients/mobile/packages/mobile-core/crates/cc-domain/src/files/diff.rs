@@ -1,24 +1,13 @@
-//! A changed file's diff: the bounded LCS that builds display hunks from
-//! the desktop's before and after text (`text_diff.dart`
-//! `displayTextDiff`), the unified-diff line classifier
-//! (`unified_diff_lines.dart`) and the diff screen's line limits.
 use super::utf16_len;
 
-/// `kRemoteFileDiffMaxLines`: lines classified before the rest is cut.
 pub const MAX_LINES: usize = 5000;
-/// `kRemoteFileDiffMaxCharactersPerLine`, in UTF-16 units.
 pub const MAX_CHARACTERS_PER_LINE: usize = 1000;
-/// The LCS table bound, in cells.
 const MAX_CELLS: usize = 1_000_000;
 
-/// The edit region is too large to compare on the phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooLarge;
 
-/// `displayTextDiff(before, after, context:)`: unified hunks, or empty when
-/// the texts' lines are equal.
 pub fn display_text_diff(before: &str, after: &str, context: usize) -> Result<String, TooLarge> {
-    // A line and whether it is the last line without a newline.
     fn lines(text: &str) -> Vec<(&str, bool)> {
         if text.is_empty() {
             return Vec::new();
@@ -91,7 +80,6 @@ pub fn display_text_diff(before: &str, after: &str, context: usize) -> Result<St
             _ => ranges.push((start, end)),
         }
     }
-    // Lines of the old and new text before each edit.
     let mut old_before = vec![0usize; edits.len() + 1];
     let mut new_before = vec![0usize; edits.len() + 1];
     for (k, (kind, _)) in edits.iter().enumerate() {
@@ -119,7 +107,6 @@ pub fn display_text_diff(before: &str, after: &str, context: usize) -> Result<St
     Ok(patch)
 }
 
-/// `UnifiedDiffLineKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
     Add,
@@ -129,14 +116,12 @@ pub enum DiffLineKind {
     Context,
 }
 
-/// One classified patch line; `text` keeps its `+`/`-`/space marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub text: String,
 }
 
-/// File-section headers outside a hunk body.
 const META_PREFIXES: [&str; 13] = [
     "diff ",
     "index ",
@@ -189,8 +174,6 @@ fn classify(text: &str, in_hunk: bool) -> DiffLineKind {
     }
 }
 
-/// `classifyUnifiedDiffLinesBounded`: at most `max_lines` lines, and
-/// whether any were left out.
 pub fn classify_bounded(patch: &str, max_lines: usize) -> (Vec<DiffLine>, bool) {
     let mut lines = Vec::new();
     if patch.is_empty() {
@@ -224,9 +207,6 @@ pub fn classify_bounded(patch: &str, max_lines: usize) -> (Vec<DiffLine>, bool) 
     (lines, false)
 }
 
-/// `stripUnifiedDiffFileHeaders`: drops headers that restate the screen's
-/// own; keeps rename, copy and mode metadata, `Binary files … differ` and
-/// `\ No newline at end of file`.
 pub fn strip_file_headers(lines: Vec<DiffLine>) -> Vec<DiffLine> {
     lines
         .into_iter()
@@ -238,20 +218,13 @@ pub fn strip_file_headers(lines: Vec<DiffLine>) -> Vec<DiffLine> {
         .collect()
 }
 
-/// What the diff screen draws of a patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Displayed {
     pub lines: Vec<DiffLine>,
-    /// Lines past [`MAX_LINES`] were left out.
     pub truncated: bool,
-    /// A line was cut at [`MAX_CHARACTERS_PER_LINE`].
     pub line_length_truncated: bool,
 }
 
-/// The diff screen's lines: classified up to [`MAX_LINES`], file headers
-/// stripped, each line cut to [`MAX_CHARACTERS_PER_LINE`] UTF-16 units
-/// with an ellipsis. A cut that splits a surrogate pair drops its high
-/// half (Dart kept a lone surrogate, which renders as a replacement).
 pub fn display_lines(patch: &str) -> Displayed {
     let (lines, truncated) = classify_bounded(patch, MAX_LINES);
     let lines = strip_file_headers(lines);

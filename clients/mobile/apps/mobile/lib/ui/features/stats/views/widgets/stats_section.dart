@@ -9,11 +9,8 @@ import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/stats/stats_aggregation.dart';
 
-/// Tabular figures, so numbers in a column line up and don't jitter.
 const statsFigures = [...AppTypography.features, FontFeature.tabularFigures()];
 
-/// A section heading inside a Statistics section, with an optional quiet
-/// summary at its end, such as a total.
 class StatsHeading extends StatelessWidget {
   const StatsHeading(this.title, {super.key, this.trailing});
 
@@ -55,8 +52,6 @@ class StatsHeading extends StatelessWidget {
   }
 }
 
-/// A Statistics section's content: its blocks stacked with the page's
-/// rhythm, each entering once in turn when the section first appears.
 class StatsSectionBody extends StatelessWidget {
   const StatsSectionBody({super.key, required this.children});
 
@@ -75,7 +70,6 @@ class StatsSectionBody extends StatelessWidget {
   );
 }
 
-/// A small pill: a count, a status or a trend.
 class StatsPill extends StatelessWidget {
   const StatsPill({
     super.key,
@@ -120,7 +114,6 @@ class StatsPill extends StatelessWidget {
   }
 }
 
-/// A section with nothing to show for the range: a quiet card that says so.
 class StatsEmptyCard extends StatelessWidget {
   const StatsEmptyCard({super.key, required this.glyph, required this.message});
 
@@ -157,7 +150,6 @@ class StatsEmptyCard extends StatelessWidget {
   }
 }
 
-/// `Last 7 days` / `Today` label for a usage [range].
 String rangeLabel(TeamUsageResponseRange range) {
   final start = DateTime.tryParse(range.startIso);
   final end = DateTime.tryParse(range.endIso);
@@ -166,7 +158,6 @@ String rangeLabel(TeamUsageResponseRange range) {
   return days > 0 ? 'Last $days days' : 'Last 24 hours';
 }
 
-/// The solid ink for a status [tone], from the operational vocabulary.
 Color statusToneInk(BuildContext context, StatusTone tone) {
   final status = StatusColors.of(context);
   return switch (tone) {
@@ -177,7 +168,6 @@ Color statusToneInk(BuildContext context, StatusTone tone) {
   };
 }
 
-/// A wash of [ink] behind a glyph or label in that ink.
 Color statsWash(BuildContext context, Color ink) => ink.withValues(
   alpha: Theme.of(context).brightness == Brightness.dark ? 0.18 : 0.12,
 );

@@ -83,16 +83,13 @@ enum TelemetryUsageScope {
       );
 }
 
-/// One billed-cost rollup row grouped by provider + normalized plan key. No per-account rows are exposed; `accountCount` is the distinct-account tally.
 class SubscriptionPlanUsageRow {
   const SubscriptionPlanUsageRow({required this.accountCount, required this.billedUsd, this.effectiveMonthlyUsd, required this.label, required this.monthsActive, required this.planKey, required this.provider});
 
   final num accountCount;
-  /// Estimated billed cost for this plan across the range.
   final num billedUsd;
   final num? effectiveMonthlyUsd;
   final String label;
-  /// Total distinct account-months of activity across the range.
   final num monthsActive;
   final String planKey;
   final TelemetryProvider provider;
@@ -108,12 +105,10 @@ class SubscriptionPlanUsageRow {
       );
 }
 
-/// One cost time-series bucket keyed by provider or model.
 class TelemetryCostBucket {
   const TelemetryCostBucket({required this.bucketStartIso, required this.key, required this.totalCostUsd});
 
   final String bucketStartIso;
-  /// Provider or model name.
   final String key;
   final num totalCostUsd;
 
@@ -124,7 +119,6 @@ class TelemetryCostBucket {
       );
 }
 
-/// Turn counts grouped by event type + terminal status.
 class TelemetryEventStatusCount {
   const TelemetryEventStatusCount({required this.count, required this.eventType, required this.status});
 
@@ -139,40 +133,24 @@ class TelemetryEventStatusCount {
       );
 }
 
-/// A single most-expensive session for the click-through panel.
 class TelemetryExpensiveRun {
   const TelemetryExpensiveRun({this.authorName, required this.branchName, this.durationMs, required this.eventType, required this.inputTokens, required this.label, this.model, required this.outputTokens, this.prUrl, required this.provider, required this.sessionId, required this.startedAtIso, required this.status, required this.totalCostUsd, this.transcriptSessionId, required this.turnCount, required this.worktreeId});
 
-  /// `users.name` for the attribution actor; null → render "Unknown".
   final String? authorName;
   final String branchName;
-  /// Summed per-turn agent durations across the session in ms; null when unrecorded.
   final num? durationMs;
-  /// Raw turn event-type enum value from the latest turn, e.g. "WORKTREE_CHAT".
   final String eventType;
-  /// Summed across all of the session's turns.
   final num inputTokens;
-  /// From the session's latest turn.
   final String label;
-  /// From the session's latest turn.
   final String? model;
-  /// Summed across all of the session's turns.
   final num outputTokens;
-  /// Most-recent PR url for the worktree, when one exists.
   final String? prUrl;
-  /// From the session's latest turn.
   final String provider;
-  /// Stable per-session id: `${worktreeExternalId}:${sessionKey}`.
   final String sessionId;
-  /// Most-recent turn start (`MAX(started_at)`) across the session.
   final String startedAtIso;
-  /// Raw turn status enum value from the latest turn, e.g. "SUCCESS" / "FAILURE".
   final String status;
-  /// Summed across all of the session's turns.
   final num totalCostUsd;
-  /// The canonical organization transcript session ID (or null when the session has no shared transcript), set only for an organization owner with the transcript browser on. Absent for every other viewer.
   final String? transcriptSessionId;
-  /// Number of turns summed into this session.
   final num turnCount;
   final String worktreeId;
 
@@ -197,14 +175,11 @@ class TelemetryExpensiveRun {
       );
 }
 
-/// A headline metric card with an optional prior-window value for trend.
 class TelemetryHeadlineCard {
   const TelemetryHeadlineCard({required this.key, required this.label, this.previousValue, required this.unit, required this.value});
 
-  /// Stable key, e.g. `totalCostUsd` / `totalTokens` / `turns`.
   final String key;
   final String label;
-  /// Prior comparison-window value; null when no comparison applies.
   final num? previousValue;
   final TelemetryCardUnit unit;
   final num value;
@@ -218,13 +193,11 @@ class TelemetryHeadlineCard {
       );
 }
 
-/// One Impact time-series bucket keyed by person (display name, or `Others` for the folded remainder beyond the charted top contributors). Each person's values across all buckets sum to their leaderboard `impactScore`, so a stacked chart of these buckets reads as the team's total impact over time.
 class TelemetryImpactBucket {
   const TelemetryImpactBucket({required this.bucketStartIso, required this.impactScore, required this.key});
 
   final String bucketStartIso;
   final num impactScore;
-  /// Person display name, or `Others` for the folded remainder.
   final String key;
 
   factory TelemetryImpactBucket.fromJson(Map<String, dynamic> json) => TelemetryImpactBucket(
@@ -234,7 +207,6 @@ class TelemetryImpactBucket {
       );
 }
 
-/// Per-pipeline usage rollup derived from `pipeline_agent_turn` turns.
 class TelemetryPipelineUsage {
   const TelemetryPipelineUsage({required this.agentTimeMs, required this.clientPipelineId, required this.inputTokens, required this.outputTokens, this.pipelineName, required this.runCount, required this.totalCostUsd, required this.turnCount});
 
@@ -242,9 +214,7 @@ class TelemetryPipelineUsage {
   final String clientPipelineId;
   final num inputTokens;
   final num outputTokens;
-  /// Friendly pipeline name resolved from pipeline_runs; null if unresolved.
   final String? pipelineName;
-  /// Distinct pipeline execution count.
   final num runCount;
   final num totalCostUsd;
   final num turnCount;
@@ -261,7 +231,6 @@ class TelemetryPipelineUsage {
       );
 }
 
-/// One token time-series bucket keyed by provider or model.
 class TelemetryTokenBucket {
   const TelemetryTokenBucket({required this.bucketStartIso, required this.cacheCreationInputTokens, required this.cacheReadInputTokens, required this.inputTokens, required this.key, required this.outputTokens});
 
@@ -269,7 +238,6 @@ class TelemetryTokenBucket {
   final num cacheCreationInputTokens;
   final num cacheReadInputTokens;
   final num inputTokens;
-  /// Provider or model name.
   final String key;
   final num outputTokens;
 
@@ -283,7 +251,6 @@ class TelemetryTokenBucket {
       );
 }
 
-/// Tool usage rolled up by category.
 class TelemetryToolCategoryTotal {
   const TelemetryToolCategoryTotal({required this.toolCategory, required this.total});
 
@@ -296,64 +263,41 @@ class TelemetryToolCategoryTotal {
       );
 }
 
-/// Per-person leaderboard row for the People tab. Every field is a plain serializable number/string/null derived from owner-scoped plaintext rollup columns. `impactScore` is the headline KPI; the `prImpactRaw` / `deliveryImpactRaw` / `executionBonus` / `agentWorkBonus` breakdown fields back the header tooltip. The remaining fields are PR-, plan-, worktree-, pipeline-, Cowork-delivery-, and turn-derived aggregates the table sorts on.
 class TelemetryUserLeaderboardRow {
   const TelemetryUserLeaderboardRow({required this.agentTurns, required this.agentWorkBonus, required this.agentWorkUnits, required this.avgCycleTimeMs, required this.avgPrSize, required this.cacheCreationInputTokens, required this.cacheReadInputTokens, required this.changedFiles, required this.checksDecided, required this.checksPassing, required this.deliveryArtifacts, required this.deliveryEntries, required this.deliveryEntriesDone, required this.deliveryEntriesWithTicket, required this.deliveryExternalActions, required this.deliveryImpactRaw, required this.deliverySharedRuns, required this.executionBonus, required this.impactScore, required this.inputTokens, required this.linesChanged, required this.outputTokens, required this.pipelineAgentSteps, required this.pipelineAvgRunMs, required this.pipelineDistinctPipelines, required this.pipelineRetries, required this.pipelineRuns, required this.pipelineRunsCancelled, required this.pipelineRunsFailed, required this.pipelineRunsSucceeded, required this.plansCreated, required this.plansImplemented, required this.prImpactRaw, required this.prsCreated, required this.prsMerged, required this.prsOpen, required this.prsWithTicket, required this.toolUseCount, required this.totalCostUsd, required this.turnCount, this.userId, this.userName, required this.worktreesCreated});
 
-  /// Terminal primary-work transcript turns in range.
   final num agentTurns;
-  /// Soft-capped bonus for terminal primary agent work in range.
   final num agentWorkBonus;
-  /// Agent turns plus the weighted tool-call modulation used for Impact.
-  ///
-  /// Currently serialized for score auditability rather than display: it is the only field that makes `agentWorkBonus` reproducible from the row (the tool weights and soft cap are server-side), so support and score disputes can be settled without re-querying. No UI surface reads it yet.
   final num agentWorkUnits;
-  /// Mean (mergedAt - openedAt) over merged PRs with both timestamps; 0 when none.
   final num avgCycleTimeMs;
-  /// Mean (additions + deletions) over the user's PRs; 0 when none.
   final num avgPrSize;
   final num cacheCreationInputTokens;
   final num cacheReadInputTokens;
   final num changedFiles;
   final num checksDecided;
   final num checksPassing;
-  /// Σ WRITE_EDIT + FILE_ADD + FILE_EDIT tool counts over scoring entries.
   final num deliveryArtifacts;
-  /// Work Entries that scored above the floor (substantive or engaged).
   final num deliveryEntries;
-  /// Scoring entries the user marked Done.
   final num deliveryEntriesDone;
-  /// Scoring entries whose label carries a Linear-style ticket id.
   final num deliveryEntriesWithTicket;
-  /// Σ MCP tool counts over scoring entries.
   final num deliveryExternalActions;
-  /// Non-code delivery track: Σ per-Cowork-Work-Entry points (after the entry-count soft cap) + the capped shared-run bonus.
   final num deliveryImpactRaw;
-  /// Cowork shared runs in range (the bonus is capped at `deliveryEntries`).
   final num deliverySharedRuns;
-  /// +1 per implemented plan in range, capped at prsMerged.
   final num executionBonus;
-  /// Composite headline KPI: `round1(prImpactRaw + deliveryImpactRaw + executionBonus + agentWorkBonus)`.
   final num impactScore;
   final num inputTokens;
   final num linesChanged;
   final num outputTokens;
-  /// Σ executed agent steps over completed runs; Detailed-only, not scored.
   final num pipelineAgentSteps;
-  /// Mean run_duration_ms over completed runs; 0 when none.
   final num pipelineAvgRunMs;
-  /// Distinct pipeline_id values across the user's completed runs.
   final num pipelineDistinctPipelines;
-  /// Σ retry_count over completed runs.
   final num pipelineRetries;
-  /// Completed pipeline runs in range.
   final num pipelineRuns;
   final num pipelineRunsCancelled;
   final num pipelineRunsFailed;
   final num pipelineRunsSucceeded;
   final num plansCreated;
   final num plansImplemented;
-  /// Σ per-merged-PR base points + linkage/cross-repo bonuses.
   final num prImpactRaw;
   final num prsCreated;
   final num prsMerged;
@@ -362,7 +306,6 @@ class TelemetryUserLeaderboardRow {
   final num toolUseCount;
   final num totalCostUsd;
   final num turnCount;
-  /// Member externalId; null when the actor is no longer resolvable.
   final String? userId;
   final String? userName;
   final num worktreesCreated;
@@ -414,7 +357,6 @@ class TelemetryUserLeaderboardRow {
       );
 }
 
-/// Flag-gated Auto comparison over the same scope, range, and user filter.
 class TeamUsageResponseAutoRoutingSavings {
   const TeamUsageResponseAutoRoutingSavings({this.actualWithAutoCostUsd, required this.autoTurnCount, this.benchmarkEstimatedExecutionCostUsd, required this.comparableTurnCount, this.netEstimatedSavingsUsd, this.previousNetEstimatedSavingsUsd, this.routingCostUsd, this.selectedExecutionCostUsd});
 
@@ -422,9 +364,7 @@ class TeamUsageResponseAutoRoutingSavings {
   final num autoTurnCount;
   final num? benchmarkEstimatedExecutionCostUsd;
   final num comparableTurnCount;
-  /// Period-total net savings, clamped at 0: a period where Auto cost more reads as saving nothing. It can therefore exceed `benchmarkEstimatedExecutionCostUsd - actualWithAutoCostUsd`.
   final num? netEstimatedSavingsUsd;
-  /// Prior-window  {@link  netEstimatedSavingsUsd  } , clamped the same way.
   final num? previousNetEstimatedSavingsUsd;
   final num? routingCostUsd;
   final num? selectedExecutionCostUsd;
@@ -441,19 +381,14 @@ class TeamUsageResponseAutoRoutingSavings {
       );
 }
 
-/// Estimated subscription billing derived from the plan types the team actually used. Omitted entirely when zero subscription accounts were attributed in the range (honest empty state — observed cost still shows).
 class TeamUsageResponseBilledCost {
   const TeamUsageResponseBilledCost({required this.byBucket, required this.plans, this.previousTotalUsd, required this.savingsUsd, required this.totalUsd, required this.unpricedAccountCount});
 
   final List<TelemetryCostBucket> byBucket;
-  /// Per-plan rollup rows grouped by provider + plan key.
   final List<SubscriptionPlanUsageRow> plans;
-  /// Prior comparison-window billed total; null when no comparison applies.
   final num? previousTotalUsd;
-  /// Observed minus billed for the range; may be negative.
   final num savingsUsd;
   final num totalUsd;
-  /// Count of active accounts whose plan has no price (catalog + override).
   final num unpricedAccountCount;
 
   factory TeamUsageResponseBilledCost.fromJson(Map<String, dynamic> json) => TeamUsageResponseBilledCost(
@@ -480,28 +415,22 @@ class TeamUsageResponseRange {
       );
 }
 
-/// Full team usage dashboard payload for a scope/range/filter.
 class TeamUsageResponse {
   const TeamUsageResponse({this.autoRoutingSavings, this.billedCost, required this.byUser, required this.costByModel, required this.costByProvider, required this.eventTypeStatusCounts, this.filterUserId, required this.headline, required this.impactByUser, required this.mostExpensiveRuns, required this.pipelines, required this.range, required this.scope, this.teamId, required this.tokensByModel, required this.tokensByProvider, required this.toolCategoryTotals});
 
-  /// Flag-gated Auto comparison over the same scope, range, and user filter.
   final TeamUsageResponseAutoRoutingSavings? autoRoutingSavings;
-  /// Estimated subscription billing derived from the plan types the team actually used. Omitted entirely when zero subscription accounts were attributed in the range (honest empty state — observed cost still shows).
   final TeamUsageResponseBilledCost? billedCost;
   final List<TelemetryUserLeaderboardRow> byUser;
   final List<TelemetryCostBucket> costByModel;
   final List<TelemetryCostBucket> costByProvider;
   final List<TelemetryEventStatusCount> eventTypeStatusCounts;
-  /// Active attribution-user filter (member externalId), or null.
   final String? filterUserId;
   final List<TelemetryHeadlineCard> headline;
-  /// Team Impact over time: per-person impact bucketed by `range.granularity`.
   final List<TelemetryImpactBucket> impactByUser;
   final List<TelemetryExpensiveRun> mostExpensiveRuns;
   final List<TelemetryPipelineUsage> pipelines;
   final TeamUsageResponseRange range;
   final TelemetryUsageScope scope;
-  /// Sub-team externalId when scoped to a team; null for org-wide.
   final String? teamId;
   final List<TelemetryTokenBucket> tokensByModel;
   final List<TelemetryTokenBucket> tokensByProvider;

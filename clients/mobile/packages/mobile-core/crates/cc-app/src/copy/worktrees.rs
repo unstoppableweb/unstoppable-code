@@ -1,33 +1,17 @@
-//! Worktree creation and archive copy (P8), from
-//! `device_link/worktrees/{creation,archive}.dart`.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CopyKey {
-    /// A creation while the computer is not connected.
     ConnectFirst,
-    /// A creation in a project whose last creation was not confirmed.
     CreationNotConfirmed,
-    /// Another attempt is creating a worktree in the project.
     AlreadyCreating,
-    /// The project is no longer listed (or hidden, or archived).
     ProjectGone,
-    /// A Cowork project has no worktrees.
     ChooseCodeProject,
-    /// The connection changed while a creation was running.
     ConnectionChanged,
-    /// The created worktree's setup needs the desktop.
     SetupNeedsAttention,
-    /// The desktop reported a failed worktree setup.
     SetupFailed,
-    /// The computer went offline while a creation waited for its setup.
     ReconnectToCheck,
-    /// A created worktree without a branch name.
     NewTask,
-    /// The worktree to archive is no longer listed.
     WorktreeGone,
-    /// The desktop answered an archive with `success: false`.
     ArchiveFailed,
-    /// A reply did not have the shape the reader requires.
     InvalidMessage,
 }
 

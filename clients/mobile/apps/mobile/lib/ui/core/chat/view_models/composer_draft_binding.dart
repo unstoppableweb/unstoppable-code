@@ -3,8 +3,6 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:mobile/data/models/chat_drafts.dart';
 
-/// Keeps one composer's text saved under the [DraftTarget] it is showing
-/// (CAN-3556). Each chat gets its own draft back when the user returns.
 final class ComposerDraftBinding {
   ComposerDraftBinding({required this._controller, required this._store}) {
     _controller.addListener(_save);
@@ -30,9 +28,6 @@ final class ComposerDraftBinding {
     _loading = false;
   }
 
-  /// Like [bind], except that text typed while nothing was bound (a draft
-  /// whose target was not known yet) is kept: it becomes [target]'s draft,
-  /// after any text already saved there.
   void adopt(DraftTarget target, {ComposerDraftHandoff? returningFrom}) {
     final retained = returningFrom != null && returningFrom.target == target
         ? returningFrom
@@ -57,17 +52,12 @@ final class ComposerDraftBinding {
     _store.setDraft(target, text);
   }
 
-  /// Unbinds without clearing the saved source. The returned acknowledgement
-  /// clears it only after the next composer has persisted its copy, and only
-  /// if nobody has edited the source since this handoff.
   ComposerDraftHandoff retainForHandoff() {
     final handoff = ComposerDraftHandoff(_target, _controller.text, _store);
     _target = null;
     return handoff;
   }
 
-  /// Hands the text to another composer: forgets what is saved under the
-  /// current target and unbinds, leaving the controller as it is.
   void release() {
     final target = _target;
     _target = null;
@@ -96,8 +86,6 @@ final class ComposerDraftBinding {
   }
 }
 
-/// Saved source of a destination handoff. Returning to it cancels delayed
-/// cleanup, including acknowledgements already waiting for another store flush.
 final class ComposerDraftHandoff {
   ComposerDraftHandoff(this.target, this.text, this._store);
 

@@ -1,14 +1,3 @@
-// CAN-7218 baseline: the turn footer of a completed Computer connect turn and
-// the worktree row's long-press menu.
-// CAN_7218_STAGE=before|after flutter test tool/can_7218/baseline_capture_test.dart --update-goldens
-// `before` renders without the turn feedback and space notification scopes,
-// `after` mounts them through the harness wrapper. Both color modes are
-// captured on each run; `after` is the default stage.
-//
-// Caveat: this file names the feature scopes, so it cannot compile on the
-// tree from before they were restored. `before` is the render without the
-// providers, which is what the shipped UI shows when they are not mounted,
-// not a capture of the older tree.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -31,7 +20,6 @@ import '../../test/support/reduced_motion.dart';
 
 const _root = ValueKey('can-7218-root');
 
-/// Serves one writable policy; the menu never loads it.
 final class _Policies implements SpaceNotificationsRepository {
   static final _policy = SpaceNotificationPolicy(
     spaceId: 'space-wt',
@@ -70,7 +58,6 @@ void main() {
     )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   });
 
-  /// The whole app, overlays included, so menus and sheets are captured.
   Future<void> capture(WidgetTester tester, String name, String mode) async {
     expect(tester.takeException(), isNull);
     await expectLater(

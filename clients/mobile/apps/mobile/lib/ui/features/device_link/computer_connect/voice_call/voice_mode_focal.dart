@@ -15,10 +15,6 @@ import 'voice_mode_controller.dart';
 import 'voice_mode_presentation.dart';
 import 'voice_mode_state.dart';
 
-/// Who the person is talking to in a [size] circle: the chat's Bot glyph;
-/// for an Orchestrator chat from a computer that sends none, the
-/// Orchestrator's default glyph; otherwise the product mark, cropped round
-/// like the Bot glyphs so it sits evenly inside the rings.
 class VoiceModeIdentity extends StatelessWidget {
   const VoiceModeIdentity({
     super.key,
@@ -51,17 +47,6 @@ class VoiceModeIdentity extends StatelessWidget {
   }
 }
 
-/// The voice view's focal point: [identity] as a [size] circle inside an aura
-/// that is the call's level meter. Its rings and glow swell with the
-/// microphone's level while the person talks (in the info blue) and with the
-/// computer's while it speaks (in the special purple). A slowly turning
-/// dashed ring while the agent thinks or handed-off work runs, the calling
-/// halo ([VoiceCallingHalo]) while the call is placed and rings, a progress
-/// ring while reconnecting or downloading the speech models, and still with
-/// a muted badge while muted. Below 64px it draws a compact single ring for
-/// the bar. It animates with a ticker only while a level or the dashed ring
-/// moves, holds still with animations off (still colored by who talks), and
-/// draws nothing while the app is paused (no frames are drawn then).
 class VoiceModeFocal extends StatefulWidget {
   const VoiceModeFocal({
     super.key,
@@ -74,11 +59,8 @@ class VoiceModeFocal extends StatefulWidget {
   final VoiceModeController controller;
   final Widget identity;
 
-  /// The surface the focal sits on, which backs the identity and rims the
-  /// muted badge.
   final Color backdrop;
 
-  /// The identity circle's diameter; the aura spreads around it.
   final double size;
 
   @override
@@ -92,7 +74,6 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
   final _turn = ValueNotifier<double>(0);
   bool _animationsOff = false;
 
-  /// One turn of the dashed ring takes this long.
   static const _turnPeriod = Duration(seconds: 12);
 
   @override
@@ -124,7 +105,6 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
         (state.phase == VoiceModePhase.listening && state.handoffWorking);
   }
 
-  /// Which level drives the aura now, or null while it rests.
   double Function()? get _source {
     if (_animationsOff || _dashed) return null;
     final controller = widget.controller;
@@ -155,7 +135,6 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
     }
     final source = _source;
     if (source == null) return;
-    // Ease toward the latest sample: levels arrive about every 100 ms.
     final target = source().clamp(0.0, 1.0);
     final next = _level.value + (target - _level.value) * 0.3;
     if ((next - _level.value).abs() > 0.001) _level.value = next;
@@ -179,18 +158,12 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
     final box = size * (compact ? 1.5 : 1.8);
     final muted = state.phase == VoiceModePhase.muted;
     final percent = state.downloadPercent;
-    // The person in the info blue; the agent, and its thinking or
-    // handed-off work, in the special purple.
     final tint = voiceModeTalker(state) == VoiceModeTalker.person && !_dashed
         ? colors['fg-info']
         : colors['fg-special'];
-    // Every ring, the progress ring's included, starts at this radius, in
-    // halves of [size]: just outside the identity, as its halo.
     final halo = compact ? _Aura.compactHalo : _Aura.halo;
     final stroke = compact ? 2.0 : 3.0;
     final Widget aura = switch (state.phase) {
-      // Placing the call, and ringing: the calling halo, unless the
-      // computer must first download its speech models.
       VoiceModePhase.preparing || VoiceModePhase.calling
           when state.speechModels == null =>
         VoiceCallingHalo(
@@ -203,7 +176,6 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
       VoiceModePhase.preparing ||
       VoiceModePhase.calling ||
       VoiceModePhase.connecting => SizedBox.square(
-        // The indicator strokes inside its box.
         dimension: size * halo + stroke,
         child: CircularProgressIndicator(
           key: const ValueKey('voice-mode-focal-progress'),
@@ -214,8 +186,6 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
           backgroundColor: colors.border,
         ),
       ),
-      // The dashes are painted once and turned as a layer, so the slow turn
-      // composites each frame instead of repainting the ring.
       _ when _dashed => ValueListenableBuilder<double>(
         valueListenable: _turn,
         builder: (context, turn, ring) =>
@@ -257,9 +227,7 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
       ),
     };
     final badge = compact ? 16.0 : 32.0;
-    // The badge's center sits on the circle at 45°, down and to the right.
     final badgeInset = box / 2 - size / 2 * math.sqrt1_2 - badge / 2;
-    // The download's percentage is in the status line beside or under it.
     return SizedBox.square(
       key: const ValueKey('voice-mode-focal'),
       dimension: box,
@@ -268,9 +236,6 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
         clipBehavior: Clip.none,
         children: [
           aura,
-          // An opaque disc of the surface under the identity, so the glow
-          // never shows through a translucent disc and its edge stays
-          // crisp.
           DecoratedBox(
             decoration: BoxDecoration(
               color: widget.backdrop,
@@ -308,9 +273,6 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
   }
 }
 
-/// The aura around an identity of [diameter]: a soft glow and concentric
-/// rings in [color] that grow and brighten with [level], or a dashed ring
-/// turned by [dashedTurn] (a fraction of a full turn).
 class _Aura extends CustomPainter {
   const _Aura({
     required this.diameter,
@@ -321,8 +283,6 @@ class _Aura extends CustomPainter {
     this.dashedTurn,
   });
 
-  /// The first ring's radius, in halves of the identity's diameter: just
-  /// outside its circle, as its halo.
   static const halo = 1.2;
   static const compactHalo = 1.22;
 

@@ -1,20 +1,11 @@
-//! Turns, their liveness, timers and step counts (`turn_grouping.dart`,
-//! `chat_turn_liveness.dart`, `turn_timer.dart`).
-use super::{Part, Presented, Role, Status};
+use super::{Part, Presented, Role, Status, silence};
 use crate::dart::Dv;
 
-/// One conversational turn, by index into the presented messages: the
-/// prompt, every following non-user message, and which of them is the
-/// final answer (the last one with visible text).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
     pub user: Option<usize>,
     pub assistant: Vec<usize>,
-    /// Index into `assistant`.
     pub final_at: Option<usize>,
-    /// Indexes into `assistant` of voice mode turns, which stay beside the
-    /// final answer when the turn collapses: they are conversation, never
-    /// work (web's `isSystemTextMessage`, desktop's `collapsedTurnMessages`).
     pub kept: Vec<usize>,
 }
 
@@ -30,7 +21,6 @@ impl Turn {
             .map(|(_, m)| *m)
             .collect()
     }
-    /// The final answer and the voice mode turns, in transcript order.
     pub fn finals(&self) -> Vec<usize> {
         self.assistant
             .iter()
@@ -39,18 +29,15 @@ impl Turn {
             .map(|(_, m)| *m)
             .collect()
     }
-    /// `[?user, ...intermediate, ...finalMessages]`.
     pub fn ordered(&self) -> Vec<usize> {
         let mut out: Vec<usize> = self.user.into_iter().collect();
         out.extend(self.intermediate());
         out.extend(self.finals());
         out
     }
-    /// The turn's first row (`user ?? assistantMessages.first`).
     pub fn first(&self) -> usize {
         self.user.unwrap_or_else(|| self.assistant[0])
     }
-    /// Stable identity for expand/collapse state (`ChatTurn.key`).
     pub fn key<'a>(&self, messages: &'a [&Presented]) -> &'a str {
         let anchor = self
             .user
@@ -60,7 +47,6 @@ impl Turn {
     }
 }
 
-/// `groupChatTurns`.
 pub fn group(messages: &[&Presented]) -> Vec<Turn> {
     let mut turns = Vec::new();
     let mut user: Option<usize> = None;
@@ -70,7 +56,9 @@ pub fn group(messages: &[&Presented]) -> Vec<Turn> {
             let Some(rows) = assistant.take() else {
                 return;
             };
-            let final_at = rows.iter().rposition(|&i| messages[i].has_text());
+            let final_at = rows
+                .iter()
+                .rposition(|&i| messages[i].has_text() || silence::is_silent(messages[i]));
             let kept = rows
                 .iter()
                 .enumerate()
@@ -97,14 +85,12 @@ pub fn group(messages: &[&Presented]) -> Vec<Turn> {
     turns
 }
 
-/// One side of a voice mode turn: a system message the voice agent saved.
 pub fn is_voice_turn(message: &Presented) -> bool {
     message.role == Some(Role::System) && message.parts.iter().any(|p| p.kind == "voice_turn")
 }
 
-/// `hasRenderableContent`.
 pub fn renderable(message: &Presented) -> bool {
-    if message.has_text() || !message.attachments.is_empty() {
+    if message.has_text() || !message.attachments.is_empty() || silence::is_silent(message) {
         return true;
     }
     if message.role == Some(Role::User) && message.watcher_fired.is_some() {
@@ -124,8 +110,6 @@ pub fn renderable(message: &Presented) -> bool {
     })
 }
 
-/// A parsed `turn_timer` part (`TurnTimer`), epoch milliseconds of the
-/// desktop's clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnTimer {
     pub started_at: Option<i64>,
@@ -137,13 +121,11 @@ pub struct TurnTimer {
 }
 
 impl TurnTimer {
-    /// `TurnTimer.fromPart`.
     pub fn from_part(part: &Part) -> Option<Self> {
         if part.kind != "turn_timer" {
             return None;
         }
         let data = part.data.as_ref()?;
-        // `value is num ? value.toInt() : null`; Dart threw for NaN.
         #[allow(clippy::cast_possible_truncation)]
         let epoch = |key: &str| match data.get(key) {
             Dv::Int(n) => Some(*n),
@@ -167,7 +149,6 @@ impl TurnTimer {
     }
 }
 
-/// `findNewestTurnTimer`.
 pub fn newest_timer(messages: &[&Presented]) -> Option<TurnTimer> {
     messages
         .iter()
@@ -175,8 +156,6 @@ pub fn newest_timer(messages: &[&Presented]) -> Option<TurnTimer> {
         .find_map(|m| m.parts.iter().find_map(TurnTimer::from_part))
 }
 
-/// `isChatTurnRunning`: a completed timer settles its turn even when a
-/// tool row still streams.
 pub fn is_running(messages: &[&Presented]) -> bool {
     let mut streaming = false;
     let mut running_timer = false;
@@ -197,8 +176,6 @@ pub fn is_running(messages: &[&Presented]) -> bool {
         for timer in message.parts.iter().filter_map(TurnTimer::from_part) {
             carries_timer = true;
             if let Some(end) = timer.completed_at {
-                // A late timer from the previous turn must not settle a
-                // newer prompt.
                 if let Some(user) = user_at
                     && (end < user || (end == user && timer.started_at.is_some_and(|s| s < user)))
                 {
@@ -233,8 +210,6 @@ pub fn is_running(messages: &[&Presented]) -> bool {
     }
 }
 
-/// The collapsed steps card's categories, in the desktop chip order
-/// (`TurnStepCategory`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StepCategory {
     Messages,
@@ -267,7 +242,6 @@ pub enum StepCategory {
     Other,
 }
 
-/// `isComputerUseTool`.
 fn computer_use(part: &Part) -> bool {
     part.tool_family.as_deref() == Some("computer-use")
         || matches!(
@@ -276,7 +250,6 @@ fn computer_use(part: &Part) -> bool {
         )
 }
 
-/// `_toolCategory`.
 fn tool_category(part: &Part) -> StepCategory {
     use StepCategory as C;
     let name = part.tool_name().unwrap_or("");
@@ -331,15 +304,12 @@ fn tool_category(part: &Part) -> StepCategory {
         "Monitor" => C::Monitor,
         "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TodoWrite" => C::Tasks,
         "Task" | "Agent" | "SendMessage" | "TaskOutput" => C::Agent,
-        // `tool_family` already gives these names `ask-user`; this covers a
-        // part without a family.
         _ if super::is_ask_user_tool(name) => C::AskUser,
         _ if name.starts_with("mcp__") => C::Mcp,
         _ => C::Other,
     }
 }
 
-/// `summarizeTurnSteps`: the intermediate steps by category, in chip order.
 pub fn summarize(intermediate: &[&Presented]) -> Vec<(StepCategory, u32)> {
     let mut counts = std::collections::BTreeMap::<StepCategory, u32>::new();
     let mut bump = |c| *counts.entry(c).or_default() += 1;
@@ -359,7 +329,6 @@ pub fn summarize(intermediate: &[&Presented]) -> Vec<(StepCategory, u32)> {
     counts.into_iter().collect()
 }
 
-/// `hasCollapsibleIntermediate`.
 pub fn collapsible(intermediate: &[&Presented]) -> bool {
     intermediate
         .iter()

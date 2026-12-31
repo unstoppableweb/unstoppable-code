@@ -3,16 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/motion.dart';
 
-/// Fades [child] in and lifts it 8px into place once, when it first mounts,
-/// after [index] stagger steps. It never replays on rebuild and draws the
-/// child in place immediately under Reduce Motion.
 class CanopyEntrance extends StatefulWidget {
   const CanopyEntrance({super.key, required this.child, this.index = 0});
 
   final Widget child;
 
-  /// Position among siblings entering together; capped so long lists do
-  /// not keep the last rows waiting.
   final int index;
 
   @override

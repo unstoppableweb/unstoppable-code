@@ -27,7 +27,6 @@ String? explicitAgentModel(String? selection) {
   return AgentCatalogSelection.concrete(model) ? model : null;
 }
 
-/// Stored overrides are displayed as their Agent, without exposing the model.
 String? modelPickerSelectionId(String? selection) =>
     selectedAgentId(selection) ?? selection;
 
@@ -82,7 +81,6 @@ bool validAgentSelection(List<ModelOption> catalog, String? selection) {
           agent.agentSelection!.supportedModels.containsKey(model));
 }
 
-/// A transport choice retains the canonical route while taking hints from its concrete row.
 ModelOption? selectionModelOption(
   List<ModelOption> catalog,
   String? selection, {
@@ -97,7 +95,6 @@ ModelOption? selectionModelOption(
   return metadata.metadataRow?.forExecution(selection: selection!);
 }
 
-/// Portal sends cannot name a non-default harness; apply that selection first.
 String? agentModelSetupHarness(
   List<ModelOption> catalog,
   String? selection, {

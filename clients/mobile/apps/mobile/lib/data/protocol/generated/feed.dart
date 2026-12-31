@@ -20,7 +20,6 @@ List<T> _parseList<T>(dynamic json, T Function(dynamic) parse) {
   return List<T>.of(out, growable: false);
 }
 
-/// Who a feed item is attributed to. Resolved server-side from the row's `ownerUserId` / `createdByUserId`. `displayName` is null when the user can no longer be resolved (e.g. removed from the org).
 class FeedActor {
   const FeedActor({this.displayName, required this.userId});
 
@@ -69,11 +68,8 @@ sealed class FeedItem {
   });
 
   final FeedActor actor;
-  /// Stable, shareable permalink id. Unique within a scope.
   final String id;
-  /// ISO-8601 instant used for newest-first ordering.
   final String occurredAt;
-  /// Server `Worktree.externalId` this item belongs to, when applicable.
   final String? worktreeId;
 
   /// The discriminator identifying this item's concrete variant.
@@ -189,25 +185,20 @@ final class PrMergedFeedItem extends FeedItem {
   @override
   FeedItemType get type => FeedItemType.prMerged;
 
-  /// Diff stats (CAN-373 F1).
   final num? additions;
   final String? branchName;
   final num? changedFiles;
   final num? deletions;
-  /// All distinct models used for the actual work, most-recently-used first. Empty when no primary-work turn was correlated.
   final List<String> models;
   final String? planId;
-  /// Human-readable title of the correlated plan, for the plan chip.
   final String? planTitle;
   final num prNumber;
   final String prUrl;
   final String repoName;
   final String? runUrl;
-  /// Collaborative `/plans/{id}` link, when the plan was shared.
   final String? sharedPlanId;
   final String? summary;
   final String title;
-  /// Enrichment from the worktree's agent activity, when derivable.
   final num? totalCostUsd;
   final num? totalTokens;
 
@@ -359,18 +350,13 @@ final class RunSharedFeedItem extends FeedItem {
   @override
   FeedItemType get type => FeedItemType.runShared;
 
-  /// Model of the session, when known.
   final String? model;
   final String shareScope;
   final String sharedRunId;
-  /// Terminal status of the shared session (drives the card badge).
   final String status;
   final String title;
-  /// Number of tool invocations across the session's turns.
   final num toolUseCount;
-  /// Total cost of the session in USD, when recorded.
   final num? totalCostUsd;
-  /// Number of turns in the shared session.
   final num turnCount;
 
   factory RunSharedFeedItem.fromJson(Map<String, dynamic> j) {
@@ -435,7 +421,6 @@ final class WorktreeUpdatedFeedItem extends FeedItem {
   FeedItemType get type => FeedItemType.worktreeUpdated;
 
   final String branchName;
-  /// Latest synced summary; updated in place as the worktree evolves.
   final String? summary;
 
   factory WorktreeUpdatedFeedItem.fromJson(Map<String, dynamic> j) {
@@ -471,12 +456,9 @@ final class AgentSessionFeedItem extends FeedItem {
 
   final String clientChatId;
   final String? latestModel;
-  /// Latest turn status in the session (drives the card badge).
   final String latestStatus;
-  /// Number of tool invocations across the session's turns.
   final num? toolUseCount;
   final num? totalCostUsd;
-  /// The canonical organization transcript session ID, set only for an organization owner with the transcript browser on when the session has a shared transcript. Absent otherwise; older clients ignore it.
   final String? transcriptSessionId;
   final num turnCount;
 
@@ -570,7 +552,6 @@ final class RunFailedFeedItem extends FeedItem {
   final String? clientChatId;
   final String label;
   final String? model;
-  /// Always true — only emitted for the terminal failure of a session.
   final bool notificationWorthy;
   final String status;
 
@@ -590,7 +571,6 @@ final class RunFailedFeedItem extends FeedItem {
   }
 }
 
-/// One page of the feed. `nextCursor` is an opaque base64url keyset cursor; null when the page is the last one.
 class FeedPageResponse {
   const FeedPageResponse({required this.items, this.nextCursor});
 

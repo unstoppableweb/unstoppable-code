@@ -30,8 +30,6 @@ final class ComputerHomeLaunch {
   final WorkspaceContext context;
 }
 
-/// One context's Home draft: the composer's text controller, bound to the
-/// draft store.
 final class _HomeDraft {
   _HomeDraft(this.target, ChatDraftPort store) {
     _binding = ComposerDraftBinding(controller: controller, store: store)
@@ -52,8 +50,6 @@ final class _HomeDraft {
   }
 }
 
-/// Home's composer drafts of one computer, one per navigation context.
-/// Text controllers are widget state; the store keeps the text.
 final class ComputerHomeDrafts {
   ComputerHomeDrafts(this.computerId, this._store);
   final String computerId;
@@ -76,7 +72,6 @@ final class ComputerHomeDrafts {
       )
       .controller;
 
-  /// The controller of the context [contextId] names, if one exists.
   TextEditingController? existing(String contextId) => _drafts.values
       .where((d) => d.target.contextId == contextId)
       .firstOrNull
@@ -97,26 +92,19 @@ final class ComputerHomeDrafts {
   }
 }
 
-/// One computer session owns launch admission, scoped durable drafts and
-/// delivery observation. Replacing Home never releases an unresolved send
-/// or its draft.
 abstract interface class ComputerHomeLauncher implements Listenable {
   ComputerConnectController get controller;
   bool get busy;
   String? get error;
 
-  /// The chat of the computer's unconfirmed send, which blocks a launch.
   DeviceChatRef? get pendingRef;
   TextEditingController draftFor(WorkspaceContext context);
   void bindDraftStore(ChatDraftPort store);
 
-  /// Starts a launch from [choices]; `null` when none may start.
   Future<ComputerHomeLaunch?> begin(ComputerChatHomeModel choices);
 
-  /// Opens the unconfirmed send's chat in [context].
   Future<DeviceChatRef?> resume(WorkspaceContext context);
 
-  /// Leaves the launched or resumed chat.
   Future<void> finish();
   void dispose();
 }

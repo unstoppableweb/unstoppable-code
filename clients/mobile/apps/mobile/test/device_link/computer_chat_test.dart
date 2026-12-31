@@ -11,64 +11,42 @@ import 'package:computer_connect_core/computer_connect_core.dart'
         VoiceCapabilitiesView,
         VoiceEventView,
         VoiceStartView;
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/core/design-system/bot/bot_glyph.dart';
 import 'package:mobile/core/design-system/bot/bot_picture.dart';
 import 'package:mobile/device_link/desktop/ipc.dart';
+import 'package:mobile/services/voice_call_platform.dart';
+import 'package:mobile/ui/core/artifacts/artifact_link.dart';
+import 'package:mobile/ui/core/artifacts/artifact_web_view.dart';
+import 'package:mobile/ui/core/artifacts/artifacts_scope.dart';
+import 'package:mobile/ui/core/chat/visuals/chat_visual_row.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/theme.dart';
+import 'package:mobile/ui/features/device_link/chats_screen.dart';
 import 'package:mobile/ui/features/device_link/chats_view_model.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/account_model.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/home_bot_strip.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_greetings.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_bar.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_focal.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_state.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_view.dart';
+import 'package:mobile/ui/features/home/home_tab.dart';
+import 'package:mobile/ui/features/home/views/widgets/home_tab_stack.dart';
+import 'package:provider/provider.dart';
 
 import '../support/device_chat_harness.dart';
+import '../support/fake_artifact_page.dart';
+import '../support/fake_attachment_picker.dart';
 import '../support/fake_desktop_computer.dart';
 import '../support/fake_voice_call.dart';
 import '../support/rust_test_computer.dart';
 
-// Golden: a Computer connect chat on a connected computer shows the chat's
-// transcript and its sibling chats, a sent message reaches the computer and
-// the reply the computer streams back renders in the transcript, and the tabs
-// sheet switches to another chat's transcript. A question the desktop's own
-// question tool asks shows its card and a question row, and answering it
-// writes one answer. The production Rust core
-// connects to a scripted desktop that supplies the replies and pushes.
-//
-// CAN-8470: voice turns the computer saved in a chat, from desktop voice
-// mode or a phone's call, show when the chat opens: the person's words in a
-// user bubble and the voice agent's after the voice mode glyph.
-//
-// CAN-8980: the protocol a desktop's hello announces reaches the overview. A
-// Projects roster that cannot be read asks for a phone update only from a
-// desktop newer than the core was checked against; a refusal keeps its own
-// message.
-//
-// CAN-10020: the Orchestrator's image avatar the computer's `bots:list`
-// names after the hello reaches the phone's connection as its cloud URL, and
-// a `bots:changed` push (a picture stored, Reset) reads it again without a
-// reconnect, as it does the open Bot chat's identity. Drawn where the
-// picture can't load, the Orchestrator's own mark shows. The custom Bots it
-// lists after the Orchestrator reach the connection, which Home shows as
-// its Bot strip, and follow the same push. Every kind of Bot
-// glyph, and voice mode's product mark, is a circle, so it sits evenly
-// inside voice mode's round rings.
-//
-// A phone's voice call is placed like a phone call: the outgoing screen and
-// a ringback while the computer connects media and holds the greeting's
-// audio, answered only once both are ready, in either order, when the ring
-// stops before the microphone opens and the computer is told to begin. Any
-// end stops the ring, and a late ready, a second tap or a reconnect never
-// greets again. The greeting is an authored line for the phone's time of
-// day, names the person only from a safe display name, and picks up a call
-// to the same chat that just ended. A computer that predates it gets no
-// greeting and answers with its first live state.
 void main() {
   group('Voice mode call', () {
     const callId = 'call-1-0123456789abcdef';
@@ -168,8 +146,6 @@ void main() {
           expect(h.c.state.phase, VoiceModePhase.calling);
           expect(h.c.state.startedAt, isNull);
           expect(h.s.log, isNot(contains('control:begin')));
-          // A live state before greeting-ready doesn't answer a call that
-          // sent a greeting: only greeting-ready does, with begin.
           h.s.events_.add(
             const VoiceEventView.state(callId: callId, state: 'listening'),
           );
@@ -183,8 +159,6 @@ void main() {
         expect(h.s.greetingSent, contains('Aaron'));
         expect(h.c.state.phase, VoiceModePhase.speaking);
         expect(h.c.state.startedAt, isNotNull);
-        // Nothing the person said while it rang was sent; the ring stops
-        // before the microphone opens, and no connected chirp plays.
         final log = h.p.log;
         expect(log.indexOf('mic:false'), lessThan(log.indexOf('ring-stop')));
         expect(log.indexOf('ring-stop'), lessThan(log.indexOf('mic:true')));
@@ -241,7 +215,6 @@ void main() {
       expect(answered.p.log.where((e) => e == 'ring'), hasLength(1));
       expect(answered.s.log.where((e) => e == 'control:begin'), hasLength(1));
       await answered.c.end();
-      // The next call is a new attempt with a different line.
       await answered.c.start();
       expect(answered.s.greetingSent, isNot(first));
       await answered.c.end();
@@ -382,7 +355,6 @@ void main() {
       const quill = 'bot_01m9zvx6rrebc8brr8wr269a40';
       var customBots = <Object?>[
         {'botId': quill, 'primaryChatId': 'p1', 'name': 'Quill'},
-        // Not a custom Bot's ID: never listed.
         {'botId': 'bot_bad', 'primaryChatId': 'p2', 'name': 'Bad'},
       ];
       final computer = FakeDesktopComputer(
@@ -416,14 +388,12 @@ void main() {
             primaryChatId: 'p1',
           ),
         ]);
-        // Reset, and the Bot archived: the next read names neither.
         identity = <String, Object?>{};
         customBots = [];
         computer.pushChannel('bots:changed');
         await until(() => glyph() == null);
         expect(link.connection.orchestratorName, isNull);
         expect(link.connection.customBots, isEmpty);
-        // An older computer names none: what the phone shows stands.
         identity = {'imageUrl': url};
         computer.pushChannel('bots:changed');
         await until(() => glyph() is BotGlyphView_ImageUrl);
@@ -459,8 +429,6 @@ void main() {
           ),
         );
         expect(find.byType(BotPicture), findsOneWidget);
-        // Loading, then refused (the test HTTP client answers 400): the
-        // surface's own mark both times, never a broken image.
         expect(find.text('mark'), findsOneWidget);
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 200)),
@@ -475,7 +443,6 @@ void main() {
     testWidgets('draws every Bot glyph and the voice mark as a circle', (
       tester,
     ) async {
-      // A 1x1 PNG.
       const png =
           'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
       final round = find.byWidgetPredicate(
@@ -500,7 +467,6 @@ void main() {
           emoji: '🦊',
           color: BotColorView.theme(key: 'neutral'),
         ),
-        // Bytes that don't decode draw the default mark, still round.
         BotGlyphView.image(mediaType: 'image/png', data: '%%%'),
       ]) {
         await pump(BotGlyph(value: glyph, size: 40));
@@ -520,7 +486,6 @@ void main() {
         ),
         findsOneWidget,
       );
-      // The product mark, for a chat without a Bot.
       await pump(
         const VoiceModeIdentity(bot: null, projectId: 'project-1', size: 40),
       );
@@ -532,8 +497,6 @@ void main() {
         findsOneWidget,
       );
       expect(tester.getSize(find.byType(ClipOval)), const Size.square(40));
-      // A Bot strip face whose picture hasn't loaded keeps the avatar's
-      // circle and size, so nothing moves or changes shape when it arrives.
       await pump(
         Material(
           child: HomeBotStrip(
@@ -563,6 +526,7 @@ void main() {
   });
 
   group('Computer connect overview against a newer desktop', () {
+    const newer = 1000000;
     const update =
         "Couldn't read this computer. Its desktop app is newer than this "
         "phone's app, so update the app on your phone.";
@@ -599,18 +563,18 @@ void main() {
     test(
       'an unreadable roster from a newer desktop asks for an update',
       () async {
-        expect(await rosterError(35, broken), update);
+        expect(await rosterError(newer, broken), update);
       },
     );
 
     test('an unreadable roster from a checked desktop says so', () async {
-      expect(await rosterError(34, broken), unreadable);
+      expect(await rosterError(35, broken), unreadable);
       expect(await rosterError(7, broken), unreadable);
     });
 
     test('a refusal from a newer desktop keeps its own message', () async {
       final error = await rosterError(
-        35,
+        newer,
         (_) => throw const DesktopIpcRefusal(
           'Projects are unavailable.',
           code: 'projects_unavailable',
@@ -649,8 +613,6 @@ void main() {
         expect(find.textContaining('All 42 auth tests pass'), findsOneWidget);
         expect(find.byKey(const ValueKey('composer-stop')), findsNothing);
 
-        // The agent's tool steps collapse behind one summary row until it is
-        // expanded.
         final semantics = tester.ensureSemantics();
         expect(find.bySemanticsLabel('Agent steps: 1 bash'), findsOneWidget);
         semantics.dispose();
@@ -689,8 +651,6 @@ void main() {
         computer.bot = {...juniper, 'imageUrl': url};
         await openChat(tester, 'chat-pkce');
         expect(model.state?.bot?.glyph, const BotGlyphView.imageUrl(url: url));
-        // Reset on the computer: the chat shows the default mark without
-        // being opened again.
         computer.bot = juniper;
         computer.pushChannel('bots:changed');
         await harness.settle(tester);
@@ -754,6 +714,134 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       });
 
+      testWidgets(
+        'shows a quiet note for silent Bot turns, never the token (CAN-11194)',
+        (tester) async {
+          Map<String, dynamic> silent(String id, String? input) => {
+            ...fakeMessage(id, 'assistant', [fakeText('[SILENCE]')]),
+            if (input != null) ...{'silent': true, 'silentInput': input},
+          };
+          final transcript = [
+            fakeMessage('ask-1', 'user', [fakeText('Anything new?')]),
+            silent('quiet-1', null),
+            fakeMessage('ask-2', 'user', [fakeText('Task finished')]),
+            silent('quiet-2', 'background'),
+            fakeMessage('ask-3', 'user', [fakeText('What ends a turn?')]),
+            fakeMessage('answer-3', 'assistant', [
+              fakeText('A Bot ends a turn with [SILENCE].'),
+            ]),
+          ];
+          final quietComputer = FakeDesktopComputer(
+            transcripts: {'chat-pkce': transcript},
+            answers: {
+              'chat:get-transcript-page': (args) {
+                final older = switch (args) {
+                  [{'before': _}] => true,
+                  _ => false,
+                };
+                return {
+                  'messages': older
+                      ? transcript.sublist(0, 1)
+                      : transcript.sublist(1),
+                  'transcriptRevision': 1,
+                  'totalMessages': transcript.length,
+                  if (!older) 'before': 1,
+                };
+              },
+            },
+          );
+          quietComputer.bot = {
+            'botId': 'app_advisor',
+            'name': 'Juniper',
+            'glyph': {'kind': 'default'},
+          };
+          final quiet = await buildDeviceChatHarness(
+            tester,
+            computer: quietComputer,
+          );
+          addTearDown(quiet.dispose);
+          await quiet.open(tester, 'chat-pkce', mode: mode);
+
+          expect(find.text('Anything new?'), findsNothing);
+          expect(find.text('Handled quietly'), findsNWidgets(2));
+          await tester.runAsync(quiet.model.chats.loadOlder);
+          await quiet.settle(tester);
+          expect(find.text('Anything new?'), findsOneWidget);
+          expect(find.text('No reply'), findsOneWidget);
+          expect(find.text('Handled quietly'), findsOneWidget);
+          expect(
+            find.text('A Bot ends a turn with [SILENCE].'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('[SILENCE]'), findsOneWidget);
+
+          void upsert(Map<String, dynamic> message) => quietComputer.push({
+            'type': 'message.upserted',
+            'chatId': 'chat-pkce',
+            'message': message,
+          });
+          void runtime(String status) => quietComputer.push({
+            'type': 'runtime.patched',
+            'chatId': 'chat-pkce',
+            'runtime': fakeRuntime(status),
+          });
+          runtime('streaming');
+          upsert(fakeMessage('ask-4', 'user', [fakeText('And now?')]));
+          Future<void> pumpLive() async {
+            for (var i = 0; i < 10; i++) {
+              await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 20)),
+              );
+              await tester.pump(const Duration(milliseconds: 100));
+            }
+          }
+
+          for (final partial in ['[', '[SIL', '[SILENCE]']) {
+            upsert(fakeMessage('quiet-4', 'assistant', [fakeText(partial)]));
+            await pumpLive();
+            expect(find.text('And now?'), findsOneWidget);
+            expect(
+              find.byKey(const ValueKey('remote-chat-working-indicator')),
+              findsOneWidget,
+            );
+            expect(
+              find.byKey(const ValueKey('message-content-quiet-4')),
+              findsNothing,
+            );
+          }
+          for (final partial in ['[SIL', '[SILENCE]']) {
+            upsert(
+              fakeMessage('quiet-4', 'assistant', [
+                {
+                  'type': 'tool_use',
+                  'toolUseId': 'ask-tool',
+                  'toolName': 'AskUserQuestion',
+                  'input': '{"questions":[]}',
+                },
+                fakeText(partial),
+              ]),
+            );
+            await pumpLive();
+            expect(
+              find.byKey(const ValueKey('message-content-quiet-4')),
+              findsOneWidget,
+            );
+            expect(find.text(partial), findsNothing);
+            expect(find.text('No reply'), findsOneWidget);
+            expect(find.text('Handled quietly'), findsOneWidget);
+          }
+          runtime('idle');
+          await quiet.settle(tester);
+          expect(find.text('No reply'), findsNWidgets(2));
+          upsert(silent('quiet-4', 'person'));
+          await quiet.settle(tester);
+          expect(find.text('No reply'), findsNWidgets(2));
+          expect(find.textContaining('[SILENCE]'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+
       testWidgets('sends a message and streams the reply', (tester) async {
         await openChat(tester, 'chat-pkce');
         computer.heldReply = Completer<void>();
@@ -800,9 +888,6 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       });
 
-      // CAN-8100: the desktop's own question tool asks through a pending
-      // question record, like the provider's AskUserQuestion. The card
-      // answers it once, and its transcript call is a question row.
       testWidgets('shows and answers a question the desktop tool asks', (
         tester,
       ) async {
@@ -840,7 +925,6 @@ void main() {
           'chatId': 'chat-pkce',
           'runtime': fakeRuntime('awaiting_input'),
         });
-        // The turn waits on the question, so the screen never settles.
         Future<void> pumpRunning() async {
           for (var i = 0; i < 10; i++) {
             await tester.runAsync(
@@ -889,7 +973,6 @@ void main() {
           ],
         });
 
-        // The desktop settles the record; the card leaves.
         computer.push({
           'type': 'pending_question.upserted',
           'question': {
@@ -926,4 +1009,664 @@ void main() {
       });
     });
   }
+
+  group('Visuals an agent showed', () {
+    setUp(rootBundle.clear);
+
+    testWidgets('one shows in the chat, opens full screen and closes when '
+        'the feature turns off', (tester) async {
+      final pages = FakeArtifactPages.install();
+      final artifacts = _Artifacts();
+      final harness = await buildDeviceChatHarness(
+        tester,
+        computer: _visualComputer(['<h1>Runs</h1>']),
+        wrap: (app) =>
+            pages.provide(ArtifactsScope(access: artifacts, child: app)),
+      );
+      addTearDown(harness.dispose);
+      await harness.open(tester, 'chat-visuals');
+      await _settleVisuals(tester);
+
+      expect(pages.single.html, '<h1>Runs</h1>');
+      expect(pages.single.settings.javaScriptBridgeEnabled, isFalse);
+      expect(
+        await pages.single.mayRequest('https://example.com/pixel.png'),
+        isFalse,
+      );
+      expect(
+        await pages.single.mayRequest('https://cdn.jsdelivr.net/npm/chart.js'),
+        isTrue,
+      );
+      final semantics = tester.ensureSemantics();
+      final card = find.bySemanticsLabel('Visual: Weekly runs 0');
+      expect(card, findsOneWidget);
+      semantics.dispose();
+      expect(find.text('Here is view 0.'), findsOneWidget);
+
+      await tester.tap(find.text('Weekly runs 0'));
+      await _settleVisuals(tester);
+      expect(find.text('From this chat'), findsOneWidget);
+      expect(pages.single.html, '<h1>Runs</h1>');
+      expect(pages.opened, hasLength(2));
+
+      await tester.tap(find.byTooltip('Close'));
+      await tester.pump();
+      expect(find.byType(Image), findsWidgets);
+      await _settleVisuals(tester);
+      expect(find.text('From this chat'), findsNothing);
+      expect(pages.single.html, '<h1>Runs</h1>');
+      expect(pages.opened, hasLength(3));
+      await tester.tap(find.text('Weekly runs 0'));
+      await _settleVisuals(tester);
+      expect(find.text('From this chat'), findsOneWidget);
+
+      artifacts.enabled = false;
+      await _settleVisuals(tester);
+      expect(find.text('From this chat'), findsNothing);
+      expect(find.text('Weekly runs 0'), findsNothing);
+      expect(pages.open, isEmpty);
+      expect(find.text('Here is view 0.'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('one stops behind full-screen voice mode and comes back when '
+        'it is minimized', (tester) async {
+      final pages = FakeArtifactPages.install();
+      final harness = await buildDeviceChatHarness(
+        tester,
+        computer: _visualComputer(['<h1>Runs</h1>'], voiceCall: true),
+        wrap: (app) =>
+            pages.provide(ArtifactsScope(access: _Artifacts(), child: app)),
+      );
+      addTearDown(harness.dispose);
+      await harness.open(
+        tester,
+        'chat-visuals',
+        screen: (model) => MultiProvider(
+          providers: [
+            ListenableProvider<ComputerAccountModel>.value(
+              value: harness.account,
+            ),
+            Provider<VoiceCallPlatform>.value(value: FakeVoiceCallPlatform()),
+          ],
+          child: DeviceChatScreen(
+            model: model,
+            attachmentPicker: FakeAttachmentPicker(),
+          ),
+        ),
+      );
+      await _settleVisuals(tester);
+      expect(pages.single.html, '<h1>Runs</h1>');
+
+      await tester.tap(find.byTooltip('Voice mode'));
+      await _settleVisuals(tester);
+      expect(find.byType(VoiceModeView), findsOneWidget);
+      expect(pages.open, isEmpty);
+
+      await tester.tap(find.byTooltip('Minimize'));
+      await _settleVisuals(tester);
+      expect(find.byType(VoiceModeView), findsNothing);
+      expect(find.byType(VoiceModeBar), findsOneWidget);
+      expect(pages.single.html, '<h1>Runs</h1>');
+      expect(pages.opened, hasLength(2));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(minutes: 1));
+    });
+
+    testWidgets('one stops while another tab is in front of its chat', (
+      tester,
+    ) async {
+      final pages = FakeArtifactPages.install();
+      final selected = ValueNotifier(HomeTab.advisor);
+      addTearDown(selected.dispose);
+      final harness = await buildDeviceChatHarness(
+        tester,
+        computer: _visualComputer(['<h1>Runs</h1>']),
+        wrap: (app) =>
+            pages.provide(ArtifactsScope(access: _Artifacts(), child: app)),
+      );
+      addTearDown(harness.dispose);
+      await harness.open(
+        tester,
+        'chat-visuals',
+        screen: (model) => ValueListenableBuilder(
+          valueListenable: selected,
+          builder: (_, tab, _) => HomeTabStack(
+            tabs: HomeTab.values,
+            selected: tab,
+            contentFor: (tab) => tab == HomeTab.advisor
+                ? DeviceChatScreen(
+                    model: model,
+                    attachmentPicker: FakeAttachmentPicker(),
+                  )
+                : const SizedBox.shrink(),
+          ),
+        ),
+      );
+      await _settleVisuals(tester);
+      expect(pages.single.html, '<h1>Runs</h1>');
+
+      selected.value = HomeTab.artifacts;
+      await _settleVisuals(tester);
+      expect(pages.open, isEmpty);
+
+      selected.value = HomeTab.advisor;
+      await _settleVisuals(tester);
+      expect(pages.single.html, '<h1>Runs</h1>');
+      expect(pages.opened, hasLength(2));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('Home keeps its preview of a chat read a moment ago when the '
+        'feature turns on or off', (tester) async {
+      final pages = FakeArtifactPages.install();
+      final artifacts = _Artifacts();
+      final harness = await buildDeviceChatHarness(
+        tester,
+        computer: _visualComputer(['<h1>Runs</h1>'], others: ['chat-other']),
+        wrap: (app) =>
+            pages.provide(ArtifactsScope(access: artifacts, child: app)),
+      );
+      addTearDown(harness.dispose);
+      await harness.open(tester, 'chat-visuals');
+      await _settleVisuals(tester);
+      final key = harness.model.state!.ref.key;
+
+      for (final enabled in [false, true]) {
+        await harness.select(tester, 'chat-other');
+        await _settleVisuals(tester);
+        artifacts.enabled = enabled;
+        await _settleVisuals(tester);
+        expect(
+          harness.model.feed.cachedTranscript(key)?.rows.map((row) => row.key),
+          contains('message-reply-0'),
+        );
+        await harness.select(tester, 'chat-visuals');
+        await _settleVisuals(tester);
+        expect(find.text('Here is view 0.'), findsOneWidget);
+        expect(
+          find.text('Weekly runs 0'),
+          enabled ? findsOneWidget : findsNothing,
+        );
+      }
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('while the feature is off a running turn folds its steps as '
+        'if there were none', (tester) async {
+      final pages = FakeArtifactPages.install();
+      Map<String, Object?> bash(int index) => {
+        'type': 'tool_use',
+        'toolUseId': 'bash-$index',
+        'toolName': 'Bash',
+        'input': '{"command":"ls"}',
+      };
+      final shown = _visualResult('<h1>Runs</h1>', index: 0);
+      final artifacts = _Artifacts().._enabled = false;
+      Future<List<String?>> rows(Map<String, Object?> result) async {
+        final computer = FakeDesktopComputer(
+          tabs: [fakeTab('chat-visuals', 'Weekly runs')],
+          transcripts: {
+            'chat-visuals': [
+              fakeMessage('ask', 'user', [fakeText('Show the runs')]),
+              for (var i = 0; i < 4; i++)
+                fakeMessage('before-$i', 'assistant', [bash(i)]),
+              fakeMessage('show', 'assistant', [
+                {
+                  'type': 'tool_use',
+                  'toolUseId': 'tool-0',
+                  'toolName': 'mcp__canopy__ShowVisual',
+                  'input': '{}',
+                },
+                result,
+              ]),
+              for (var i = 4; i < 8; i++)
+                fakeMessage('after-$i', 'assistant', [bash(i)]),
+            ],
+          },
+          answers: {
+            'chat:read-visual': (_) => throw const DesktopIpcRefusal('Busy'),
+          },
+        );
+        final harness = await buildDeviceChatHarness(
+          tester,
+          computer: computer,
+          wrap: (app) =>
+              pages.provide(ArtifactsScope(access: artifacts, child: app)),
+        );
+        addTearDown(harness.dispose);
+        await harness.open(tester, 'chat-visuals');
+        computer.push({
+          'type': 'runtime.patched',
+          'chatId': 'chat-visuals',
+          'runtime': fakeRuntime('streaming'),
+        });
+        await _settleVisuals(tester);
+        return [for (final row in harness.model.feed.project()) row.key];
+      }
+
+      final plain = await rows({...shown}..remove('visualRef'));
+      expect(plain, contains('run-before-0'));
+      expect(await rows(shown), plain);
+
+      artifacts.enabled = true;
+      final visible = await rows(shown);
+      expect(visible, contains('visual-show-tool-0'));
+      expect(visible.length, greaterThan(plain.length));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('one that draws late grows its card and its picture', (
+      tester,
+    ) async {
+      final pages = FakeArtifactPages.install()..height = null;
+      final harness = await buildDeviceChatHarness(
+        tester,
+        computer: _visualComputer(['<h1>Runs</h1>']),
+        wrap: (app) =>
+            pages.provide(ArtifactsScope(access: _Artifacts(), child: app)),
+      );
+      addTearDown(harness.dispose);
+      await harness.open(tester, 'chat-visuals');
+      final page = pages.single;
+      await _settleVisuals(tester, rounds: 20);
+      expect(page.snapshots, 0);
+
+      double shown() => tester
+          .getSize(find.byKey(const ValueKey('artifact-web-view')))
+          .height;
+      page.height = 120;
+      await _settleVisuals(tester, rounds: 20);
+      expect(shown(), 120);
+      final early = page.snapshots;
+      expect(early, greaterThan(0));
+
+      page.height = 300;
+      await _settleVisuals(tester, rounds: 20);
+      expect(shown(), 300);
+      expect(page.snapshots, greaterThan(early));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('a long chat keeps at most three pages open', (tester) async {
+      final pages = FakeArtifactPages.install();
+      final harness = await buildDeviceChatHarness(
+        tester,
+        computer: _visualComputer([
+          for (var i = 0; i < 12; i++) '<h1>Runs $i</h1>',
+        ]),
+        wrap: (app) =>
+            pages.provide(ArtifactsScope(access: _Artifacts(), child: app)),
+      );
+      addTearDown(harness.dispose);
+      await harness.open(tester, 'chat-visuals');
+      await _settleVisuals(tester);
+      expect(pages.open, isNotEmpty);
+      for (var i = 0; i < 18; i++) {
+        await tester.drag(find.byType(Scrollable).first, const Offset(0, 500));
+        await _settleVisuals(tester, rounds: 3);
+        expect(pages.open.length, lessThanOrEqualTo(3));
+        final chat = tester.getRect(find.byType(Scrollable).first);
+        for (final page in find.byType(ArtifactWebView).evaluate()) {
+          final card = tester.getRect(find.byWidget(page.widget));
+          expect(card.overlaps(chat), isTrue, reason: '$card in $chat');
+        }
+      }
+      expect({for (final page in pages.opened) page.html}, hasLength(12));
+
+      final list = tester.state<ScrollableState>(find.byType(Scrollable).first);
+      for (var i = 0; i < 12; i++) {
+        list.position.jumpTo(list.position.pixels + 100);
+        await _settleVisuals(tester, rounds: 3);
+        final chat = tester.getRect(find.byType(Scrollable).first);
+        for (final row in find.byType(ChatVisualRow).evaluate()) {
+          final visual = find.byWidget(row.widget);
+          if (chat.intersect(tester.getRect(visual)).height < 60) continue;
+          expect(
+            find.descendant(of: visual, matching: find.byType(ArtifactWebView)),
+            findsOneWidget,
+          );
+        }
+      }
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('ones scrolled past are never asked for, and those already '
+        'asked for keep their place until answered', (tester) async {
+      final pages = FakeArtifactPages.install();
+      final documents = [for (var i = 0; i < 12; i++) '<h1>Runs $i</h1>'];
+      final asked = <int>[];
+      final answered = Completer<void>();
+      final harness = await buildDeviceChatHarness(
+        tester,
+        computer: _visualComputer(
+          documents,
+          answer: (args) => switch (args) {
+            [{'reference': {'sha256': final String hash}}] => () async {
+              final index = documents.indexWhere(
+                (html) => '${sha256.convert(utf8.encode(html))}' == hash,
+              );
+              asked.add(index);
+              await answered.future;
+              final bytes = utf8.encode(documents[index]);
+              return {
+                'offset': 0,
+                'length': bytes.length,
+                'byteLength': bytes.length,
+                'sha256': hash,
+                'data': base64Encode(bytes),
+              };
+            }(),
+            _ => throw ArgumentError.value(args),
+          },
+        ),
+        wrap: (app) =>
+            pages.provide(ArtifactsScope(access: _Artifacts(), child: app)),
+      );
+      addTearDown(harness.dispose);
+      await harness.open(tester, 'chat-visuals');
+      await _settleVisuals(tester);
+
+      final list = find.byType(Scrollable).first;
+      final bottom = tester.getBottomLeft(list).dy;
+      double top(int index) => tester
+          .getTopLeft(find.text('Weekly runs $index', skipOffstage: false))
+          .dy;
+      Future<void> scrollUntil(bool Function() there) async {
+        for (var i = 0; i < 40 && !there(); i++) {
+          await tester.drag(list, const Offset(0, 120));
+          await _settleVisuals(tester, rounds: 2);
+        }
+        expect(there(), isTrue);
+      }
+
+      bool built(int index) => find
+          .text('Weekly runs $index', skipOffstage: false)
+          .evaluate()
+          .isNotEmpty;
+      await scrollUntil(() => built(9) && top(9) > 120);
+      expect(asked, [11, 10]);
+      await tester.tap(find.text('Weekly runs 9'));
+      await _settleVisuals(tester);
+      await tester.tap(find.byTooltip('Close'));
+      await _settleVisuals(tester);
+      final finger = await tester.startGesture(tester.getCenter(list));
+      for (var i = 0; i < 40 && top(9) <= bottom; i++) {
+        await finger.moveBy(const Offset(0, 30));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(top(9), greaterThan(bottom));
+      expect(asked, [11, 10]);
+      expect(pages.open, isEmpty);
+
+      answered.complete();
+      await _settleVisuals(tester);
+      expect(asked, isNot(contains(9)));
+      await finger.up();
+      await _settleVisuals(tester);
+      expect(asked.take(3), [11, 10, 8]);
+      expect(pages.opened.first.html, documents[8]);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('one dragged off the screen closes before the finger lifts', (
+      tester,
+    ) async {
+      final pages = FakeArtifactPages.install();
+      final harness = await buildDeviceChatHarness(
+        tester,
+        computer: _visualComputer([
+          for (var i = 0; i < 4; i++) '<h1>Runs $i</h1>',
+        ]),
+        wrap: (app) =>
+            pages.provide(ArtifactsScope(access: _Artifacts(), child: app)),
+      );
+      addTearDown(harness.dispose);
+      await harness.open(tester, 'chat-visuals');
+      await _settleVisuals(tester);
+      bool runs() => pages.open.any((page) => page.html == '<h1>Runs 3</h1>');
+      expect(runs(), isTrue);
+
+      final list = find.byType(Scrollable).first;
+      final bottom = tester.getBottomLeft(list).dy;
+      final card = find.text('Weekly runs 3', skipOffstage: false);
+      final finger = await tester.startGesture(tester.getCenter(list));
+      for (var i = 0; i < 40 && tester.getTopLeft(card).dy <= bottom; i++) {
+        expect(runs(), isTrue);
+        await finger.moveBy(const Offset(0, 30));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await tester.pump();
+      expect(card, findsOneWidget);
+      expect(runs(), isFalse);
+
+      await finger.up();
+      await _settleVisuals(tester);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('one a computer was too old for shows once it is updated', (
+      tester,
+    ) async {
+      final pages = FakeArtifactPages.install();
+      var outdated = true;
+      const html = '<h1>Runs</h1>';
+      final bytes = utf8.encode(html);
+      final harness = await buildDeviceChatHarness(
+        tester,
+        computer: _visualComputer(
+          [html],
+          answer: (_) => outdated
+              ? throw const DesktopIpcRefusal(
+                  'Unavailable',
+                  code: 'remote_channel_unavailable',
+                )
+              : {
+                  'offset': 0,
+                  'length': bytes.length,
+                  'byteLength': bytes.length,
+                  'sha256': '${sha256.convert(bytes)}',
+                  'data': base64Encode(bytes),
+                },
+        ),
+        wrap: (app) =>
+            pages.provide(ArtifactsScope(access: _Artifacts(), child: app)),
+      );
+      addTearDown(harness.dispose);
+      await harness.open(tester, 'chat-visuals');
+      await _settleVisuals(tester);
+      final update = find.text('Update the app on your computer to see this.');
+      expect(update, findsOneWidget);
+
+      outdated = false;
+      final chats = harness.model.chats;
+      await tester.runAsync(() => chats.setConnected(false));
+      await _settleVisuals(tester);
+      await tester.runAsync(() async {
+        await chats.setConnected(true);
+        await chats.refreshCatalog();
+        await chats.reader.restoreConnection(catalogLoaded: true);
+      });
+      await _settleVisuals(tester);
+      expect(update, findsNothing);
+      expect(pages.single.html, html);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    for (final (name, answer, text) in [
+      (
+        'a computer that predates them asks for an update',
+        (List<Object?> _) => throw const DesktopIpcRefusal(
+          'Unavailable',
+          code: 'remote_channel_unavailable',
+        ),
+        'Update the app on your computer to see this.',
+      ),
+      (
+        'bytes that do not match the reference never render',
+        (List<Object?> args) => switch (args) {
+          [
+            {
+              'reference': {
+                'byteLength': final int length,
+                'sha256': final String hash,
+              },
+            },
+          ] =>
+            {
+              'offset': 0,
+              'length': length,
+              'byteLength': length,
+              'sha256': hash,
+              'data': base64Encode(List.filled(length, 65)),
+            },
+          _ => throw ArgumentError.value(args),
+        },
+        "This visual didn't load correctly.",
+      ),
+    ]) {
+      testWidgets(name, (tester) async {
+        final pages = FakeArtifactPages.install();
+        final harness = await buildDeviceChatHarness(
+          tester,
+          computer: _visualComputer(['<h1>Runs</h1>'], answer: answer),
+          wrap: (app) =>
+              pages.provide(ArtifactsScope(access: _Artifacts(), child: app)),
+        );
+        addTearDown(harness.dispose);
+        await harness.open(tester, 'chat-visuals');
+        await _settleVisuals(tester);
+        expect(find.text(text), findsOneWidget);
+        expect(pages.opened, isEmpty);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 2));
+      });
+    }
+  });
+}
+
+final class _Artifacts extends ArtifactsAccess {
+  bool _enabled = true;
+
+  @override
+  bool get enabled => _enabled;
+  set enabled(bool value) {
+    _enabled = value;
+    notifyListeners();
+  }
+
+  @override
+  int get session => 1;
+
+  @override
+  ArtifactLink? linkedArtifact(String href) => null;
+
+  @override
+  void openArtifact(BuildContext context, ArtifactLink link) {}
+
+  @override
+  Widget buildList({required bool active}) => const SizedBox.shrink();
+}
+
+Future<void> _settleVisuals(WidgetTester tester, {int rounds = 10}) async {
+  for (var i = 0; i < rounds; i++) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 20)),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
+
+Map<String, Object?> _visualResult(String html, {required int index}) {
+  final bytes = utf8.encode(html);
+  final hash = '${sha256.convert(bytes)}';
+  return {
+    'type': 'tool_result',
+    'toolUseId': 'tool-$index',
+    'output': 'Shown.',
+    'visualRef': {
+      'version': 1,
+      'visualId': 'vis_00000000-0000-4000-8000-${'$index'.padLeft(12, '0')}',
+      'artifactId': 'sha256-v1-$hash',
+      'byteLength': bytes.length,
+      'sha256': hash,
+      'mediaType': 'text/html',
+      'title': 'Weekly runs $index',
+      'maxHeight': 420,
+    },
+  };
+}
+
+FakeDesktopComputer _visualComputer(
+  List<String> documents, {
+  Object? Function(List<Object?> args)? answer,
+  List<String> others = const [],
+  bool voiceCall = false,
+}) {
+  final byHash = {
+    for (final html in documents)
+      '${sha256.convert(utf8.encode(html))}': utf8.encode(html),
+  };
+  return FakeDesktopComputer(
+    features: {'voiceCall': voiceCall},
+    tabs: [
+      fakeTab('chat-visuals', 'Weekly runs'),
+      for (final id in others) fakeTab(id, 'Other'),
+    ],
+    transcripts: {
+      for (final id in others)
+        id: [
+          fakeMessage('hello', 'user', [fakeText('Anything?')]),
+          fakeMessage('nothing', 'assistant', [fakeText('Nothing to see.')]),
+        ],
+      'chat-visuals': [
+        for (final index in documents.asMap().keys) ...[
+          fakeMessage('ask-$index', 'user', [fakeText('Show view $index')]),
+          fakeMessage('show-$index', 'assistant', [
+            {
+              'type': 'tool_use',
+              'toolUseId': 'tool-$index',
+              'name': 'mcp__canopy__ShowVisual',
+              'input': {'title': 'Weekly runs $index'},
+            },
+          ]),
+          fakeMessage('shown-$index', 'user', [
+            _visualResult(documents[index], index: index),
+          ]),
+          fakeMessage('reply-$index', 'assistant', [
+            fakeText('Here is view $index.'),
+          ]),
+        ],
+      ],
+    },
+    answers: {
+      'voice-call:signal': (_) => {
+        'version': 2,
+        'available': false,
+        'reason': 'speech_models_downloading',
+        'speechModels': {'state': 'downloading'},
+      },
+      'chat:read-visual':
+          answer ??
+          (args) => switch (args) {
+            [{'reference': {'sha256': final String hash}}] => {
+              'offset': 0,
+              'length': byHash[hash]!.length,
+              'byteLength': byHash[hash]!.length,
+              'sha256': hash,
+              'data': base64Encode(byHash[hash]!),
+            },
+            _ => throw ArgumentError.value(args),
+          },
+    },
+  );
 }

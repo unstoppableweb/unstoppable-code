@@ -2,10 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-// Account name prompts and the one-time API key token dialog, unchanged from
-// the former inline Account sections.
-
-/// Prompts for a single-line name value; returns null when cancelled.
 Future<String?> promptForName(
   BuildContext context, {
   String title = 'New API key',
@@ -40,7 +36,6 @@ Future<String?> promptForName(
   );
 }
 
-/// Shows the one-time plaintext token with a copy affordance.
 Future<void> showApiKeyToken(BuildContext context, String token) {
   return showDialog<void>(
     context: context,

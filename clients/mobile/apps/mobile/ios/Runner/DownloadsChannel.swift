@@ -2,20 +2,12 @@ import Flutter
 import QuickLook
 import UIKit
 
-/// `com.unstoppabledomains.canopy/downloads`: keeps a file the phone
-/// downloaded from a computer, and opens it.
-///
-/// iOS has no shared Downloads folder, so files go to a Downloads folder in
-/// the app's Documents, which the Files app shows under On My iPhone
-/// (`UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace` in
-/// Info.plist). Those keys show all of Documents to the person, so nothing
-/// else may be stored there; app data belongs in Application Support. Opening shows a
-/// Quick Look preview, whose share button offers Open in; a file Quick Look
-/// can't show opens the share sheet directly.
 final class DownloadsChannel: NSObject, QLPreviewControllerDataSource {
   static let shared = DownloadsChannel()
 
   private var previewing: URL?
+  private weak var opened: UIViewController?
+  private var opening = false
 
   func register(messenger: FlutterBinaryMessenger) {
     FlutterMethodChannel(
@@ -42,21 +34,33 @@ final class DownloadsChannel: NSObject, QLPreviewControllerDataSource {
           result(FlutterError(code: "BAD_ARGS", message: "open needs saved", details: nil))
           return
         }
-        result(self.open(URL(fileURLWithPath: saved)))
+        result(self.open(URL(fileURLWithPath: saved)) != nil)
+      case "openFile":
+        guard let path = args["path"] as? String else {
+          result(FlutterError(code: "BAD_ARGS", message: "openFile needs path", details: nil))
+          return
+        }
+        self.opened = self.open(URL(fileURLWithPath: path)) { [weak self] controller in
+          guard let self else { return }
+          self.opening = false
+          if self.opened !== controller { self.dismiss(controller) }
+        }
+        self.opening = self.opened != nil
+        result(self.opening)
+      case "closeFile":
+        self.close()
+        result(nil)
       default:
         result(FlutterMethodNotImplemented)
       }
     }
   }
 
-  /// Moves the download into Documents/Downloads as `name`, or
-  /// `name (1).ext` and so on when it is taken.
   private func save(_ file: URL, name: String) throws -> URL {
     let documents = try FileManager.default.url(
       for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true
     ).appendingPathComponent("Downloads", isDirectory: true)
     try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
-    // Only the last path component, so a name can't leave Documents.
     let safeName = (name as NSString).lastPathComponent
     let base = (safeName.isEmpty ? "Download" : safeName) as NSString
     let stem = base.deletingPathExtension
@@ -72,25 +76,35 @@ final class DownloadsChannel: NSObject, QLPreviewControllerDataSource {
     return target
   }
 
-  private func open(_ url: URL) -> Bool {
-    guard let presenter = Self.topViewController() else { return false }
+  private func close() {
+    let controller = opened
+    opened = nil
+    if !opening { dismiss(controller) }
+  }
+
+  private func dismiss(_ controller: UIViewController?) {
+    controller?.presentingViewController?.dismiss(animated: false)
+  }
+
+  private func open(_ url: URL, shown: ((UIViewController) -> Void)? = nil) -> UIViewController? {
+    guard let presenter = Self.topViewController() else { return nil }
     if QLPreviewController.canPreview(url as QLPreviewItem) {
       previewing = url
       let preview = QLPreviewController()
       preview.dataSource = self
-      presenter.present(preview, animated: true)
+      presenter.present(preview, animated: true) { shown?(preview) }
+      return preview
     } else {
       let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-      // iPad shows the share sheet as a popover, which needs an anchor.
       if let popover = share.popoverPresentationController {
         popover.sourceView = presenter.view
         popover.sourceRect = CGRect(
           x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 0, height: 0)
         popover.permittedArrowDirections = []
       }
-      presenter.present(share, animated: true)
+      presenter.present(share, animated: true) { shown?(share) }
+      return share
     }
-    return true
   }
 
   private static func topViewController() -> UIViewController? {

@@ -1,12 +1,7 @@
-//! The model catalog from the desktop's registry (`deviceRegistryModels`,
-//! `device_link/chats/model_registry.dart`), the saved default model
-//! (`readDeviceDefaultModel`, `default_model.dart`) and the chat's settings
-//! catalog read (`DeviceChatSettings._load`, `settings.dart`).
 use super::model::{ModelOption, ProviderAvailability, put};
 use crate::chat::{ChatRef, Thrown, object};
 use crate::dart::{Dv, DvMap};
 
-/// The registry's provider lists, in catalog order.
 const PROVIDERS: [&str; 7] = [
     "claude",
     "codex",
@@ -18,7 +13,6 @@ const PROVIDERS: [&str; 7] = [
 ];
 const MANAGED: [&str; 5] = ["claude", "codex", "cursor", "copilot", "opencode"];
 
-/// `value as List? ?? const []`.
 fn optional_list(value: &Dv) -> Result<Vec<&Dv>, Thrown> {
     if value.is_null() {
         return Ok(Vec::new());
@@ -26,13 +20,10 @@ fn optional_list(value: &Dv) -> Result<Vec<&Dv>, Thrown> {
     value.elements().ok_or(Thrown::Cast)
 }
 
-/// `a ?? b` over desktop values.
 fn or<'a>(a: &'a Dv, b: &'a Dv) -> &'a Dv {
     if a.is_null() { b } else { a }
 }
 
-/// `deviceRegistryModels`: display metadata from the registry. A
-/// `FormatException` or cast failure is [`Thrown::Cast`].
 pub fn registry_models(registry: &DvMap) -> Result<Vec<ModelOption>, Thrown> {
     if !registry.get("claude").is_list() || !registry.get("codex").is_list() {
         return Err(Thrown::Cast);
@@ -113,8 +104,6 @@ pub fn registry_models(registry: &DvMap) -> Result<Vec<ModelOption>, Thrown> {
             key.as_str()
                 .and_then(|k| rows.iter().find(|(id, _)| id == k).map(|(_, r)| r.clone()))
         };
-        // A default-inheriting Agent requires an owner-specific default
-        // lookup; it is never guessed.
         let base = find(base_id).or_else(|| match aliases {
             Dv::Map(aliases) => base_id.as_str().and_then(|b| find(aliases.get(b))),
             _ => None,
@@ -153,14 +142,12 @@ pub fn registry_models(registry: &DvMap) -> Result<Vec<ModelOption>, Thrown> {
     Ok(rows.into_iter().map(|(_, r)| r).collect())
 }
 
-/// A saved default model and its effort.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedDefault {
     pub model_id: String,
     pub thinking_level: Option<String>,
 }
 
-/// The canonical id of `model` through the registry's aliases.
 fn canonical(registry: &DvMap, model: &str, non_empty: bool) -> String {
     match registry.get("aliases") {
         Dv::Map(aliases) => match aliases.get(model) {
@@ -171,8 +158,6 @@ fn canonical(registry: &DvMap, model: &str, non_empty: bool) -> String {
     }
 }
 
-/// `readDeviceDefaultModel` for the Orchestrator chat, from
-/// `preferences:load`. Any failure is no default.
 pub fn orchestrator_default(registry: &DvMap, preferences: &Dv) -> Option<SavedDefault> {
     let preferences = object(preferences).ok()?;
     let model = preferences.get("appAdvisorModel").as_str()?;
@@ -190,8 +175,6 @@ pub fn orchestrator_default(registry: &DvMap, preferences: &Dv) -> Option<SavedD
     })
 }
 
-/// `readDeviceDefaultModel` for a worktree or Cowork chat, from
-/// `preferences:load` and `projects:load`. Any failure is no default.
 pub fn saved_default(
     registry: &DvMap,
     chat: &ChatRef,
@@ -212,7 +195,6 @@ pub fn saved_default(
     };
     let provider = preferences.get(&format!("default{scope}Provider"));
     let defaults = preferences.get(&format!("default{scope}ModelByProvider"));
-    // `defaults[provider]`: a map lookup by the provider value.
     let selection = match (defaults, provider) {
         (Dv::Map(defaults), Dv::Str(provider)) => defaults.get(provider),
         _ => &Dv::Null,
@@ -227,9 +209,6 @@ pub fn saved_default(
     })
 }
 
-/// `_projection`: the chat's summary row of a scoped
-/// `desktop:session-snapshot`, else the snapshot when it lists models.
-/// `None` for anything else (the read is optional).
 pub fn chat_projection(chat: &ChatRef, snapshot: &Dv) -> Option<DvMap> {
     let result = object(snapshot).ok()?;
     let summaries = match result.get("chatSummaries") {
@@ -254,8 +233,6 @@ pub fn chat_projection(chat: &ChatRef, snapshot: &Dv) -> Option<DvMap> {
     }
 }
 
-/// The settings catalog of one chat (the `DeviceChatSettings` fields
-/// `_load` assigns).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Catalog {
     pub models: Vec<ModelOption>,
@@ -265,21 +242,16 @@ pub struct Catalog {
     pub execution_harness: Option<String>,
     pub model_label: Option<String>,
     pub routing_supported: bool,
-    /// `modelHarnessLocked`: `None` when the host omits it.
     pub harness_locked: Option<bool>,
     pub loaded: bool,
 }
 
-/// How far `_load` got before it threw: the fields assigned in its order
-/// stay assigned.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Read {
     pub catalog: Catalog,
     pub thrown: Option<Thrown>,
 }
 
-/// `_load`'s rows: the projection's `availableModels`, else the
-/// registry's. A row without an id or provider fails the read.
 pub fn catalog_rows(
     registry: &DvMap,
     projection: Option<&DvMap>,
@@ -300,8 +272,6 @@ pub fn catalog_rows(
     Ok(rows)
 }
 
-/// `_load` after its reads, from `previous` (the fields it assigns
-/// overwrite them in order).
 pub fn apply_catalog(
     mut catalog: Catalog,
     rows: Vec<ModelOption>,

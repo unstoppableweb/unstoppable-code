@@ -3,8 +3,6 @@ import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:flutter/material.dart';
 import 'package:mobile/ui/features/developer_options/views/design_system_screen.dart';
 
-/// Entry point for tools and references that ship only in non-production
-/// builds.
 class DeveloperOptionsScreen extends StatelessWidget {
   const DeveloperOptionsScreen({super.key});
 

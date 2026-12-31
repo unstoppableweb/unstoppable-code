@@ -14,7 +14,6 @@ import 'package:mobile/ui/core/typography.dart';
 
 export 'package:mobile/data/models/effort_speed.dart';
 
-/// The desktop name of an effort level (`THINKING_LEVEL_LABELS`, with Low).
 String canopyEffortLabel(String level) => switch (level) {
   'off' => 'None',
   'low' => 'Low',
@@ -26,9 +25,6 @@ String canopyEffortLabel(String level) => switch (level) {
   _ => level.isEmpty ? level : '${level[0].toUpperCase()}${level.substring(1)}',
 };
 
-/// The desktop effort ramp (`getThinkingIconColorClass`) in semantic roles:
-/// medium positive, high accent, extra high attention, max destructive and
-/// ultra special. None and Low stay secondary.
 Color canopyEffortTint(AppColors colors, String level) => switch (level) {
   'medium' => colors['fg-positive'],
   'high' => colors['fg-accent'],
@@ -38,7 +34,6 @@ Color canopyEffortTint(AppColors colors, String level) => switch (level) {
   _ => colors.foregroundSecondary,
 };
 
-/// The trigger's accessible name: the level, then the speed when it is on.
 String canopyEffortSemanticLabel(String level, CanopyEffortSpeed speed) {
   final name = canopyEffortLabel(level);
   return switch (speed) {
@@ -49,12 +44,6 @@ String canopyEffortSemanticLabel(String level, CanopyEffortSpeed speed) {
   };
 }
 
-/// Composer trigger that names the effort level. A bolt leads the name while
-/// Fast mode is on, purple for Ultra fast. Without [showLabel], for a row
-/// short of room, a brain in the level's tint stands in for the name. The
-/// name truncates only when its row gives it less room than it needs. The
-/// chip is 40px high with the muted fill, centered in a touch target at
-/// least 48px square, so it shares a center line with the composer buttons.
 class CanopyEffortTrigger extends StatelessWidget {
   const CanopyEffortTrigger({
     super.key,
@@ -69,11 +58,8 @@ class CanopyEffortTrigger extends StatelessWidget {
   final VoidCallback? onTap;
   final bool showLabel;
 
-  /// The touch target's minimum side, and the height of a row that holds
-  /// the trigger.
   static const double touchTarget = 48;
 
-  /// The visible chip's height.
   static const double chipHeight = 40;
 
   @override
@@ -154,14 +140,6 @@ class CanopyEffortTrigger extends StatelessWidget {
   );
 }
 
-/// The Effort panel: `Effort <Level>` over a slider with one stop per level,
-/// and Fast mode in the header's corner when [speed] is non-null.
-///
-/// A drag previews its level in the header and calls [onSelect] once, when it
-/// ends on a new level. [onSelect] completes with whether the host kept the
-/// level; when it did not, the panel shows the host's level again. A null
-/// [onToggleFast] shows the speed read-only, as for Ultra fast, which this
-/// client cannot change.
 class CanopyEffortPanel extends StatefulWidget {
   const CanopyEffortPanel({
     super.key,
@@ -174,7 +152,6 @@ class CanopyEffortPanel extends StatefulWidget {
 
   final String level;
 
-  /// The model's levels, weakest first.
   final List<String> levels;
   final Future<bool> Function(String level) onSelect;
   final CanopyEffortSpeed? speed;
@@ -193,7 +170,6 @@ class CanopyEffortPanel extends StatefulWidget {
         'allowance. Change it in the desktop app.',
   };
 
-  /// The provider's current speed guidance (`CODEX_SPEED_HELP_URL`).
   static const speedHelpUrl =
       'https://learn.chatgpt.com/docs/agent-configuration/speed';
 
@@ -351,9 +327,6 @@ class _Heading extends StatelessWidget {
   }
 }
 
-/// Fast mode's corner toggle. It follows the speed: an outlined bolt for
-/// Regular, a filled accent bolt for Fast, and a filled purple bolt for Ultra
-/// fast. Without [onToggle] it keeps its color and only shows the speed.
 class _FastToggle extends StatelessWidget {
   const _FastToggle({required this.speed, required this.onToggle});
 

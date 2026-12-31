@@ -5,8 +5,6 @@ import 'package:flutter/widgets.dart';
 import 'package:mobile/services/ios_fold_regions.dart';
 import 'ios_window_layout.dart';
 
-/// Supplies the active iOS fold until Flutter's engine reports it itself.
-/// Keep this above the navigator so sheets and routes share the same geometry.
 class IosFoldRegionScope extends StatefulWidget {
   const IosFoldRegionScope({super.key, required this.child, this.regions});
 
@@ -30,7 +28,6 @@ class _IosFoldRegionScopeState extends State<IosFoldRegionScope> {
     builder: (context, snapshot) {
       final media = MediaQuery.of(context);
       final native = snapshot.hasError ? null : snapshot.data;
-      // An event from the previous orientation must not constrain a new view.
       final matches =
           native != null &&
           (native.size.width - media.size.width).abs() < 0.5 &&

@@ -1,15 +1,12 @@
 import 'package:mobile/data/protocol/generated/api_keys.dart';
 import 'package:mobile/data/services/api_keys_api_service.dart';
 
-/// Contract for managing the current user's API keys.
 abstract interface class ApiKeysRepository {
   Future<List<UserApiKeyListItem>> list();
   Future<UserApiKeyCreateResponse> create(String name);
   Future<void> revoke(String id);
 }
 
-/// In-memory [ApiKeysRepository] used in mock mode (no API config) and in
-/// tests. Mutations are reflected in subsequent [list] calls.
 final class MockApiKeysRepository implements ApiKeysRepository {
   MockApiKeysRepository({this.latency = const Duration(milliseconds: 400)});
 
@@ -66,7 +63,6 @@ final class MockApiKeysRepository implements ApiKeysRepository {
   }
 }
 
-/// Live [ApiKeysRepository] backed by [ApiKeysApiService].
 final class HttpApiKeysRepository implements ApiKeysRepository {
   const HttpApiKeysRepository({required this.service});
 

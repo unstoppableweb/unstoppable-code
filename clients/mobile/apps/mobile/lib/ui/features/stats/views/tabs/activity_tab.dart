@@ -8,8 +8,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/stats/stats_aggregation.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
 
-/// Agent turns by event type, largest first: each type's total, a bar split
-/// by status in the operational colors, and each status's count and share.
 class ActivityTab extends StatelessWidget {
   const ActivityTab({super.key, required this.usage});
 
@@ -93,7 +91,6 @@ class _ActivityCard extends StatelessWidget {
   }
 }
 
-/// The group's turns as one rounded bar, a segment per status.
 class _StatusBar extends StatelessWidget {
   const _StatusBar({required this.group});
 

@@ -7,8 +7,6 @@ import 'package:mobile/ui/features/account/view_models/usage_limits_policy.dart'
 import 'package:mobile/ui/features/account/views/widgets/usage_limit_window_card.dart';
 import 'package:mobile/ui/core/dimens.dart';
 
-/// Display-only native metadata, matching the desktop/Portal account card.
-/// Each provider can have its own selected account; none is a global identity.
 class OpenCodeAccountsSection extends StatelessWidget {
   const OpenCodeAccountsSection({
     required this.snapshot,
@@ -29,8 +27,6 @@ class OpenCodeAccountsSection extends StatelessWidget {
           heading: 'OpenCode',
           children: [
             if (snapshot.status != 'ready')
-              // Refresh and native sign-in remain desktop-owned. Do not imply
-              // this read-only card can repair a native connection on the phone.
               const CanopySettingsRow(
                 title: 'Account information is unavailable.',
                 subtitle: 'Refresh usage on your desktop.',
@@ -47,8 +43,6 @@ class OpenCodeAccountsSection extends StatelessWidget {
                     subtitle: 'No account information reported.',
                   )
                 else
-                  // Lead with the provider, as the shared desktop/Portal card
-                  // does, so two accounts labelled "Personal" stay distinct.
                   for (final account in provider.accounts) ...[
                     CanopySettingsRow(
                       title: _providerName(provider),

@@ -3,9 +3,7 @@ import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 
-/// Persistent attention signal, cleared by answering rather than reading.
 class PendingQuestionIndicator extends StatelessWidget {
-  /// The one label for this status, shared with row title signals.
   static const String message = 'Question needs an answer';
 
   const PendingQuestionIndicator({super.key, this.size = 18}) : _dot = false;

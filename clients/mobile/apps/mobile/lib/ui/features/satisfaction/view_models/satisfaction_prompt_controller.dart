@@ -15,11 +15,6 @@ typedef SatisfactionPromptPresenter =
 typedef SatisfactionFeedbackPresenter =
     Future<FeedbackSheetOutcome> Function(BuildContext context);
 
-/// Owns the "Are you enjoying the app?" flow: counts successful turns,
-/// decides when a prompt is due, and runs the prompt → native review or
-/// private feedback path. App-lifetime singleton provided from
-/// `buildRootProviders()`; chat view models report turns through a plain
-/// callback and `SatisfactionPromptHost` decides *when* to [present].
 class SatisfactionPromptController extends ChangeNotifier
     with DisposeSafeNotifier {
   SatisfactionPromptController({
@@ -41,7 +36,6 @@ class SatisfactionPromptController extends ChangeNotifier
              source: SatisfactionPromptController.feedbackSource,
            ));
 
-  /// `source` value on feedback reports filed from this prompt.
   static const String feedbackSource = 'satisfaction_prompt';
 
   static const int _maxRememberedTurnKeys = 256;
@@ -64,11 +58,8 @@ class SatisfactionPromptController extends ChangeNotifier
 
   SatisfactionPolicy get _policy => SatisfactionPolicy(_thresholds());
 
-  /// True when a prompt is due and none has been shown this launch.
   bool get pendingPrompt => _pending && !_promptedThisLaunch && !_presenting;
 
-  /// Reports one successfully completed agent turn. [turnKey] is unique per
-  /// turn so a replayed completion is counted once.
   Future<void> recordSuccessfulTurn(String turnKey) async {
     if (!_isActive()) return;
     if (!_seenTurnKeys.add(turnKey)) return;
@@ -86,15 +77,12 @@ class SatisfactionPromptController extends ChangeNotifier
     }
   }
 
-  /// Holds back a due prompt so another prompt can have this turn; the next
-  /// eligible turn raises it again.
   void deferPrompt() {
     if (!_pending) return;
     _pending = false;
     notifyListenersSafe();
   }
 
-  /// Runs the prompt flow once. A no-op unless [pendingPrompt].
   Future<void> present(
     BuildContext context,
     SatisfactionSurface surface,
@@ -117,7 +105,6 @@ class SatisfactionPromptController extends ChangeNotifier
       switch (choice) {
         case SatisfactionPromptChoice.yes:
           _analytics.capture(AppRatingEvents.yesButtonClick, base);
-          // Persist before the native call so a crash cannot re-prompt.
           await _save(_policy.onRated(_state));
           final result = await _reviewLauncher.request();
           _analytics.capture(AppRatingEvents.storeReviewStart, {
@@ -161,9 +148,6 @@ class SatisfactionPromptController extends ChangeNotifier
     }
   }
 
-  /// Runs a sheet presenter; a presenter that throws counts as a dismissal
-  /// so the funnel still closes with a cancel event and a snooze instead of
-  /// leaving a dangling view event or re-prompting.
   Future<T> _guarded<T>(
     Future<T> Function() show, {
     required T fallback,
@@ -182,7 +166,6 @@ class SatisfactionPromptController extends ChangeNotifier
     onError: (Object _) {},
   );
 
-  /// Updates memory first so the in-launch rules hold even if disk fails.
   Future<void> _save(SatisfactionState next) async {
     _state = next;
     try {

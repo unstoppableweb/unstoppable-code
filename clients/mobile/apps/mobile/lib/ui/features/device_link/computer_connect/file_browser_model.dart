@@ -5,7 +5,6 @@ import 'package:mobile/device_link/worktree_ref.dart';
 import 'package:mobile/ui/core/file_viewer/file_viewer_source.dart';
 import 'files_model.dart';
 
-/// One row of a browsed folder: a root to enter, or an entry under one.
 sealed class FileBrowserRow {
   const FileBrowserRow();
 }
@@ -21,9 +20,6 @@ final class FileBrowserEntryRow extends FileBrowserRow {
   final ComputerFolderEntry entry;
 }
 
-/// Reads one browser screen's rows. The top screen lists the worktree's
-/// roots, or the only root's own entries when there is one (most
-/// worktrees); a folder screen lists its folder's entries.
 typedef FileBrowserRead = Future<List<FileBrowserRow>> Function();
 
 FileBrowserRead readWorktreeTop(ComputerFiles files, DeviceWorktreeRef ref) =>
@@ -43,8 +39,6 @@ FileBrowserRead readFolder(
         FileBrowserEntryRow(root, entry),
     ];
 
-/// One browser screen's rows. A failure stays visible while it is retried,
-/// and is read again when the computer returns.
 class FileBrowserListing extends ChangeNotifier {
   FileBrowserListing({required this.read, required this._online});
 
@@ -59,14 +53,12 @@ class FileBrowserListing extends ChangeNotifier {
 
   bool get loading => _loading;
 
-  /// Null until the first read succeeds.
   List<FileBrowserRow>? get rows => _rows;
   FileViewerProblem? get problem => _problem;
 
   void setOnline(bool online) {
     final returned = online && !_online;
     _online = online;
-    // Anything that went wrong before the reconnect is worth reading again.
     if (returned && _problem != null) unawaited(load());
   }
 

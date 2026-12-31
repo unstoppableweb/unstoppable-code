@@ -10,12 +10,6 @@ import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
 import 'package:mobile/ui/features/home/views/widgets/workspace_context_switcher.dart';
 import 'package:provider/provider.dart';
 
-/// Shows [child], an organization-only destination, unless the user works in
-/// Personal while belonging to organizations (CAN-4429). Then it asks them to
-/// choose an organization, which switches the global context.
-///
-/// In Personal the shell mounts no organization view models, so [child] is
-/// never built there and cannot fall back to mock data.
 class OrganizationContextGate extends StatelessWidget {
   const OrganizationContextGate({
     required this.title,
@@ -23,7 +17,6 @@ class OrganizationContextGate extends StatelessWidget {
     super.key,
   });
 
-  /// The destination's name, kept in the app bar while gated.
   final String title;
   final Widget child;
 

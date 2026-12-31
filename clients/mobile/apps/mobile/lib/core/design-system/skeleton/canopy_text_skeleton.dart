@@ -1,9 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// A measured loading bar for one line of text: [sample] is laid out in
-/// [style] but never painted, and the bar fills the box it measures, so the
-/// bar is as wide and tall as that text would be.
 class CanopyTextSkeleton extends StatelessWidget {
   const CanopyTextSkeleton({super.key, required this.sample, this.style});
 

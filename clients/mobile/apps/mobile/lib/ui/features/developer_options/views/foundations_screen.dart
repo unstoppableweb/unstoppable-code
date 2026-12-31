@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/brand/brand.g.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// Live brand colors; changing the app appearance changes this reference too.
 class ColorsScreen extends StatelessWidget {
   const ColorsScreen({super.key});
 

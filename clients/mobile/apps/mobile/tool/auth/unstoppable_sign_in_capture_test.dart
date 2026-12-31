@@ -1,7 +1,3 @@
-// CAN-2873: Unstoppable sign-in button before/after visual verification.
-// CAN2873_STAGE=before/after flutter test tool/auth/unstoppable_sign_in_capture_test.dart --update-goldens
-// Each run captures iOS and Android in both themes using bundled fonts and mock auth.
-// No network, live accounts, or nondeterministic provider pages.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -21,7 +17,6 @@ void main() {
   setUpAll(() async {
     for (final (family, folder) in [
       ('Inter', 'inter'),
-      // Button styles without a family use the test harness fallback.
       ('Roboto', 'inter'),
       ('JetBrainsMono', 'jetbrains-mono'),
     ]) {
@@ -70,10 +65,6 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          // FilledButton's explicit label style has no font family. The test
-          // engine substitutes Ahem; normalize only the capture's rendered labels
-          // to bundled Inter in both stages so they remain readable. Production
-          // widget styles are not mutated by this capture-only adjustment.
           for (final element
               in find
                   .descendant(

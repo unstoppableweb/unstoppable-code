@@ -1,11 +1,7 @@
-/// Chat attachment limits and the ready upload a message carries as
-/// `cloudAttachments[]`. Computer chat transports share them: both
-/// upload to the same attachment store and send the same reference.
 library;
 
 import 'package:mobile/data/models/chat_message.dart';
 
-/// Mirrors `packages/protocol/src/cloud-attachments/index.ts`. Keep in sync.
 const int kChatAttachmentMaxBytes = 10 * 1024 * 1024;
 const int kChatAttachmentsMaxPerMessage = 8;
 const int kChatAttachmentFilenameMaxBytes = 255;
@@ -46,16 +42,12 @@ const Map<String, String> _mediaTypeByExtension = {
   'json': 'application/json',
 };
 
-/// Allowlisted media type for [filename]'s extension, or null when the file
-/// cannot be attached (mirrors `mediaTypeForAttachmentFilename`).
 String? chatAttachmentMediaTypeForFilename(String filename) {
   final dot = filename.lastIndexOf('.');
   if (dot <= 0 || dot == filename.length - 1) return null;
   return _mediaTypeByExtension[filename.substring(dot + 1).toLowerCase()];
 }
 
-/// Ready upload the composer sends as `cloudAttachments[]`
-/// (`RemoteControlChatCloudAttachmentRef`). JSON keys match the wire protocol.
 class ChatAttachmentRef {
   const ChatAttachmentRef({
     required this.attachmentId,

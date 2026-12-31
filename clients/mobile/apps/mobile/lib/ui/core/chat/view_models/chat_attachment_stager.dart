@@ -1,6 +1,3 @@
-/// Pure Dart attachment staging for the chat composers, so the
-/// pick-validate-upload rules run and are tested without Flutter. The
-/// `ChatAttachmentController` facade adapts it to widget notifications.
 library;
 
 import 'dart:async';
@@ -15,7 +12,6 @@ import 'chat_attachment_uploader.dart';
 export 'chat_attachment_draft.dart';
 export 'chat_attachment_uploader.dart';
 
-/// Something the user has to see about a pick that could not be staged.
 enum ChatAttachmentIssue {
   permissionDenied,
   unavailable,
@@ -24,20 +20,6 @@ enum ChatAttachmentIssue {
   tooMany,
 }
 
-/// Stages files for the next message: picks, uploads them to the server,
-/// and hands the ready refs to the send path.
-///
-/// Platform work reaches the stager through ports: [AttachmentPicker] for
-/// the device pickers and [ChatAttachmentUploader] for the upload endpoint.
-/// Every visible change is reported through [onChanged].
-///
-/// Without an uploader, picks stay [ChatAttachmentStatus.staged] on the
-/// strip until [uploadStaged] names where they go.
-///
-/// Uploads run one at a time (the server caps in-flight uploads per user).
-/// A failed upload stays on the strip with Retry; the message cannot be sent
-/// while any draft is uploading or failed, so the user never sends less than
-/// they chose.
 final class ChatAttachmentStager {
   ChatAttachmentStager({
     required this._uploader,
@@ -61,8 +43,6 @@ final class ChatAttachmentStager {
       _drafts.any((d) => d.status == ChatAttachmentStatus.failed);
   bool get canSend => !hasUploadsInFlight && !hasFailures;
 
-  /// Whether a pick or lost-media recovery is under way; its files can
-  /// still arrive while the strip is empty.
   bool get isPicking => _picks > 0;
 
   ChatAttachmentIssue? _issue;
@@ -74,12 +54,6 @@ final class ChatAttachmentStager {
 
   String? _uploadError;
 
-  /// The message for the most recent upload failure, consumed once.
-  ///
-  /// The failed chip keeps the same text for as long as it is on the strip
-  /// (see [ChatAttachmentDraft.error]); this is the one-shot the screen drains
-  /// into a snackbar so a failure that happens while the strip is scrolled out
-  /// of view still tells the user what went wrong.
   String? takeUploadError() {
     final error = _uploadError;
     _uploadError = null;
@@ -188,9 +162,6 @@ final class ChatAttachmentStager {
     await Future.wait(pending.map((draft) => _enqueueUpload(draft.localId)));
   }
 
-  /// Uploads the picks staged while there was no uploader to [uploader],
-  /// which later uploads also use. Completes once each upload has settled;
-  /// [canSend] then says whether every file is ready.
   Future<void> uploadStaged(ChatAttachmentUploader uploader) async {
     _uploader = uploader;
     final staged = <String>[];
@@ -204,28 +175,15 @@ final class ChatAttachmentStager {
     await Future.wait(staged.map(_enqueueUpload));
   }
 
-  /// Characters Windows forbids in a filename, plus the C0 range and DEL.
-  /// The desktop's `readRef` rejects a ref carrying any of them, so a name
-  /// that survives the picker but not the parser has to be repaired here
-  /// rather than failing the send at the other end.
   static final RegExp _unsafeFilenameCharacters = RegExp(
     r'[<>:"|?*\\/\u0000-\u001f\u007f]',
   );
 
-  /// Windows reserved device stems, matched case-insensitively against the
-  /// stem before the first dot (the desktop rejects `NUL`, `NUL.txt`, ...).
   static final RegExp _reservedDeviceStem = RegExp(
     r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$',
     caseSensitive: false,
   );
 
-  /// Normalizes a picked filename into one the desktop parser accepts.
-  ///
-  /// Mirrors `readRef` in `portal-chat-attachments.ts`: forbidden and control
-  /// characters become `_`, trailing dots and spaces are stripped (Windows
-  /// silently drops them), a reserved device stem gets a portable prefix, and an
-  /// over-long name is truncated through the stem so the extension — which
-  /// the desktop cross-checks against the declared media type — survives.
   static String _safeFilename(String filename) {
     var named = filename.replaceAll(_unsafeFilenameCharacters, '_').trim();
     named = _stripTrailingDotsAndSpaces(named);
@@ -250,7 +208,6 @@ final class ChatAttachmentStager {
     return value.substring(0, end);
   }
 
-  /// Mirrors `normalizeCloudAttachmentFilenameStem` in the shared protocol.
   static String _normalizePortableStem(String value) {
     return value
         .trim()
@@ -265,8 +222,6 @@ final class ChatAttachmentStager {
     final dot = named.lastIndexOf('.');
     final extension = dot > 0 ? named.substring(dot) : '';
     final extensionBytes = utf8.encode(extension).length;
-    // A pathological "extension" that would leave no stem is not worth
-    // preserving; fall back to a plain head truncation.
     if (extension.isEmpty || extensionBytes >= max) {
       return _truncateUtf8(named, max);
     }
@@ -337,14 +292,9 @@ final class ChatAttachmentStager {
         error: message,
       );
     }
-    // Notify even when the draft is gone (the user removed the chip while it
-    // was uploading) so the one-shot still reaches the screen.
     _notify();
   }
 
-  /// Turns a server refusal into copy that points at what the user can do.
-  /// The reasons are matched on the server's wording rather than a code
-  /// because the upload endpoint answers with a plain message.
   static String _uploadFailureMessage(String? reason, String filename) {
     final lowered = reason?.toLowerCase() ?? '';
     if (lowered.contains('too large')) {
@@ -404,13 +354,9 @@ final class ChatAttachmentStager {
   ) async {
     try {
       await uploader.delete(uploaded.attachmentId);
-    } catch (_) {
-      // The server sweep reclaims orphans; a failed delete is not user-facing.
-    }
+    } catch (_) {}
   }
 
-  /// Ready drafts for the outgoing message. Clears the strip; the caller
-  /// [restore]s them if the send is rejected.
   List<ChatAttachmentDraft> takeForSend() {
     final ready = _drafts
         .where((d) => d.status == ChatAttachmentStatus.ready)
@@ -424,11 +370,6 @@ final class ChatAttachmentStager {
     _restore(drafts, reupload: false);
   }
 
-  /// Restores a failed send after the Portal session changed.
-  ///
-  /// Attachment references are session-scoped, but the retained draft still
-  /// owns the picked bytes. Clear the stale references and upload those bytes
-  /// into the active session before allowing another send.
   Future<void> restoreForNewSession(List<ChatAttachmentDraft> drafts) async {
     final localIds = _restore(drafts, reupload: true);
     await Future.wait(localIds.map(_enqueueUpload));
@@ -468,11 +409,6 @@ final class ChatAttachmentStager {
         : const [];
   }
 
-  /// Keeps every file's bytes but drops its upload, after the Portal session
-  /// changed or the desktop stopped announcing attachments: the old
-  /// references must not be sent. Each uploading or ready draft becomes a
-  /// failed chip with Retry under a new local id, so an upload still queued
-  /// or running for it is skipped and its late reference is deleted.
   void invalidateUploads() {
     final stale = <ChatAttachmentDraft>[];
     for (final (index, draft) in _drafts.indexed) {
@@ -490,9 +426,6 @@ final class ChatAttachmentStager {
     unawaited(Future.wait(stale.map(_deleteUploaded)));
   }
 
-  /// Deletes every staged upload and empties the strip. Safe to call after
-  /// [dispose]: the owning screen discards on the way out, and the blobs must
-  /// still be reclaimed once the stager is gone.
   Future<void> discardAll() async {
     final drafts = List<ChatAttachmentDraft>.from(_drafts);
     _drafts.clear();
@@ -502,16 +435,11 @@ final class ChatAttachmentStager {
     }
   }
 
-  /// Notifies unless already disposed. Uploads and deletes outlive the
-  /// screen that staged them (see [discardAll]), so a late completion must
-  /// not reach a listener that is gone.
   void _notify() {
     if (_disposed) return;
     onChanged();
   }
 
-  /// Stops notifying and ignores late upload results. In-flight uploads and
-  /// [discardAll] still run to completion so their blobs are reclaimed.
   void dispose() {
     _disposed = true;
   }

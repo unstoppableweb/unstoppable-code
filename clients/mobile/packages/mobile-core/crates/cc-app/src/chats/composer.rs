@@ -1,23 +1,3 @@
-//! The selected chat's composer (P5c), ported from
-//! `device_link/chats/{settings,decisions,forks,composer}.dart`,
-//! `computer_connect/{settings_controller,composer_sources}.dart` and the
-//! settings half of `chats_view_model.dart` (`_syncSettings`, `_restore`,
-//! `_loadSettings`); comments cite the Dart rule they keep.
-//!
-//! The settings catalog is read where Dart read it: when the shown chat's
-//! model, harness or running state changed (`_syncSettings`), when the
-//! host asks, and in the reconnect loop. Whether a change shares the read
-//! in flight is decided here as of the moment that state showed (every
-//! shown state is recorded with the read in flight then), and the host
-//! confirms which states its listener saw (`Sync`): a state it replaced
-//! within the same turn reads nothing, as in Dart. The composer's calls
-//! are answered through responders on the session task, so the reads keep
-//! their order against the open's own reads and the pushes.
-//!
-//! Settings picks are serialized: each shows at once (merged over the
-//! tab), is saved with one `chat:command`, and is released once the chat's
-//! revision reaches the receipt's; when it does not by the next turn, the
-//! chat is re-read.
 use super::{
     Actor, ChatRef, CommandError, Done, FailKind, Failure, Msg, Outcome, Waiter, utf16_prefix, uuid,
 };
@@ -49,19 +29,14 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// Shown chat states kept for `SyncSettings`.
 const SEEN: usize = 16;
-/// The session's default request limit.
 const LIMIT: Duration = Duration::from_millis(15_000);
 
-/// A composer pick as the host names it; the model is resolved here.
 #[derive(Debug, Clone)]
 pub(crate) enum PickIntent {
     Effort(String),
     Auto,
     PlanMode(bool),
-    /// `selectionModelOption(catalog, id, executionHarness: harness ??
-    /// the chat's locked harness)`.
     Model {
         id: String,
         execution_harness: Option<String>,
@@ -69,8 +44,6 @@ pub(crate) enum PickIntent {
     Fast(bool),
 }
 
-/// What the composer sources' callbacks captured (`current()`): the chat,
-/// its selection generation, model and harness.
 #[derive(Debug, Clone)]
 pub(crate) struct SourceScope {
     pub(crate) chat: ChatRef,
@@ -79,7 +52,6 @@ pub(crate) struct SourceScope {
     pub(crate) tab_harness: Dv,
 }
 
-/// A composer catalog read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceRead {
     Inventory,
@@ -87,7 +59,6 @@ pub(crate) enum SourceRead {
     Selections,
 }
 
-/// An invocable row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommandRow {
     pub(crate) name: String,
@@ -96,7 +67,6 @@ pub(crate) struct CommandRow {
     pub(crate) entry_id: String,
 }
 
-/// A settings write's failure (`DeviceSettingsFailure`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PickFailure {
     pub(crate) message: String,
@@ -104,7 +74,6 @@ pub(crate) struct PickFailure {
     pub(crate) model_change: bool,
 }
 
-/// The parts of a catalog read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part {
     Registry,
@@ -113,7 +82,6 @@ pub(crate) enum Part {
     Projects,
 }
 
-/// Replies and continuations of the composer's work.
 pub(crate) enum Event {
     Read {
         generation: u64,
@@ -125,7 +93,6 @@ pub(crate) enum Event {
         result: std::result::Result<i64, CommandError>,
     },
     Resume,
-    /// One reply of several; the last one carries them all.
     Partial,
     Decided {
         result: std::result::Result<i64, CommandError>,
@@ -147,17 +114,12 @@ pub(crate) enum Event {
     },
 }
 
-/// Who waits for a catalog read.
 enum Request {
-    /// `_loadSettings` (`waiter` for the host's `loadSettings`).
     Report { key: String, waiter: Option<Waiter> },
-    /// `DeviceChatSettings.load` (the failure rethrown).
     Raw { waiter: Option<Waiter> },
-    /// The reconnect loop's `_loadSettings`.
     Restore { key: String },
 }
 
-/// One `_load`.
 struct ReadJob {
     generation: u64,
     chat: ChatRef,
@@ -166,15 +128,11 @@ struct ReadJob {
     projection: Option<Result<Value>>,
     preferences: Option<Result<Value>>,
     projects: Option<Result<Value>>,
-    /// After round one: the registry and the projection.
     first: Option<(DvMap, Option<DvMap>, Vec<ModelOption>)>,
     requests: Vec<Request>,
-    /// The suggestions switch revision when `preferences:load` was sent; a
-    /// newer one makes its answer stale.
     switch_rev: u64,
 }
 
-/// `_settingsInput`: what the catalog was read for.
 #[derive(Debug, Clone, PartialEq)]
 struct Input {
     key: String,
@@ -183,14 +141,12 @@ struct Input {
     running: bool,
 }
 
-/// The reconnect loop (`_restore`).
 struct Restore {
     epoch: u64,
     input: Option<Input>,
     waiter: Option<Waiter>,
 }
 
-/// `(chat key, closed, session generation, selection generation)`.
 type Scope = (Option<String>, Option<bool>, u64, u64);
 
 struct Selection {
@@ -202,18 +158,16 @@ struct Selection {
     waiter: Option<Waiter>,
 }
 
-/// Where the queue's drain waits.
 enum After {
-    /// `change` re-reads before queueing after an uncertain write.
     Change {
         chat: ChatRef,
         pick: Pick,
         waiter: Option<Waiter>,
         scope: Option<Scope>,
     },
-    /// A receipt did not catch up by the next turn.
-    CatchUp { scope: Option<Scope> },
-    /// After an uncertain write.
+    CatchUp {
+        scope: Option<Scope>,
+    },
     Uncertain {
         scope: Option<Scope>,
         id: u64,
@@ -228,28 +182,20 @@ pub(super) enum RefreshResult<'a> {
     Failed(&'a Failure),
 }
 
-/// The selected chat's composer state.
 #[derive(Default)]
 pub(super) struct Composer {
-    /// The host reads the composer from the core; until then the catalog
-    /// is not read on its own.
     enabled: bool,
-    // `DeviceChatSettings`.
     pub(super) catalog: Catalog,
     pub(super) scope_key: Option<String>,
     pub(super) loading: bool,
     generation: u64,
     current: Option<u64>,
     jobs: Vec<ReadJob>,
-    /// `_settingsError`.
     pub(super) error: Option<String>,
     input: Option<Input>,
-    /// Recent shown states and the catalog read in flight then.
     seen: std::collections::VecDeque<(Input, Option<u64>)>,
     restore: Option<Restore>,
-    /// Bumped by every connection change (`_connectionRevision`).
     epoch: u64,
-    // `DeviceComposerSettingsController`.
     selections: Vec<Selection>,
     ids: u64,
     scope: Option<Scope>,
@@ -259,23 +205,18 @@ pub(super) struct Composer {
     draining: bool,
     requires_refresh: bool,
     pub(super) failure: Option<PickFailure>,
-    /// The pick being saved and the scope it was saved for.
     saving: Option<(u64, Option<Scope>)>,
     refreshes: Vec<(u64, After)>,
-    // Composer sources.
     pub(super) inventory_revision: u64,
-    // `DeviceChatForks`.
     attempts: Vec<((String, String), (String, String))>,
 }
 
-/// The composer as the snapshot shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Shown {
     pub(crate) catalog: Catalog,
     pub(crate) scope_key: Option<String>,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
-    /// The selected tab with the queued picks applied.
     pub(crate) tab: DvMap,
     pub(crate) saving: bool,
     pub(crate) refreshing: bool,
@@ -310,8 +251,6 @@ fn other(message: impl Into<String>) -> Failure {
     }
 }
 
-/// What a catalog read's failure reads as (`_loadSettings`): a
-/// `DeviceLinkException`'s message, else the generic words.
 fn read_failure(error: &ReadError) -> Failure {
     match error {
         ReadError::Rpc(e) => match failures::read_failure(e) {
@@ -328,7 +267,6 @@ enum ReadError {
     Thrown(Thrown),
 }
 
-/// A command's failure as the caller rethrows it.
 fn command_failure(error: &CommandError) -> Failure {
     match error {
         CommandError::Rpc(e) => super::sends::transport(e),
@@ -336,8 +274,6 @@ fn command_failure(error: &CommandError) -> Failure {
     }
 }
 
-/// `DeviceChatSettingsRejected` or `DesktopIpcNotSent`: the write was not
-/// applied.
 fn reported(error: &CommandError) -> bool {
     match error {
         CommandError::Rejected(_) => true,
@@ -346,7 +282,6 @@ fn reported(error: &CommandError) -> bool {
     }
 }
 
-/// A `DeviceLinkException`'s message, if it is one.
 fn link_message(error: &CommandError) -> Option<String> {
     match error {
         CommandError::Rejected(reason) => Some(reason.clone()),
@@ -356,7 +291,6 @@ fn link_message(error: &CommandError) -> Option<String> {
     }
 }
 
-/// `_recordFailure`.
 fn pick_failure(
     error: Option<&CommandError>,
     open: Option<&Failure>,
@@ -390,8 +324,6 @@ fn pick_failure(
 }
 
 impl Actor {
-    /// Sends `channel` on the session; its reply arrives as `make(reply)`
-    /// in wire order.
     fn composer_call(
         &self,
         channel: &str,
@@ -414,7 +346,6 @@ impl Actor {
             Responder::new(move |result| post(&slot, &inbox, result))
         };
         if let Err(error) = inner.invoke(&self.peer, channel, args, LIMIT, responder) {
-            // No session took it; the responder was dropped unanswered.
             post(&slot, &self.inbox, Err(error));
         }
     }
@@ -429,12 +360,7 @@ impl Actor {
         })
     }
 
-    /// After every applied message: `_syncSettings` and the queue's
-    /// `sync`.
     pub(super) fn observe_composer(&mut self) {
-        // Every shown model, harness and running state, with the catalog
-        // read in flight for that chat then: `SyncSettings` decides as
-        // `_syncSettings` did when it ran on that update.
         if self.composer.enabled
             && let Some(input) = self.input()
             && self.composer.seen.back().map(|(i, _)| i) != Some(&input)
@@ -451,9 +377,6 @@ impl Actor {
         self.sync_picks();
     }
 
-    /// `_syncSettings`: the host's listener ran with `chat` showing this
-    /// model, harness and running state. A change reads the catalog
-    /// unless a read for that chat was in flight when the state showed.
     fn sync_settings(&mut self, chat: ChatRef, model: Dv, harness: Dv, running: bool) {
         if !self.connected {
             return;
@@ -477,8 +400,6 @@ impl Actor {
         let key = input.key.clone();
         self.composer.input = Some(input);
         match shown {
-            // The read in flight then answers it (if it is still running,
-            // its outcome is this caller's too).
             Some(Some(generation)) => {
                 if let Some(job) = self
                     .composer
@@ -493,12 +414,10 @@ impl Actor {
         }
     }
 
-    /// The connection changed (`_connectionChanged`).
     pub(super) fn composer_connection(&mut self) {
         self.composer.epoch += 1;
     }
 
-    /// A composer intent.
     pub(super) fn composer_intent(
         &mut self,
         intent: ComposerIntent,
@@ -507,8 +426,6 @@ impl Actor {
     ) {
         match intent {
             ComposerIntent::LoadSettings { report } => {
-                // `_loadSettings` reads nothing offline; the bare read
-                // (`DeviceChatSettings.load`) fails there instead.
                 let chat = self.state().map(|s| s.chat.clone());
                 let Some(chat) = chat.filter(|_| self.connected || !report) else {
                     return settle(done, waiter, None, None);
@@ -534,7 +451,6 @@ impl Actor {
                 settle(done, waiter, None, None);
             }
             ComposerIntent::Restore => {
-                // A newer connection's loop replaces an older one.
                 self.end_restore(done);
                 self.composer.restore = Some(Restore {
                     epoch: self.composer.epoch,
@@ -605,8 +521,6 @@ impl Actor {
         }
     }
 
-    // ---- The settings catalog (`DeviceChatSettings.load`) ----
-
     fn request_catalog(&mut self, chat: &ChatRef, request: Request) {
         let chat = chat.clone();
         let key = chat.key();
@@ -637,9 +551,6 @@ impl Actor {
             chat: chat.clone(),
             advisor,
             registry: None,
-            // An Orchestrator chat's projection (`app-advisor:settings-view`)
-            // is browser-only: this core always runs as a mobile controller,
-            // whose profile refuses it, so it reads as none without the call.
             projection: advisor.then_some(Ok(Value::Null)),
             preferences: None,
             projects: None,
@@ -679,9 +590,6 @@ impl Actor {
         else {
             return;
         };
-        // Each chat open reads the computer's preferences; their suggestions
-        // switch holds until the next read or `preferences:synced`. An answer
-        // a newer switch value, a reconnect or a newer read overtook is stale.
         if let Part::Preferences = part
             && self.composer.jobs[index].switch_rev == self.suggestions_rev
             && self.composer.generation == generation
@@ -691,7 +599,6 @@ impl Actor {
                     dto::desktop_value(value).get("promptSuggestionsEnabled"),
                     cc_domain::dart::Dv::Bool(false)
                 )),
-                // Failed: read again, so suggestions aren't held for good.
                 Err(_) => self.retry_suggestions_switch(self.suggestions_rev),
             }
         }
@@ -706,7 +613,6 @@ impl Actor {
             let (Some(registry), Some(projection)) = (&job.registry, &job.projection) else {
                 return;
             };
-            // `Future.wait`: the registry's failure, after both answered.
             let registry = match registry {
                 Ok(value) => dto::desktop_value(value),
                 Err(e) => {
@@ -718,7 +624,6 @@ impl Actor {
                 Ok(map) => map.clone(),
                 Err(t) => return self.finish_read(index, Err(ReadError::Thrown(t)), done),
             };
-            // The projection is optional; any failure reads as none.
             let projection = projection.as_ref().ok().and_then(|value| {
                 let value = dto::desktop_value(value);
                 if job.advisor {
@@ -793,7 +698,6 @@ impl Actor {
         self.finish_read(index, result, done);
     }
 
-    /// `whenComplete` and each waiting caller's continuation.
     fn finish_read(
         &mut self,
         index: usize,
@@ -806,8 +710,6 @@ impl Actor {
             self.composer.loading = false;
         }
         let failure = result.as_ref().err().map(read_failure);
-        // A superseded read's outcome is not the chat's: a newer read of the
-        // same chat reports it.
         let selected = self
             .selected
             .clone()
@@ -834,8 +736,6 @@ impl Actor {
             self.restored(done);
         }
     }
-
-    // ---- Reconnect (`_restore`) ----
 
     fn step_restore(&mut self, done: &mut Done) {
         let Some(restore) = &self.composer.restore else {
@@ -878,9 +778,6 @@ impl Actor {
         }
     }
 
-    // ---- Commands (`DeviceChatSettings.command`) ----
-
-    /// One `chat:command` on `chat`'s scope; its outcome arrives as `make`.
     fn command(
         &self,
         chat: &ChatRef,
@@ -899,8 +796,6 @@ impl Actor {
         });
     }
 
-    /// `selectModel`, `selectAuto` or `patch`, validated against the
-    /// catalog as Dart did before sending.
     fn save_value(&self, chat: &ChatRef, save: &Save) -> std::result::Result<Value, CommandError> {
         let scoped = self.composer.scope_key.as_deref() == Some(chat.key().as_str());
         match save {
@@ -946,7 +841,6 @@ impl Actor {
         }
     }
 
-    /// A direct `selectModel` or `patch` (Home's new task): its revision.
     fn save_command(
         &mut self,
         chat: &ChatRef,
@@ -963,8 +857,6 @@ impl Actor {
         }
     }
 
-    // ---- Picks (`DeviceComposerSettingsController`) ----
-
     fn picks_scope(&self) -> Scope {
         let state = self.state();
         (
@@ -975,8 +867,6 @@ impl Actor {
         )
     }
 
-    /// `sync`: a new scope drops the queue; a receipt the chat's revision
-    /// reached releases its pick.
     fn sync_picks(&mut self) {
         let scope = self.picks_scope();
         let c = &mut self.composer;
@@ -999,7 +889,6 @@ impl Actor {
             });
     }
 
-    /// The tab with the queued picks applied.
     pub(super) fn picked_tab(&self) -> DvMap {
         let tab = self.state().map(|s| s.tab.clone()).unwrap_or_default();
         self.composer
@@ -1033,8 +922,6 @@ impl Actor {
                 } else {
                     &[]
                 };
-                // Explicitly unlocked chats may switch; older hosts keep
-                // their lock.
                 let locked = if scoped && self.composer.catalog.harness_locked != Some(false) {
                     self.composer.catalog.execution_harness.clone()
                 } else {
@@ -1049,7 +936,6 @@ impl Actor {
         })
     }
 
-    /// `change`.
     fn change(&mut self, chat: ChatRef, pick: PickIntent, waiter: Option<Waiter>, done: &mut Done) {
         let Some(pick) = self.resolve_pick(&chat, pick) else {
             return settle(done, waiter, None, Some(changed_outcome(false)));
@@ -1091,8 +977,6 @@ impl Actor {
         }
     }
 
-    /// Re-reads the selected chat (`chats.refresh`), then continues
-    /// `after`.
     fn refresh_chat(&mut self, after: After, done: &mut Done) {
         let chat = self.state().map(|s| s.chat.clone());
         match chat.filter(|_| self.connected) {
@@ -1121,7 +1005,6 @@ impl Actor {
         }
     }
 
-    /// An open finished; continues refreshes waiting for it.
     pub(super) fn composer_opened(
         &mut self,
         read: u64,
@@ -1199,7 +1082,6 @@ impl Actor {
         self.composer.working_scope = None;
     }
 
-    /// `_drain`, from the top of its loop until it waits.
     fn drain(&mut self, done: &mut Done) {
         if self.disposed {
             return self.stop_draining();
@@ -1219,7 +1101,6 @@ impl Actor {
             if self.composer.selections.is_empty() {
                 return self.stop_draining();
             }
-            // The receipt and the push can complete on adjacent turns.
             let _ = self.inbox.send(Msg::Composer(Event::Resume));
             return;
         };
@@ -1255,8 +1136,6 @@ impl Actor {
         {
             return self.drain(done);
         }
-        // A receipt can have side effects beyond the patch: recover the
-        // state before building the next write from the canonical tab.
         let scope = self.composer.scope.clone();
         self.composer.refresh_scope = scope.clone();
         self.refresh_chat(After::CatchUp { scope }, done);
@@ -1269,7 +1148,6 @@ impl Actor {
         if saving != id {
             return;
         }
-        // A pick dropped meanwhile (a new scope) was already answered.
         let waiter = self
             .composer
             .selections
@@ -1306,8 +1184,6 @@ impl Actor {
                             self.composer.failure = Some(pick_failure(Some(&error), None, &patch));
                         }
                     } else {
-                        // A timeout or lost reply can still commit on the
-                        // computer: cancel dependent picks and re-read.
                         for selection in self.composer.selections.drain(..) {
                             if let Some(w) = selection.waiter {
                                 let _ = w.send(changed(false));
@@ -1335,8 +1211,6 @@ impl Actor {
         }
         self.drain(done);
     }
-
-    // ---- Forks (`DeviceChatForks.fork`) ----
 
     fn fork(&mut self, source: ChatRef, at: String, waiter: Option<Waiter>, done: &mut Done) {
         if !self.ready()
@@ -1443,9 +1317,6 @@ impl Actor {
         }
     }
 
-    // ---- Composer sources (`DeviceComposerSources`) ----
-
-    /// The settings catalog's harness for the selected chat (`_harness`).
     fn scoped_harness(&self) -> Option<String> {
         let key = self.state().map(|s| s.chat.key())?;
         (self.composer.scope_key.as_deref() == Some(&key))
@@ -1453,7 +1324,6 @@ impl Actor {
             .flatten()
     }
 
-    /// `current()`'s check: the captured chat is still the shown one.
     fn source_current(&self, scope: &SourceScope) -> bool {
         let Some(state) = self.state() else {
             return false;
@@ -1468,7 +1338,6 @@ impl Actor {
             && *state.tab.get("executionHarness") == scope.tab_harness
     }
 
-    /// `checkTarget` and, for the inventory, `inventoryHarness`.
     fn source_check(
         &self,
         read: SourceRead,
@@ -1551,7 +1420,6 @@ impl Actor {
         waiter: Option<Waiter>,
         done: &mut Done,
     ) {
-        // `Future.wait`: the first failure in call order.
         let mut values = Vec::new();
         for reply in replies {
             match reply {
@@ -1641,7 +1509,6 @@ impl Actor {
         settle(done, waiter, None, Some(outcome));
     }
 
-    /// A composer reply or continuation.
     pub(super) fn composer_event(&mut self, event: Event, done: &mut Done) {
         match event {
             Event::Read {
@@ -1673,7 +1540,6 @@ impl Actor {
         }
     }
 
-    /// `invocable-inventory:changed`: the inventory loads again.
     pub(super) fn inventory_changed(&mut self) {
         self.composer.inventory_revision += 1;
     }
@@ -1693,7 +1559,6 @@ impl Actor {
     }
 }
 
-/// `command`'s receipt: the revision, or why it failed.
 fn receipt(result: Result<Value>) -> std::result::Result<i64, CommandError> {
     let reply = dto::desktop_value(&result.map_err(CommandError::Rpc)?);
     let response = object(&reply).map_err(|_| CommandError::Invalid)?;
@@ -1735,22 +1600,17 @@ fn changed(applied: bool) -> super::Settled {
     }
 }
 
-/// The composer's intents.
 pub(crate) enum ComposerIntent {
-    /// The host reads the composer from the core.
     Enable,
-    /// `_syncSettings` ran with this chat state.
     Sync {
         chat: ChatRef,
         model: Dv,
         harness: Dv,
         running: bool,
     },
-    /// `loadSettings` (`report`) or `DeviceChatSettings.load`.
     LoadSettings {
         report: bool,
     },
-    /// `_restore`'s loop.
     Restore,
     InvalidateSettings,
     Change {
@@ -1768,7 +1628,6 @@ pub(crate) enum ComposerIntent {
         chat: ChatRef,
         patch: DvMap,
     },
-    /// `answers` is the answer list in bridge form; `None` dismisses.
     Decide {
         chat: ChatRef,
         request_id: String,

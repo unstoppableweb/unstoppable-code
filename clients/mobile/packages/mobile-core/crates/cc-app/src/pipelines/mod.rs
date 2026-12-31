@@ -1,20 +1,3 @@
-//! One computer's pipelines and the composer work drawers of its mounted
-//! chats (architecture §3.6, P7). Ported from `device_link/pipelines/
-//! {repository,existing_ipc,chat_activity}.dart`, `ui/features/
-//! device_link/pipelines/chat_activity_controller.dart` and
-//! `device_link/work_drawer/{repository,projection}.dart`; comments cite
-//! the Dart rule they keep.
-//!
-//! One actor task owns every worktree's runs, dispatchable pipelines,
-//! errors, row and event versions, reads in flight, unconfirmed starts,
-//! controls, selected logs and the 500 ms push refresh, plus each chat
-//! activity follower (the feed's run panels) and each work drawer. The
-//! drawers read the runs synchronously, as the Dart drawer read its
-//! repository, so they share the actor. Chat content (messages and the
-//! queued message ids) comes from the chat read path's published
-//! selection, a cross-store read. Intents, pushes from the fan-out, timer
-//! fires and the results of the calls it spawns apply in order on one
-//! inbox; every applied message publishes one [`Published`] snapshot.
 use crate::chats::Peer;
 mod drawer;
 pub(crate) mod flows;
@@ -47,7 +30,6 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-/// The pushes the runs and the drawers read.
 const OBSERVED: [&str; 7] = [
     "pipelines:execution-event",
     "pipelines:step-output-event",
@@ -57,24 +39,18 @@ const OBSERVED: [&str; 7] = [
     "app-advisor:watchers-changed",
     "chat:queue-updated",
 ];
-/// `_queue`'s refresh delay.
 const REFRESH: Duration = Duration::from_millis(500);
 
-/// A failure the host rethrows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Failure {
     pub(crate) message: String,
     pub(crate) kind: FailureKind,
 }
 
-/// Which Dart exception a failure was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureKind {
-    /// `RemoteControlException`.
     Remote,
-    /// `DeviceLinkException` (refusals and not-sent included).
     Link,
-    /// Anything else; `message` is the generic wording.
     Other,
 }
 
@@ -91,22 +67,18 @@ impl Failure {
     }
 }
 
-/// How a requested intent ended.
 #[derive(Debug, Clone)]
 pub(crate) enum Outcome {
     Done,
     Failed(Failure),
-    /// `get`'s run (`None` when the read failed).
     Run(Option<Arc<Run>>),
     Form(DispatchForm),
-    /// A started execution's id.
     Started(String),
     Content(Document),
 }
 
 pub(crate) type Waiter = oneshot::Sender<Outcome>;
 
-/// What the host asks of the pipelines.
 pub(crate) enum Intent {
     SetConnected(bool),
     Watch {
@@ -212,33 +184,25 @@ pub(crate) enum Msg {
     Drawer(drawer::DrawerMsg),
 }
 
-/// One worktree as its surfaces show it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ScopeShown {
-    /// `runs(ref)`: listed runs, newest first (Dart's unstable sort).
     pub(crate) runs: Vec<Arc<Run>>,
-    /// Runs the list hides (child runs), in stored order.
     pub(crate) hidden: Vec<Arc<Run>>,
     pub(crate) pipelines: Vec<Descriptor>,
     pub(crate) error: Option<String>,
-    /// `error(ref, id)` per run.
     pub(crate) run_errors: Vec<(String, String)>,
     pub(crate) action_errors: Vec<(String, String)>,
-    /// Runs with a `get` in flight.
     pub(crate) pending: Vec<String>,
     pub(crate) actions: Vec<(String, Control)>,
 }
 
-/// One chat activity follower's turn panels.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct FollowShown {
     pub(crate) scope: Option<String>,
     pub(crate) turns: Vec<TurnRuns>,
-    /// The last message that opens a turn with runs (expanded by default).
     pub(crate) latest: Option<String>,
 }
 
-/// Everything the pipelines show, once per applied message.
 #[derive(Debug, Default)]
 pub(crate) struct Published {
     pub(crate) revision: u64,
@@ -247,8 +211,6 @@ pub(crate) struct Published {
     pub(crate) drawers: HashMap<u64, Arc<DrawerShown>>,
 }
 
-/// The service's handle: its inbox, published snapshot and the owners of
-/// the follower and drawer streams.
 #[derive(Clone)]
 pub(crate) struct Handle {
     inbox: mpsc::UnboundedSender<Msg>,
@@ -256,8 +218,6 @@ pub(crate) struct Handle {
     owners: StreamOwners,
 }
 
-/// The follower and drawer tokens, which `Unfollow` and the drawer's
-/// `Close` end.
 #[derive(Clone, Default)]
 struct StreamOwners {
     followers: Owners,
@@ -298,8 +258,6 @@ impl Handle {
                     .is_ok()
             }),
         ));
-        // The chat read path's selection: the mounted chat's messages and
-        // runtime, latest wins.
         let selection = inbox.clone();
         runtime.spawn(async move {
             while let Some(published) = chats.latest() {
@@ -322,15 +280,12 @@ impl Handle {
     pub(crate) fn scope(&self) -> &Scope {
         self.view.scope()
     }
-    /// Reached once the follower `token` is unfollowed.
     pub(crate) fn follower_end(&self, token: u64) -> End {
         self.owners.followers.end(token)
     }
-    /// Reached once the drawer `token` is closed.
     pub(crate) fn drawer_end(&self, token: u64) -> End {
         self.owners.drawers.end(token)
     }
-    /// Queues `intent` in call order; `waiter` gets its outcome.
     pub(crate) fn send(&self, intent: Intent, waiter: Option<Waiter>) -> Result<()> {
         self.view.scope().check()?;
         self.inbox
@@ -339,7 +294,6 @@ impl Handle {
     }
 }
 
-/// `'$projectId/$worktreeId'`.
 pub(crate) fn scope_key(project: &str, worktree: &str) -> String {
     format!("{project}/{worktree}")
 }
@@ -348,17 +302,13 @@ fn scope_of(chat: &ChatRef) -> String {
     scope_key(&chat.project_id, &chat.worktree_id)
 }
 
-/// `'$scope/$id'`.
 fn run_key(chat: &ChatRef, id: &str) -> String {
     format!("{}/{id}", scope_of(chat))
 }
 
-/// What waits for a `get`.
 enum GetWaiter {
     Host(Waiter),
-    /// `start` answers with the id once its `get` finished.
     Start(Waiter, String),
-    /// `_queue`'s flush: a log read follows when a step is selected.
     Queue,
 }
 
@@ -368,7 +318,6 @@ struct LoadOp {
     generation: u64,
     revision: u64,
     waiters: Vec<Waiter>,
-    /// Drawer reads waiting for this load (`await pipelines.load`).
     drawers: Vec<(u64, u64)>,
 }
 
@@ -409,11 +358,9 @@ struct StartOp {
     waiter: Option<Waiter>,
 }
 
-/// One chat activity follower (`DevicePipelineChatActivityController`).
 struct Follower {
     chat: Option<ChatRef>,
     online: bool,
-    /// The watch it holds on its chat's worktree.
     watch: Option<u64>,
     requested: HashSet<String>,
     connected_generation: Option<u64>,
@@ -422,8 +369,6 @@ struct Follower {
 struct Actor {
     inner: Weak<Inner>,
     inbox: mpsc::UnboundedSender<Msg>,
-    /// The session and surface this activity reads on (P9: the
-    /// Orchestrator chat's own on `app-advisor`).
     peer: Peer,
     owners: StreamOwners,
     shared: Arc<Shared>,
@@ -433,52 +378,36 @@ struct Actor {
     disposed: bool,
     ops: u64,
     timers: u64,
-    /// Whether this message notified (`_notify`).
     notified: bool,
-    // ---- `DevicePipelineRepository` ----
-    /// Runs per worktree, in Dart's map order.
     runs: HashMap<String, Vec<(String, Arc<Run>)>>,
     pipelines: HashMap<String, Vec<Descriptor>>,
-    /// `_errors`, keyed by worktree or run key.
     errors: HashMap<String, String>,
     row_versions: HashMap<String, u64>,
     event_versions: HashMap<String, u64>,
     revision: u64,
-    /// `_pending`: the `get` in flight per run.
     pending: HashMap<String, u64>,
     gets: HashMap<u64, GetOp>,
     starts: HashSet<String>,
     start_ops: HashMap<u64, StartOp>,
-    /// `_loads`: the load in flight per worktree.
     loads: HashMap<String, u64>,
     load_ops: HashMap<u64, LoadOp>,
     action_errors: HashMap<String, String>,
-    /// `_actions`, in insertion order.
     actions: Vec<(String, Control)>,
     control_ops: HashMap<u64, ControlOp>,
     log_ops: HashMap<u64, LogOp>,
     form_ops: HashMap<u64, (u64, Option<Waiter>)>,
     read_ops: HashMap<u64, (u64, Option<Waiter>)>,
-    /// `_watching`: per worktree, its latest ref and watch count.
     watching: HashMap<String, (ChatRef, u64)>,
-    /// Watch tokens to their worktree.
     tokens: HashMap<u64, String>,
     selected_logs: HashMap<String, (String, String)>,
-    /// `_dirty`, in insertion order.
     dirty: Vec<(String, ChatRef, String)>,
     refresh: Option<u64>,
-    /// `DevicePipelineIpc._lookups`.
     lookups: HashMap<String, serde_json::Value>,
-    // ---- Chat activity followers and drawers ----
-    /// The mounted chat's state from the chat read path, by chat key.
     chat: Option<Arc<ChatState>>,
     followers: HashMap<u64, Follower>,
     drawers: HashMap<u64, drawer::Drawer>,
-    /// Watch tokens the actor itself issued (followers, drawers).
     own_tokens: u64,
-    /// Waiters to answer after this message's snapshot is published.
     done: Vec<(Waiter, Outcome)>,
-    /// The last published views, reused while unchanged.
     shown: Published,
 }
 
@@ -541,7 +470,6 @@ impl Actor {
             self.notified = false;
             self.apply(msg);
             if self.notified {
-                // The followers listen to the repository's updates.
                 self.sync_followers();
             }
             revision += 1;
@@ -568,14 +496,12 @@ impl Actor {
         }
     }
 
-    /// `_notify()`.
     fn notify(&mut self) {
         if !self.disposed {
             self.notified = true;
         }
     }
 
-    /// Runs `work` on the runtime and posts its message.
     fn spawn<F>(&self, work: impl FnOnce(Arc<Inner>, Peer, Arc<Shared>) -> F + Send + 'static)
     where
         F: std::future::Future<Output = Msg> + Send + 'static,
@@ -594,7 +520,6 @@ impl Actor {
         });
     }
 
-    /// Starts a timer; its fire arrives as `Msg::Timer(kind, token)`.
     fn timer(&mut self, kind: TimerKind, delay: Duration) -> u64 {
         self.timers += 1;
         let token = self.timers;
@@ -727,12 +652,9 @@ impl Actor {
     }
 
     fn own_token(&mut self) -> u64 {
-        // Host tokens count up from 1; the actor's own count down.
         self.own_tokens += 1;
         u64::MAX - self.own_tokens
     }
-
-    // ---- Connection (`setConnected`) ----
 
     fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
@@ -758,8 +680,6 @@ impl Actor {
         self.notify();
     }
 
-    // ---- Watching (`watch`) ----
-
     fn watch(&mut self, chat: &ChatRef, token: u64) {
         let key = scope_of(chat);
         let count = self.watching.get(&key).map_or(0, |(_, c)| *c);
@@ -781,8 +701,6 @@ impl Actor {
         }
     }
 
-    // ---- Reads ----
-
     fn run_of(&self, chat: &ChatRef, id: &str) -> Option<Arc<Run>> {
         self.runs
             .get(&scope_of(chat))
@@ -790,7 +708,6 @@ impl Actor {
             .map(|(_, run)| run.clone())
     }
 
-    /// `runs(ref)`: listed runs, newest first.
     fn listed(&self, scope: &str) -> Vec<Arc<Run>> {
         let mut rows: Vec<Arc<Run>> = self
             .runs
@@ -810,7 +727,6 @@ impl Actor {
         map.get(key).copied().unwrap_or(0)
     }
 
-    /// `_parse(ref, row, id)`.
     fn parse(chat: &ChatRef, row: &DvMap, id: Option<&str>) -> Thrown2<Run> {
         match Run::from_json(row) {
             Some(next)
@@ -824,7 +740,6 @@ impl Actor {
         }
     }
 
-    /// `_put(ref, next)`.
     fn put(&mut self, chat: &ChatRef, next: Run) {
         let rows = self.runs.entry(scope_of(chat)).or_default();
         match rows.iter_mut().find(|(id, _)| *id == next.local_id) {
@@ -836,7 +751,6 @@ impl Actor {
             .insert(run_key(chat, &next.local_id), self.revision);
     }
 
-    /// `load(ref)`: one load per worktree at a time.
     fn load(&mut self, chat: &ChatRef, waiter: Option<LoadWaiter>) -> Option<u64> {
         let key = scope_of(chat);
         if let Some(op) = self.loads.get(&key).copied()
@@ -867,13 +781,11 @@ impl Actor {
         self.load_ops.insert(op, load);
         self.loads.insert(key, op);
         if !self.connected || self.disposed {
-            // `_request` threw before any call.
             self.loaded(op, Err(Thrown::remote(CopyKey::ConnectFirst)), Vec::new());
             return Some(op);
         }
         let target = chat.clone();
         self.spawn(move |inner, computer, _| async move {
-            // `Future.wait([executions, list])`: the first failure in time.
             let first: std::sync::Mutex<Option<Thrown>> = std::sync::Mutex::new(None);
             let note = |e: &Thrown| {
                 let mut slot = first.lock().unwrap_or_else(|p| p.into_inner());
@@ -913,7 +825,6 @@ impl Actor {
         Some(op)
     }
 
-    /// `_load`'s end.
     fn loaded(
         &mut self,
         op: u64,
@@ -925,8 +836,6 @@ impl Actor {
         };
         let current = load.generation == self.generation && !self.disposed;
         if current {
-            // A load of an earlier connection can finish after this one's:
-            // its lookups (the worktree path among them) are not kept.
             self.lookups.extend(lookups);
             let applied = result
                 .map_err(Thrown::requested)
@@ -961,7 +870,6 @@ impl Actor {
                 None => next.push((merged.local_id.clone(), Arc::new(merged))),
             }
         }
-        // Rows written after the load started keep their newer observation.
         for (id, current) in &held {
             if Self::version(&self.row_versions, &run_key(&load.chat, id)) > load.revision {
                 match next.iter_mut().find(|(i, _)| i == id) {
@@ -982,7 +890,6 @@ impl Actor {
         Ok(())
     }
 
-    /// `get(ref, id)`: one read per run at a time.
     fn get(&mut self, chat: &ChatRef, id: &str, waiter: Option<GetWaiter>) {
         let key = run_key(chat, id);
         if let Some(op) = self.pending.get(&key).copied()
@@ -1030,8 +937,6 @@ impl Actor {
         };
         let run = match result.and_then(|row| Self::parse(&get.chat, &row, Some(&get.id))) {
             Ok(next) => {
-                // Pushes invalidate reads but do not install a newer
-                // observation: re-read if a push arrived.
                 if get.row_version != Self::version(&self.row_versions, &get.key) {
                     superseded = true;
                     self.run_of(&get.chat, &get.id)
@@ -1077,7 +982,6 @@ impl Actor {
         }
     }
 
-    /// `log(ref, id, job, step)`: the step's output tail on the run.
     fn log(&mut self, chat: &ChatRef, id: &str, job: String, step: String, waiter: Option<Waiter>) {
         let key = run_key(chat, id);
         let op = self.next_op();
@@ -1135,8 +1039,6 @@ impl Actor {
         self.settle(log.waiter, outcome);
     }
 
-    /// `control(ref, id, action)`: a cancel, retry or resume sent at most
-    /// once; its late reply never replaces a newer observation.
     fn control(&mut self, chat: &ChatRef, id: &str, action: Control, waiter: Option<Waiter>) {
         let key = run_key(chat, id);
         if self.actions.iter().any(|(k, _)| *k == key) {
@@ -1189,9 +1091,6 @@ impl Actor {
                         self.queue(&control.chat, &control.id);
                     }
                 } else {
-                    // The mutation was sent once. Reconcile its outcome by
-                    // reading, without letting its late reply replace a
-                    // newer observation.
                     self.queue(&control.chat, &control.id);
                 }
                 self.action_errors.remove(&control.key);
@@ -1210,7 +1109,6 @@ impl Actor {
         self.settle(control.waiter, Outcome::Done);
     }
 
-    /// `form(ref, pipelineId, origin)`.
     fn form(&mut self, chat: &ChatRef, pipeline_id: &str, origin: Origin, waiter: Option<Waiter>) {
         if !self.connected || self.disposed {
             let failure = Failure::of(&Thrown::remote(CopyKey::ConnectFirst));
@@ -1247,8 +1145,6 @@ impl Actor {
         self.settle(waiter, outcome);
     }
 
-    /// `start(ref, pipelineId, inputs, origin)`: one `pipelines:execute`;
-    /// an unconfirmed one blocks the next start of that pipeline.
     fn start(
         &mut self,
         chat: &ChatRef,
@@ -1264,7 +1160,6 @@ impl Actor {
             return;
         }
         if !self.connected || self.disposed {
-            // `_request` threw before the mutation: the key is released.
             let failure = Failure::of(&Thrown::remote(CopyKey::ConnectFirst));
             self.settle(waiter, Outcome::Failed(failure));
             return;
@@ -1331,7 +1226,6 @@ impl Actor {
         }
     }
 
-    /// `content(ref, id, source)`.
     fn content(&mut self, chat: &ChatRef, id: &str, source: Source, waiter: Option<Waiter>) {
         if !self.connected || self.disposed {
             let failure = Failure::of(&Thrown::remote(CopyKey::ConnectFirst));
@@ -1361,8 +1255,6 @@ impl Actor {
         };
         self.settle(waiter, outcome);
     }
-
-    // ---- Pushes (`_event`, `_queue`) ----
 
     fn push(&mut self, message: &serde_json::Value) {
         let dto = cc_protocol::dto::desktop_value(message);
@@ -1420,7 +1312,6 @@ impl Actor {
         }
     }
 
-    /// `_queue(ref, id)`: a re-read 500 ms after the first dirty run.
     fn queue(&mut self, chat: &ChatRef, id: &str) {
         let key = run_key(chat, id);
         match self.dirty.iter_mut().find(|(k, _, _)| *k == key) {
@@ -1434,7 +1325,6 @@ impl Actor {
         }
     }
 
-    /// Pushes were dropped: re-read what they cover.
     fn lagged(&mut self) {
         if !self.connected || self.disposed {
             return;
@@ -1446,8 +1336,6 @@ impl Actor {
         }
         self.drawers_lagged();
     }
-
-    // ---- Chat activity followers ----
 
     fn follow_chats(&mut self, published: &ChatsPublished) {
         if self.disposed {
@@ -1473,14 +1361,11 @@ impl Actor {
         };
         if changed {
             self.chat = Some(Arc::new(selected.state.clone()));
-            // A rebuild of the feed re-ran the controller's hydrate, and the
-            // drawer re-projects its chat.
             self.sync_followers_refresh(false);
             self.drawers_chat_changed();
         }
     }
 
-    /// The chat state of `chat`, when it is the mounted one.
     fn chat_state(&self, chat: &ChatRef) -> Option<Arc<ChatState>> {
         self.chat
             .as_ref()
@@ -1488,7 +1373,6 @@ impl Actor {
             .cloned()
     }
 
-    /// `update(ref, messages, online)`.
     fn follow(&mut self, token: u64, chat: Option<ChatRef>, online: bool) {
         let previous = self.followers.remove(&token);
         let mut follower = previous.unwrap_or(Follower {
@@ -1528,7 +1412,6 @@ impl Actor {
         }
     }
 
-    /// `_syncConnection(refresh)` then `_hydrate`.
     fn sync_follower(&mut self, token: u64, refresh: bool) {
         let (connected, generation) = (self.connected, self.generation);
         let Some(follower) = self.followers.get_mut(&token) else {
@@ -1565,15 +1448,12 @@ impl Actor {
         }
     }
 
-    /// `devicePipelineChatActivity(ref, messages, runs(ref))`.
     fn activity_of(&self, chat: &ChatRef) -> Vec<TurnRuns> {
         let listed = self.listed(&scope_of(chat));
         let state = self.chat_state(chat);
         let messages = state.as_ref().map_or(&[][..], |s| &s.messages[..]);
         chat_activity(chat, messages, listed.iter().map(AsRef::as_ref)).unwrap_or_default()
     }
-
-    // ---- Published ----
 
     fn scope_shown(&self, scope: &str) -> ScopeShown {
         let prefix = format!("{scope}/");
@@ -1618,8 +1498,6 @@ impl Actor {
     }
 
     fn published(&mut self, revision: u64) -> Published {
-        // Every worktree something is known of: the first two segments of
-        // a worktree or run key (ids carry no slash).
         let mut scopes: Vec<String> = Vec::new();
         for key in self
             .runs
@@ -1704,9 +1582,7 @@ impl Actor {
     }
 }
 
-/// What waits for a `load`.
 enum LoadWaiter {
     Host(Waiter),
-    /// A drawer read (`token`, read op) that awaits the load.
     Drawer(u64, u64),
 }

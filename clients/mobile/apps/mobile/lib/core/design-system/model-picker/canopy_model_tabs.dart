@@ -2,8 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// One tab in [CanopyModelTabs]. A [muted] tab names something that is not
-/// connected; it stays selectable so it can explain how to connect.
 class CanopyModelTab {
   const CanopyModelTab({
     required this.key,
@@ -16,8 +14,6 @@ class CanopyModelTab {
   final bool muted;
 }
 
-/// Horizontally scrolling pill tabs for the model picker's harness rail.
-/// Each tab keeps a 44px touch target.
 class CanopyModelTabs extends StatelessWidget {
   const CanopyModelTabs({
     super.key,
@@ -33,7 +29,6 @@ class CanopyModelTabs extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    // Start-aligned when the tabs fit, scrollable when they do not.
     return Align(
       alignment: AlignmentDirectional.centerStart,
       child: SingleChildScrollView(
@@ -48,8 +43,6 @@ class CanopyModelTabs extends StatelessWidget {
                 container: true,
                 button: true,
                 selected: index == selectedIndex,
-                // The ripple stays on the pill; the rest of the 44px target
-                // still selects the tab.
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   excludeFromSemantics: true,

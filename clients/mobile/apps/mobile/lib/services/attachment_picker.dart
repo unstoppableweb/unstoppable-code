@@ -2,8 +2,6 @@ import 'dart:typed_data';
 
 import 'package:mobile/data/models/chat_attachment.dart';
 
-/// One file the user chose to attach, fully read into memory (uploads are
-/// capped at 10 MiB, so buffering is acceptable).
 class PickedAttachment {
   const PickedAttachment({
     required this.filename,
@@ -41,10 +39,6 @@ class AttachmentPickResult {
   );
 }
 
-/// Platform-neutral file picking seam. The composer attaches through this
-/// contract so `image_picker`/`file_picker` stay behind one adapter
-/// (`PlatformAttachmentPicker`) and widget tests can script picks without a
-/// platform channel — the same split as `SpeechRecognizer`.
 abstract interface class AttachmentPicker {
   Future<AttachmentPickResult> pickFromCamera({
     int maxFiles = kChatAttachmentsMaxPerMessage,
@@ -57,11 +51,6 @@ abstract interface class AttachmentPicker {
   });
 }
 
-/// Optional Android recovery surface for picker results retained after the
-/// activity was destroyed while a camera or gallery intent was open.
-///
-/// Kept separate from [AttachmentPicker] so non-platform test and host
-/// implementations do not have to model an Android-only lifecycle concern.
 abstract interface class RecoverableAttachmentPicker {
   Future<AttachmentPickResult> recoverLostMedia({
     int maxFiles = kChatAttachmentsMaxPerMessage,

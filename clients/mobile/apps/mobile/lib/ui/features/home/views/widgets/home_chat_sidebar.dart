@@ -8,8 +8,6 @@ import 'package:mobile/ui/core/navigation/home_recent_chat_row.dart';
 import 'home_recent_chats_builder.dart';
 import 'workspace_context_switcher.dart';
 
-/// The same searchable history stays mounted while moving between a compact
-/// list and the leading pane. Navigation belongs to the adjacent rail.
 class HomeChatSidebar extends StatefulWidget {
   const HomeChatSidebar({
     super.key,

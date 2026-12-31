@@ -3,20 +3,12 @@ import 'dart:math';
 import 'package:mime/mime.dart';
 import 'package:mobile/ui/core/file_viewer/file_viewer_path.dart';
 
-/// Where a rendered page and the files it links to live inside the webview.
-/// The page loads from a private address the viewer answers itself, so its
-/// relative links resolve to files under the same computer root.
-///
-/// Each viewer gets its own host, so pages never share an origin.
 final class FileViewerPageOrigin {
   const FileViewerPageOrigin._(this.scheme, this.host);
 
-  /// WebKit serves a registered custom scheme as a normal hierarchical URL.
   factory FileViewerPageOrigin.customScheme(String id) =>
       FileViewerPageOrigin._(customSchemeName, '$id.local');
 
-  /// Android WebView cannot resolve relative links against an unregistered
-  /// scheme, so it intercepts an HTTPS host that can never resolve instead.
   factory FileViewerPageOrigin.interceptedHttps(String id) =>
       FileViewerPageOrigin._('https', '$id.worktree-file.invalid');
 
@@ -25,7 +17,6 @@ final class FileViewerPageOrigin {
   final String scheme;
   final String host;
 
-  /// The origin as CSP and the web platform write it.
   String get origin => '$scheme://$host';
 
   Uri url(String path) =>
@@ -34,13 +25,10 @@ final class FileViewerPageOrigin {
   bool owns(Uri url) =>
       url.scheme == scheme && url.host == host && !url.hasPort;
 
-  /// The root-relative file [url] names, or null when it is not on this
-  /// origin or its path is unsafe. Queries and fragments are ignored.
   String? path(Uri url) =>
       owns(url) ? normalizeFileViewerPath(url.pathSegments.join('/')) : null;
 }
 
-/// A random, DNS-safe label for one viewer's origin.
 String fileViewerPageId([Random? random]) {
   final source = random ?? Random.secure();
   const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -50,21 +38,11 @@ String fileViewerPageId([Random? random]) {
   ).join();
 }
 
-/// Whether the page may read [path]. Dotfiles such as `.env` and anything
-/// under `.git` hold credentials and configuration, never page assets.
-/// Folders such as `.playwright` still serve the files inside them.
-///
-/// This checks names only: the computer follows symlinks under the root, so
-/// a link with another name still reads its target. With scripts and the
-/// network off, such a file can only appear inside the page itself.
 bool fileViewerPageMayRead(String path) {
   final segments = path.split('/');
   return !segments.last.startsWith('.') && !segments.contains('.git');
 }
 
-/// The policy every served HTML document starts with: no scripts, and
-/// nothing loads from outside the page's own origin. It goes first in the
-/// document; a page can add stricter policies but never loosen this one.
 String fileViewerPagePolicy(FileViewerPageOrigin origin) => [
   "default-src 'self' ${origin.origin} 'unsafe-inline' data: blob:",
   "script-src 'none'",
@@ -74,8 +52,6 @@ String fileViewerPagePolicy(FileViewerPageOrigin origin) => [
 
 final _doctype = RegExp(r'^\s*(?:﻿)?\s*<!doctype[^>]*>', caseSensitive: false);
 
-/// [html] with [fileViewerPagePolicy] as its first element. A leading
-/// doctype stays first, so the page keeps its rendering mode.
 String fileViewerPageDocument(String html, FileViewerPageOrigin origin) {
   final policy = fileViewerPagePolicy(origin);
   final meta = '<meta http-equiv="Content-Security-Policy" content="$policy">';
@@ -87,9 +63,6 @@ String fileViewerPageDocument(String html, FileViewerPageOrigin origin) {
 
 enum FileViewerNavigation { allow, openExternally, block }
 
-/// What the page may do when it navigates to [url]. The page stays on its
-/// own origin. A web link the person taps opens in the browser; nothing else,
-/// such as a meta refresh, may send the browser anywhere.
 FileViewerNavigation fileViewerNavigation(
   FileViewerPageOrigin origin,
   Uri url, {
@@ -108,7 +81,6 @@ FileViewerNavigation fileViewerNavigation(
       : FileViewerNavigation.block;
 }
 
-/// The content type the page receives for a file.
 String fileViewerMediaType(String path) {
   final name = path.split('/').last.toLowerCase();
   if (name.endsWith('.mjs')) return 'text/javascript';

@@ -1,7 +1,3 @@
-// Mobile debug environment picker before/after visual verification.
-// ENV_PICKER_STAGE=before/after flutter test tool/auth/environment_picker_capture_test.dart --update-goldens
-// Each run captures iOS and Android in both themes with deterministic fixed
-// origins and mock authentication; it makes no network requests.
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -48,7 +44,6 @@ void main() {
       ) async {
         debugDefaultTargetPlatformOverride = platform;
         DemoMode.enabled.value = false;
-        // Capture-only dependency injection; no production state is mutated.
         // ignore: invalid_use_of_visible_for_testing_member
         AppConfig.configureEnvironmentController(
           ApiEnvironmentController(

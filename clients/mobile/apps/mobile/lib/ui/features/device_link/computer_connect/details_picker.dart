@@ -6,7 +6,6 @@ import 'account_model.dart';
 import 'computer_switcher.dart';
 import 'connection_view.dart';
 
-/// Keeps a detail page's title and selected computer together in its app bar.
 class ComputerDetailsPicker extends StatelessWidget {
   const ComputerDetailsPicker({
     super.key,
@@ -31,7 +30,6 @@ class ComputerDetailsPicker extends StatelessWidget {
   );
 }
 
-/// Home and detail pickers open the same management page on their navigator.
 Future<void> showComputerConnections(
   BuildContext context,
   ComputerAccountModel account,

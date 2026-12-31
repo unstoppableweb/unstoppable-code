@@ -4,7 +4,6 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Selected plan mode, dismissed in one tap like the desktop Plan capsule.
 class ComposerPlanChip extends StatelessWidget {
   const ComposerPlanChip({super.key, required this.onDisable});
 

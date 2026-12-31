@@ -3,8 +3,6 @@ import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// Opens the worktree's file browser from the top of the activity
-/// sidebar's Files tab, above its changed files.
 class BrowseFilesRow extends StatelessWidget {
   const BrowseFilesRow({super.key, required this.onTap});
 
@@ -21,7 +19,6 @@ class BrowseFilesRow extends StatelessWidget {
       child: InkWell(
         key: const ValueKey('browse-all-files'),
         onTap: onTap,
-        // DESIGN.md: touch targets at least 44 x 44.
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 44),
           child: Padding(

@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 
-/// A thin progress bar over the top edge of [child] while [loading]. It takes
-/// no space, so the content never moves when loading starts or stops.
 class TopLoadingBar extends StatelessWidget {
   const TopLoadingBar({super.key, required this.loading, required this.child});
 

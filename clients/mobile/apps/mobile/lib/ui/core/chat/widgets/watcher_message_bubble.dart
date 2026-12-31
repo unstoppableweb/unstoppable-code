@@ -6,11 +6,6 @@ import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/chat_glyph.dart';
 
-/// A user message a fired watcher posted: the [UserMessageBubble] on the
-/// info tint,
-/// with the watcher title above [child] (desktop `WatcherFiredTitle` and
-/// `BUBBLE_INFO_SURFACE_CLASS`). A merged message's title opens a sheet with
-/// each watcher it carries, where desktop shows a hover tooltip.
 class WatcherMessageBubble extends StatelessWidget {
   const WatcherMessageBubble({
     super.key,
@@ -22,7 +17,6 @@ class WatcherMessageBubble extends StatelessWidget {
   final String messageId;
   final ChatWatcherFiredInfo watcherFired;
 
-  /// The message's visible content, when it has any.
   final Widget? child;
 
   @override

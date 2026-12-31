@@ -1,27 +1,18 @@
-//! Developer-console operations: the account's app-state namespace, the
-//! byte-bounded cache and raw authenticated HTTP. Built only with the
-//! `diagnostics` feature; otherwise every call fails `unknown_operation`.
 use super::{CoreFailure, CoreInner};
 use std::sync::Arc;
 
-/// What [`Diagnostics::cache_clear`] removes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheScope {
-    /// Every entry of the signed-in account.
     Account,
-    /// One computer's entries.
     Computer { computer_id: String },
-    /// One entry.
     Entry { computer_id: String, key: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
-    /// `GET`, `POST`, `PUT`, `PATCH` or `DELETE`.
     pub method: String,
     pub path: String,
     pub body_json: Option<String>,
-    /// GETs retry transient failures twice unless false.
     pub retry_transient: Option<bool>,
     pub timeout_ms: Option<u64>,
 }
@@ -89,11 +80,6 @@ impl Diagnostics {
     pub(crate) fn new(core: Arc<CoreInner>) -> Self {
         Self { core }
     }
-    /// An app-state entry of the signed-in account, as JSON.
-    ///
-    /// This and the state and cache operations below act for the account
-    /// scope current when they are called ([`CoreInner::scoped`]): never on
-    /// the next account's entries.
     pub async fn read_state(&self, key: String) -> Result<Option<String>, CoreFailure> {
         self.core
             .scoped(|app, scope| async move {
@@ -104,7 +90,6 @@ impl Diagnostics {
             })
             .await
     }
-    /// Writing `null` deletes the entry.
     pub async fn write_state(&self, key: String, value_json: String) -> Result<(), CoreFailure> {
         self.core
             .scoped(|app, scope| async move {
@@ -148,8 +133,6 @@ impl Diagnostics {
             .scoped(|app, scope| async move { app.cache_clear(&scope, which) })
             .await
     }
-    /// Authenticated passthrough; the token stays in Rust and credential
-    /// paths are refused. Every status is a response.
     pub async fn http_request(&self, request: HttpRequest) -> Result<HttpResponse, CoreFailure> {
         let app = self.core.app.clone();
         self.core

@@ -2,41 +2,24 @@ import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/data/services/members_api_service.dart';
 import 'package:mobile/data/services/sub_teams_api_service.dart';
 
-/// Abstraction over the organization sub-team backend: the initial org detail
-/// load plus create / rename / delete and membership replacement.
-///
-/// Every mutation returns the updated [OrganizationDetail] so the caller can
-/// replace its snapshot in place.
 abstract interface class SubTeamsRepository {
-  /// Loads the organization detail, including its sub-teams, members, and the
-  /// viewer's role.
   Future<OrganizationDetail> fetchOrganization();
 
-  /// Creates a sub-team named [name]. Returns the updated org detail.
   Future<OrganizationDetail> createSubTeam(String name);
 
-  /// Renames sub-team [teamId] to [name]. Returns the updated org detail.
   Future<OrganizationDetail> renameSubTeam({
     required String teamId,
     required String name,
   });
 
-  /// Deletes sub-team [teamId]. Returns the updated org detail.
   Future<OrganizationDetail> deleteSubTeam(String teamId);
 
-  /// Replaces sub-team [teamId]'s membership with [memberUserIds] (member
-  /// externalId UUIDs). Returns the updated org detail.
   Future<OrganizationDetail> setMembership({
     required String teamId,
     required List<String> memberUserIds,
   });
 }
 
-/// In-memory [SubTeamsRepository] used in mock mode (no API config) and in
-/// tests. Mutations are reflected in subsequent [fetchOrganization] calls and in
-/// the returned detail. Member [OrganizationMember.subTeamIds] and each
-/// [OrganizationSubTeam.memberCount] are kept consistent across mutations so the
-/// mock behaves like the server.
 final class MockSubTeamsRepository implements SubTeamsRepository {
   MockSubTeamsRepository({
     this.latency = const Duration(milliseconds: 400),
@@ -167,9 +150,6 @@ OrganizationMember _memberWithSubTeams(
   subTeamIds: subTeamIds,
 );
 
-/// Returns a copy of [org] overriding only the given fields. The single place
-/// that enumerates every [OrganizationDetail] field, mirroring the members
-/// repository so a newly-required field only needs adding here.
 OrganizationDetail _copyOrg(
   OrganizationDetail org, {
   List<OrganizationMember>? members,
@@ -242,9 +222,6 @@ const OrganizationDetail _sampleOrg = OrganizationDetail(
   ],
 );
 
-/// Live [SubTeamsRepository] backed by [SubTeamsApiService] for mutations and
-/// [MembersApiService] for the initial org-detail load (that GET already exists
-/// and returns the same [OrganizationDetail]).
 final class HttpSubTeamsRepository implements SubTeamsRepository {
   const HttpSubTeamsRepository({
     required this.subTeamsService,

@@ -1,13 +1,3 @@
-//! The JSON-over-C-callback ABI (feature `legacy-json`), kept for scratch
-//! tooling until cleanup C3. It maps `{op, ...}` calls onto the typed facade
-//! and its results back to the contract-v2 JSON shapes.
-//!
-//! Calls are submitted with a caller id and complete through the host
-//! callback with `{id, ok, value|error}`; events use the same callback as
-//! `{event, ...}`. The callback receives a NUL-terminated UTF-8 JSON string
-//! and its byte length; the host frees the string with `cc_free_string`. One
-//! dispatcher thread invokes the callback, so messages arrive in emission
-//! order. After `cc_close` returns, the callback is never invoked again.
 use cc_core::{
     AuthSession, AuthStatus, BridgeEvent, BridgeMessage, CacheScope, Config, Core, CoreFailure,
     FailureKind, HttpRequest, IdentityImport, SessionCall, SignInStep, SignedInView,
@@ -78,8 +68,6 @@ fn quote(s: &str) -> String {
     Value::from(s).to_string()
 }
 
-/// A bridge message in its contract-v2 JSON form; bridge values are
-/// embedded as they are, without a second parse.
 fn message_json(message: BridgeMessage) -> String {
     match message {
         BridgeMessage::Reply { id, value_json } => {
@@ -140,8 +128,6 @@ unsafe fn bytes<'a>(raw: *const c_char) -> Result<&'a [u8], CoreFailure> {
     Ok(bytes)
 }
 
-/// Parses a call. JSON nesting is bounded here instead of by serde's
-/// recursion limit, as the core bounds it.
 fn parse_call(raw: &[u8]) -> Result<Value, CoreFailure> {
     let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
     for &b in raw {
@@ -178,11 +164,9 @@ fn parse_call(raw: &[u8]) -> Result<Value, CoreFailure> {
 fn string(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
-/// A non-null JSON value as text.
 fn json_text(v: &Value) -> Option<String> {
     (!v.is_null()).then(|| v.to_string())
 }
-/// `null` means absent; anything else must be an unsigned integer.
 fn millis(v: &Value) -> Option<u64> {
     (!v.is_null()).then(|| v.as_u64().unwrap_or(0))
 }
@@ -213,7 +197,6 @@ fn step(s: SignInStep) -> Value {
     }
 }
 
-/// The session call `op` names, if it is one.
 fn session_call(op: &str, v: &Value) -> Option<SessionCall> {
     let computer_id = string(v, "computerId");
     Some(match op {
@@ -238,7 +221,6 @@ fn session_call(op: &str, v: &Value) -> Option<SessionCall> {
     })
 }
 
-/// Runs one non-session operation through the facade.
 async fn command(core: Core, op: String, v: Value) -> Result<Value, CoreFailure> {
     let auth = core.auth();
     let bridge = core.transport_bridge();
@@ -447,10 +429,6 @@ fn config(v: &Value) -> Config {
     }
 }
 
-/// Opens a core. Returns `{ok, value: handle}` synchronously; the host frees it.
-///
-/// # Safety
-/// `raw` is a NUL-terminated UTF-8 string or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cc_open(raw: *const c_char, callback: Option<Callback>) -> *mut c_char {
     response(
@@ -494,20 +472,12 @@ pub unsafe extern "C" fn cc_open(raw: *const c_char, callback: Option<Callback>)
                 pump: Some(pump),
                 dispatcher: Some(dispatcher),
             })) as usize;
-            // A decimal string, not a JSON number: Android tags heap pointers
-            // in the top byte, so addresses exceed both 2^53 and 2^63.
             Ok(json!(address.to_string()))
         }))
         .unwrap_or_else(|_| Err(local("native_panic"))),
     )
 }
 
-/// Submits `{op, ...}` as call `id`. Never blocks on work; the result arrives
-/// through the callback, including input errors.
-///
-/// # Safety
-/// `address` is a handle from `cc_open` not yet closed; `raw` is a
-/// NUL-terminated UTF-8 string or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cc_submit(address: usize, id: i64, raw: *const c_char) {
     if address == 0 {
@@ -533,7 +503,6 @@ pub unsafe extern "C" fn cc_submit(address: usize, id: i64, raw: *const c_char) 
             return Ok(());
         }
         if op == "orchestrator.setVisible" {
-            // A computer id is checked before `visible`, as the core does.
             return Err(local("invalid_input"));
         }
         let Some(runtime) = &handle.runtime else {
@@ -558,8 +527,6 @@ pub unsafe extern "C" fn cc_submit(address: usize, id: i64, raw: *const c_char) 
     }
 }
 
-/// # Safety
-/// `raw` is a string this ABI returned, or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cc_free_string(raw: *mut c_char) {
     if !raw.is_null() {
@@ -567,13 +534,6 @@ pub unsafe extern "C" fn cc_free_string(raw: *mut c_char) {
     }
 }
 
-/// Waits, at most 3 s, until the account services stored the records they
-/// still held, then stops all work without waiting for network I/O. Send
-/// `suspend` first to close sessions politely. Messages emitted before this call are delivered;
-/// none after it returns.
-///
-/// # Safety
-/// `address` is a handle from `cc_open`, closed at most once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cc_close(address: usize) {
     if address == 0 {

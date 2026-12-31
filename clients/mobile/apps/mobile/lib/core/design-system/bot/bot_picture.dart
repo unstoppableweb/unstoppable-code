@@ -6,21 +6,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 
-/// The most bytes a Bot picture may take. The cloud stores a 128 px PNG
-/// (`bot-avatar-image.ts`), far under this.
 const int botPictureMaxBytes = 512 * 1024;
 
-/// How long a Bot picture's whole download may take before it fails.
 const Duration botPictureTimeout = Duration(seconds: 15);
 
-/// The widest or tallest picture decoded at all, whatever size it is drawn.
 const int botPictureMaxDimension = 2048;
 
-/// Fetches a Bot picture's bytes; throws when it can't.
 typedef BotPictureFetch = Future<Uint8List> Function(Uri url);
 
-/// A Bot picture's URL as the core checked it (`bot_image_url`), checked
-/// again here: https with a host and no user info. Null otherwise.
 Uri? botPictureUri(String url) {
   final uri = Uri.tryParse(url);
   if (uri == null ||
@@ -32,9 +25,6 @@ Uri? botPictureUri(String url) {
   return uri;
 }
 
-/// A plain GET: no cookies, credentials or other headers, so the URL's host
-/// learns nothing about the person. Refuses anything but an image within
-/// [botPictureMaxBytes].
 Future<Uint8List> fetchBotPicture(Uri url) async {
   final client = http.Client();
   try {
@@ -64,11 +54,6 @@ Future<Uint8List> _download(http.Client client, Uri url) async {
   return bytes.takeBytes();
 }
 
-/// A Bot picture at an https URL, decoded no larger than [maxSide] physical
-/// pixels. Images compare by URL and size, so Flutter's image cache keeps
-/// one decode per picture and size, and a rebuild never downloads again. A
-/// failed load leaves the cache, as [NetworkImage]'s does, so the next time
-/// the picture is drawn it tries again.
 @immutable
 class BotPictureImage extends ImageProvider<BotPictureImage> {
   const BotPictureImage(
@@ -133,10 +118,6 @@ class BotPictureImage extends ImageProvider<BotPictureImage> {
   int get hashCode => Object.hash(url, maxSide);
 }
 
-/// A Bot's picture in a [size] circle, from the cloud URL the computer sent
-/// (CAN-10020). [fallback] shows while it loads, and stays when the URL is
-/// unusable or the picture can't be fetched or decoded (offline, removed,
-/// refused), so the Bot's own mark is never a broken image.
 class BotPicture extends StatelessWidget {
   const BotPicture({
     super.key,

@@ -1,6 +1,3 @@
-//! A computer's voice calls (mobile only): signaling for the phone's WebRTC
-//! peer connection and the call's events. The computer's voice agent sends
-//! handoffs to the call's chat itself. Audio never crosses this boundary.
 use super::{core::CoreFailure, handler};
 use crate::frb_generated::StreamSink;
 use flutter_rust_bridge::frb;
@@ -19,19 +16,14 @@ pub struct IceCandidateView {
     pub sdp_m_line_index: Option<u32>,
 }
 
-/// The computer's speech models while it downloads them for a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeechModelsView {
-    /// `downloading`, `verifying`, `installed` or `failed`.
     pub state: String,
     pub received_bytes: u64,
     pub total_bytes: u64,
-    /// `source_unavailable`, `network`, `checksum`, `storage` or
-    /// `cancelled`, while `failed`.
     pub failure: Option<String>,
 }
 
-/// The chat a call talks to; its agent receives the call's handoffs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceChatTarget {
     pub project_id: String,
@@ -42,20 +34,12 @@ pub struct VoiceChatTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceCapabilitiesView {
     pub available: bool,
-    /// `disabled`, `speech_models_downloading`, `speech_models_unavailable`,
-    /// `speech_models_missing`, `language_model_unavailable`, `busy` or
-    /// `unsupported_version`, when unavailable.
     pub reason: Option<String>,
-    /// With `speech_models_downloading` or `speech_models_unavailable`.
     pub speech_models: Option<SpeechModelsView>,
     pub model_label: Option<String>,
-    /// Replies come from a model on the computer (no hosted fallback).
     pub model_on_computer: bool,
-    /// Short-lived; fetched again for every call.
     pub ice_servers: Vec<IceServerView>,
     pub relay_only: bool,
-    /// The computer takes a greeting in `start`, sends `GreetingReady` once
-    /// it can play it, and waits for `VoiceControl::Begin`.
     pub answer_on_ready: bool,
 }
 
@@ -70,7 +54,6 @@ pub enum VoiceControl {
     Mute,
     Unmute,
     StopSpeaking,
-    /// Answers a call started with a greeting, after `GreetingReady`.
     Begin,
 }
 
@@ -105,7 +88,6 @@ pub enum VoiceEventView {
         request: Option<String>,
     },
     SpeechModels(SpeechModelsView),
-    /// A call started with a greeting can speak now. Once per call.
     GreetingReady {
         call_id: String,
     },
@@ -212,7 +194,6 @@ impl From<cc_core::VoiceEventView> for VoiceEventView {
     }
 }
 
-/// One computer's voice calls. Built by `AccountService.voice`.
 #[frb(opaque)]
 #[derive(Clone)]
 pub struct VoiceService {
@@ -223,8 +204,6 @@ impl VoiceService {
     pub(crate) fn new(inner: cc_core::VoiceService) -> Self {
         Self { inner }
     }
-    /// Whether the computer takes a call now. Fails on a computer that
-    /// predates calls; offer none then.
     pub async fn capabilities(&self) -> Result<VoiceCapabilitiesView, CoreFailure> {
         let v = self.inner.capabilities().await?;
         Ok(VoiceCapabilitiesView {
@@ -238,8 +217,6 @@ impl VoiceService {
             answer_on_ready: v.answer_on_ready,
         })
     }
-    /// Offers the phone's media for a call with `target`'s chat. Send
-    /// `greeting` only when the capabilities say `answer_on_ready`.
     pub async fn start(
         &self,
         call_id: String,
@@ -290,11 +267,9 @@ impl VoiceService {
             .answer_handoff(call_id, handoff_id, answer)
             .await?)
     }
-    /// Ends the call. Handed-off work keeps running.
     pub async fn hangup(&self, call_id: String) -> Result<(), CoreFailure> {
         Ok(self.inner.hangup(call_id).await?)
     }
-    /// The computer's call events from now on, until the stream is closed.
     pub fn events(&self, sink: StreamSink<VoiceEventView>) {
         let mut events = self.inner.events();
         handler::runtime().spawn(async move {

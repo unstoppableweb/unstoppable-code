@@ -14,7 +14,6 @@ typedef ProjectOpenRequest = ({
   int? lostSession,
 });
 
-/// Holds the latest tap until the current session has read its target.
 final class ProjectOpenQueue {
   ProjectOpenRequest? pending;
   int _generation = 0;
@@ -152,7 +151,6 @@ final class ProjectOpenQueue {
               .firstOrNull ??
           worktree.chats.firstOrNull;
       if (ref != null) {
-        // The target is set before the transcript loads.
         final opening = controller.chats.open(ref);
         selection = controller.chats.chats.selectionGeneration;
         await showChat();

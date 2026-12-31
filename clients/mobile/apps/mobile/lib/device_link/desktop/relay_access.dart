@@ -7,10 +7,7 @@ final class DesktopRelayAccessException extends DeviceLinkException {
       );
   final int statusCode;
 
-  /// The token route's machine-readable reason, when it sent one.
   final String? code;
 
-  /// Only this code means the plan lacks Remote Control. Expired sign-in,
-  /// disabled features and origin or configuration errors are not upgrades.
   bool get entitlementDenied => code == 'entitlement_denied';
 }

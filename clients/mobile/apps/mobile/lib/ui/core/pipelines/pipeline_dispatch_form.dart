@@ -65,7 +65,6 @@ class _PipelineDispatchFormState extends State<PipelineDispatchForm> {
     dispatchError: widget.dispatchError,
   );
 
-  /// Seeds the field values once per loaded form, never over the user's edits.
   void _seed(RemotePipelineDispatchForm form) {
     if (identical(_seededFrom, form)) return;
     _seededFrom = form;
@@ -152,8 +151,6 @@ class _PipelineDispatchFormState extends State<PipelineDispatchForm> {
                     ),
                     const SizedBox(height: 8),
                   ],
-                  // A temporary state: Run stays visible and comes back with the
-                  // desktop, rather than the form disappearing.
                   if (degraded && !submitting) ...[
                     Text(
                       "Your desktop is reconnecting. Run when it's back.",
@@ -273,8 +270,6 @@ class _InputField extends StatelessWidget {
   }
 }
 
-/// A tappable field that opens a bottom sheet of options with a checkmark on
-/// the selected one (DESIGN.md picker rule).
 class _SelectField extends StatelessWidget {
   const _SelectField({
     required this.fieldKey,

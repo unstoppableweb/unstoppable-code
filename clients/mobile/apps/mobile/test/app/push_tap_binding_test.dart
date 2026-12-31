@@ -1,10 +1,3 @@
-// Notification taps (CAN-5986, CAN-7218): a cloud run's tap opens the run on
-// the web; any other tap returns to the shell and opens the Chat home, or the
-// first destination of a shell without it (a guest's). A tap that names a
-// chat on a computer then asks the push chat router for it and hands the
-// chat to the shell; a newer tap wins over one still resolving. A break
-// strands a tap on a screen above the shell, opens a link that is not the
-// app's own, or opens the wrong tap's chat.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -34,7 +27,6 @@ HomeRecentChat _chat(String key) => HomeRecentChat(
   open: (_, _) async {},
 );
 
-/// Answers each resolve with a completer the test completes.
 class _FakeRouter implements PushChatRouter {
   final calls = <({String computerId, String clientChatId})>[];
   final answers = <Completer<HomeRecentChat?>>[];
@@ -236,7 +228,6 @@ void main() {
       expect(_requests(tester).take(), isNull);
       expect(shell.coordinator.pendingTap.value, isNull);
 
-      // A payload without a relay device id never asks the router.
       shell.coordinator.pendingTap.value = const PushMessage(
         data: {'type': 'run_completed', 'clientChatId': 'chat-2'},
       );
@@ -269,7 +260,6 @@ void main() {
       router.answers.first.complete(_chat('chat-1'));
       await tester.pumpAndSettle();
       expect(_requests(tester).take(), isNull);
-      // The stale result does not clear the newer tap.
       expect(shell.coordinator.pendingTap.value, same(second));
 
       final chat = _chat('chat-2');

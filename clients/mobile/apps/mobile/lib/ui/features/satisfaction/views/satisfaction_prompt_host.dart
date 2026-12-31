@@ -6,11 +6,6 @@ import 'package:mobile/ui/core/quiet_prompt_host.dart';
 import 'package:mobile/ui/features/satisfaction/view_models/satisfaction_prompt_controller.dart';
 import 'package:provider/provider.dart';
 
-/// Wraps a chat body and presents the satisfaction prompt when one is pending
-/// and the chat is [isQuiet]; see [QuietPromptHost] for the other conditions.
-///
-/// Inert when no [SatisfactionPromptController] is provided, so screen tests
-/// that do not care about the prompt need no extra setup.
 class SatisfactionPromptHost extends StatelessWidget {
   const SatisfactionPromptHost({
     super.key,

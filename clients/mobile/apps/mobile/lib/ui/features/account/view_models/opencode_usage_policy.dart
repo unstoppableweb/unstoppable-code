@@ -9,7 +9,6 @@ String openCodeUsageDescription(OpenCodeAccountUsage? usage) =>
       _ => 'This provider does not report plan or usage limits here',
     };
 
-/// Use the same window display and expired-reset policy as other providers.
 List<RemoteControlProviderUsageWindow> openCodeUsageWindows(
   OpenCodeAccountUsage? usage,
 ) => usage?.status != 'ready'

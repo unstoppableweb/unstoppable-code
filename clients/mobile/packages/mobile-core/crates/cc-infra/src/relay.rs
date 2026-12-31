@@ -1,6 +1,3 @@
-//! One account socket, multiplexed into independent peer sessions.
-//! Mirrors `lib/device_link/desktop/relay.dart`: presence, per-peer channels,
-//! 10 s pings with a 30 s idle limit, and `probe` liveness checks.
 use crate::{
     auth::secure_url,
     error::{Error, Result, field},
@@ -32,32 +29,22 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-/// What a peer channel receives: a whole relay frame, or why it ended.
 pub(crate) enum Inbound {
     Frame(Vec<u8>),
     Closed { code: &'static str, reason: String },
 }
 
-/// How long one write may wait for the socket before the relay closes.
 const WRITE_LIMIT: Duration = Duration::from_secs(30);
-/// How long a closing relay keeps flushing, and then closing, its socket.
 const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 const CLOSED: &str = "Relay closed the socket.";
 const STALLED: &str = "The relay stopped accepting messages.";
-/// Another connection of this device took its place (close 4409). The
-/// words users read are `relay_replaced`'s in `cc-app`'s failure table.
 const REPLACED: &str = "Another connection for this device replaced this one.";
-/// The relay's close code for a connection another one replaced.
 const REPLACED_CODE: u16 = 4409;
 
-/// `relay_replaced`: terminal, nothing reconnects after it.
 pub(crate) fn replaced_error() -> Error {
     Error::local("relay_replaced", REPLACED)
 }
 
-/// Why a socket ended: replaced by another connection of this device, or
-/// anything else (`relay_closed`), with its reason and a payload-free
-/// `cause` code that tells the endings apart (see [`Notice::Closed`]).
 enum Ending {
     Replaced,
     Closed { reason: String, cause: String },
@@ -72,10 +59,6 @@ impl Ending {
     }
 }
 
-/// A stable name for a socket error, without its message: `io_` and the
-/// I/O error kind (`io_connection_reset`), or the WebSocket error's kind.
-/// Names are spelled out rather than derived from `Debug`, so a toolchain
-/// update can't rename the codes analytics group by.
 fn error_kind(error: &tokio_tungstenite::tungstenite::Error) -> &'static str {
     use std::io::ErrorKind as K;
     use tokio_tungstenite::tungstenite::{Error as E, error::ProtocolError};
@@ -95,7 +78,6 @@ fn error_kind(error: &tokio_tungstenite::tungstenite::Error) -> &'static str {
             _ => "io_other",
         },
         E::Tls(_) => "tls",
-        // The peer ended the TCP stream without a close frame.
         E::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "reset_without_close",
         E::Protocol(_) => "protocol",
         E::Capacity(_) => "capacity",
@@ -105,10 +87,6 @@ fn error_kind(error: &tokio_tungstenite::tungstenite::Error) -> &'static str {
     }
 }
 
-/// The connector's sticky replaced state as one socket sees it. Only the
-/// socket the connector opened last may set it: an older socket of this
-/// core that the relay replaced with a newer one of the same core was not
-/// taken by another connection.
 pub(crate) struct Replacement {
     pub(crate) replaced: Arc<AtomicBool>,
     pub(crate) opened: Arc<AtomicU64>,
@@ -116,7 +94,6 @@ pub(crate) struct Replacement {
 }
 
 impl Replacement {
-    /// Records the replacement; whether it is this core's to record.
     fn record(&self) -> bool {
         let latest = self.opened.load(Ordering::SeqCst) == self.socket;
         if latest {
@@ -128,7 +105,6 @@ impl Replacement {
 
 type Channels = Arc<Mutex<HashMap<String, (u64, mpsc::UnboundedSender<Inbound>)>>>;
 
-/// The byte stream for one peer. Dropping it releases the peer's slot.
 pub(crate) struct Socket {
     peer: String,
     token: u64,
@@ -138,8 +114,6 @@ pub(crate) struct Socket {
     channels: Channels,
 }
 impl Socket {
-    /// Queues a frame, waiting while the queue is full. Fails once the relay
-    /// ended, also while waiting.
     pub(crate) async fn send(&mut self, frame: Vec<u8>) -> Result<()> {
         let closed = || Error::local("relay_closed", "The relay disconnected.");
         tokio::select! {
@@ -221,9 +195,6 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 impl Relay {
-    /// `replacement` is recorded once the relay replaced this socket with
-    /// another connection of the same device, while registering or after;
-    /// the connector then opens no more.
     pub(crate) async fn open(
         token: &Value,
         seed: [u8; 32],
@@ -231,6 +202,18 @@ impl Relay {
         platform: &str,
         notify: Notify,
         replacement: Replacement,
+    ) -> Result<Self> {
+        Self::open_as(token, seed, name, platform, notify, replacement, false).await
+    }
+
+    pub(crate) async fn open_as(
+        token: &Value,
+        seed: [u8; 32],
+        name: &str,
+        platform: &str,
+        notify: Notify,
+        replacement: Replacement,
+        live_share: bool,
     ) -> Result<Self> {
         let opening = || Error::local("relay_connect", "Could not open the device relay.");
         let mut url = secure_url(field(token, "relayUrl")?, true)
@@ -279,7 +262,11 @@ impl Relay {
                     .to_bytes(),
             );
             let id = secure::device_id(&key)?;
-            let hello = cc_protocol::relay::hello(&id, &key, name, platform);
+            let hello = if live_share {
+                cc_protocol::relay::live_share_hello(&id, &key, name, platform)
+            } else {
+                cc_protocol::relay::hello(&id, &key, name, platform)
+            };
             timeout(
                 Duration::from_secs(15),
                 socket.send(Message::Text(hello.to_string().into())),
@@ -288,8 +275,6 @@ impl Relay {
             .map_err(|_| opening())?
             .map_err(|_| opening())?;
             let before = || Error::local("relay_closed", "The relay closed before registration.");
-            // Replaced before registering: terminal too, unless a newer
-            // socket of this core did it.
             let replaced = || {
                 if replacement.record() {
                     replaced_error()
@@ -329,8 +314,6 @@ impl Relay {
             }
             let mut peers = Vec::new();
             for peer in ready["peers"].as_array().into_iter().flatten() {
-                // Dart closes the relay, so the opening fails as "closed before
-                // registration".
                 if computer(peer).map_err(|_| before())? {
                     peers.push(peer.clone());
                 }
@@ -379,8 +362,6 @@ impl Relay {
     pub(crate) fn alive(&self) -> bool {
         !self.task.is_finished() && !self.shared.closing.load(Ordering::SeqCst)
     }
-    /// Marks the socket as opened and reports it with its peers, unless it
-    /// already ended. Every announced relay later reports `Closed`.
     pub(crate) fn announce(&self) -> bool {
         let peers = self.shared.peers();
         let Ok(mut life) = self.shared.life.lock() else {
@@ -406,7 +387,6 @@ impl Relay {
             .into_iter()
             .find(|p| p["deviceId"] == id)
     }
-    /// One session per computer. Close the old session first to replace it.
     pub(crate) fn channel(&self, peer: &str) -> Result<Socket> {
         if !self.alive() {
             return Err(Error::local("relay_closed", "The relay disconnected."));
@@ -444,8 +424,6 @@ impl Relay {
             cause,
         });
     }
-    /// Checks the socket still reaches the relay. Closes it when no matching
-    /// pong arrives in time.
     pub(crate) async fn probe(&self, limit: Duration) -> bool {
         if !self.alive() {
             return false;
@@ -480,8 +458,6 @@ type Stream = futures_util::stream::SplitStream<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 >;
 
-/// Writes queued messages until the relay ends, then flushes for at most
-/// `CLOSE_LIMIT` and closes the socket. Reports why it stopped.
 async fn write(
     mut sink: Sink,
     mut rx: mpsc::Receiver<Message>,
@@ -583,7 +559,6 @@ async fn run(
         }
     };
     shared.closing.store(true, Ordering::SeqCst);
-    // Terminal: reconnecting would replace the other connection in turn.
     let (code, reason, cause) = match ending {
         Ending::Replaced if replacement.record() => {
             ("relay_replaced", REPLACED.to_owned(), "replaced".to_owned())
@@ -679,7 +654,6 @@ fn text(
                 }
             }
         }
-        // The relay sends the error, then closes 4409.
         Some("error") if value["code"] == "replaced" => return Err(Ending::Replaced),
         Some("error") => {
             return Err(Ending::closed(

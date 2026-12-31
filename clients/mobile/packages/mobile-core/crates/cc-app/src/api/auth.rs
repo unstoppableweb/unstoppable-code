@@ -1,21 +1,13 @@
-//! Hosted sign-in and the session the core holds. The normal app signs in
-//! with Dart and hands its session over with [`AuthService::adopt`]; the
-//! developer console signs in through the core itself.
 use super::{CoreFailure, CoreInner};
 use crate::ports;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// A validated sign-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedInView {
     pub account_id: String,
-    /// The hosted API's user record, as JSON.
     pub user_json: String,
-    /// The account differs from the last one this store validated; the core
-    /// tore down connections, relay and caches.
     pub account_changed: bool,
-    /// Not a guest: Computer Connect is available.
     pub has_account: bool,
 }
 impl From<&ports::SignedIn> for SignedInView {
@@ -37,25 +29,16 @@ pub enum AuthSession {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthStatus {
-    /// Validated by this process.
     SignedIn(SignedInView),
-    /// Credentials are stored but this process has not validated them.
-    Unverified {
-        last_user_json: Option<String>,
-    },
+    Unverified { last_user_json: Option<String> },
     SignedOut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInStep {
     SignedIn(SignedInView),
-    /// Complete with [`AuthService::two_factor`].
-    TwoFactorRequired {
-        challenge: String,
-    },
-    /// Email sign-in needs the verify step first.
+    TwoFactorRequired { challenge: String },
     VerificationRequired,
-    /// The user backed out; not a failure.
     Cancelled,
 }
 
@@ -67,7 +50,6 @@ pub struct OAuthStart {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppleStart {
-    /// The nonce hash to pass to the Apple sheet.
     pub nonce_hash: String,
 }
 
@@ -87,7 +69,6 @@ fn step(s: &ports::SignInStep) -> SignInStep {
         ports::SignInStep::Cancelled => SignInStep::Cancelled,
     }
 }
-/// The port's status JSON as a typed status.
 fn status(v: &Value) -> cc_protocol::Result<AuthStatus> {
     Ok(match v["status"].as_str() {
         Some("signedIn") => {
@@ -106,7 +87,6 @@ fn status(v: &Value) -> cc_protocol::Result<AuthStatus> {
         _ => AuthStatus::SignedOut,
     })
 }
-/// A required text input: non-empty, at most 4096 bytes.
 pub(crate) use crate::error::required as text;
 
 #[derive(Clone)]
@@ -119,23 +99,18 @@ impl AuthService {
         Self { core }
     }
 
-    /// Validates the stored session (`restoreSession`).
     pub async fn restore(&self) -> Result<AuthSession, CoreFailure> {
         let app = self.core.app.clone();
         self.core
             .call(async move { Ok(session(&app.observe(app.auth.restore().await?).await)) })
             .await
     }
-    /// The session state without any network request.
     pub async fn status(&self) -> Result<AuthStatus, CoreFailure> {
         let app = self.core.app.clone();
         self.core
             .call(async move { status(&app.auth.status()?) })
             .await
     }
-    /// Takes the app's session. With `account_id`, trusts the app's own
-    /// validation, sends no request and holds the session in memory only;
-    /// without it, stores and validates the session.
     pub async fn adopt(
         &self,
         token: String,
@@ -155,7 +130,6 @@ impl AuthService {
             })
             .await
     }
-    /// Drops the local session without a request (the app signed out).
     pub async fn forget(&self) -> Result<(), CoreFailure> {
         let app = self.core.app.clone();
         self.core
@@ -166,8 +140,6 @@ impl AuthService {
             })
             .await
     }
-    /// Drops only the session the host is signing out, preserving a newer
-    /// token and the account scope a session adopted meanwhile entered.
     pub async fn forget_if_token(&self, token: String) -> Result<bool, CoreFailure> {
         let app = self.core.app.clone();
         self.core
@@ -180,8 +152,6 @@ impl AuthService {
             })
             .await
     }
-    /// Signs out on the server, then clears the local session and leaves
-    /// the account, unless a session adopted meanwhile superseded it.
     pub async fn sign_out(&self) -> Result<(), CoreFailure> {
         let app = self.core.app.clone();
         self.core
@@ -192,7 +162,6 @@ impl AuthService {
             })
             .await
     }
-    /// Supersedes a sign-in in progress.
     pub async fn cancel(&self) -> Result<(), CoreFailure> {
         let app = self.core.app.clone();
         self.core
@@ -220,8 +189,6 @@ impl AuthService {
             })
             .await
     }
-    /// Completes an OAuth sign-in from the callback URL the browser sheet
-    /// returned.
     pub async fn complete_oauth(&self, url: String) -> Result<SignInStep, CoreFailure> {
         let app = self.core.app.clone();
         self.core
@@ -287,7 +254,6 @@ impl AuthService {
             })
             .await
     }
-    /// Whether email sign-in is offered.
     pub async fn email_available(&self) -> Result<bool, CoreFailure> {
         let v = self.email("available", json!({})).await?;
         Ok(v["enabled"] == true)

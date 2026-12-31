@@ -17,12 +17,6 @@ import '../overview_model.dart';
 import 'overview_failure_log.dart';
 import 'same_name.dart';
 
-/// One computer's overview over the Rust core's [OverviewService]. The core
-/// reads the roster, ownership, Cowork states, Recents and the catalog,
-/// computes rows, scopes and attention, and claims the desktop interest;
-/// this model maps the latest [OverviewView] to [ComputerOverviewModel] and
-/// forwards intents. Without a [service] (no computer selected) it shows
-/// nothing.
 final class RustComputerOverview extends ChangeNotifier
     implements ComputerOverviewModel {
   RustComputerOverview({required this.service, required this.chats}) {
@@ -31,8 +25,6 @@ final class RustComputerOverview extends ChangeNotifier
 
   final OverviewService? service;
 
-  /// The chats feature keeps the catalog list it creates chats against;
-  /// each catalog the core reads is handed to it.
   final DeviceChatsViewModel chats;
   StreamSubscription<OverviewView>? _views;
   OverviewView? _view;
@@ -74,17 +66,7 @@ final class RustComputerOverview extends ChangeNotifier
       for (final r in view.recents)
         r.owner.organizationId: [for (final c in r.chats) _recent(c)],
     };
-    _coworkEntries = [
-      for (final e in view.coworkEntries)
-        DeviceCoworkEntry(
-          projectId: e.projectId,
-          id: e.id,
-          title: e.title,
-          unread: e.unread,
-          working: e.working,
-          notificationSpaceId: e.notificationSpaceId,
-        ),
-    ];
+    _coworkEntries = [for (final e in view.coworkEntries) _workEntry(e)];
     if (previous == null || view.catalogRevision != previous.catalogRevision) {
       if (view.catalogRevision > 0) {
         _catalog = [for (final c in view.catalog) _chat(c)];
@@ -120,7 +102,6 @@ final class RustComputerOverview extends ChangeNotifier
     order: _order(p.order),
   );
 
-  /// Saved positions are JavaScript numbers: integral ones are Dart ints.
   static num? _order(double? order) =>
       order != null && order == order.truncateToDouble() && order.abs() < 1e15
       ? order.toInt()
@@ -131,6 +112,15 @@ final class RustComputerOverview extends ChangeNotifier
     worktreeId: c.worktreeId,
     id: c.id,
     title: c.title,
+  );
+
+  static DeviceCoworkEntry _workEntry(CoworkEntryView e) => DeviceCoworkEntry(
+    projectId: e.projectId,
+    id: e.id,
+    title: e.title,
+    unread: e.unread,
+    working: e.working,
+    notificationSpaceId: e.notificationSpaceId,
   );
 
   static String _status(WorktreeStatus status) => switch (status) {
@@ -286,6 +276,20 @@ final class RustComputerOverview extends ChangeNotifier
   @override
   List<DeviceCoworkEntry> get coworkEntries => _coworkEntries;
   @override
+  Future<List<DeviceCoworkEntry>> botEntries(String projectId) async {
+    final service = this.service;
+    if (service == null) {
+      throw const DeviceLinkException(connectFirstMessage);
+    }
+    try {
+      final entries = await service.botEntries(projectId: projectId);
+      return [for (final entry in entries) _workEntry(entry)];
+    } on CoreFailure catch (error) {
+      throw rustFailure(error);
+    }
+  }
+
+  @override
   Future<DeviceChatRef?> workEntryChat(DeviceCoworkEntry entry) async {
     final service = this.service;
     if (service == null) {
@@ -361,7 +365,6 @@ final class RustComputerOverview extends ChangeNotifier
     }
   }
 
-  /// One catalog read for the chats feature (`readDeviceChatCatalog`).
   Future<DeviceChatCatalog> readCatalog() async {
     final service = this.service;
     if (service == null) {
@@ -393,8 +396,6 @@ final class RustComputerOverview extends ChangeNotifier
   }
 }
 
-/// A context's slice as the core computed it. A context the core listed no
-/// scope for owns nothing on this computer.
 final class _RustScope implements DeviceOverviewScope {
   _RustScope(
     ContextScopeView? scope,

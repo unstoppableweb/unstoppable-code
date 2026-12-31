@@ -4,8 +4,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/workspaces/project_tint.dart';
 
-/// A computer tile with rings that ping outward while setup searches. The
-/// rings stand still when [active] is false or under Reduce Motion.
 class SetupRadar extends StatefulWidget {
   const SetupRadar({super.key, required this.active});
   final bool active;
@@ -65,8 +63,6 @@ class _SetupRadarState extends State<SetupRadar>
             painter: _RingsPainter(
               color: ring,
               track: colors.border,
-              // Three rings a third of a period apart; still rings sit at
-              // fixed radii so the tile still reads as searching.
               phases: animating
                   ? [for (var i = 0; i < 3; i++) (_ping.value + i / 3) % 1]
                   : const [0.45, 0.7, 0.95],

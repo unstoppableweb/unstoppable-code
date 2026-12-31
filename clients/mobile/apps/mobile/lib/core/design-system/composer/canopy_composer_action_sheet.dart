@@ -4,7 +4,6 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// One row of the composer's `+` sheet.
 final class CanopyComposerSheetAction {
   const CanopyComposerSheetAction({
     required this.id,
@@ -17,27 +16,20 @@ final class CanopyComposerSheetAction {
     this.enabled = true,
   });
 
-  /// Names the row's widget key, `composer-action-<id>`.
   final String id;
   final CanopyGlyph glyph;
   final String label;
 
-  /// Runs after the sheet has closed, so a follow-up sheet replaces it.
   final VoidCallback onSelected;
 
-  /// A secondary line, such as why the row is disabled.
   final String? detail;
 
-  /// A trailing count, shown when positive.
   final int? count;
 
-  /// Non-null renders a switch in this state.
   final bool? toggled;
   final bool enabled;
 }
 
-/// Shows [actions] in a modal bottom sheet. The draft keeps its text and
-/// selection; the caller decides what each row does once the sheet closes.
 Future<void> showCanopyComposerActionSheet(
   BuildContext context, {
   required List<CanopyComposerSheetAction> actions,
@@ -47,7 +39,6 @@ Future<void> showCanopyComposerActionSheet(
     showDragHandle: true,
     isScrollControlled: true,
     useSafeArea: true,
-    // The route leaves the bottom inset to its content.
     builder: (context) => SafeArea(
       child: CanopyComposerActionSheet(
         actions: actions,
@@ -58,8 +49,6 @@ Future<void> showCanopyComposerActionSheet(
   chosen?.onSelected();
 }
 
-/// The `+` sheet's rows. Each row keeps a 48px touch target and wraps its
-/// text at large text sizes instead of clipping it.
 class CanopyComposerActionSheet extends StatelessWidget {
   const CanopyComposerActionSheet({
     super.key,

@@ -5,11 +5,6 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/chat/view_models/voice_dictation_controller.dart';
 
-/// Composer microphone, a circle the size of Send with the muted fill and a
-/// 48px touch target. State styling mirrors desktop `VoiceInputButton`: a mic
-/// while idle, a progress ring while the microphone opens, the stop tint
-/// while listening, and a faded error tint after a failure so the next tap
-/// reads as a retry. [tooltip] doubles as the accessible label.
 class VoiceDictationButton extends StatelessWidget {
   const VoiceDictationButton({
     super.key,

@@ -1,7 +1,3 @@
-//! `workspace.dart`: the requested workspace and worktree from a
-//! `projects:load` read, and the effective scripts or hooks of each of its
-//! sources. Never infers a target from collection order or another
-//! computer's ids.
 use super::Thrown;
 use crate::{
     chat::{link_string, object},
@@ -9,24 +5,18 @@ use crate::{
     worktrees::row_id,
 };
 
-/// The selected workspace and worktree rows.
 #[derive(Debug, Clone)]
 pub struct Workspace {
     pub project: DvMap,
     pub worktree: DvMap,
 }
 
-/// Why `readDeviceWorkspace` failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
-    /// A Dart check threw.
     Thrown(Thrown),
-    /// "This worktree is no longer available."
     Unavailable,
 }
 
-/// The first item of `list` whose `key_of` is `id`. Items are checked with
-/// `deviceLinkObject` up to the match, as Dart's lazy `map().where()`.
 fn find<'a>(
     list: &'a Dv,
     id: &str,
@@ -45,7 +35,6 @@ fn find<'a>(
     Ok(None)
 }
 
-/// `readDeviceWorkspace`, from the `projects:load` reply.
 pub fn find_workspace(reply: &Dv, project: &str, worktree: &str) -> Result<Workspace, Missing> {
     let result = object(reply).map_err(Missing::Thrown)?;
     let found = find(result.get("items"), project, |row| row.get("id").as_str())
@@ -63,18 +52,14 @@ pub fn find_workspace(reply: &Dv, project: &str, worktree: &str) -> Result<Works
     }
 }
 
-/// One source of effective scripts or hooks.
 #[derive(Debug, Clone)]
 pub struct Source {
-    /// `project`, `workspace-root` or `workspace-repo`.
     pub target: &'static str,
     pub repo_id: Option<String>,
     pub repo_name: Option<String>,
-    /// The source's entries in order (a non-map value has none).
     pub values: Vec<(String, Dv)>,
 }
 
-/// `'$target:$name'` or `'$target:$repoId:$name'`.
 pub fn source_key(source: &Source, name: &str) -> String {
     match &source.repo_id {
         Some(repo) => format!("{}:{repo}:{name}", source.target),
@@ -89,7 +74,6 @@ fn entries(value: &Dv) -> Vec<(String, Dv)> {
     }
 }
 
-/// `deviceEffectiveSources(project, worktreeId, field)`.
 pub fn effective_sources(
     project: &DvMap,
     worktree_id: &str,

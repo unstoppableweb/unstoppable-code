@@ -4,7 +4,6 @@ import 'package:mobile/data/models/workspace_context.dart';
 import 'package:mobile/device_link/worktrees/models.dart';
 import 'controller.dart';
 
-/// The current Home choices and the available projects, worktrees and models.
 abstract interface class ComputerChatHomeModel implements Listenable {
   factory ComputerChatHomeModel(
     ComputerConnectController controller,
@@ -32,10 +31,8 @@ abstract interface class ComputerChatHomeModel implements Listenable {
   String? get saveError;
   ModelOption? get selectedModel;
 
-  /// The effort shown: the chosen level clamped to [effortLevels].
   String get effortLevel;
 
-  /// Empty when the model does not think.
   List<String> get effortLevels;
   bool get canStart;
   Future<void> load();

@@ -3,9 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/motion.dart';
 
-/// A tappable surface that settles slightly inward while held and plays
-/// [haptic] when tapped. It keeps [InkWell]'s semantics, focus and ripple,
-/// clipped to [borderRadius]. Under Reduce Motion it does not scale.
 class CanopyPressable extends StatefulWidget {
   const CanopyPressable({
     super.key,
@@ -19,13 +16,11 @@ class CanopyPressable extends StatefulWidget {
 
   final Widget child;
 
-  /// Null disables the surface.
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
   final AppHaptic haptic;
   final BorderRadius borderRadius;
 
-  /// Rows that span the screen use a smaller inset (0.99) than cards.
   final double pressedScale;
 
   @override
@@ -49,8 +44,6 @@ class _CanopyPressableState extends State<CanopyPressable> {
         type: MaterialType.transparency,
         borderRadius: widget.borderRadius,
         clipBehavior: Clip.antiAlias,
-        // InkWell adds the tap action but not the role; screen readers
-        // announce a tappable card or row as a button.
         child: Semantics(
           button: onTap != null,
           child: InkWell(

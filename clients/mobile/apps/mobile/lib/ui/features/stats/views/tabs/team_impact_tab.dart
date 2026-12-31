@@ -13,8 +13,6 @@ import 'package:mobile/ui/features/stats/views/widgets/stacked_bar_time_series.d
 import 'package:mobile/ui/features/stats/views/widgets/stats_palette.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
 
-/// Team impact over time, stacked per person, then the leaderboard: one row
-/// per person by impact, in their chart color, opening to their details.
 class TeamImpactTab extends StatelessWidget {
   const TeamImpactTab({super.key, required this.usage});
 
@@ -74,10 +72,6 @@ class TeamImpactTab extends StatelessWidget {
                         ),
                         rank: index + 1,
                         row: row,
-                        // Impact buckets are keyed by display name (see
-                        // TelemetryImpactBucket.key), so a person matches
-                        // their chart segment by name. Someone the chart
-                        // doesn't name takes the Others or fallback color.
                         color: statsKeyColor(
                           series,
                           row.userName ?? 'Unknown',
@@ -241,7 +235,6 @@ class _LeaderboardRowState extends State<_LeaderboardRow> {
   }
 }
 
-/// A person's initials on a wash of their chart color.
 class _Avatar extends StatelessWidget {
   const _Avatar({required this.name, required this.color});
 
@@ -272,7 +265,6 @@ class _Avatar extends StatelessWidget {
   );
 }
 
-/// Up to two initials from [name]'s words.
 String initialsOf(String name) {
   final words = name.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty);
   return words.take(2).map((w) => w.characters.first.toUpperCase()).join();

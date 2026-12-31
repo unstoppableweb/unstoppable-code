@@ -1,5 +1,3 @@
-/// Wire model for app-wide feedback reports (`/api/v1/feedback/reports`).
-/// Mirrors `apps/web/src/lib/feedback/feedback-contracts.ts`.
 library;
 
 enum FeedbackReportType { bug, idea }
@@ -9,7 +7,6 @@ String feedbackReportTypeWire(FeedbackReportType type) => switch (type) {
   FeedbackReportType.idea => 'idea',
 };
 
-/// Matches `MAX_FEEDBACK_DESCRIPTION_LENGTH` on the server.
 const int maxFeedbackDescriptionLength = 20000;
 
 final class FeedbackReportResult {

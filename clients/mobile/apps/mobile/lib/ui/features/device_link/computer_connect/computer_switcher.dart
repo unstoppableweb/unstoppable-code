@@ -11,9 +11,6 @@ import 'package:mobile/ui/core/widgets/computer_connection_title.dart';
 import 'account_model.dart';
 import 'computer_status_dot.dart';
 
-/// The app bar title for Computer connect. A tap lists saved computers,
-/// including ones reconnecting in the background, with Manage computers
-/// last.
 class ComputerSwitcher extends StatelessWidget {
   const ComputerSwitcher({
     super.key,
@@ -28,13 +25,10 @@ class ComputerSwitcher extends StatelessWidget {
   final VoidCallback onManage;
   final ValueChanged<bool>? onMenuVisibilityChanged;
 
-  /// The menu's preferred width; narrow screens keep a side margin.
   static const double _menuWidth = 280;
 
-  /// Checkmark size and the matching empty slot on other computers.
   static const double _checkSize = 20;
 
-  /// Space between the checkmark slot and the computer name.
   static const double _labelGap = 12;
 
   Future<void> _onTap(BuildContext context) async {
@@ -46,9 +40,6 @@ class ComputerSwitcher extends StatelessWidget {
     }
   }
 
-  /// Opens the menu as a route under the title. A route keeps each option in
-  /// one semantics parent; the pinned iOS bridge misplaces overlay-portal
-  /// menus (flutter/flutter#182604).
   Future<void> _open(BuildContext context) async {
     final theme = Theme.of(context);
     final colors = AppColors.of(context);
@@ -102,7 +93,6 @@ class ComputerSwitcher extends StatelessWidget {
             ),
             child: Row(
               children: [
-                // The checked state is announced; the glyph is decoration.
                 if (computer.id == selectedId)
                   ExcludeSemantics(
                     child: CanopyIcon(
@@ -194,8 +184,6 @@ class ComputerSwitcher extends StatelessWidget {
             widthFactor: 1,
             child: ComputerConnectionTitle(
               title: title,
-              // Brief reconnects stay quiet. The explicit menu still shows
-              // each computer's current status and offers Manage computers.
               label: account.offline
                   ? label.isEmpty
                         ? 'Computer offline'

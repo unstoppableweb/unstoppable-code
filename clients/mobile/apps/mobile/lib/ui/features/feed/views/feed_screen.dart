@@ -26,11 +26,6 @@ import 'package:mobile/ui/core/widgets/state_message_view.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
 import 'package:mobile/ui/features/members/view_models/members_view_model.dart';
 
-/// The activity-feed screen.
-///
-/// Reads [FeedViewModel] from the widget tree (injected via [ChangeNotifierProvider]
-/// in main).  Uses [ListenableBuilder] so the scaffold itself never rebuilds —
-/// only the body region re-renders on state changes.
 class FeedScreen extends StatefulWidget {
   const FeedScreen({
     super.key,
@@ -39,15 +34,10 @@ class FeedScreen extends StatefulWidget {
     this.onViewPersonal,
   });
 
-  /// An optional notice from the host shell, shown first above the feed. It
-  /// sizes itself, including its bottom gap, and may render nothing.
   final Widget? notice;
 
-  /// The selected team's name, for the sharing notice.
   final String? organizationName;
 
-  /// Selects Personal Activity from the sharing notice; null when the account
-  /// has no Personal organization.
   final VoidCallback? onViewPersonal;
 
   @override
@@ -55,8 +45,6 @@ class FeedScreen extends StatefulWidget {
 }
 
 class _FeedScreenState extends State<FeedScreen> {
-  // The primary scroll controller of the screen's Scaffold, which scrolls
-  // the list to its top on a status bar tap.
   final _scroll = _ListEndController();
 
   @override
@@ -67,14 +55,7 @@ class _FeedScreenState extends State<FeedScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // Read (not watch): the [ListenableBuilder] below is what subscribes to the
-    // view model and rebuilds the body. Watching here would additionally rebuild
-    // the whole Scaffold/AppBar — which read nothing reactive — on every notify.
     final viewModel = context.read<FeedViewModel>();
-    // Read (not watch) the members view model too: it only supplies the actor
-    // picker's member list when the filter sheet is opened, so the screen does
-    // not need to rebuild when its state changes. Personal Activity has no
-    // members, so it mounts none and the sheet offers no member filter.
     final membersViewModel = context.read<MembersViewModel?>();
 
     final scaffold = CanopyScaffold(
@@ -84,13 +65,10 @@ class _FeedScreenState extends State<FeedScreen> {
           child: HomeMenuButton.maybeOf(context, designSystem: true),
         ),
         actionExtent: 96,
-        // The large title in the list names the screen.
         content: const SizedBox.shrink(),
         trailing: Row(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
-            // Only the filter icon reacts to filter changes; the rest of the
-            // app bar stays static (see the read-not-watch note above).
             ListenableBuilder(
               listenable: viewModel,
               builder: (context, _) => Semantics(
@@ -121,15 +99,11 @@ class _FeedScreenState extends State<FeedScreen> {
             return StateMessageView(
               glyph: CanopyGlyph.warningSign,
               title: 'Could not load activity',
-              // Server-authored 4xx copy only; never the exception itself,
-              // whose toString() embeds the whole raw response body.
               message: viewModel.errorMessage,
               onRetry: viewModel.loadFeed,
             );
           }
 
-          // Rows stay readable while a reload runs or after it fails; one
-          // scroll view keeps pull-to-refresh on short and empty lists.
           final header = <Widget>[
             ?widget.notice,
             TimelineHeader(
@@ -179,15 +153,6 @@ class _FeedScreenState extends State<FeedScreen> {
 Widget _gap(Widget child) =>
     Padding(padding: const EdgeInsets.only(bottom: 8), child: child);
 
-/// The header, rows and footer in one scroll view.
-///
-/// A refresh or Load more must not move the rows a reader sees. Scroll
-/// offsets therefore start at the first row the reader sees in full below
-/// the app bar. Rows before it lay out upward from it, so rows added,
-/// changed or removed above it do not push it. The start moves to the
-/// reader's row when the rows change and after a scroll ends. At the top,
-/// offsets start at the header, so new rows show first. The scroll ends
-/// where the content ends; see [_ListEndPosition].
 class _FeedList extends StatefulWidget {
   const _FeedList({
     required this.viewModel,
@@ -210,8 +175,6 @@ class _FeedListState extends State<_FeedList> {
   final _rowKeys = <String, GlobalKey>{};
   List<FeedItem> _shown = const [];
 
-  /// Rebuilds at each midnight, so Today and Yesterday move on with the
-  /// clock while the screen stays open.
   Timer? _nextDay;
 
   @override
@@ -234,15 +197,8 @@ class _FeedListState extends State<_FeedList> {
     super.dispose();
   }
 
-  /// The ID of the row that scroll offsets start at; null for the header.
   String? _start;
 
-  /// Moves the start of the scroll offsets to the reader's row (see
-  /// [feedReaderAnchor]), and keeps that row where it is on screen. Runs in
-  /// build, so the rows still have their last layout and the new rows lay out
-  /// from the new start in the same frame. Each move is a correction, so that
-  /// layout checks the new offset against the ends even when the extents stay
-  /// the same.
   void _startAtReader() {
     final scroll = widget.controller;
     if (!scroll.hasClients) return;
@@ -262,8 +218,6 @@ class _FeedListState extends State<_FeedList> {
     _start = anchor.start;
   }
 
-  /// The scroll offset that reveals the row's top, from its last layout; the
-  /// scroll may have moved since. Null when the row has no layout.
   double? _revealOffsetOf(String id) {
     final box = _rowKeys[id]?.currentContext?.findRenderObject();
     if (box is! RenderBox || !box.hasSize) return null;
@@ -302,7 +256,6 @@ class _FeedListState extends State<_FeedList> {
     );
     return NotificationListener<ScrollEndNotification>(
       onNotification: (notification) {
-        // The next build moves the start to the row the reader stopped on.
         if (notification.depth == 0) setState(() {});
         return false;
       },
@@ -328,7 +281,6 @@ class _FeedListState extends State<_FeedList> {
                 ),
               ),
             ),
-            // The rows before the start lay out upward, nearest first.
             SliverPadding(
               padding: sides,
               sliver: SliverList.builder(
@@ -350,8 +302,6 @@ class _FeedListState extends State<_FeedList> {
               padding: sides.copyWith(bottom: inset.bottom + 8),
               sliver: SliverList.list(
                 children: [
-                  // A reload of a known empty feed keeps its empty state; only
-                  // a first load for these filters holds the rows' shape.
                   if (items.isEmpty && !viewModel.hasLoaded)
                     const _TimelineSkeleton()
                   else if (items.isEmpty)
@@ -373,17 +323,9 @@ class _FeedListState extends State<_FeedList> {
   }
 }
 
-/// Creates the [_ListEndPosition] of the feed list.
-///
-/// Its offsets count from the top of the list, as for any list, so a status
-/// bar tap reaches the top. The position's offsets start at the start row,
-/// so its top can be below 0.
 final class _ListEndController extends ScrollController {
-  /// The key of the sliver after the rows.
   final endKey = GlobalKey();
 
-  /// The scroll offset of the end of the content: the extent of the start
-  /// sliver and the slivers after it, from the current layout.
   double? _contentEnd() {
     final viewport = endKey.currentContext?.findRenderObject()?.parent;
     if (viewport is! RenderViewport) return null;
@@ -435,14 +377,7 @@ final class _ListEndController extends ScrollController {
   );
 }
 
-/// A scroll position that stops where the content ends.
-///
-/// A viewport never reports a max scroll extent below 0, the offset that puts
-/// its center sliver at the top. When the rows from the start row down are
-/// shorter than the viewport, the reader could then scroll the last row up
-/// and leave empty space below it.
 final class _ListEndPosition extends ScrollPositionWithSingleContext {
-  // Offsets depend on the start row, so a remounted list starts at the top.
   _ListEndPosition({
     required super.physics,
     required super.context,
@@ -468,9 +403,6 @@ final class _ListEndPosition extends ScrollPositionWithSingleContext {
     ScrollMetrics oldPosition,
     ScrollMetrics newPosition,
   ) {
-    // Moving the start row changes the offsets, so the physics no longer
-    // keeps a resting position within the ends when rows go. Stop at the end
-    // in this layout, before the frame paints the space past it.
     if (activity!.velocity == 0 &&
         !oldPosition.outOfRange &&
         newPosition.outOfRange) {
@@ -488,17 +420,12 @@ final class _ListEndPosition extends ScrollPositionWithSingleContext {
   @override
   double setPixels(double newPixels) {
     final overscroll = super.setPixels(newPixels);
-    // The top is below 0 while offsets start at a row, and a drag or fling
-    // that ends there can stop a rounding error short of it. Rest exactly
-    // at the top, so new rows show first and a pull refreshes.
     if ((pixels - minScrollExtent).abs() < precisionErrorTolerance) {
       correctPixels(minScrollExtent);
     }
     return overscroll;
   }
 
-  /// Animates to [offset] from the top. The motion ends at the top while the
-  /// start row moves, so a refresh that lands midway does not interrupt it.
   Future<void> animateFromTop(
     double offset, {
     required Duration duration,
@@ -522,9 +449,6 @@ final class _ListEndPosition extends ScrollPositionWithSingleContext {
     return activity.done;
   }
 
-  /// Animates to [to], as any scroll position does. The motion keeps its
-  /// distance over the rows while the start row moves, so a keyboard page or
-  /// a reveal that a refresh lands during ends where it would have.
   @override
   Future<void> animateTo(
     double to, {
@@ -548,14 +472,6 @@ final class _ListEndPosition extends ScrollPositionWithSingleContext {
   }
 }
 
-/// Drives a [_ListEndPosition] through an animation that the start row can
-/// move under.
-///
-/// A move of the start row shifts the offsets under the rows. The rest of the
-/// motion shifts with them, so the rows keep their place in that frame and
-/// move on smoothly. With an [end] that follows the content, such as the top
-/// when rows arrive above, the rest of the motion also stretches or shrinks
-/// to reach it.
 final class _StartRowScrollActivity extends DrivenScrollActivity {
   _StartRowScrollActivity(
     this._position, {
@@ -572,23 +488,16 @@ final class _StartRowScrollActivity extends DrivenScrollActivity {
        _end = end?.call(_position) ?? to,
        super(_position, from: from, to: to);
 
-  /// The position that the motion moves. A scroll view replaces its position
-  /// when its dependencies, such as the theme, change, and the new position
-  /// takes the motion over.
   ScrollPositionWithSingleContext _position;
   final double _to;
   final double Function(ScrollMetrics position)? _followEnd;
 
-  /// The animation value of the last move.
   double _value;
 
-  /// The pixels after the last move.
   double _pixels;
 
-  /// The pixels where the motion ends.
   double _end;
 
-  /// The rest of the motion for each unit of the rest of the animation.
   double _scale = 1;
 
   @override
@@ -603,8 +512,6 @@ final class _StartRowScrollActivity extends DrivenScrollActivity {
   @override
   bool applyMoveTo(double value) {
     final pixels = _position.pixels;
-    // Anything else that moved the pixels since the last move shifted the
-    // offsets under the rows.
     final end = _followEnd?.call(_position) ?? _end + pixels - _pixels;
     final rest = _value - _to;
     if ((pixels - end - (_pixels - _end)).abs() >= precisionErrorTolerance &&
@@ -619,8 +526,6 @@ final class _StartRowScrollActivity extends DrivenScrollActivity {
   }
 }
 
-/// Timeline rows' shape while the first page loads: sample rows drawn as
-/// still bars on their day's rail.
 class _TimelineSkeleton extends StatelessWidget {
   const _TimelineSkeleton();
 
@@ -682,8 +587,6 @@ class _TimelineSkeleton extends StatelessWidget {
   }
 }
 
-/// The end of a page with more behind it: an explicit Load more, its progress,
-/// or an append-specific retry. Earlier rows stay in place throughout.
 class _LoadMoreFooter extends StatelessWidget {
   const _LoadMoreFooter({required this.viewModel});
 

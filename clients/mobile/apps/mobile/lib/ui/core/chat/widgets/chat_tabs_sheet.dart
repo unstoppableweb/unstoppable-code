@@ -14,20 +14,6 @@ import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/chat/widgets/pending_question_indicator.dart';
 
-/// Floating entry point to a worktree's chats. Replaces the horizontal
-/// tab strip that used to sit above the transcript: on a phone the strip cost
-/// a permanent 48px band and still truncated every title past the second tab.
-///
-/// The dot is an aggregate over the worktree's chats, carrying the
-/// same two signals the sidebar worktree row does — and, like that row, at
-/// most one of them at a time. A question outranks unread because reading
-/// does not clear it: unseen output stops mattering the moment you look at it,
-/// while an unanswered question keeps blocking its agent either way.
-///
-/// The open chat acknowledges its own unread state through the screen's
-/// read-receipt path, so it clears without being special-cased here. Its
-/// questions deliberately still count: the card can be scrolled far out of
-/// view, and the sheet is where you find out which chat is waiting.
 class ChatTabsFab extends StatelessWidget {
   const ChatTabsFab({
     super.key,
@@ -38,7 +24,6 @@ class ChatTabsFab extends StatelessWidget {
 
   final bool hasUnread;
 
-  /// Some conversation in this worktree has an unanswered question.
   final bool needsAnswer;
 
   final VoidCallback onPressed;
@@ -73,8 +58,6 @@ class ChatTabsFab extends StatelessWidget {
   }
 }
 
-/// Everything about a worktree's chats that can change while the sheet is
-/// open, resolved fresh on every notification rather than captured once.
 @immutable
 class ChatTabsLiveState {
   const ChatTabsLiveState({
@@ -83,38 +66,13 @@ class ChatTabsLiveState {
     this.needsAnswer = const {},
   });
 
-  /// Chats with a turn in flight. They cannot be closed, and their progress
-  /// takes the trailing slot.
   final Set<String> working;
 
-  /// Chats with finished output nobody has looked at yet.
   final Set<String> unread;
 
-  /// Chats blocked on an unanswered question.
   final Set<String> needsAnswer;
 }
 
-/// Opens the chat list for a worktree: one row per chat tab plus a pinned
-/// "New chat" action. When [files] is not empty, the files the computer has
-/// open in the worktree follow under their own heading and open through
-/// [onOpenFile].
-///
-/// Row *state* is live. [chatState] is the owning screen's change source (its
-/// view model) and [resolveLiveState] re-derives [ChatTabsLiveState] on every
-/// notification, so a turn starting or finishing, output going unread, and a
-/// question arriving all reach an already-open sheet. Without it the sheet was
-/// a photograph taken when the FAB was tapped, and a chat could sit there
-/// spinning long after its turn ended.
-///
-/// Row *membership* is deliberately still the [summaries] snapshot. The screen
-/// layers optimistic create/close bookkeeping over the projection, and every
-/// sheet action pops before invoking its callback, so a row never has to
-/// disappear underneath the user's finger.
-///
-/// [chatState] is passed in rather than looked up from a provider: a modal
-/// route is a sibling overlay entry of the route that opened it, not a
-/// descendant, so providers around the opening chat screen are not visible
-/// from here.
 Future<void> showChatTabsSheet(
   BuildContext context, {
   required List<ChatTabItem> summaries,
@@ -126,6 +84,7 @@ Future<void> showChatTabsSheet(
   ValueChanged<String>? onClose,
   List<ChatFileTabItem> files = const [],
   ValueChanged<String>? onOpenFile,
+  Widget? more,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -142,6 +101,7 @@ Future<void> showChatTabsSheet(
       onClose: onClose,
       files: onOpenFile == null ? const [] : files,
       onOpenFile: onOpenFile,
+      more: more,
     ),
   );
 }
@@ -157,24 +117,11 @@ class _ChatTabsSheetBody extends StatelessWidget {
     required this.onClose,
     required this.files,
     required this.onOpenFile,
+    required this.more,
   });
 
-  /// Width of every row's trailing slot, which carries whichever of the two
-  /// mutually exclusive controls applies: the close button, or the progress
-  /// spinner on a running chat that cannot be closed.
-  ///
-  /// It is the close control's own padded touch target, so the row adds no
-  /// right content inset on top of it — stacking the two pushed the glyph
-  /// ~40px off the edge, which read as a gap rather than a margin. The slot is
-  /// reserved even when it is empty so every title ends on the same edge.
-  ///
-  /// The slot centers its child rather than sizing it: a tight width overrides
-  /// [CanopyIconButton]'s own `fixedSize` and stretches the pressed surface
-  /// into a 48x32 rectangle instead of the design system's square control.
   static const double _trailingSlotWidth = 48;
 
-  /// Progress footprint, matching the close glyph it stands in for so the slot
-  /// keeps one optical weight across the two states.
   static const double _progressSize = 20;
 
   final List<ChatTabItem> summaries;
@@ -186,14 +133,8 @@ class _ChatTabsSheetBody extends StatelessWidget {
   final ValueChanged<String>? onClose;
   final List<ChatFileTabItem> files;
   final ValueChanged<String>? onOpenFile;
+  final Widget? more;
 
-  /// The attention signal shown beside this chat's name, or null when it has
-  /// none. Progress is not one of them — it lives in the trailing slot, where
-  /// it stands in for the close control it displaces.
-  ///
-  /// A question outranks unread, matching the FAB's aggregate dot. Unread is
-  /// suppressed while the chat is running: output that is still arriving is
-  /// not yet something you have failed to read.
   Widget? _status(BuildContext context, ChatTabsLiveState live, String chatId) {
     if (live.needsAnswer.contains(chatId)) {
       return PendingQuestionIndicator.dot(
@@ -234,8 +175,6 @@ class _ChatTabsSheetBody extends StatelessWidget {
     ),
   );
 
-  /// Files have no live state: no progress, unread or close control. The
-  /// trailing slot is still reserved so titles end on the chats' edge.
   Widget _fileRow(BuildContext context, ChatFileTabItem file) {
     final colors = AppColors.of(context);
     final theme = Theme.of(context);
@@ -283,8 +222,6 @@ class _ChatTabsSheetBody extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         Padding(
-          // 16 matches the rows' leading content inset, so the header lines up
-          // with the titles below it.
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
           child: Align(
             alignment: Alignment.centerLeft,
@@ -300,19 +237,18 @@ class _ChatTabsSheetBody extends StatelessWidget {
           ),
         ),
         Flexible(
-          // Only the rows listen: the header and the pinned action do not
-          // depend on chat state, so a turn ticking over does not rebuild
-          // them.
           child: ListenableBuilder(
             listenable: chatState,
             builder: (context, _) {
               final live = resolveLiveState();
+              final rows =
+                  summaries.length + (files.isEmpty ? 0 : files.length + 1);
               return ListView.builder(
                 shrinkWrap: true,
                 padding: EdgeInsets.zero,
-                itemCount:
-                    summaries.length + (files.isEmpty ? 0 : files.length + 1),
+                itemCount: rows + (more == null ? 0 : 1),
                 itemBuilder: (context, index) {
+                  if (index == rows) return more;
                   if (index >= summaries.length) {
                     final fileIndex = index - summaries.length - 1;
                     return fileIndex < 0
@@ -321,9 +257,6 @@ class _ChatTabsSheetBody extends StatelessWidget {
                   }
                   final summary = summaries[index];
                   final chatId = summary.chatId;
-                  // A running chat cannot be closed — the desktop rejects it and
-                  // the strip suppressed the control for the same reason. Its
-                  // progress takes the slot the close control would have had.
                   final Widget? trailingControl = live.working.contains(chatId)
                       ? const ThinkingSpinner(size: _progressSize)
                       : onClose == null
@@ -333,18 +266,12 @@ class _ChatTabsSheetBody extends StatelessWidget {
                           glyph: CanopyGlyph.crossMedium,
                           size: CanopyIconButtonSize.small,
                           tooltip: 'Close ${summary.displayTitle}',
-                          // Explicit tint: ListTile's selectedColor otherwise
-                          // paints the selected row's close glyph accent blue,
-                          // which reads as a primary action rather than the quiet
-                          // dismissal it is.
                           tint: colors.foregroundSecondary,
                           onPressed: () {
                             Navigator.of(context).pop();
                             onClose(chatId);
                           },
                         );
-                  // The row insets by 8 inside the sheet so the selected
-                  // wash reads as a rounded pill; titles keep the 16 inset.
                   return Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     child: ListTile(
@@ -353,20 +280,13 @@ class _ChatTabsSheetBody extends StatelessWidget {
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(AppRadii.lg + 2),
                       ),
-                      // An accent wash and an accent title together say "this
-                      // is the chat you are in" on the sheet's raised surface.
                       selectedTileColor: colors['bg-accent-muted'],
                       selectedColor: colors['fg-accent'],
-                      // One step below body: the sheet is a dense list to scan
-                      // against a header, not prose.
                       titleTextStyle: theme.textTheme.bodyMedium,
                       contentPadding: const EdgeInsets.fromLTRB(8, 8, 0, 8),
                       minVerticalPadding: 8,
                       title: Row(
                         children: [
-                          // Two lines before truncating: one line turned most real
-                          // titles into a prefix, and the sheet is where you tell
-                          // similarly-named chats apart.
                           Flexible(
                             child: Text(
                               summary.displayTitle,
@@ -374,9 +294,6 @@ class _ChatTabsSheetBody extends StatelessWidget {
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),
-                          // Beside the name rather than out in the trailing cluster:
-                          // the status belongs to the chat you are reading, and next
-                          // to the close control it read as part of that control.
                           if (_status(context, live, chatId)
                               case final status?) ...[
                             const SizedBox(width: 8),
@@ -402,9 +319,6 @@ class _ChatTabsSheetBody extends StatelessWidget {
             },
           ),
         ),
-        // No rule above the action: the gap and the filled button already
-        // separate it from the list, and a line here was a boundary the
-        // layout had not earned.
         Padding(
           padding: EdgeInsets.fromLTRB(
             16,

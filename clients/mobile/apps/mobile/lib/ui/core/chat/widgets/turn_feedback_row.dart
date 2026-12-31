@@ -4,10 +4,6 @@ import 'package:mobile/data/models/turn_feedback.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/widgets/chat_glyph.dart';
 
-/// Thumbs up/down for one completed turn. Display only: [onRate] receives the
-/// next rating, null when the selected thumb is tapped again to clear it.
-///
-/// The labels match the desktop `TurnFeedbackControl` aria labels.
 class TurnFeedbackRow extends StatelessWidget {
   const TurnFeedbackRow({
     super.key,
@@ -17,7 +13,6 @@ class TurnFeedbackRow extends StatelessWidget {
 
   final TurnFeedbackRating? rating;
 
-  /// Null disables both thumbs.
   final ValueChanged<TurnFeedbackRating?>? onRate;
 
   @override

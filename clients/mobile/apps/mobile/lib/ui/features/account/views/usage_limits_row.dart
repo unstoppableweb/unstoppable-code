@@ -10,11 +10,6 @@ import 'package:mobile/ui/features/account/views/usage_limits_screen.dart';
 import 'package:mobile/ui/features/account/views/widgets/usage_limit_meter.dart';
 import 'package:provider/provider.dart';
 
-/// Settings' Usage limits card (CAN-3636): one line per provider signed in on
-/// the paired desktop, each showing its most-used window. Renders nothing,
-/// including its bottom gap, unless the selected computer supplies usage
-/// and a provider is signed in or OpenCode account metadata is present.
-/// Opens [UsageLimitsScreen].
 class UsageLimitsRow extends StatelessWidget {
   const UsageLimitsRow({super.key});
 
@@ -33,7 +28,6 @@ class UsageLimitsRow extends StatelessWidget {
       (source) => source?.projection?.openCodeAccounts != null,
     );
     final theme = Theme.of(context);
-    // Large text stacks each line so the bar keeps a usable width.
     final stacked = MediaQuery.textScalerOf(context).scale(14) > 14 * 1.3;
     return Padding(
       padding: const EdgeInsets.only(bottom: AppDimens.padding32),
@@ -86,8 +80,6 @@ class UsageLimitsRow extends StatelessWidget {
     final source = context.read<ProviderUsageSource?>();
     if (source == null) return;
     final computerPicker = context.read<ComputerPickerBuilder?>();
-    // The root navigator does not see shell-local providers; re-provide the
-    // borrowed source without taking ownership of it.
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => ListenableProvider<ProviderUsageSource>.value(

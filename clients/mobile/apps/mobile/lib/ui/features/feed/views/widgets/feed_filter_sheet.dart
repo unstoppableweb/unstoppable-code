@@ -8,7 +8,6 @@ import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/ui/features/feed/view_models/feed_view_model.dart';
 import 'package:mobile/ui/features/members/view_models/members_view_model.dart';
 
-/// Human label for a feed item type, used in the filter sheet.
 String feedItemTypeLabel(FeedItemType type) => switch (type) {
   FeedItemType.agentSession => 'Agent sessions',
   FeedItemType.prMerged => 'PRs merged',
@@ -23,13 +22,6 @@ String feedItemTypeLabel(FeedItemType type) => switch (type) {
   FeedItemType.runShared => 'Shared runs',
 };
 
-/// Opens the activity-feed filter sheet, applying the chosen type/search/actor
-/// filters to [viewModel] on "Apply".
-///
-/// [membersViewModel] supplies the org member list used to populate the actor
-/// picker. It is captured here (under the provider scope) and passed into the
-/// sheet, since the modal builder runs above the provider subtree. Null means
-/// the context has no members (Personal), so the sheet offers no member filter.
 void showFeedFilterSheet(
   BuildContext context,
   FeedViewModel viewModel,
@@ -48,8 +40,6 @@ void showFeedFilterSheet(
   );
 }
 
-/// Short label for a member in the actor picker: their name, falling back to
-/// their email when the name is blank.
 String memberActorLabel(OrganizationMember member) {
   final name = member.name.trim();
   return name.isEmpty ? member.email : name;
@@ -84,9 +74,6 @@ class _FeedFilterSheetState extends State<_FeedFilterSheet> {
   List<OrganizationMember> get _members =>
       widget.membersViewModel?.organization?.members ?? const [];
 
-  /// The label for the currently-selected actor, resolved from the member list
-  /// when possible so it survives a page reload; falls back to the view model's
-  /// last known label.
   String? get _selectedActorLabel {
     final id = _actorId;
     if (id == null) return null;
@@ -118,12 +105,9 @@ class _FeedFilterSheetState extends State<_FeedFilterSheet> {
     final theme = Theme.of(context);
     return SafeArea(
       child: Padding(
-        // Keep the search field clear of the on-screen keyboard.
         padding: EdgeInsets.only(
           bottom: MediaQuery.of(context).viewInsets.bottom,
         ),
-        // A pinned action row below a scrollable filter region: the member list
-        // can be long, so the filters scroll while Clear/Apply stay reachable.
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -144,8 +128,6 @@ class _FeedFilterSheetState extends State<_FeedFilterSheet> {
                         ),
                       ),
                       const SizedBox(height: 12),
-                      // Clearing the field only edits the draft; filters
-                      // still change on Apply or the keyboard search key.
                       CanopySearchField(
                         controller: _search,
                         hintText: 'Search',
@@ -162,7 +144,6 @@ class _FeedFilterSheetState extends State<_FeedFilterSheet> {
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              // "All members" (null) clears the actor filter.
                               const RadioListTile<String?>(
                                 dense: true,
                                 contentPadding: EdgeInsets.zero,

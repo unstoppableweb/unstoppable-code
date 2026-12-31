@@ -1,21 +1,3 @@
-//! Bounded V8 DTO subset compatible with Node v8.serialize and the Dart codec.
-//!
-//! JSON bridge. A tag is an object with exactly one of these shapes:
-//! - `{"$bytes":"<base64>"}`, `{"$date":<ms>}`, `{"$undefined":true}`,
-//!   `{"$number":"NaN"|"Infinity"|"-Infinity"}`;
-//! - `{"$utf16":[<code units>]}`: a two-byte string with an unpaired surrogate;
-//! - `{"$sparse":[...]}`: a V8 holey array (Dart: a fixed-length list);
-//! - `{"$object":[[key, value], ...]}`: an object that cannot be a plain JSON
-//!   object: its plain form would read as a tag, a key holds an unpaired
-//!   surrogate (`key` is then `{"$utf16":[...]}`), or keys repeat;
-//! - `{"$id":n,"$value":<object|array|tag>}` defines reference `n` for a V8
-//!   object the message references again; `{"$ref":n}` is that object (an
-//!   ancestor for a cycle). Identity follows the Dart reader: the same
-//!   object, not a copy.
-//!
-//! Every other object is a plain object. Object key order is preserved both
-//! ways (serde_json `preserve_order`). Depth limits count V8 levels, as
-//! Dart's writer and reader do, never the bridge wrappers.
 use crate::{Result, RpcFailure as Error};
 use base64::Engine;
 use serde_json::{Map, Value, json};
@@ -24,9 +6,7 @@ use std::io::Read;
 const MAX: usize = 12 * 1024 * 1024;
 const MAX_OUT: usize = 16 * 1024 * 1024;
 const FRAGMENT: usize = 65470;
-/// Dart `DateTime` accepts at most 8.64e15 ms either side of the epoch.
 const MAX_DATE_MS: f64 = 8.64e15;
-/// Single-key tags; `$id` with `$value` is the only two-key tag.
 const TAGS: [&str; 8] = [
     "$bytes",
     "$date",
@@ -40,7 +20,6 @@ const TAGS: [&str; 8] = [
 fn invalid() -> Error {
     Error::new("malformed_v8")
 }
-/// Whether a bridge object is a tag rather than a plain object.
 pub fn is_tag<'a>(keys: impl ExactSizeIterator<Item = &'a String> + Clone) -> bool {
     match keys.len() {
         1 => keys.clone().any(|k| TAGS.contains(&k.as_str())),
@@ -55,8 +34,6 @@ pub fn is_tag<'a>(keys: impl ExactSizeIterator<Item = &'a String> + Clone) -> bo
         _ => false,
     }
 }
-/// The object a `$id` wrapper defines, or `v` itself. For the few fields the
-/// core reads from desktop messages (error, hello).
 pub fn plain(v: &Value) -> &Value {
     match v.as_object() {
         Some(o) if o.len() == 2 && o.contains_key("$id") && o.contains_key("$value") => {
@@ -65,9 +42,6 @@ pub fn plain(v: &Value) -> &Value {
         _ => v,
     }
 }
-/// A decoded message as a map, when the Dart reader would return one: a plain
-/// object, or the `$object` form (keys with unpaired surrogates become
-/// U+FFFD, later duplicates win). Only for reading envelope fields.
 pub fn as_map(v: &Value) -> Option<std::borrow::Cow<'_, Value>> {
     let o = v.as_object()?;
     if !is_tag(o.keys()) {
@@ -126,8 +100,6 @@ fn units(v: &Value) -> Result<Vec<u16>> {
         .collect::<Option<Vec<u16>>>()
         .ok_or_else(invalid)
 }
-/// A bridge string: a JSON string or `{"$utf16":[...]}`. Dart's
-/// `utf8.encode` writes U+FFFD for an unpaired surrogate.
 fn text(v: &Value) -> Result<String> {
     match v {
         Value::String(s) => Ok(s.clone()),
@@ -138,12 +110,9 @@ fn text(v: &Value) -> Result<String> {
     }
 }
 
-/// Writes V8 in the order and with the reference ids of Dart's `_Writer`:
-/// every object, array, date and byte array takes the next id.
 struct Writer {
     out: Vec<u8>,
     next_id: u64,
-    /// Bridge `$id` -> V8 id.
     ids: HashMap<u64, u64>,
 }
 impl Writer {
@@ -248,7 +217,6 @@ impl Writer {
             "$id" | "$value" => {
                 let id = o["$id"].as_u64().ok_or_else(invalid)?;
                 let value = &o["$value"];
-                // Only referenceable values can be defined.
                 let referenceable = match value {
                     Value::Array(_) => true,
                     Value::Object(inner) if !is_tag(inner.keys()) => true,
@@ -297,13 +265,6 @@ fn too_large() -> Error {
     Error::new("message_too_large")
 }
 
-/// A whole, authenticated message the assembler could not read: over the
-/// size limit, a deflate stream that does not inflate, a header that is not
-/// V8 version 15 or 16, or a value outside the subset. The secure channel
-/// already authenticated every fragment, so the desktop wrote it that way;
-/// unlike broken framing, it leaves the session usable, and the session
-/// fails only the request it answers. `kind` and `id` come from the
-/// envelope's first fields, when they read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreadable {
     pub kind: Option<String>,
@@ -311,24 +272,16 @@ pub struct Unreadable {
     pub too_large: bool,
 }
 
-/// How many inflated bytes are read to find a skipped message's envelope.
 const HEAD: usize = 4096;
 
 #[derive(Default)]
 pub struct Assembler {
     bytes: Vec<u8>,
     compressed: Option<bool>,
-    /// The message passed the size limit: only its first fragment is kept,
-    /// to read its envelope, and the rest is dropped as it arrives.
     oversized: bool,
     unreadable: Option<Unreadable>,
 }
 impl Assembler {
-    /// The next fragment of the current message. An error with
-    /// [`Assembler::take_unreadable`] set is one whole message it could not
-    /// read ([`Unreadable`]); any other error is broken framing (an empty
-    /// fragment, an unknown flag, a short non-final fragment or a changed
-    /// compression flag), which drops the partial message.
     pub fn push(&mut self, fragment: &[u8]) -> Result<Option<Value>> {
         self.unreadable = None;
         let framed = fragment.first().is_some_and(|&flag| {
@@ -383,8 +336,6 @@ impl Assembler {
             .map_err(|error| self.skip(&bytes, false, error))
     }
 
-    /// Why the last [`Assembler::push`] error was one unreadable message, or
-    /// `None` when it was broken framing.
     pub fn take_unreadable(&mut self) -> Option<Unreadable> {
         self.unreadable.take()
     }
@@ -400,7 +351,6 @@ impl Assembler {
     }
 }
 
-/// One whole serialized message.
 fn decode(bytes: &[u8]) -> Result<Value> {
     let mut r = Reader {
         bytes,
@@ -418,16 +368,12 @@ fn decode(bytes: &[u8]) -> Result<Value> {
     if r.pos != bytes.len() {
         return Err(invalid());
     }
-    // A message whose envelope is itself referenced has no JSON form the
-    // core can read; a desktop builds the envelope around the value, so it
-    // never is.
     if matches!(node, Node::Object { id: 0, .. }) && r.referenced.contains(&0) {
         return Err(invalid());
     }
     Ok(node.render(&r.referenced))
 }
 
-/// The first inflated bytes of a deflated message, as far as they inflate.
 fn inflated_head(bytes: &[u8]) -> Vec<u8> {
     let mut head = vec![0; HEAD];
     let mut decoder = flate2::read::DeflateDecoder::new(bytes);
@@ -442,9 +388,6 @@ fn inflated_head(bytes: &[u8]) -> Vec<u8> {
     head
 }
 
-/// The string `kind` and integer `id` among an envelope's leading primitive
-/// fields. A desktop writes them before the value, so they read even when
-/// the rest of the message does not.
 fn envelope_head(bytes: &[u8]) -> (Option<String>, Option<u64>) {
     let mut r = Reader {
         bytes,
@@ -461,7 +404,6 @@ fn envelope_head(bytes: &[u8]) -> (Option<String>, Option<u64>) {
     }
     r.pos += 1;
     while kind.is_none() || id.is_none() {
-        // Only primitives: a nested value is the payload, which may not read.
         if !matches!(r.peek(), Ok(b'"' | b'S' | b'c')) {
             break;
         }
@@ -485,7 +427,6 @@ fn envelope_head(bytes: &[u8]) -> (Option<String>, Option<u64>) {
     }
     (kind, id)
 }
-/// An object key as Dart's reader keeps it.
 #[derive(PartialEq)]
 enum Key {
     Text(String),
@@ -500,7 +441,6 @@ impl Key {
     }
 }
 
-/// A decoded value with the V8 reference ids of the objects that have one.
 enum Node {
     Json(Value),
     Date {
@@ -584,7 +524,6 @@ impl Node {
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
-    /// Ids assigned so far, in Dart reader order.
     next_id: u64,
     referenced: HashSet<u64>,
 }
@@ -672,8 +611,6 @@ impl Reader<'_> {
                     .iter()
                     .map(|c| u16::from_le_bytes(*c))
                     .collect();
-                // Dart's String.fromCharCodes keeps unpaired surrogates, which a
-                // JSON string here cannot hold; the bridge carries the code units.
                 match String::from_utf16(&units) {
                     Ok(s) => Value::String(s),
                     Err(_) => json!({ "$utf16": units }),
@@ -696,7 +633,6 @@ impl Reader<'_> {
                         Node::Json(Value::Number(n)) if n.is_i64() || n.is_u64() => {
                             Key::Text(n.to_string())
                         }
-                        // Dart keeps the unpaired surrogate in the key.
                         Node::Json(Value::Object(o))
                             if o.len() == 1 && o.contains_key("$utf16") =>
                         {
@@ -752,7 +688,6 @@ impl Reader<'_> {
                 return Ok(Node::Array { id, dense, items });
             }
             b'D' => {
-                // Dart rejects an invalid Date and drops sub-millisecond precision.
                 let ms = self.number()?;
                 if !ms.is_finite() || ms.trunc().abs() > MAX_DATE_MS {
                     return Err(invalid());

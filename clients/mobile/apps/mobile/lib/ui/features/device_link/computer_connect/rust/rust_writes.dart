@@ -14,8 +14,6 @@ import '../controller.dart';
 import 'rust_home.dart';
 import 'view_revisions.dart';
 
-/// The exception the Dart creator, archiver or reader threw for [failure].
-/// "Other" errors were casts and timeouts, which every caller words itself.
 Object writeFailure(WriteFailure failure) => switch (failure.kind) {
   WriteFailureKind.link => DeviceLinkException(failure.message),
   WriteFailureKind.refused => DesktopIpcRefusal(
@@ -28,7 +26,6 @@ Object writeFailure(WriteFailure failure) => switch (failure.kind) {
   ),
 };
 
-/// One creation attempt as the core reports it.
 final class _RustAttempt implements DeviceWorktreeAttempt {
   _RustAttempt(this.id, this.projectId, this.onChanged);
   final int id;
@@ -51,14 +48,10 @@ final class _RustAttempt implements DeviceWorktreeAttempt {
     name = view.name;
     ready = view.ready;
     canRetry = view.canRetry;
-    // Dart's attempt notified when the computer answered its create.
     if (answered) onChanged?.call();
   }
 }
 
-/// One computer's worktree creation on the core's [WorktreesService] (P8).
-/// The core sends each create at most once and keeps the attempts; this
-/// model mirrors them for the new task screen.
 final class RustWorktreeCreation implements DeviceWorktreeCreation {
   RustWorktreeCreation(this.service) {
     _views = service.watch().listen(
@@ -125,7 +118,6 @@ final class RustWorktreeCreation implements DeviceWorktreeCreation {
     }
   }
 
-  /// The core follows its own connection.
   @override
   void setConnected(bool value) {}
 
@@ -139,7 +131,6 @@ final class RustWorktreeCreation implements DeviceWorktreeCreation {
   }
 }
 
-/// One computer's worktree archive on the core's [WorktreesService] (P8).
 final class RustWorktreeArchive extends ChangeNotifier
     implements DeviceWorktreeArchive {
   RustWorktreeArchive(this.service) {
@@ -198,10 +189,6 @@ final class RustWorktreeArchive extends ChangeNotifier
   }
 }
 
-/// One computer's project clones on the core's [ProjectsService] (P8). The
-/// core sends each clone once and reads lost answers back; this model
-/// mirrors the rows and runs the two-step add with the host's own context
-/// check between them.
 final class RustProjectClones implements DeviceProjectClones {
   RustProjectClones(this.service, {required this.onChanged}) {
     _views = service.watch().listen(
@@ -288,7 +275,6 @@ final class RustProjectClones implements DeviceProjectClones {
   void retireListed(Set<String> projectIds) =>
       _send(ProjectsIntent.retire(projectIds: projectIds.toList()));
 
-  /// The core follows its own connection.
   @override
   void setConnected(bool value) {}
 
@@ -312,14 +298,9 @@ Future<HomeOutcome> _settleHome(HomeService service, HomeIntent intent) async {
   }
 }
 
-/// `personal` or `organization:<id>`, as Home keys its records.
 String homeContextId(String? organizationId) =>
     organizationId == null ? 'personal' : 'organization:$organizationId';
 
-/// Home's composer drafts of one computer in the core's encrypted store
-/// (P8). Read once when opened; the composer reads them synchronously from
-/// here, and every change goes to the core, which writes it 500 ms after
-/// the last one.
 final class RustHomeDrafts implements ChatDraftPort {
   RustHomeDrafts._(this.service, this._drafts);
   final HomeService service;
@@ -378,16 +359,12 @@ final class RustHomeDrafts implements ChatDraftPort {
   }
 }
 
-/// [ComputerConnectController]'s writes for computer [computerId] on the
-/// core (P8). [home] is the computer's Home service, shared with its
-/// choices and drafts.
 ComputerConnectWrites Function(VoidCallback) rustComputerWrites(
   AccountService account,
   String computerId,
   RustHome home,
 ) => (onChanged) {
   final worktrees = account.worktrees(computerId: computerId);
-  // New tasks create their worktrees on the same service.
   home.service.bindWorktrees(worktrees: worktrees);
   return (
     worktrees: RustWorktreeCreation(worktrees),

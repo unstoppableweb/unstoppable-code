@@ -11,8 +11,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/chat/view_models/composer_command_menu.dart';
 import 'package:mobile/ui/core/chat/view_models/composer_menu_controller.dart';
 
-/// Shows `/` and `$` suggestions above the composer [child] while its draft
-/// has a trigger token. Owns the [ComposerMenuController] for [draft].
 class ComposerCommandMenu extends StatefulWidget {
   const ComposerCommandMenu({
     super.key,
@@ -27,18 +25,13 @@ class ComposerCommandMenu extends StatefulWidget {
 
   final TextEditingController draft;
 
-  /// Null turns suggestions off.
   final ComposerCommandSource? source;
   final List<ComposerAction> actions;
 
-  /// False for a disabled or read-only composer, which never opens the list.
   final bool enabled;
 
-  /// Whether `$` is a trigger (Codex chats only).
   final bool dollar;
 
-  /// How far a header above runs behind [child]. An open list starts below
-  /// it so the header keeps its full lower edge.
   final double headerOverlap;
   final Widget child;
 
@@ -56,8 +49,6 @@ class _ComposerCommandMenuState extends State<ComposerCommandMenu>
     WidgetsBinding.instance.addObserver(this);
   }
 
-  // The list's height cap follows the keyboard, which the Scaffold body's
-  // MediaQuery does not report.
   @override
   void didChangeMetrics() {
     if (_menu.isOpen) setState(() {});
@@ -95,8 +86,6 @@ class _ComposerCommandMenuState extends State<ComposerCommandMenu>
             listenable: _menu,
             builder: (context, _) => _menu.isOpen
                 ? ConstrainedBox(
-                    // Keep a draft line and the actions usable in short windows.
-                    // Suggestions return when unfolding or dismissing the keyboard.
                     constraints: BoxConstraints(
                       maxHeight: constraints.hasBoundedHeight
                           ? math.max(0, constraints.maxHeight - 112)
@@ -123,8 +112,6 @@ class _ComposerCommandMenuState extends State<ComposerCommandMenu>
   }
 }
 
-/// The grouped suggestion rows for an open [menu], in a bounded scrolling
-/// card. Renders nothing when no row matches.
 class ComposerCommandList extends StatelessWidget {
   const ComposerCommandList({super.key, required this.menu});
 
@@ -143,9 +130,6 @@ class ComposerCommandList extends StatelessWidget {
       return const SizedBox.shrink();
     }
     final colors = AppColors.of(context);
-    // Space left above the keyboard; the list takes at most a third of it so
-    // the draft and the send action stay visible below it. Read the view
-    // itself: the Scaffold body's MediaQuery has the keyboard inset removed.
     final media = MediaQueryData.fromView(View.of(context));
     final visibleHeight =
         media.size.height - media.viewInsets.bottom - media.padding.top;
@@ -236,8 +220,6 @@ class ComposerCommandList extends StatelessWidget {
         key: ValueKey(
           _commandRowKey(group, sections, sectionIndex, index, command.name),
         ),
-        // No Central-catalog glyph names a skill or host command, so these
-        // rows carry no icon (DESIGN.md), as on desktop.
         title: _commandTitle(command, trigger),
         detail: command.unavailableReason ?? command.description,
         enabled: command.unavailableReason == null && enabling == null,
@@ -248,10 +230,6 @@ class ComposerCommandList extends StatelessWidget {
   }
 }
 
-/// `composer-command-<group>-<encoded name>`, with `#2`, `#3`… for later rows that
-/// share the name (distinct plugins' commands), counted across repeated runs
-/// of the group. Encoding names reserves the ordinal delimiter, so a command
-/// naturally named `deploy-2` cannot collide with a second `deploy` row.
 String _commandRowKey(
   ComposerMenuGroup group,
   List<ComposerMenuSection> sections,

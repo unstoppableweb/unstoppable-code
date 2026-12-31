@@ -13,12 +13,6 @@ import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/message_markdown.dart';
 
-/// A subagent (`agent`) part, mirroring the shared desktop/web clean
-/// `AgentBlockCard`: one step row ("Explore agent" and a description
-/// preview) that shimmers while it runs, and an expanded tinted panel with its configuration,
-/// usage, the agent's own replies and tool rows (nested agents included),
-/// and its result and prompt. Expansion state is local and collapsed by
-/// default.
 class AgentCard extends StatefulWidget {
   const AgentCard({super.key, required this.part});
 
@@ -28,12 +22,8 @@ class AgentCard extends StatefulWidget {
   State<AgentCard> createState() => _AgentCardState();
 }
 
-/// Below this panel width, nested levels indent less.
 const double _compactWidth = 280;
 
-/// Results of the [parts]' tool calls that arrive as separate `tool_result`
-/// parts, keyed by tool-use id, so each pairs with its `tool_use` row as in
-/// the shared card. Only ids with a `tool_use` among [parts] are paired.
 Map<String, ToolCallResult> pairedToolResults(List<ChatPart> parts) {
   final calls = {
     for (final part in parts)
@@ -78,7 +68,6 @@ class _AgentCardState extends State<AgentCard> {
         : description.length > 80
         ? '${description.substring(0, 80)}…'
         : description;
-    // Desktop clean `AgentBlockCard`: "Explore agent", or "Agent".
     final label =
         '${type.trim().toLowerCase() == 'agent' ? 'Agent' : '$type agent'}'
         '${background ? ' (background)' : ''}';
@@ -99,9 +88,6 @@ class _AgentCardState extends State<AgentCard> {
           : null,
     );
 
-    // One quiet step row like every other: the agent glyph at the text's
-    // size and ink, words that shimmer while it runs, "Failed" in words,
-    // and the step chevron.
     final header = Semantics(
       button: true,
       expanded: _expanded,
@@ -147,8 +133,6 @@ class _AgentCardState extends State<AgentCard> {
       ),
     );
     if (!_expanded) return header;
-    // Each nested card narrows the panel. Below a phone-width threshold a
-    // level indents less, so every retained depth keeps room for its header.
     return LayoutBuilder(
       builder: (context, constraints) => _expandedCard(
         header,
@@ -301,7 +285,6 @@ class _AgentCardState extends State<AgentCard> {
   }
 }
 
-/// The desktop card's usage cells: output, tool uses, duration, model.
 List<String> _usageCells(Object? value) {
   if (value is! Map) return const [];
   num count(String key) => switch (value[key]) {
@@ -331,7 +314,6 @@ class _SubBlock extends StatelessWidget {
   final ChatPart part;
   final bool running;
 
-  /// The paired result from a separate `tool_result` part, if any.
   final ToolCallResult? result;
 
   @override
@@ -352,8 +334,6 @@ class _SubBlock extends StatelessWidget {
         result: result ?? embeddedToolResult(part),
         pending: running,
       ),
-      // A result whose call is not in this card shows its output, as the
-      // shared card's standalone result part does.
       'tool_result' when part.toolOutput != null => Padding(
         padding: const EdgeInsets.symmetric(vertical: 3),
         child: SelectableText(

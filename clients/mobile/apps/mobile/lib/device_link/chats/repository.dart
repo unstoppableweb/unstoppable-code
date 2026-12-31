@@ -11,11 +11,6 @@ export 'sender.dart'
         DeviceChatPendingSend,
         DeviceChatSendOutcome;
 
-/// One computer's chats: the read path ([DeviceChatReader]: the selected
-/// chat, its cache, hydration, recovery, older pages, read receipts), the
-/// writes ([DeviceChatSender]: sends, chat creation, stop, attachments) and
-/// the catalog. No Portal projection, persistence writer or provider-event
-/// reducer exists in this client.
 final class DeviceChatsRepository {
   DeviceChatsRepository(
     this.reader, {
@@ -63,7 +58,6 @@ final class DeviceChatsRepository {
     applyCatalog(result);
   }
 
-  /// Adopts a catalog read beside this repository (the Rust overview's).
   void applyCatalog(DeviceChatCatalog result) {
     if (_disposed) return;
     catalog = result.chats;

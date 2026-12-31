@@ -31,13 +31,9 @@ class ChatSearchItem {
   final String id, title, subtitle;
   final RecentChatKind kind;
 
-  /// An Orchestrator chat's picked avatar, drawn in place of its kind's
-  /// icon (CAN-10020).
   final BotGlyphView? avatar;
   final VoidCallback onOpen;
 
-  /// Other text the search matches besides the title and subtitle, such as
-  /// the worktree's branch.
   final List<String> terms;
 
   bool matches(String query) =>
@@ -45,8 +41,6 @@ class ChatSearchItem {
       [title, subtitle, ...terms].any((t) => t.toLowerCase().contains(query));
 }
 
-/// The shared Computer connect chat list: every chat in [items] order, and
-/// a search across titles, projects and branches.
 class ChatSearchView extends StatefulWidget {
   const ChatSearchView({
     super.key,
@@ -63,7 +57,6 @@ class ChatSearchView extends StatefulWidget {
   final String? error;
   final VoidCallback? onRetry;
 
-  /// Opens the keyboard on the search field.
   final bool autofocus;
   @override
   State<ChatSearchView> createState() => _ChatSearchViewState();
@@ -72,8 +65,6 @@ class ChatSearchView extends StatefulWidget {
 class _ChatSearchViewState extends State<ChatSearchView> {
   final _query = TextEditingController();
 
-  /// Rows lift in only while the list first appears; rows built later, as
-  /// the person scrolls or searches, draw in place.
   bool _entering = true;
   Timer? _entranceEnd;
 
@@ -164,8 +155,6 @@ class _ChatSearchViewState extends State<ChatSearchView> {
   }
 }
 
-/// One chat as a raised card: its kind's glyph on a neutral tile, then its
-/// title over its project or agent.
 class _ChatSearchResultRow extends StatelessWidget {
   const _ChatSearchResultRow({super.key, required this.result});
 
@@ -231,7 +220,6 @@ class _ChatSearchResultRow extends StatelessWidget {
   }
 }
 
-/// Nothing to list: a quiet magnifier over the reason.
 class _EmptyResults extends StatelessWidget {
   const _EmptyResults({required this.padding, required this.message});
 

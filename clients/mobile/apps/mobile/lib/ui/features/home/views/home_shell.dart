@@ -15,43 +15,30 @@ import 'package:mobile/ui/core/navigation/home_recent_chat_controller.dart';
 import 'package:mobile/ui/core/navigation/home_computers.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/features/home/views/activity_refresh_binding.dart';
+import 'package:mobile/ui/core/artifacts/artifacts_scope.dart';
 import 'package:mobile/ui/features/feed/views/feed_screen.dart';
 import 'package:mobile/ui/features/home/home_tab.dart';
 import 'package:mobile/ui/features/home/home_tab_controller.dart';
 import 'package:mobile/ui/features/home/views/organization_context_gate.dart';
 import 'package:mobile/ui/features/home/views/widgets/home_navigation_drawer.dart';
+import 'package:mobile/ui/features/home/views/widgets/home_tab_stack.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
 import 'package:mobile/ui/features/home/views/widgets/workspace_context_switcher.dart';
 import 'package:mobile/ui/features/members/views/members_screen.dart';
+import 'package:mobile/ui/core/navigation/home_decisions_destination.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 import 'package:mobile/ui/features/stats/views/stats_screen.dart';
 
-/// How far the visible content card gets pushed off-screen never exceeds this
-/// menu width, so tablets keep a reachable card edge.
 const double _maxMenuWidth = 360;
 
-/// Horizontal gutter the content card keeps on-screen while the menu is open.
 const double _cardPeek = 64;
 
-/// Width of the topmost strip that gives edge-originating drawer gestures
-/// priority over horizontal content such as the Usage tab pager.
 const double _edgeDragZoneWidth = 24;
 
-/// Corner radius of the content card when the menu is fully open.
 const double _openCardRadius = 28;
 
-/// Drag speeds past this many pixels per second fling the menu in the drag
-/// direction instead of settling to the nearest endpoint.
 const double _flingVelocity = 365;
 
-/// Authenticated shell with a stable detail navigator and adaptive navigation.
-/// Wide windows show a chat sidebar; UIKit vertical-bar windows use a side
-/// rail in both sizes. Other compact windows retain slide-behind navigation.
-/// Each destination keeps its state via [IndexedStack].
-///
-/// The visible set is not fixed. A user with no organization gets a shorter
-/// menu (see [noOrganizationHomeTabs]), so the shell renders whatever
-/// [HomeTabController.tabs] lists rather than a hard-coded five.
 class HomeShell extends StatefulWidget {
   const HomeShell({
     super.key,
@@ -61,27 +48,12 @@ class HomeShell extends StatefulWidget {
     this.accountTab = const AccountScreen(),
   });
 
-  /// Reloads Activity from the given context (see [ActivityRefreshBinding]).
   final void Function(BuildContext context) refreshActivity;
 
-  /// Reads the account facts Activity shows from the given context. Activity
-  /// calls it while it builds, so a watch there rebuilds Activity when they
-  /// change.
   final ActivityAccount Function(BuildContext context) activityAccount;
 
-  /// Content for [HomeTab.members].
-  ///
-  /// Defaults to the real [MembersScreen], which requires an org-scoped
-  /// `MembersViewModel`. The no-organization shell swaps in a substitute that
-  /// needs no such provider, which is what keeps that shell from reaching for
-  /// org-scoped data it cannot have.
   final Widget membersTab;
 
-  /// Content for [HomeTab.account] (Settings).
-  ///
-  /// Defaults to the real [AccountScreen], which reads the account-security
-  /// view models. The guest shell (CAN-2872) swaps in a guest Settings page,
-  /// because a guest has no sign-in methods, two-factor or API keys to show.
   final Widget accountTab;
 
   @override
@@ -102,8 +74,6 @@ class _HomeShellState extends State<HomeShell>
     ..addListener(_recentChatChanged);
 
   void _recentChatChanged() {
-    // The selected chat's chrome replaces detail immediately. Its connection
-    // binds after the outgoing screen unmounts, without revealing other tabs.
     if (_recentChat.page != null) {
       _openRequests?.noteNavigation();
       _adaptiveKey.currentState?.showDetail();
@@ -125,8 +95,6 @@ class _HomeShellState extends State<HomeShell>
     );
   }
 
-  /// Chats a notification tap resolved; a cold start can request one before
-  /// this shell mounts, so the first frame takes it too.
   HomeChatOpenRequests? _openRequests;
 
   void _takeOpenRequest() {
@@ -170,7 +138,6 @@ class _HomeShellState extends State<HomeShell>
 
   void _openMenu() {
     if (_adaptiveKey.currentState?.isAdaptive ?? false) {
-      // The wide layout's chat list shows Recents.
       _refreshRecents();
       _adaptiveKey.currentState?.toggleChats();
       return;
@@ -187,22 +154,16 @@ class _HomeShellState extends State<HomeShell>
     _menu.fling(velocity: -1);
   }
 
-  /// A computer row shows Home with that computer, switched in place.
   void _showComputer(String id) {
     unawaited(context.read<HomeComputersSource?>()?.select(id));
     _openNewChat();
   }
 
-  /// The drawer's Chat button shows the Chat destination; Home keeps its
-  /// unsent draft.
   void _openNewChat() {
-    // Selecting always notifies, which closes the menu.
     _tabController?.select(HomeTab.chat);
     _adaptiveKey.currentState?.showDetail();
   }
 
-  /// Replace the main pane from the tap; route and connection cleanup must
-  /// not hold the selected chat's visible destination behind the drawer.
   Future<void> _openRecentChat(HomeRecentChat chat) async {
     if (_recentChat.page != null &&
         !_recentChat.preparing &&
@@ -284,12 +245,18 @@ class _HomeShellState extends State<HomeShell>
   Widget build(BuildContext context) {
     final tabController = context.watch<HomeTabController>();
     final tabs = tabController.tabs;
-    // The Orchestrator needs Computer connect; without it the row is hidden.
     final hasOrchestrator =
         HomeOrchestratorDestination.maybeOf(context) != null;
+    final decisions = HomeDecisionsDestination.maybeOf(context);
+    final decisionsWaiting = decisions?.waitingCount ?? 0;
     final rowTabs = [
       for (final tab in tabs)
-        if (tab != HomeTab.advisor || hasOrchestrator) tab,
+        if (switch (tab) {
+          HomeTab.advisor => hasOrchestrator,
+          HomeTab.decisions => decisions?.available ?? false,
+          _ => true,
+        })
+          tab,
     ];
     final showsRecent = _recentChat.page != null;
     final outlineColor = Theme.of(context).colorScheme.outlineVariant;
@@ -312,6 +279,7 @@ class _HomeShellState extends State<HomeShell>
           ),
           railBuilder: (context, listVisible) => HomeNavigationRail(
             tabs: rowTabs,
+            decisionsWaiting: decisionsWaiting,
             selectedTab: showsRecent ? HomeTab.chat : tabController.value,
             onSelected: _selectRailTab,
             listVisible: listVisible,
@@ -323,18 +291,15 @@ class _HomeShellState extends State<HomeShell>
             key: _detailKey,
             onCanPopChanged: (canPop) {
               if (_detailCanPop != canPop) {
-                // A screen opened above the tab's content.
                 if (canPop) _openRequests?.noteNavigation();
                 setState(() => _detailCanPop = canPop);
               }
             },
-            child: IndexedStack(
-              index: showsRecent ? tabs.length : tabController.selectedIndex,
-              children: [
-                for (final tab in tabs) _contentFor(tab),
-                if (_recentChat.page case final page?)
-                  KeyedSubtree(key: ObjectKey(page), child: page),
-              ],
+            child: HomeTabStack(
+              tabs: tabs,
+              selected: tabController.value,
+              contentFor: _contentFor,
+              recentChat: _recentChat.page,
             ),
           ),
           legacyBuilder: (detail) => Scaffold(
@@ -350,8 +315,6 @@ class _HomeShellState extends State<HomeShell>
                   builder: (context, _) {
                     final t = _menu.value;
                     final menuVisible = t > 0;
-                    // Keep one recognizer above the changing menu/card subtree so
-                    // revealing the drawer cannot dispose an in-flight drag.
                     return GestureDetector(
                       behavior: HitTestBehavior.translucent,
                       onHorizontalDragUpdate: _detailCanPop
@@ -371,8 +334,6 @@ class _HomeShellState extends State<HomeShell>
                               top: 0,
                               bottom: 0,
                               width: menuWidth,
-                              // Gentle parallax: the menu drifts in from the left as
-                              // the card slides away, landing flush at the edge.
                               child: Transform.translate(
                                 offset: Offset(-(1 - t) * menuWidth * 0.25, 0),
                                 child: _MenuComputersBuilder(
@@ -383,6 +344,7 @@ class _HomeShellState extends State<HomeShell>
                                     return HomeNavigationDrawer(
                                       contextRow: const WorkspaceContextRow(),
                                       tabs: rowTabs,
+                                      decisionsWaiting: decisionsWaiting,
                                       selectedTab: showsRecent
                                           ? null
                                           : tabController.value,
@@ -409,15 +371,11 @@ class _HomeShellState extends State<HomeShell>
                                           tabs.contains(HomeTab.chat)
                                           ? _openNewChat
                                           : null,
-                                      // Computers lead to Home; without
-                                      // them the Chat button does.
                                       onNewChat:
                                           computers == null &&
                                               tabs.contains(HomeTab.chat)
                                           ? _openNewChat
                                           : null,
-                                      // Selecting always notifies, which
-                                      // closes the menu.
                                       onOpenSettings:
                                           tabs.contains(HomeTab.account)
                                           ? () => tabController.select(
@@ -434,23 +392,11 @@ class _HomeShellState extends State<HomeShell>
                             child: Transform.translate(
                               offset: Offset(menuWidth * t, 0),
                               child: DecoratedBox(
-                                // Foreground so the hairline and the open-menu
-                                // tint paint over the card's own content right at
-                                // the clipped edge. The tint lives HERE, as a
-                                // rounded fill, rather than as a full-rect child
-                                // inside the clip: Impeller does not apply a
-                                // rounded ClipRRect to content painted after a
-                                // BackdropFilter (the app bar) unless the whole
-                                // card goes through a save layer, which used to
-                                // cost a full offscreen composite on every frame
-                                // of the slide.
                                 position: DecorationPosition.foreground,
                                 decoration: BoxDecoration(
                                   borderRadius: BorderRadius.circular(
                                     _openCardRadius * t,
                                   ),
-                                  // Lift the card slightly in dark mode and dim it
-                                  // slightly in light mode.
                                   color: !menuVisible
                                       ? null
                                       : Theme.of(context).brightness ==
@@ -468,8 +414,6 @@ class _HomeShellState extends State<HomeShell>
                                       : null,
                                 ),
                                 child: ClipRRect(
-                                  // A plain clip layer: no offscreen save layer for
-                                  // the whole card on every frame of the slide.
                                   clipBehavior: Clip.antiAlias,
                                   borderRadius: BorderRadius.circular(
                                     _openCardRadius * t,
@@ -484,11 +428,6 @@ class _HomeShellState extends State<HomeShell>
                                             'home-content-focus-scope',
                                           ),
                                           canRequestFocus: !menuVisible,
-                                          // The card is translated every frame of
-                                          // the slide; its own layer lets the
-                                          // raster cache reuse the tab content
-                                          // (and its blurred app bar) instead of
-                                          // redrawing it per frame.
                                           child: RepaintBoundary(
                                             key: const ValueKey(
                                               'home-content-repaint-boundary',
@@ -505,11 +444,6 @@ class _HomeShellState extends State<HomeShell>
                                           ),
                                         ),
                                       ),
-                                      // While the menu is open the card is inert:
-                                      // this scrim swallows every pointer and
-                                      // tapping or dragging it closes the menu. It
-                                      // paints nothing; the tint is the card's
-                                      // rounded foreground decoration above.
                                       if (menuVisible)
                                         Semantics(
                                           button: true,
@@ -529,10 +463,6 @@ class _HomeShellState extends State<HomeShell>
                               ),
                             ),
                           ),
-                          // Stay above horizontal descendants in the gesture arena
-                          // so the established edge swipe works over pagers. The
-                          // enclosing recognizer remains mounted across rebuilds
-                          // and handles drags that begin outside this edge zone.
                           if (!_detailCanPop)
                             Positioned(
                               key: const ValueKey('home-edge-drag-zone'),
@@ -561,9 +491,6 @@ class _HomeShellState extends State<HomeShell>
     );
   }
 
-  /// Built once, so the menu-slide and theme rebuilds of the shell do not
-  /// rebuild Activity. Its account and refresh forward to the current
-  /// [HomeShell.activityAccount] and [HomeShell.refreshActivity].
   late final Widget _activityScreen = _ActivityScreen(
     account: _activityAccount,
     refresh: _refreshActivity,
@@ -575,27 +502,20 @@ class _HomeShellState extends State<HomeShell>
   void _refreshActivity(BuildContext context) =>
       widget.refreshActivity(context);
 
-  /// Account for the [settingsHomeTabs], which are opened from it (CAN-3558);
-  /// null for top-level destinations and shells without Account.
   HomeTab? _parentTabOf(HomeTab tab) =>
       settingsHomeTabs.contains(tab) &&
           (_tabController?.tabs.contains(HomeTab.account) ?? false)
       ? HomeTab.account
       : null;
 
-  /// Home's composer face opens the Orchestrator, which has no menu row. A
-  /// tear-off, as [_backToAccount] is.
   void _openOrchestrator() => _selectRailTab(HomeTab.advisor);
 
-  /// Back from the Orchestrator returns to Home, where its face opened it.
   HomeTab? _backTargetOf(HomeTab tab) =>
-      tab == HomeTab.advisor &&
+      (tab == HomeTab.advisor || tab == HomeTab.decisions) &&
           (_tabController?.tabs.contains(HomeTab.chat) ?? false)
       ? HomeTab.chat
       : null;
 
-  /// A tear-off, not a closure, so the scope stays equal across the rebuilds
-  /// of every menu-slide frame and does not notify its dependents.
   void _backToAccount() => _tabController?.select(HomeTab.account);
 
   Widget _contentFor(HomeTab tab) => _parentTabOf(tab) == null
@@ -612,11 +532,20 @@ class _HomeShellState extends State<HomeShell>
       title: 'Statistics',
       child: StatsScreen(),
     ),
+    HomeTab.decisions =>
+      HomeDecisionsDestination.maybeOf(
+            context,
+          )?.builder(context, _visibleTab == HomeTab.decisions) ??
+          const SizedBox.shrink(),
+    HomeTab.artifacts =>
+      ArtifactsScope.maybeOf(
+            context,
+          )?.buildList(active: _visibleTab == HomeTab.artifacts) ??
+          const SizedBox.shrink(),
     HomeTab.members => OrganizationContextGate(
       title: 'Members',
       child: widget.membersTab,
     ),
-    // Without Computer connect the Orchestrator has no row to open it.
     HomeTab.advisor =>
       HomeOrchestratorDestination.maybeOf(
             context,
@@ -629,23 +558,12 @@ class _HomeShellState extends State<HomeShell>
   };
 }
 
-/// The account facts Activity shows (CAN-3715): whether Personal is the
-/// active context, the selected team's name for the sharing notice, and the
-/// action that selects Personal, null when the account has no Personal
-/// organization.
 typedef ActivityAccount = ({
   bool isPersonalActive,
   String? organizationName,
   VoidCallback? viewPersonal,
 });
 
-/// Activity as the shell composes it (CAN-3715): reloaded when the user comes
-/// back to it, with the account facts its sharing notice needs. The shell owns
-/// tab navigation and account switching, so the feed imports neither.
-///
-/// Personal shows the Personal organization's feed. Without a Personal
-/// organization, Personal asks for an organization (CAN-4429), like Statistics and
-/// Members.
 class _ActivityScreen extends StatelessWidget {
   const _ActivityScreen({required this.account, required this.refresh});
 
@@ -667,8 +585,6 @@ class _ActivityScreen extends StatelessWidget {
   }
 }
 
-/// Reads the menu's computers from the app-composed [HomeComputersSource],
-/// rebuilding only the menu when they change; null without one.
 class _MenuComputersBuilder extends StatelessWidget {
   const _MenuComputersBuilder({required this.builder});
 

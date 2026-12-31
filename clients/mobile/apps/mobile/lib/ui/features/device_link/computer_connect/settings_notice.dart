@@ -5,7 +5,6 @@ import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/ui/core/widgets/inline_notice.dart';
 import '../chats_view_model.dart';
 
-/// A refused write is not a failed catalog read and never offers a read retry.
 class DeviceSettingsNotice extends StatelessWidget {
   const DeviceSettingsNotice({required this.model, super.key});
 
@@ -24,7 +23,6 @@ class DeviceSettingsNotice extends StatelessWidget {
             child: InlineNotice(
               key: const ValueKey('device-settings-change-failure'),
               glyph: CanopyGlyph.exclamationTriangle,
-              // Match the web notice: a missing reply is not a desktop refusal.
               state: failure.modelChange
                   ? failure.reported
                         ? 'Model change failed.'

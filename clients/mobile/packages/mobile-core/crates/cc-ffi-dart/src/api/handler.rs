@@ -1,8 +1,3 @@
-//! Custom FRB handler: codegen finds `static FLUTTER_RUST_BRIDGE_HANDLER` in a
-//! `rust_input` module and uses it instead of the default handler, whose
-//! executor would create its own runtime per core count. Async API calls run
-//! on one small process-wide runtime; they only hand work to a core's own
-//! runtime and await it.
 use flutter_rust_bridge::handler::{NoOpErrorListener, SimpleExecutor, SimpleHandler};
 use flutter_rust_bridge::{BaseAsyncRuntime, JoinHandle, SimpleThreadPool};
 use std::future::Future;

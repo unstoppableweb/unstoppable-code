@@ -3,14 +3,6 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:mobile/ui/core/navigation/app_route_scope.dart';
 
-/// Wraps a chat body and presents a one-off prompt only when [isDue] AND the
-/// chat is [isQuiet] (idle, no error surface, no pending question, visible
-/// tab) AND its route is on top AND the app is in the foreground. Every
-/// condition is re-checked after [settleDelay] so a prompt never lands on top
-/// of something that just happened.
-///
-/// [source] notifies when [isDue] may have changed; null renders the child
-/// alone, so screens whose prompt controller is not provided need no setup.
 class QuietPromptHost extends StatefulWidget {
   const QuietPromptHost({
     super.key,
@@ -48,8 +40,6 @@ class _QuietPromptHostState extends State<QuietPromptHost>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // Includes the outer route and retained pane, not just the nearest
-    // navigator's top route. Visibility changes cancel or restart settling.
     _routeIsCurrent = AppRouteScope.isCurrentOf(context);
     _evaluate();
   }

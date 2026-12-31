@@ -5,11 +5,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/brain_icon.dart';
 
-/// Flat "Thinking" row with the brand brain glyph, mirroring the shared
-/// desktop/web `CollapsibleBlock`: collapsed to the label plus an
-/// 80-character preview and the step chevron, whether the turn is live or
-/// finished, until the user taps it. Expansion is local state, so streamed reasoning neither resets
-/// nor forces it.
 class ThinkingRow extends StatefulWidget {
   const ThinkingRow({super.key, required this.part});
 
@@ -20,7 +15,6 @@ class ThinkingRow extends StatefulWidget {
 }
 
 class _ThinkingRowState extends State<ThinkingRow> {
-  /// Desktop `max-h-75`: longer reasoning scrolls inside the panel.
   static const double _panelMaxHeight = 300;
 
   bool _expanded = false;
@@ -84,8 +78,6 @@ class _ThinkingRowState extends State<ThinkingRow> {
           ),
         ),
         if (expanded)
-          // Desktop's `<pre>` panel: indented under the label, tinted,
-          // bordered and rounded, plain monospace that keeps line breaks.
           Padding(
             padding: const EdgeInsets.only(left: 22, top: 2, bottom: 4),
             child: Container(

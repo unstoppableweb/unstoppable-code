@@ -3,7 +3,6 @@ import 'package:mobile/ui/core/chat/view_models/transcript_projection.dart';
 
 import 'chat_transcript_row.dart';
 
-/// A read-only transcript that can paint the latest cached rows immediately.
 class CachedChatTranscript extends StatelessWidget {
   const CachedChatTranscript({super.key, required this.rows});
 

@@ -1,17 +1,11 @@
-//! Hosted sign-in and the session the core holds.
 use super::core::CoreFailure;
 use flutter_rust_bridge::frb;
 
-/// A validated sign-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedInView {
     pub account_id: String,
-    /// The hosted API's user record, as JSON.
     pub user_json: String,
-    /// A different account than the store last validated; connections,
-    /// relay and caches were torn down.
     pub account_changed: bool,
-    /// Not a guest: Computer Connect is available.
     pub has_account: bool,
 }
 
@@ -24,10 +18,7 @@ pub enum AuthSession {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthStatus {
     SignedIn(SignedInView),
-    /// Credentials stored, not validated by this process.
-    Unverified {
-        last_user_json: Option<String>,
-    },
+    Unverified { last_user_json: Option<String> },
     SignedOut,
 }
 
@@ -92,8 +83,6 @@ impl From<cc_core::SignInStep> for SignInStep {
     }
 }
 
-/// Hosted sign-in. The normal app signs in with Dart and calls
-/// [`AuthService::adopt`]; the developer console signs in here.
 #[frb(opaque)]
 pub struct AuthService {
     inner: cc_core::AuthService,
@@ -109,7 +98,6 @@ impl AuthService {
     pub async fn status(&self) -> Result<AuthStatus, CoreFailure> {
         Ok(self.inner.status().await?.into())
     }
-    /// With `account_id`, trusts the app's validation and sends no request.
     pub async fn adopt(
         &self,
         token: String,
@@ -122,7 +110,6 @@ impl AuthService {
             .await?
             .into())
     }
-    /// Drops the local session without a request.
     pub async fn forget(&self) -> Result<(), CoreFailure> {
         Ok(self.inner.forget().await?)
     }

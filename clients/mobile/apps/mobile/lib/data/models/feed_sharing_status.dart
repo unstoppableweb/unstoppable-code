@@ -1,6 +1,3 @@
-/// One kind of the viewer's work, as `GET .../data-sharing` reports it for an
-/// organization. This is recent positive evidence, not the viewer's settings:
-/// [unknown] proves neither that sharing is off nor that work is missing.
 enum FeedSharingState {
   shared,
   private,
@@ -15,7 +12,6 @@ enum FeedSharingState {
   };
 }
 
-/// The viewer's data-sharing evidence for the kinds of work Activity shows.
 final class FeedSharingStatus {
   const FeedSharingStatus({
     required this.metadata,
@@ -32,10 +28,8 @@ final class FeedSharingStatus {
     );
   }
 
-  /// Work stats: every Activity card needs them.
   final FeedSharingState metadata;
   final FeedSharingState plans;
 
-  /// Work recaps.
   final FeedSharingState summaries;
 }

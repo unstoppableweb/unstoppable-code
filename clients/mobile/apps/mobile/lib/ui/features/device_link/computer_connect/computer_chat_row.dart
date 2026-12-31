@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 import 'package:mobile/device_link/chats/models.dart';
 import 'package:mobile/device_link/chats/recent_chat.dart';
+import 'package:mobile/ui/core/artifacts/artifacts_scope.dart';
 import 'package:mobile/ui/core/chat/widgets/cached_chat_transcript.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_provisioning.dart';
 import 'package:mobile/ui/core/chat/widgets/saved_chat_transcript.dart';
@@ -19,17 +20,16 @@ import 'package:mobile/ui/core/workspaces/workspace_section_header.dart'
 
 import '../chats_screen.dart';
 import 'account_model.dart';
+import 'bot_conversations.dart';
+import 'computer_chat_visuals.dart';
 import 'controller.dart';
 import 'orchestrator/model.dart';
 
-/// Builds the shell's row for one computer chat. Recents and notification
-/// taps share it, so a chat opens the same way from either.
 final class ComputerChatRows {
   ComputerChatRows(this.account);
   final ComputerAccountModel account;
   bool _opening = false;
 
-  /// A row's [HomeRecentChat.key].
   static String keyFor(String computerId, DeviceChatRef ref) =>
       'computer-$computerId-${ref.key}';
 
@@ -95,16 +95,12 @@ final class ComputerChatRows {
         ),
       },
       cachedTranscript: () {
-        // The Orchestrator's chats keep no transcript on the phone.
         if (chat.kind == DeviceRecentKind.orchestrator) return null;
         return _cachedTranscript(computerId, chat.ref);
       },
     );
   }
 
-  /// The menu's row for a custom Bot: its Primary chat, opened in the Bot's
-  /// Primary scope, as the desktop's Bot page lands there. Null while the
-  /// Bot has no Primary, which the phone can't open.
   HomeRecentChat? bot(
     String computerId,
     String computerName,
@@ -135,8 +131,6 @@ final class ComputerChatRows {
     );
   }
 
-  /// The Bot strip's row for the Orchestrator: its Primary chat, the one
-  /// its page pins above its Tasks.
   HomeRecentChat orchestratorPrimary(String computerId, String computerName) {
     final name = _orchestratorName(computerId);
     return HomeRecentChat(
@@ -165,9 +159,6 @@ final class ComputerChatRows {
         context,
         computerId,
         showChat,
-        // Read the list first, as Home's composer does: the catalog read
-        // that showing the Orchestrator may start would otherwise race the
-        // open, which gives up while the catalog loads.
         (orchestrator) async {
           await orchestrator.refresh();
           return orchestrator.openPrimary();
@@ -176,9 +167,6 @@ final class ComputerChatRows {
     );
   }
 
-  /// Switches to the Bot's computer, then shows its Primary chat. A Bot's
-  /// chat belongs to the computer, not to a context, so no context check
-  /// applies, and it keeps no saved copy.
   Future<void> _openBot(
     BuildContext context,
     String computerId,
@@ -201,21 +189,24 @@ final class ComputerChatRows {
         controller,
         ref,
         showChat,
-        () => DeviceChatScreen(model: controller.chats, locationLabel: botName),
+        () => DeviceChatScreen(
+          model: controller.chats,
+          locationLabel: botName,
+          botConversations: BotConversations(
+            overview: controller.overview,
+            primary: ref,
+          ),
+        ),
       );
     } finally {
       _opening = false;
     }
   }
 
-  /// The computer's name for its Orchestrator, where its chats are listed
-  /// (CAN-10102).
   String _orchestratorName(String computerId) => orchestratorDisplayName(
     account.sessions.sessions[computerId]?.chats.connection.orchestratorName,
   );
 
-  /// The color of the chat's project, as its project card draws it; none
-  /// for the Orchestrator or a temporary project.
   Color? _projectColor(String computerId, DeviceRecentChat chat) {
     if (chat.kind == DeviceRecentKind.orchestrator) return null;
     final project = account.sessions.sessions[computerId]?.overview.projects
@@ -225,8 +216,6 @@ final class ComputerChatRows {
     return workspaceColor(project.color);
   }
 
-  /// The chat's project, with its worktree's name for a worktree chat, or
-  /// the Orchestrator.
   String? _subtitle(String computerId, DeviceRecentChat chat) {
     if (chat.kind == DeviceRecentKind.orchestrator) {
       return _orchestratorName(computerId);
@@ -258,9 +247,8 @@ final class ComputerChatRows {
     return ListenableBuilder(
       listenable: account,
       builder: (context, _) {
+        feed.showVisuals(ArtifactsScope.maybeOf(context) != null);
         final transcript = feed.cachedTranscript(ref.key);
-        // A copy saved before this launch shows while the computer connects;
-        // one shown since launch only while it is connected.
         final saved = feed.isSavedTranscript(ref.key);
         final workspaceContext =
             context.watch<WorkspaceContext?>() ??
@@ -269,29 +257,26 @@ final class ComputerChatRows {
             transcript.rows.isEmpty ||
             !identical(account.sessions.sessions[computerId], owner) ||
             !(owner.chats.online || saved) ||
-            // The saved copy's scope is the saved roster's, which shows until
-            // the live roster replaces it: it stays up while the computer
-            // re-reads ownership after connecting.
             (owner.scopePending && !saved) ||
             !owner.overview.scope(workspaceContext).includesChat(ref)) {
           return const ChatTranscriptLoading(label: 'Loading conversation…');
         }
-        // The chat screen always reserves its overlay row, so the preview
-        // does too and the messages stay put when the chat lands.
-        return saved
-            ? SavedChatTranscript(rows: transcript.rows)
-            : Padding(
-                padding: const EdgeInsets.only(
-                  bottom: CanopyOverlayAction.stackOffset,
+        return ComputerChatVisuals(
+          feed: feed,
+          online: owner.chats.online && owner.chats.chats.ready,
+          child: saved
+              ? SavedChatTranscript(rows: transcript.rows)
+              : Padding(
+                  padding: const EdgeInsets.only(
+                    bottom: CanopyOverlayAction.stackOffset,
+                  ),
+                  child: CachedChatTranscript(rows: transcript.rows),
                 ),
-                child: CachedChatTranscript(rows: transcript.rows),
-              );
+        );
       },
     );
   }
 
-  /// Switches to the chat's computer, then opens [ref]'s Orchestrator Work
-  /// Entry at its active chat, as the Orchestrator list does.
   Future<void> _openOrchestrator(
     BuildContext context,
     String computerId,
@@ -306,8 +291,6 @@ final class ComputerChatRows {
     return orchestrator.open(entry);
   });
 
-  /// Switches to [computerId], then opens its Orchestrator chat with [open]
-  /// and shows it while [open] reports a chat open.
   Future<void> _showOrchestrator(
     BuildContext context,
     String computerId,
@@ -346,12 +329,6 @@ final class ComputerChatRows {
     }
   }
 
-  /// Shows [saved], the chat as the phone saved it, until [controller]'s
-  /// computer connects (true) or the page closes first (false). On true,
-  /// [_open] hands [showChat] the live chat screen, which replaces this page
-  /// in the shell: the shell keeps one page, so Back leaves the chat as from
-  /// any other, and closing it completes only the live page's future. This
-  /// page's future is then never completed, which nothing awaits any more.
   Future<bool> _savedUntilOnline(
     ComputerConnectController controller,
     Future<void> Function(Widget page) showChat,
@@ -362,8 +339,6 @@ final class ComputerChatRows {
       if (controller.chats.online && !online.isCompleted) online.complete(true);
     }
 
-    // The overview and the chats notify apart; either may report the
-    // connection first.
     final changes = Listenable.merge([controller, controller.chats]);
     changes.addListener(check);
     try {
@@ -377,8 +352,6 @@ final class ComputerChatRows {
     }
   }
 
-  /// Switches to the chat's computer, so its overview and Home follow, then
-  /// lets the shell host the chat with its navigation menu.
   Future<void> _open(
     BuildContext context,
     String computerId,
@@ -399,17 +372,8 @@ final class ComputerChatRows {
     final workspaceContext = context.read<WorkspaceContext?>();
     _opening = true;
     try {
-      // The Rust core selects when its service answers; the Dart account
-      // selects at once and then persists the next cold-start choice, which
-      // must not hold up the chat page on secure storage I/O.
       final selecting = account.select(computerId);
       if (!identical(account.sessions.selected, controller)) await selecting;
-      // Open only what the current context still shows after switching
-      // computers; selection listeners may have changed the shell, and a
-      // later selection may have replaced this one. A saved page already on
-      // screen opens the live chat even when the live roster no longer lists
-      // it, so the computer's answer replaces the saved copy rather than
-      // leaving it up for good.
       if (!context.mounted ||
           !identical(account.sessions.selected, controller) ||
           context.read<WorkspaceContext?>() != workspaceContext ||
@@ -437,8 +401,6 @@ final class ComputerChatRows {
     }
   }
 
-  /// Opens [ref] on [controller]'s chats, which the caller entered, and lets
-  /// the shell host [page], built once the open started.
   Future<void> _showLive(
     ComputerConnectController controller,
     DeviceChatRef ref,
@@ -449,13 +411,8 @@ final class ComputerChatRows {
     var generation = controller.chats.chats.selectionGeneration;
     try {
       await showChat(page());
-      // The page owned the selection, including tab switches and reconnects
-      // inside it. Read it as the shell leaves the page:
-      // a chat opened after that, while this open finishes, keeps its own.
       generation = controller.chats.chats.selectionGeneration;
     } finally {
-      // Navigation must not wait for hydration or a full overview refresh.
-      // Generation checks keep retiring work off the next chat's selection.
       unawaited(opening.then((_) => controller.restoreOverview(generation)));
     }
   }

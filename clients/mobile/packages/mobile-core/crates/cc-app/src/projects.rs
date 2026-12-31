@@ -1,16 +1,3 @@
-//! One computer's project clones (architecture §3.3, P8), ported from
-//! `device_link/projects/clone_repository.dart`
-//! (`DeviceProjectCloneRepository`, CAN-5796) and the clone part of
-//! `computer_connect/controller.dart` (`_cloneCreated`); comments cite the
-//! Dart rule they keep. The rows and their rules are
-//! `cc-domain::clones::CloneBook`.
-//!
-//! One actor task owns the attempts. A clone sends exactly one
-//! `workspace:add-from-remote` with its own job id; a lost answer is read
-//! back from `clone-jobs:list`, never resent. Adding is two intents so the
-//! host can recheck its own context between the folder lookup and the
-//! request, as Dart's `stillAllowed` did: `Discover` asks the computer for
-//! its folder, `Commit` sends the clone.
 use crate::{
     account::{Inbox, Scope, View},
     api::{AccountView, CloneRowView, ClonesView, LinkPhase},
@@ -38,24 +25,16 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-/// The clone request answers once the project exists, which can take
-/// minutes.
 const CLONE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const PUSHES: [&str; 1] = ["clone-jobs:changed"];
 
-/// An intent's outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Nothing was sent; the message says why.
     Refused(String),
-    /// The folder is known: commit with this ticket.
     Discovered(u64),
-    /// The pending row took over.
     Started,
-    /// `acknowledgeUnknown`'s answer.
     Acknowledged(bool),
     Done,
-    /// The folder lookup failed with an error Dart did not catch.
     Failed,
 }
 
@@ -67,9 +46,7 @@ pub(crate) struct Settled {
 pub(crate) type Waiter = oneshot::Sender<Settled>;
 
 pub(crate) enum Intent {
-    /// The first half of `add`: the refusals, then the folder lookup.
     Discover,
-    /// The second half of `add`: `allowed` is the host's `stillAllowed()`.
     Commit {
         discovery: u64,
         url: String,
@@ -105,7 +82,6 @@ enum Msg {
     BackgroundFailed(String),
 }
 
-/// The service's handle: its inbox and published view.
 #[derive(Clone)]
 pub(crate) struct Handle {
     inbox: mpsc::UnboundedSender<Msg>,
@@ -162,7 +138,6 @@ impl Handle {
     }
 }
 
-/// A folder lookup's answer, kept until its `Commit`.
 struct Discovery {
     generation: u64,
     destination: Dv,
@@ -171,8 +146,6 @@ struct Discovery {
 struct Actor {
     inner: Weak<Inner>,
     inbox: mpsc::UnboundedSender<Msg>,
-    /// The computer in the service's account scope: its requests reach
-    /// only a session of that scope.
     computer: Peer,
     pushes: Option<push::Subscription>,
     connection: Option<crate::api::ConnectionView>,
@@ -273,8 +246,6 @@ impl Actor {
         self.pushes = None;
     }
 
-    /// Publishes the view when it changed (a message that leaves it equal
-    /// publishes nothing).
     fn publish(&mut self, publish: &watch::Sender<Arc<ClonesView>>) {
         let view = self.view();
         if **publish.borrow() == view && self.revision > 0 {
@@ -303,7 +274,6 @@ impl Actor {
         self.set_connected(online);
     }
 
-    /// `setConnected`: pushes may have been missed while offline.
     fn set_connected(&mut self, value: bool) {
         if self.connected == value {
             return;
@@ -357,8 +327,6 @@ impl Actor {
                 result,
                 waiter,
             } => {
-                // `finally { _discovering = false; }` — after a lookup that
-                // answered, at the commit, which Dart ran in the same turn.
                 let outcome = match result {
                     Ok(destination) => {
                         self.discoveries.insert(
@@ -385,8 +353,6 @@ impl Actor {
                         _ => Outcome::Failed,
                     },
                 };
-                // Only the host waiting for the answer can commit it: one
-                // that no longer waits (or never did) abandoned the add.
                 let waiting = waiter.as_ref().is_some_and(|w| !w.is_closed());
                 if !waiting || !matches!(outcome, Outcome::Discovered(_)) {
                     self.discoveries.remove(&ticket);
@@ -401,8 +367,6 @@ impl Actor {
                     Ok(reply) => self.book.answered(&job, &dto::desktop_value(&reply)),
                     Err(e) => match e.kind {
                         FailureKind::NotSent => self.book.failed(&job, CloneFailure::NotSent),
-                        // The computer answered: the clone did not create a
-                        // project.
                         FailureKind::Refused => self.book.failed(
                             &job,
                             if e.code == "remote_channel_unavailable" {
@@ -411,8 +375,6 @@ impl Actor {
                                 CloneFailure::CloneFailed
                             },
                         ),
-                        // A timeout or a lost connection: it may still be
-                        // cloning.
                         _ => self.book.lost(&job),
                     },
                 };
@@ -442,7 +404,6 @@ impl Actor {
         }
     }
 
-    /// An intent's outcome now, or `None` when a read settles it later.
     fn intent(&mut self, intent: Intent, waiter: &mut Option<Waiter>) -> Option<Outcome> {
         match intent {
             Intent::Discover => {
@@ -456,8 +417,6 @@ impl Actor {
                 self.tickets += 1;
                 let (ticket, generation) = (self.tickets, self.generation);
                 let waiter = waiter.take();
-                // The computer owns the folder; this phone passes it back
-                // unchanged.
                 self.spawn(move |inner, computer| async move {
                     let result =
                         call(&inner, &computer, "repo:default-clone-dir", vec![], None).await;
@@ -490,8 +449,6 @@ impl Actor {
                     Dv::Str(d) if !d.is_empty() => d.clone(),
                     _ => return Some(Outcome::Refused(copy::text(CopyKey::NoDestination).into())),
                 };
-                // Evidence received during the lookup can withdraw an
-                // acknowledgment.
                 if let Some(refusal) = self.refusal() {
                     return Some(Outcome::Refused(refusal));
                 }
@@ -542,7 +499,6 @@ impl Actor {
         }
     }
 
-    /// `_addRefusal`, worded.
     fn refusal(&self) -> Option<String> {
         self.book.add_refusal(self.discovering).map(|r| {
             copy::text(match r {
@@ -553,8 +509,6 @@ impl Actor {
         })
     }
 
-    /// `readBack`: one read at a time; a request meanwhile reads again
-    /// afterwards.
     fn read_back(&mut self) {
         if self.disposed || !self.connected {
             return;
@@ -580,9 +534,6 @@ impl Actor {
 
     fn effects(&mut self, effects: Effects) {
         for job in effects.background {
-            // The computer keeps a finished background job listed until its
-            // desktop app or a restart removes it, so a lost answer can
-            // often still be read back.
             self.spawn(move |inner, computer| async move {
                 call(
                     &inner,
@@ -604,14 +555,11 @@ impl Actor {
         }
     }
 
-    /// `_cloneCreated`: re-reads ownership too, since the new project's owner
-    /// comes from the session snapshot the computer may have cached.
     fn created(&self) {
         if !self.connected {
             return;
         }
         self.spawn(move |inner, computer| async move {
-            // Older hosts may refuse it; their snapshot pushes refresh instead.
             let _ = call(
                 &inner,
                 &computer,
@@ -654,7 +602,6 @@ impl Actor {
     }
 }
 
-/// `newDeviceCloneJobId`: a lowercase id the computer's validation accepts.
 fn new_job_id() -> String {
     let mut bytes = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);

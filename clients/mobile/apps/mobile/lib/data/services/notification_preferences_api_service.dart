@@ -1,14 +1,11 @@
 import 'package:mobile/data/models/notification_preferences.dart';
 import 'package:mobile/data/services/api_client.dart';
 
-/// Wraps the account-wide notification-preferences endpoint
-/// (`/api/account/notification-preferences`).
 final class NotificationPreferencesApiService {
   const NotificationPreferencesApiService({required this.apiClient});
 
   final ApiClient apiClient;
 
-  /// Loads the current notification preferences.
   Future<NotificationPreferences> getPreferences() async {
     final json = await apiClient.getJson(
       '/api/account/notification-preferences',
@@ -16,7 +13,6 @@ final class NotificationPreferencesApiService {
     return NotificationPreferences.fromJson(json);
   }
 
-  /// Updates the account-wide push-notifications toggle to [value].
   Future<NotificationPreferences> updatePushEnabled(bool value) async {
     final json = await apiClient.patchJson(
       '/api/account/notification-preferences',
@@ -24,4 +20,15 @@ final class NotificationPreferencesApiService {
     );
     return NotificationPreferences.fromJson(json);
   }
+
+  Future<bool> getDecisionAlerts() async {
+    final json = await apiClient.getJson(_decisionAlertsPath);
+    return json['enabled'] != false;
+  }
+
+  Future<void> updateDecisionAlerts(bool enabled) =>
+      apiClient.patchJson(_decisionAlertsPath, body: {'enabled': enabled});
 }
+
+const _decisionAlertsPath =
+    '/api/account/notification-preferences/decision-alerts';

@@ -8,8 +8,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// The Orchestrator's Primary chat, pinned above its Tasks: the one chat
-/// Home's composer always sends to, as on the desktop's Orchestrator page.
 class OrchestratorPrimaryChatRow extends StatelessWidget {
   const OrchestratorPrimaryChatRow({
     super.key,
@@ -19,17 +17,12 @@ class OrchestratorPrimaryChatRow extends StatelessWidget {
     this.avatar,
   });
 
-  /// The Orchestrator's name on this computer.
   final String name;
 
-  /// The avatar picked for it on this computer (CAN-10020), drawn in place
-  /// of its mark; null for the mark.
   final BotGlyphView? avatar;
 
-  /// The chat has a question waiting for an answer.
   final bool waitingOnYou;
 
-  /// Null while the chat can't open.
   final VoidCallback? onTap;
 
   @override
@@ -50,8 +43,6 @@ class OrchestratorPrimaryChatRow extends StatelessWidget {
             child: Row(
               spacing: 10,
               children: [
-                // Round like the avatar it stands in for, so a picture
-                // loading or failing keeps the same silhouette.
                 OrchestratorGlyph(
                   avatar: avatar,
                   size: 36,
@@ -108,8 +99,6 @@ class OrchestratorPrimaryChatRow extends StatelessWidget {
   }
 }
 
-/// The label over the Orchestrator's Tasks when its Primary chat is pinned
-/// above them.
 class OrchestratorTasksLabel extends StatelessWidget {
   const OrchestratorTasksLabel({super.key});
 

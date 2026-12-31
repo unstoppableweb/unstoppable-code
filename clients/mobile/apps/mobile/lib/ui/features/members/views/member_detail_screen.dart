@@ -13,13 +13,6 @@ import 'package:mobile/ui/core/widgets/state_message_view.dart';
 import 'package:mobile/ui/features/members/view_models/member_detail_view_model.dart';
 import 'package:mobile/ui/features/members/views/widgets/role_badge.dart';
 
-/// Read-only member profile drill-down, pushed from the members list.
-///
-/// Owns its [MemberDetailViewModel] (scoped to this pushed route rather than a
-/// global provider) so it loads once on push and disposes on pop. Shows the
-/// subject's profile header, their usage rollup (only when the org's
-/// `usageStatsMinRole` gate permits it), and their shared plans / approved
-/// plans / pipelines.
 class MemberDetailScreen extends StatelessWidget {
   const MemberDetailScreen({
     super.key,
@@ -70,8 +63,6 @@ class _MemberDetailView extends StatelessWidget {
             padding:
                 CanopyScaffold.contentPaddingOf(context) +
                 const EdgeInsets.all(16),
-            // Always scrollable so pull-to-refresh still fires when the content
-            // (loading/error/empty states) is shorter than the viewport.
             physics: const AlwaysScrollableScrollPhysics(),
             children: [
               _ProfileHeader(member: member),
@@ -323,7 +314,6 @@ class _PipelinesSection extends StatelessWidget {
   }
 }
 
-/// A titled section wrapper with a consistent header, keyed for tests.
 class _Section extends StatelessWidget {
   const _Section({
     required this.title,
@@ -409,7 +399,6 @@ class _EmptyRow extends StatelessWidget {
   }
 }
 
-/// Presentational label for a wire share scope (plain string, not a union).
 String _scopeLabel(String shareScope) => switch (shareScope.toUpperCase()) {
   'ORGANIZATION' => 'Organization',
   'TEAM' => 'Team',
@@ -418,7 +407,6 @@ String _scopeLabel(String shareScope) => switch (shareScope.toUpperCase()) {
   _ => shareScope,
 };
 
-/// Presentational label for a wire review status (plain string, not a union).
 String _statusLabel(String status) {
   if (status.isEmpty) return '';
   final lower = status.toLowerCase().replaceAll('_', ' ');

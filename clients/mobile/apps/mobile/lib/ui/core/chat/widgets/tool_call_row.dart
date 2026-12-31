@@ -16,13 +16,6 @@ import 'package:mobile/ui/core/chat/view_models/tool_call_display.dart';
 export 'package:mobile/ui/core/chat/view_models/tool_call_display.dart'
     show ToolCallResult, embeddedToolResult;
 
-/// A single tool call as a compact card, after the shared desktop/web
-/// `ToolCallCard`: the tool's glyph on a status-tinted tile, a friendly
-/// `verb + target` label with an optional monospace detail in a lighter ink,
-/// words that shimmer while the call runs (desktop `StepRow`), "Failed" said
-/// in words as well as color, and a chevron that opens a panel inside the
-/// card showing the tool input and its Result/Error output. Expansion state is local and
-/// collapsed by default.
 class ToolCallRow extends StatefulWidget {
   const ToolCallRow({
     super.key,
@@ -34,8 +27,6 @@ class ToolCallRow extends StatefulWidget {
   final ChatPart part;
   final ToolCallResult? result;
 
-  /// True while the owning turn still streams and no result has landed —
-  /// shimmers the label.
   final bool pending;
 
   @override
@@ -59,8 +50,6 @@ class _ToolCallRowState extends State<ToolCallRow> {
     final colors = AppColors.of(context);
     final isError = result?.isError ?? false;
     final running = widget.pending && result == null;
-    // Color says only what needs saying: a running call in the accent, a
-    // failed one in the destructive role, and everything else neutral.
     final (ink, fill) = running
         ? (colors['fg-accent'], colors['bg-accent-muted'])
         : isError
@@ -138,9 +127,6 @@ class _ToolCallRowState extends State<ToolCallRow> {
                                 ),
                         ),
                         const SizedBox(width: 10),
-                        // The words stay whole and the detail ends in "…"
-                        // first, as on desktop; both stay inside the row on
-                        // phone widths.
                         Expanded(
                           child: Align(
                             alignment: AlignmentDirectional.centerStart,
@@ -216,7 +202,6 @@ class _ToolCallRowState extends State<ToolCallRow> {
   }
 }
 
-/// The tool's glyph on a small wash of its status color.
 class _StatusTile extends StatelessWidget {
   const _StatusTile({
     required this.ink,
@@ -256,9 +241,6 @@ class _DetailText extends StatefulWidget {
 }
 
 class _DetailTextState extends State<_DetailText> {
-  /// Lines shown before the "Show more" affordance. Producer-side truncation
-  /// caps a part at 4000 chars, which could otherwise render a 2000+ px
-  /// panel inside the transcript.
   static const int _collapsedMaxLines = 16;
 
   bool _showAll = false;
@@ -274,15 +256,11 @@ class _DetailTextState extends State<_DetailText> {
   void didUpdateWidget(_DetailText oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.text != widget.text) {
-      // New content: recompute once (not per build — expanded panels rebuild
-      // with the streaming transcript) and drop the previous expansion.
       _overflows = _computeOverflows();
       _showAll = false;
     }
   }
 
-  // Newline count catches structured output; the length guard catches a
-  // single-line blob that soft-wraps past the cap.
   bool _computeOverflows() =>
       widget.text.length > 1200 ||
       '\n'.allMatches(widget.text).length + 1 > _collapsedMaxLines;
@@ -290,11 +268,6 @@ class _DetailTextState extends State<_DetailText> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    // Deliberately not scrollable: a nested vertical scrollable would win
-    // the gesture arena and stop drags over the panel from scrolling the
-    // transcript. Long content is bounded with maxLines + "Show more"
-    // instead, so the parent keeps the drag and the transcript stays
-    // navigable.
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       child: Column(
@@ -318,7 +291,6 @@ class _DetailTextState extends State<_DetailText> {
               child: InkWell(
                 onTap: () => setState(() => _showAll = true),
                 child: ConstrainedBox(
-                  // Accessible tap target — a bare text row is ~14 px tall.
                   constraints: const BoxConstraints(minHeight: 44),
                   child: Align(
                     alignment: Alignment.centerLeft,

@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.browser.customtabs.CustomTabsClient
+import com.it_nomads.fluttersecurestorage.FlutterSecureStoragePlugin
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -18,21 +19,19 @@ private const val INSTALL_BEACON_CHANNEL =
 private const val INSTALL_BEACON_MARKER = "install_beacon_reported_v1"
 private const val NO_BACKUP_DIRECTORY_CHANNEL =
     "com.unstoppabledomains.canopy/no_backup_directory"
+private const val SECURE_STORAGE_CHANNEL =
+    "com.unstoppabledomains.canopy/secure_storage"
 
 class MainActivity : FlutterActivity() {
     private var imeInsetsRecovery: ImeInsetsRecovery? = null
     private var downloads: DownloadsBridge? = null
+    private var webPages: WebPagesBridge? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             imeInsetsRecovery = ImeInsetsRecovery(findViewById(android.R.id.content))
         }
-        // Android 12+ fades its splash out over the app by default. Flutter's
-        // first frame is the launch view, which draws the same mark on the
-        // same background, so the fade only makes the mark dim and reappear.
-        // Taking over the exit and removing the splash at once makes the
-        // handoff invisible.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             splashScreen.setOnExitAnimationListener { splashView ->
                 splashView.remove()
@@ -48,7 +47,6 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
-    /** A voice call keeps the screen awake while it runs. */
     private val keepScreenOn: (Boolean) -> Unit = { on ->
         if (on) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -60,7 +58,6 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        // The voice call notification: show the call, not only the app.
         if (intent.getBooleanExtra(EXTRA_SHOW_VOICE_CALL, false)) {
             VoiceCallBridge.requestShow()
         }
@@ -69,18 +66,22 @@ class MainActivity : FlutterActivity() {
         NetworkChangesBridge.unregister()
         downloads?.dispose()
         downloads = null
+        webPages?.dispose()
+        webPages = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        // Before Dart can open the Computer Connect core, so its TLS uses the
-        // Android trust store like dart:io.
         ComputerConnectTls.init(applicationContext)
         VoiceCallBridge.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         VoiceCallBridge.screenOn = keepScreenOn
+        DecisionAlerts.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         NetworkChangesBridge.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         downloads = DownloadsBridge(this).also {
+            it.register(flutterEngine.dartExecutor.binaryMessenger)
+        }
+        webPages = WebPagesBridge(flutterEngine.platformViewsController::getPlatformViewById).also {
             it.register(flutterEngine.dartExecutor.binaryMessenger)
         }
 
@@ -127,19 +128,22 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            SECURE_STORAGE_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "reload" -> {
+                    flutterEngine.plugins.remove(FlutterSecureStoragePlugin::class.java)
+                    flutterEngine.plugins.add(FlutterSecureStoragePlugin())
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
-    /**
-     * Whether the Custom Tabs provider that will host the OAuth flow implements
-     * Chrome's Auth Tab contract, and can therefore return the claimed HTTPS
-     * App Link to the app.
-     *
-     * Asks the resolved provider through androidx rather than comparing browser
-     * version numbers: the version thresholds differ per browser and go stale
-     * as each one ships support. A browser without Auth Tab keeps the final
-     * redirect and renders it, which is what dead-ends sign-in on the server's
-     * fallback page — the Dart side falls back to the custom scheme instead.
-     */
     @SuppressLint("UnsafeOptInUsageError", "UnsafeOptInUsageWarning")
     private fun supportsHttpsAuthTabRedirect(): Boolean {
         val provider = CustomTabsClient.getPackageName(this, null) ?: return false

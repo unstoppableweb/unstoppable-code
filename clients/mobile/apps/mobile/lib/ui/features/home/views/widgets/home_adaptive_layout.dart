@@ -7,9 +7,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/layout/ios_window_layout.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
 
-/// Adapts the same detail navigator and chat list to the available pane.
-/// UIKit selects the compact vertical-bar placement; wide windows get a
-/// persistent list even on platforms without that trait.
 class HomeAdaptiveLayout extends StatefulWidget {
   const HomeAdaptiveLayout({
     super.key,
@@ -36,8 +33,6 @@ class HomeAdaptiveLayoutState extends State<HomeAdaptiveLayout> {
   bool _wide = false;
   bool get compactListVisible => isAdaptive && !_wide && _listOpen;
 
-  /// Route disposal can await an exit animation even while detail is hidden.
-  /// Let those tickers advance without revealing the outgoing screen.
   Future<void> prepareDetail(Future<void> Function() prepare) async {
     setState(() => _detailPreparations++);
     try {
@@ -76,7 +71,6 @@ class HomeAdaptiveLayoutState extends State<HomeAdaptiveLayout> {
             )
           : 72.0;
       const sidebarWidth = 280.0;
-      // Leave at least 400 logical pixels for the composer and transcript.
       _wide =
           constraints.maxWidth - media.padding.horizontal >=
           sidebarWidth + railWidth + 400;
@@ -86,8 +80,6 @@ class HomeAdaptiveLayoutState extends State<HomeAdaptiveLayout> {
       final listVisible = _wide ? _wideListOpen : _listOpen;
       final width = constraints.maxWidth;
       final height = constraints.maxHeight;
-      // Without native vertical-bar geometry, the side inset can contain a
-      // landscape camera cutout. Keep the entire rail inside the safe area.
       final railInset = vertical ? 0.0 : media.padding.right;
       final railBounds = Rect.fromLTWH(
         railLeft ? 0 : width - railWidth - railInset,
@@ -97,8 +89,6 @@ class HomeAdaptiveLayoutState extends State<HomeAdaptiveLayout> {
       );
       var railTop = media.padding.top;
       var railBottom = math.max(media.padding.bottom, media.viewInsets.bottom);
-      // A side safe area reserves an entire strip. In that strip, clear only
-      // the actual status/camera rectangles so the controls can use its height.
       for (final rect in [
         if (native != null) native.statusBar,
         ...?native?.occlusions,
@@ -124,9 +114,6 @@ class HomeAdaptiveLayoutState extends State<HomeAdaptiveLayout> {
       );
       return HomeRailPresentation(
         child: Scaffold(
-          // This visible host keeps feedback above the keyboard even while
-          // detail is offstage. Panes retain full window constraints and their
-          // original MediaQuery below, so they apply keyboard insets once.
           backgroundColor: AppColors.of(context).background,
           body: OverflowBox(
             alignment: Alignment.topCenter,

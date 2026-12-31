@@ -8,9 +8,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/chat/view_models/chat_attachment_controller.dart';
 
-/// Staged attachments above the draft: one chip per file with an upload
-/// ring, a retry action after a failure, and a remove control. Renders
-/// nothing while the controller has no drafts.
 class AttachmentStrip extends StatelessWidget {
   const AttachmentStrip({super.key, required this.controller});
 
@@ -66,9 +63,6 @@ class _AttachmentChip extends StatelessWidget {
     final failed = draft.status == ChatAttachmentStatus.failed;
     final uploading = draft.status == ChatAttachmentStatus.uploading;
     final uploadError = draft.error;
-    // The chip is the durable home for the reason an upload failed: the
-    // snackbar is one-shot, and a long-press/hover has to be able to recover
-    // it. `Tooltip` doubles as the screen-reader hint.
     final failureHint = failed && uploadError != null && uploadError.isNotEmpty
         ? uploadError
         : null;
@@ -105,10 +99,6 @@ class _AttachmentChip extends StatelessWidget {
                       .round(),
                   fit: BoxFit.cover,
                   gaplessPlayback: true,
-                  // A staged pick can be a partially-read or corrupt file;
-                  // fall back to the generic glyph instead of the default
-                  // (unbounded) error placeholder blowing out the chip's
-                  // fixed-width layout.
                   errorBuilder: (context, error, stackTrace) => SizedBox(
                     width: 32,
                     height: 32,

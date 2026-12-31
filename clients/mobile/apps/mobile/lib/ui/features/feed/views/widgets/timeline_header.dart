@@ -8,8 +8,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/feed/view_models/feed_view_model.dart';
 import 'package:mobile/ui/features/feed/views/widgets/feed_filter_sheet.dart';
 
-/// The Timeline's large title over whose work it shows, then the active
-/// filters as pills that reopen the filter sheet, with Clear.
 class TimelineHeader extends StatelessWidget {
   const TimelineHeader({
     super.key,
@@ -20,7 +18,6 @@ class TimelineHeader extends StatelessWidget {
 
   final FeedViewModel viewModel;
 
-  /// Whose work this is: the team's name; null shows none.
   final String? subtitle;
   final VoidCallback onEditFilters;
 

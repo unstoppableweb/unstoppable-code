@@ -5,14 +5,8 @@ import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'unified_diff_lines.dart';
 
-/// Upper bound on rendered patch lines. The desktop reads a diff with a
-/// 16 MB git buffer and no pagination, so one generated file can arrive as
-/// a very long string; past this the screen shows a notice instead of
-/// inflating a list nobody scrolls to the end of.
 const int kRemoteFileDiffMaxLines = 5000;
 
-/// Upper bound on the displayed length of one patch line. This keeps a
-/// minified or generated line from creating an enormous horizontal layout.
 const int kRemoteFileDiffMaxCharactersPerLine = 1000;
 
 class FileDiffNotice extends StatelessWidget {
@@ -99,9 +93,6 @@ class FileDiffView extends StatelessWidget {
         ],
       );
     }
-    // The vertical list stays lazy; the horizontal axis is one scroll view
-    // sized from the longest line so long code never wraps into unreadable
-    // fragments. Monospace glyphs are ~0.6em wide.
     final lineStyle = AppTypography.code;
     final charWidth = (lineStyle.fontSize ?? 13) * 0.62;
     final longest = lines.fold<int>(0, (m, line) => max(m, line.text.length));
@@ -118,9 +109,6 @@ class FileDiffView extends StatelessWidget {
               itemCount: lines.length + 1,
               itemBuilder: (context, index) {
                 if (index == 0) {
-                  // The list is as wide as the longest line; the header
-                  // must wrap at the viewport instead, so loosen the
-                  // cross-axis constraint before sizing it.
                   return Align(
                     alignment: Alignment.topLeft,
                     child: SizedBox(width: constraints.maxWidth, child: header),
@@ -181,8 +169,6 @@ class _DiffHeader extends StatelessWidget {
 
   final RemoteChangedFile file;
 
-  /// Shown up front (not at the end of a lazy list nobody reaches) when the
-  /// patch was clipped to [kRemoteFileDiffMaxLines].
   final bool truncated;
   final bool lineLengthTruncated;
   final String? cacheNotice;

@@ -1,11 +1,5 @@
-//! Run presentation shared with Remote Control: the status vocabulary and
-//! action guards of `ui/core/activity/{pipeline_run_status,
-//! pipeline_run_display}.dart` (groups and dependency tiers), and
-//! `ui/core/pipelines/pipeline_content_chunks.dart`. The words are in
-//! `cc-app::copy::pipelines`.
 use super::run::{Job, Run, Step};
 
-/// `normalizePipelineRunStatus`.
 pub fn normalize_status(status: &str) -> &str {
     match status {
         "failed" | "timed_out" => "failure",
@@ -15,12 +9,10 @@ pub fn normalize_status(status: &str) -> &str {
     }
 }
 
-/// `isPipelineRunActive`.
 pub fn is_active(status: &str) -> bool {
     matches!(normalize_status(status), "pending" | "running" | "paused")
 }
 
-/// `pipelineRunStatusLabel`'s cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusLabel {
     Running,
@@ -32,7 +24,6 @@ pub enum StatusLabel {
     Queued,
     Skipped,
     Unknown,
-    /// Any other status, shown as sent.
     Raw,
 }
 
@@ -51,7 +42,6 @@ pub fn status_label(status: &str) -> StatusLabel {
     }
 }
 
-/// `pipelineTriggerLabel`'s cases: an absent trigger is manual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     Hook,
@@ -69,25 +59,20 @@ pub fn trigger(source: Option<&str>) -> Trigger {
     }
 }
 
-/// `canCancelPipelineRun`.
 pub fn can_cancel(run: &Run) -> bool {
     is_active(&run.status)
 }
 
-/// `canResumePipelineRun`: a paused root run not waiting for input.
 pub fn can_resume(run: &Run) -> bool {
     run.is_root()
         && normalize_status(&run.status) == "paused"
         && !run.pending_pauses.iter().any(|p| p.kind == "input")
 }
 
-/// `canRetryPipelineRun`.
 pub fn can_retry(run: &Run) -> bool {
     run.is_root() && matches!(normalize_status(&run.status), "failure" | "cancelled")
 }
 
-/// One expandable group (`PipelineRunGroup`): a job, or a matrix variant
-/// one level under it; steps carry the physical job id their log needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     pub job_id: String,
@@ -98,7 +83,6 @@ pub struct Group {
     pub steps: Vec<(String, Step)>,
 }
 
-/// `buildPipelineRunGroups`.
 pub fn groups(jobs: &[Job]) -> Vec<Group> {
     let mut out = Vec::new();
     for job in jobs {
@@ -132,7 +116,6 @@ pub fn groups(jobs: &[Job]) -> Vec<Group> {
     out
 }
 
-/// `PipelineRunDotStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DotStatus {
     Pending,
@@ -144,7 +127,6 @@ pub enum DotStatus {
     Skipped,
 }
 
-/// `pipelineRunDotStatus`.
 pub fn dot_status(status: &str) -> DotStatus {
     match normalize_status(status) {
         "running" | "restarting" => DotStatus::Running,
@@ -157,7 +139,6 @@ pub fn dot_status(status: &str) -> DotStatus {
     }
 }
 
-/// `PipelineRunDot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dot {
     pub job_id: String,
@@ -165,13 +146,10 @@ pub struct Dot {
     pub status: DotStatus,
 }
 
-/// `buildPipelineRunDotTiers`: jobs in dependency tiers; one tier when no
-/// job carries `needs`.
 pub fn dot_tiers(jobs: &[Job]) -> Vec<Vec<Dot>> {
     if jobs.is_empty() {
         return Vec::new();
     }
-    // `byId`: the last job per id, at its first position.
     let mut by_id: Vec<&Job> = Vec::new();
     for job in jobs {
         match by_id.iter_mut().find(|j| j.job_id == job.job_id) {
@@ -200,7 +178,6 @@ pub fn dot_tiers(jobs: &[Job]) -> Vec<Vec<Dot>> {
                 .collect()
         })
         .collect();
-    // Insertion-ordered levels, as the JS `Map`.
     let mut levels: Vec<(usize, usize)> = Vec::new();
     fn level_of(
         job: usize,
@@ -224,8 +201,6 @@ pub fn dot_tiers(jobs: &[Job]) -> Vec<Vec<Dot>> {
                 level = dep_level;
             }
         }
-        // `levels[jobId] = level`: a key set during the recursion (a
-        // cycle) keeps its first position.
         match levels.iter_mut().find(|(j, _)| *j == job) {
             Some(entry) => entry.1 = level,
             None => levels.push((job, level)),
@@ -245,11 +220,8 @@ pub fn dot_tiers(jobs: &[Job]) -> Vec<Vec<Dot>> {
     tiers.into_iter().filter(|t| !t.is_empty()).collect()
 }
 
-/// Most lines in one chunk of command output.
 pub const CONTENT_CHUNK_LINES: usize = 200;
 
-/// `pipelineContentChunks`: Markdown whole; text split into 200-line
-/// chunks, a final newline dropped first.
 pub fn content_chunks(markdown: bool, text: &str) -> Vec<(bool, String)> {
     if markdown {
         return vec![(true, text.to_owned())];

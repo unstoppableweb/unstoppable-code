@@ -1,11 +1,5 @@
-/// The composer's plugin catalog and the capability selections it toggles
-/// (CAN-3922). Both hosts answer the same shapes: the Remote Control
-/// `portal.chat.list_plugin_catalog` result and the computer capability catalog
-/// mirror `RemoteControlPluginCatalog`, and both chats store a
-/// `RemoteControlChatTabPluginSelections` object.
 library;
 
-/// What a catalog row selects, in display order.
 enum ComposerPluginKind {
   collection('collectionIds'),
   plugin('pluginRefs'),
@@ -14,17 +8,11 @@ enum ComposerPluginKind {
 
   const ComposerPluginKind(this.selectionKey);
 
-  /// The selection list that holds this kind's refs.
   final String selectionKey;
 }
 
-/// The provider support flag a chat's plugins need.
 enum ComposerPluginProvider { claude, codex }
 
-/// The flag a chat on [providerType] needs, as the desktop Plugins modal
-/// scopes it (`pluginSelectorScope.ts`): Claude and Ollama chats need a
-/// Claude-native plugin and Codex chats one Codex can run. Other providers,
-/// and an unknown one, can use every plugin.
 ComposerPluginProvider? composerPluginProviderOf(String? providerType) =>
     switch (providerType) {
       'claude' || 'ollama' => ComposerPluginProvider.claude,
@@ -32,7 +20,6 @@ ComposerPluginProvider? composerPluginProviderOf(String? providerType) =>
       _ => null,
     };
 
-/// One catalog row the user can turn on or off.
 final class ComposerPluginItem {
   const ComposerPluginItem({
     required this.kind,
@@ -45,22 +32,15 @@ final class ComposerPluginItem {
 
   final ComposerPluginKind kind;
 
-  /// The selection ref: `{id}` for a collection, otherwise the ref object
-  /// stored in [ComposerPluginKind.selectionKey].
   final Map<String, String> ref;
   final String name;
   final String description;
 
-  /// Whether a Claude or a Codex chat can use this plugin; null when the
-  /// catalog does not say, as older ones do not.
   final bool? claudeSupported;
   final bool? codexSupported;
 
-  /// Stable identity, for widget keys.
   String get key => '${kind.name}:${ref.values.join('/')}';
 
-  /// Whether a chat that needs [provider] support can use this item. A
-  /// missing flag allows it.
   bool supports(ComposerPluginProvider? provider) => switch (provider) {
     ComposerPluginProvider.claude => claudeSupported ?? true,
     ComposerPluginProvider.codex => codexSupported ?? true,
@@ -68,8 +48,6 @@ final class ComposerPluginItem {
   };
 }
 
-/// The browser-safe catalog grouped by kind. Rows without their selection
-/// ids are skipped, so one malformed row does not hide the others.
 final class ComposerPluginCatalog {
   const ComposerPluginCatalog({required this.items});
 
@@ -80,8 +58,6 @@ final class ComposerPluginCatalog {
       if (item.kind == kind) item,
   ];
 
-  /// Throws a [FormatException] when [json] is not a catalog object or a
-  /// group is not a list. A missing group is empty.
   factory ComposerPluginCatalog.fromJson(Object? json) {
     if (json is! Map<String, dynamic>) {
       throw const FormatException('Missing plugin catalog');
@@ -165,10 +141,6 @@ final class ComposerPluginCatalog {
   }
 }
 
-/// [selections] with its lists checked and the legacy `bundleIds` alias
-/// folded into `collectionIds`. Every other field, such as MCP sign-in
-/// preferences, is kept. Throws a [FormatException] when a list is
-/// malformed, so a write never drops choices it cannot read.
 Map<String, Object?> normalizePluginSelections(
   Map<String, Object?>? selections,
 ) {
@@ -193,7 +165,6 @@ Map<String, Object?> normalizePluginSelections(
   return next;
 }
 
-/// Whether [refs] holds a ref with every field of [ref].
 bool selectionRefsName(List<Object?> refs, Map<String, String> ref) => refs.any(
   (entry) =>
       entry is Map &&
@@ -205,7 +176,6 @@ bool _holds(List<Object?> list, ComposerPluginItem item) =>
     ? list.contains(item.ref['id'])
     : selectionRefsName(list, item.ref);
 
-/// Whether [selections] selects [item].
 bool pluginSelectionsContain(
   Map<String, Object?>? selections,
   ComposerPluginItem item,
@@ -216,7 +186,6 @@ bool pluginSelectionsContain(
   item,
 );
 
-/// [selections] with [item] turned [on] or off and every other choice kept.
 Map<String, Object?> withPluginSelection(
   Map<String, Object?>? selections,
   ComposerPluginItem item, {

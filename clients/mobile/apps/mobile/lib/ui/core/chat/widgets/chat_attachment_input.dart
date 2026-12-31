@@ -5,8 +5,6 @@ import 'package:mobile/ui/core/chat/view_models/chat_attachment_controller.dart'
 import 'package:mobile/ui/core/chat/widgets/attachment_strip.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_input.dart';
 
-/// The composer presentation of [controller]: its strip, the per-message
-/// limit, the send gate, and the `+` sheet's pick sources.
 ChatInputAttachments chatInputAttachmentsFor(
   ChatAttachmentController controller,
 ) => ChatInputAttachments(
@@ -22,9 +20,6 @@ ChatInputAttachments chatInputAttachmentsFor(
   }),
 );
 
-/// The snackbar for a pick that could not be staged. Each line points at
-/// what the user can do rather than restating the refusal; [tooMany] lets a
-/// surface that also counts file mentions say so.
 String chatAttachmentIssueMessage(
   ChatAttachmentIssue issue, {
   String tooMany = 'Attach up to 8 files per message.',

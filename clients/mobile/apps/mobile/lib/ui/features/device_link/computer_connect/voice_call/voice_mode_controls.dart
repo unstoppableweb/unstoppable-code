@@ -14,10 +14,6 @@ import 'package:mobile/ui/core/widgets/inline_notice.dart';
 import 'voice_mode_controller.dart';
 import 'voice_mode_state.dart';
 
-/// What to tell the person when voice mode stopped or couldn't start,
-/// following desktop voice mode's failure copy for a paired phone. The
-/// notice's **Try again** button follows where [voiceModeIssueRetryable]
-/// allows it, so the message doesn't say it again.
 String voiceModeIssueMessage(VoiceModeIssue issue) => switch (issue.code) {
   'busy' || 'voice_call_busy' =>
     'Voice is in use on your computer or another phone. End it there, then try again.',
@@ -45,9 +41,6 @@ String voiceModeIssueMessage(VoiceModeIssue issue) => switch (issue.code) {
   _ => "Voice mode can't start right now.",
 };
 
-/// Whether starting again can help: not while voice mode is off on the
-/// computer, the computer is too old, the chat can't take it, or the
-/// computer can't download its voice files.
 bool voiceModeIssueRetryable(VoiceModeIssue issue) => switch (issue.code) {
   'disabled' ||
   'voice_call_unavailable' ||
@@ -57,10 +50,6 @@ bool voiceModeIssueRetryable(VoiceModeIssue issue) => switch (issue.code) {
   _ => true,
 };
 
-/// The composer control that starts voice mode: a 40px circle in a 48px
-/// touch target with the waveform glyph, so it doesn't read as dictation.
-/// The muted fill beside the dictation microphone, or Send's solid look when
-/// the composer puts it in Send's slot ([CanopyComposerPrimarySlot]).
 class VoiceModeButton extends StatelessWidget {
   const VoiceModeButton({super.key, required this.onPressed});
 
@@ -72,7 +61,6 @@ class VoiceModeButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    // In Send's slot (nothing to send), it takes Send's solid look.
     final primary = CanopyComposerPrimarySlot.of(context);
     final enabled = onPressed != null;
     final fill = primary && enabled ? colors.accent : colors['bg-muted'];
@@ -107,8 +95,6 @@ class VoiceModeButton extends StatelessWidget {
   }
 }
 
-/// Why voice mode last stopped, above the composer, until the person starts
-/// again or dismisses it.
 class VoiceModeIssueNotice extends StatelessWidget {
   const VoiceModeIssueNotice({
     super.key,
@@ -119,7 +105,6 @@ class VoiceModeIssueNotice extends StatelessWidget {
 
   final VoiceModeIssue issue;
 
-  /// Null where trying again can't help or voice mode isn't offered now.
   final VoidCallback? onRetry;
   final VoidCallback onDismiss;
 
@@ -153,7 +138,6 @@ class VoiceModeIssueNotice extends StatelessWidget {
   }
 }
 
-/// A round icon control in the voice bar, with a 48px touch target.
 class VoiceModeIconButton extends StatelessWidget {
   const VoiceModeIconButton({
     super.key,
@@ -202,9 +186,6 @@ class VoiceModeIconButton extends StatelessWidget {
   }
 }
 
-/// A handoff the voice agent proposed: the person can say yes or no, or
-/// tap. The voice agent sends it to the chat's agent itself. Both buttons
-/// wait while a tap's answer is on its way.
 class VoiceProposalCard extends StatelessWidget {
   const VoiceProposalCard({
     super.key,
@@ -290,8 +271,6 @@ class VoiceProposalCard extends StatelessWidget {
   }
 }
 
-/// The audio outputs the call can switch to: the earpiece, the
-/// loudspeaker, a wired headset or a Bluetooth device.
 Future<void> showVoiceRouteSheet(
   BuildContext context,
   VoiceModeController controller,

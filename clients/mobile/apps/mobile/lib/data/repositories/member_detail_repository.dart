@@ -2,20 +2,10 @@ import 'package:mobile/data/models/member_detail.dart';
 import 'package:mobile/data/protocol/generated/usage.dart';
 import 'package:mobile/data/services/member_detail_api_service.dart';
 
-/// Abstraction over the per-member profile backend: the member's shared plans,
-/// approved plans, pipelines, and (gated) usage rollup.
 abstract interface class MemberDetailRepository {
-  /// Loads the member's plans, pipelines, approved plans, and — when
-  /// [canViewStats] is true — their usage rollup. When [canViewStats] is false
-  /// the usage section is omitted and no gated usage request is made.
   Future<MemberDetailData> load({required bool canViewStats});
 }
 
-/// In-memory [MemberDetailRepository] returning representative sample data.
-///
-/// Backs the member-detail UI in mock mode (no API config) and in tests. When
-/// [canViewStats] is false, [load] returns `usage: null` so the gated section is
-/// hidden — matching the live path that never fetches gated data.
 final class MockMemberDetailRepository implements MemberDetailRepository {
   MockMemberDetailRepository({
     this.latency = const Duration(milliseconds: 400),
@@ -76,12 +66,6 @@ final class MockMemberDetailRepository implements MemberDetailRepository {
   }
 }
 
-/// Live [MemberDetailRepository] backed by [MemberDetailApiService].
-///
-/// The three list reads run together; the usage read is attempted only when
-/// [canViewStats] is true (so no gated data is requested for a viewer who can't
-/// see it), and a usage failure is swallowed to `null` so the plans/pipelines
-/// sections still render.
 final class HttpMemberDetailRepository implements MemberDetailRepository {
   const HttpMemberDetailRepository({
     required this.service,
@@ -109,8 +93,6 @@ final class HttpMemberDetailRepository implements MemberDetailRepository {
           memberId: memberId,
         );
       } catch (_) {
-        // A gated-usage failure (including a 403 if the gate changed mid-view)
-        // must not fail the whole profile; the section is simply omitted.
         usage = null;
       }
     }

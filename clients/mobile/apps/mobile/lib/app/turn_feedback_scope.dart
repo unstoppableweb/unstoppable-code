@@ -10,18 +10,6 @@ import 'package:mobile/ui/core/chat/view_models/turn_feedback_controller.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:provider/provider.dart';
 
-/// Owns the [TurnFeedbackController] behind the transcript thumbs and keeps
-/// it in step with the signed-in account and the app lifecycle.
-///
-/// - Ratings go to `/api/v1/feedback/turns` with the sign-in session, the
-///   same server rows desktop writes. Without API config the in-memory mock
-///   serves them.
-/// - The durable outbox (`canopy.feedback_outbox`) stamps every entry with
-///   the environment-qualified account that queued it, and only that
-///   account's entries are ever sent.
-/// - It flushes the outbox when an account signs in (or is already signed in
-///   at mount) and on every return to the foreground, and drops cached
-///   ratings when the account changes.
 class TurnFeedbackScope extends StatefulWidget {
   const TurnFeedbackScope({
     super.key,
@@ -56,8 +44,6 @@ class _TurnFeedbackScopeState extends State<TurnFeedbackScope>
     WidgetsBinding.instance.addObserver(this);
   }
 
-  /// Runs on mount and on every [AuthViewModel] notification (the build
-  /// below depends on it).
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();

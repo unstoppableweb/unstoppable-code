@@ -203,7 +203,6 @@ class _PipelineContentScreen extends StatelessWidget {
           supported: true,
           load: () => repository.content(ref, id, source),
           emptyMessage: empty,
-          // The content scrolls under the translucent app bar.
           builder: (context, chunks) => ListView.builder(
             key: const ValueKey('pipeline-content'),
             padding:

@@ -4,9 +4,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/dimens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// A group of settings rows without dividers, with an optional section
-/// heading above a raised [CanopyCard]. The card clips row ink to its
-/// corners.
 class CanopySettingsSection extends StatelessWidget {
   const CanopySettingsSection({
     super.key,
@@ -16,10 +13,8 @@ class CanopySettingsSection extends StatelessWidget {
 
   final String? heading;
 
-  /// Usually [CanopySettingsRow]s.
   final List<Widget> children;
 
-  /// The heading's inset from the card's leading edge.
   static const double headingInset = AppDimens.padding4;
 
   @override
@@ -47,7 +42,6 @@ class CanopySettingsSection extends StatelessWidget {
             ),
           ),
         CanopyCard(
-          // Rows paint their ink on this, inside the card's clip.
           child: Material(
             type: MaterialType.transparency,
             child: Column(

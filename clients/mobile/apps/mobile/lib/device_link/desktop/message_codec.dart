@@ -3,10 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-/// V8 value serializer v15, as used by Node's v8.serialize. This prototype
-/// supports DTO objects/arrays, primitive values, Date and byte buffers.
-/// Unsupported structured-clone types fail explicitly, never coerce to JSON.
-/// Format reference: v8/src/objects/value-serializer.cc and node/lib/v8.js.
 const desktopUndefined = _Undefined();
 
 final class _Undefined {
@@ -15,13 +11,8 @@ final class _Undefined {
 
 const desktopMaxFragmentBytes = 65470;
 
-/// The largest reply mobile requests is `file:read-content`: 5 MiB of UTF-8
-/// text, which V8 sends as up to 10 MiB of UTF-16 when it has one character
-/// past U+00FF. An oversized message ends the session, so this leaves room.
 const desktopMaxMessageBytes = 12 * 1024 * 1024;
 
-/// Outgoing messages may be larger than incoming ones: one attachment import
-/// carries a whole file. The desktop accepts far more.
 const desktopMaxOutgoingMessageBytes = 16 * 1024 * 1024;
 
 List<Uint8List> encodeDesktopMessage(Object? value) {
@@ -348,7 +339,6 @@ final class _Reader {
       case 92:
         final type = uint();
         final data = Uint8List.fromList(raw(uint()));
-        // Node host-object tags 1/2/10 are Uint8Array/clamped/Buffer.
         if (type != 1 && type != 2 && type != 10) invalid();
         references.add(data);
         return data;

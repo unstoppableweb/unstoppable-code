@@ -6,8 +6,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/message_markdown.dart';
 
-/// Loads a pipeline document once and shows its loading, unavailable, error
-/// and empty states, handing a loaded document with content to [builder].
 class PipelineContentLoader extends StatefulWidget {
   const PipelineContentLoader({
     super.key,
@@ -17,7 +15,6 @@ class PipelineContentLoader extends StatefulWidget {
     required this.builder,
   });
 
-  /// Whether the desktop can serve the complete content at all.
   final bool supported;
   final Future<List<PipelineContentChunk>> Function() load;
   final String emptyMessage;
@@ -86,7 +83,6 @@ class _PipelineContentLoaderState extends State<PipelineContentLoader> {
   }
 }
 
-/// One chunk: rendered Markdown, or command output in a monospace face.
 class PipelineContentChunkView extends StatelessWidget {
   const PipelineContentChunkView({super.key, required this.chunk});
 

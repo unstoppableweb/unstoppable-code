@@ -1,46 +1,30 @@
-//! Opening and closing a core, and the failure every call reports.
 use super::{
     auth::AuthService, bridge::TransportBridge, computers::AccountService,
-    diagnostics::Diagnostics, usage::ProviderUsageService,
+    diagnostics::Diagnostics, live_share::LiveShareService, usage::ProviderUsageService,
 };
 use flutter_rust_bridge::{DartFnFuture, frb};
 use std::sync::{Arc, Mutex};
 
-/// What the host supplies at open.
 pub struct CoreConfig {
-    /// The hosted API origin.
     pub origin: String,
-    /// An app-private SQLite path.
     pub database_path: String,
-    /// The OS-keystore wrapping key, unpadded base64url of 32 bytes.
     pub wrapping_key: String,
     pub device_name: String,
-    /// `darwin` or `linux`.
     pub platform: String,
-    /// Sent as `x-canopy-client-version`.
     pub client_version: Option<String>,
-    /// Sent as `user-agent`.
     pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
-    /// The core or a local check failed.
     Local,
-    /// The desktop answered `ok: false`.
     Refused,
-    /// Never reached the session writer; safe to retry.
     NotSent,
-    /// Sent, unanswered in time.
     Timeout,
-    /// Sent, then the session ended.
     Ended,
-    /// The hosted API failed.
     Http,
 }
 
-/// A failed core call. `message` repeats the Dart transport's wording when
-/// the core has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreFailure {
     pub kind: FailureKind,
@@ -49,7 +33,6 @@ pub struct CoreFailure {
     pub status: Option<u16>,
     pub protocol_version: Option<u64>,
     pub retry_after: Option<u64>,
-    /// For a cancelled connect: `relay`, `handshake` or `request`.
     pub step: Option<String>,
 }
 
@@ -100,7 +83,6 @@ fn unknown_operation() -> CoreFailure {
     }
 }
 
-/// One open core: its own runtime, encrypted store, auth and relay.
 #[frb(opaque)]
 pub struct Core {
     core: cc_core::Core,
@@ -109,9 +91,6 @@ pub struct Core {
     desktop: Option<cc_core::test_desktop::TestDesktop>,
 }
 
-/// The scripted computer of a core opened with
-/// [`Core::open_with_test_desktop`]: the host answers its requests and
-/// sends its events here.
 #[frb(opaque)]
 pub struct TestDesktop {
     #[cfg(feature = "test-desktop")]
@@ -121,7 +100,6 @@ pub struct TestDesktop {
 }
 
 impl TestDesktop {
-    /// The computer's device id, as the account lists it.
     #[frb(sync)]
     pub fn computer_id(&self) -> String {
         #[cfg(feature = "test-desktop")]
@@ -129,9 +107,6 @@ impl TestDesktop {
         #[cfg(not(feature = "test-desktop"))]
         match self.never {}
     }
-    /// One response or event envelope (bridge JSON) for the computer's
-    /// session, delivered in call order. Fails `not_connected` without a
-    /// session.
     #[frb(sync)]
     pub fn deliver(&self, message_json: String) -> Result<(), CoreFailure> {
         #[cfg(feature = "test-desktop")]
@@ -156,17 +131,10 @@ impl Core {
         }
     }
 
-    /// Opens the store and starts the core. The bridge's message stream is
-    /// subscribed here, so no reply or event is lost before Dart listens.
     pub fn open(config: CoreConfig) -> Result<Core, CoreFailure> {
         Ok(Core::wrap(cc_core::open(config.into())?))
     }
 
-    /// [`Core::open`] with one scripted, paired computer in place of the
-    /// account relay, for the Flutter goldens: `requests` gets each of its
-    /// session's request envelopes (bridge JSON) in order, and the host
-    /// answers through [`Core::test_desktop`]. Fails `unknown_operation`
-    /// without the `test-desktop` cargo feature (Android and iOS builds).
     pub fn open_with_test_desktop(
         config: CoreConfig,
         requests: impl Fn(String) -> DartFnFuture<()> + Send + Sync + 'static,
@@ -188,8 +156,6 @@ impl Core {
         }
     }
 
-    /// The scripted computer; fails `unknown_operation` for a core opened
-    /// without one.
     #[frb(sync)]
     pub fn test_desktop(&self) -> Result<TestDesktop, CoreFailure> {
         #[cfg(feature = "test-desktop")]
@@ -210,10 +176,13 @@ impl Core {
     pub fn account(&self) -> AccountService {
         AccountService::new(self.core.account())
     }
-    /// The selected computer's provider usage.
     #[frb(sync)]
     pub fn usage(&self) -> ProviderUsageService {
         ProviderUsageService::new(self.core.usage())
+    }
+    #[frb(sync)]
+    pub fn live_share(&self) -> LiveShareService {
+        LiveShareService::new(self.core.live_share())
     }
     #[frb(sync)]
     pub fn transport_bridge(&self) -> TransportBridge {
@@ -223,11 +192,6 @@ impl Core {
     pub fn diagnostics(&self) -> Diagnostics {
         Diagnostics::new(self.core.diagnostics())
     }
-    /// Waits, at most 3 s, until the account services stored the records
-    /// they still held (chat and Home drafts and choices), then stops all
-    /// work without waiting for network I/O. Suspend first to close
-    /// sessions politely. Waiting calls fail `shutdown`; the bridge stream
-    /// ends after the messages already emitted.
     pub async fn close(&self) {
         self.core.close().await;
     }

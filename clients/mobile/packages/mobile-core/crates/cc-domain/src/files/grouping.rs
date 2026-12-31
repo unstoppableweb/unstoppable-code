@@ -1,21 +1,14 @@
-//! `changed_files_grouping.dart`: changed files under one header per repo
-//! and parent directory, in the desktop tree's order.
 use super::{ChangedFile, compare_utf16};
 use std::cmp::Ordering;
 
-/// Files that share a parent directory (and, in multi-repo worktrees, a
-/// repo) (`ChangedFileDirectoryGroup`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryGroup {
     pub repo_id: Option<String>,
     pub repo_name: Option<String>,
-    /// Parent directory without a trailing slash; empty for the repo root.
     pub directory: String,
-    /// Each file's index in the grouped slice and its last path segment.
     pub files: Vec<(usize, String)>,
 }
 
-/// A section header's totals (`ChangedFilesSummary`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
     pub file_count: usize,
@@ -23,13 +16,10 @@ pub struct Summary {
     pub deletions: i64,
 }
 
-/// `_compareNames`: case-insensitive first, then case-sensitive.
 fn compare_names(a: &str, b: &str) -> Ordering {
     compare_utf16(&a.to_lowercase(), &b.to_lowercase()).then_with(|| compare_utf16(a, b))
 }
 
-/// `compareDirectoriesLikeDesktop`: preorder, a directory's subfolders
-/// before its own files, so the root (`""`) comes last.
 pub fn compare_directories_like_desktop(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
@@ -48,14 +38,10 @@ pub fn compare_directories_like_desktop(a: &str, b: &str) -> Ordering {
             return cmp;
         }
     }
-    // One is the other's ancestor: the deeper one first.
     right.len().cmp(&left.len())
 }
 
-/// `groupChangedFilesByDirectory`: by repo then parent directory, both
-/// sorted, file names sorted inside each group.
 pub fn group_by_directory(files: &[&ChangedFile]) -> Vec<DirectoryGroup> {
-    // (repo key, directory) in first-seen order, with the last file's repo.
     let mut groups: Vec<((String, String), DirectoryGroup)> = Vec::new();
     for (index, file) in files.iter().enumerate() {
         let (directory, name) = match file.path.rfind('/') {
@@ -97,7 +83,6 @@ pub fn group_by_directory(files: &[&ChangedFile]) -> Vec<DirectoryGroup> {
         .collect()
 }
 
-/// `summarizeChangedFiles`.
 pub fn summarize(files: &[&ChangedFile]) -> Summary {
     Summary {
         file_count: files.len(),

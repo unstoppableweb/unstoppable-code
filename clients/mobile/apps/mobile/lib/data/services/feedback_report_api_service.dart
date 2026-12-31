@@ -1,8 +1,6 @@
 import 'package:mobile/data/models/feedback_report.dart';
 import 'package:mobile/data/services/api_client.dart';
 
-/// Files an app-wide feedback report, which the server turns into a tracked
-/// issue. Mobile never attaches diagnostics: it has no bundle collector.
 final class FeedbackReportApiService {
   const FeedbackReportApiService({required this.apiClient});
 

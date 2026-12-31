@@ -1,26 +1,16 @@
-//! Worktree creation and archive (architecture §3.3, P8), the reading and
-//! request rules of `device_link/worktrees/{creation,archive}.dart`; the
-//! flows that send them are in `cc-app::worktrees`. Comments cite the Dart
-//! rule they keep. A rule that reads a desktop value returns the Dart throw
-//! as [`Thrown`] or as a [`Refusal`] the app words.
 use crate::{
     chat::{Thrown, link_string, object},
     dart::{Dv, DvMap},
 };
 use std::collections::HashMap;
 
-/// A rule refused before anything was sent, with Dart's words for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// `This project is no longer available.`
     ProjectGone,
-    /// `Choose a code project to create a worktree.`
     CoworkProject,
-    /// `This worktree is no longer available.`
     WorktreeGone,
 }
 
-/// What reading or building failed with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Thrown(Thrown),
@@ -33,8 +23,6 @@ impl From<Thrown> for Fault {
     }
 }
 
-/// `(deviceLinkObject(reply)['items'] as List? ?? const [])
-/// .whereType<Map<String, dynamic>>()`.
 pub fn project_items(reply: &Dv) -> Result<Vec<&DvMap>, Thrown> {
     let items = match object(reply)?.get("items") {
         Dv::Null => return Ok(Vec::new()),
@@ -55,20 +43,14 @@ fn nonempty(value: &Dv) -> Option<&str> {
     value.as_str().filter(|s| !s.is_empty())
 }
 
-/// A `projects:load` worktree row's ID: `uuid` (remote protocol 29), else
-/// an older desktop's `id`. Matches `hostWorktreeRowId` in
-/// `packages/protocol/src/worktree-reference.ts`.
 pub fn row_id(row: &DvMap) -> Option<&str> {
     nonempty(row.get("uuid")).or_else(|| nonempty(row.get("id")))
 }
 
-/// A worktree row's name: `displayName`, else an older desktop's `id`
-/// (`hostWorktreeRowName`).
 pub fn row_name(row: &DvMap) -> Option<&str> {
     nonempty(row.get("displayName")).or_else(|| nonempty(row.get("id")))
 }
 
-/// `row[key] as List? ?? const []`.
 fn rows<'a>(map: &'a DvMap, key: &str) -> Result<&'a [Dv], Thrown> {
     match map.get(key) {
         Dv::Null | Dv::Bytes(_) => Ok(&[]),
@@ -77,8 +59,6 @@ fn rows<'a>(map: &'a DvMap, key: &str) -> Result<&'a [Dv], Thrown> {
     }
 }
 
-/// `DeviceWorktreeCreator._project`: the listed, visible, unarchived project
-/// `id`.
 pub fn live_project<'a>(reply: &'a Dv, id: &str) -> Result<&'a DvMap, Fault> {
     project_items(reply)?
         .into_iter()
@@ -90,25 +70,18 @@ pub fn live_project<'a>(reply: &'a Dv, id: &str) -> Result<&'a DvMap, Fault> {
         .ok_or(Fault::Refused(Refusal::ProjectGone))
 }
 
-/// The `worktree:create` / `workspace:create-worktree` request of one
-/// attempt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateRequest {
     pub multi: bool,
-    /// The single-repo project's repository path.
     pub repo_path: Option<String>,
-    /// The project's listed worktree names, in order: the desktop avoids
-    /// them when it names the new worktree.
     pub existing: Vec<String>,
 }
 
-/// `_create`'s request, before anything is sent.
 pub fn create_request(project: &DvMap) -> Result<CreateRequest, Fault> {
     let multi = project.get("type").is_str("multi-repo");
     if project.get("type").is_str("cowork") {
         return Err(Fault::Refused(Refusal::CoworkProject));
     }
-    // `(project['worktrees'] as List? ?? const []).whereType<Map>()`.
     let existing = rows(project, "worktrees")?
         .iter()
         .filter_map(|row| match row {
@@ -128,18 +101,13 @@ pub fn create_request(project: &DvMap) -> Result<CreateRequest, Fault> {
     })
 }
 
-/// A create reply as the attempt keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Created {
     pub id: String,
-    /// `result['branchName'] as String?`; `None` takes the default name.
     pub branch_name: Option<String>,
-    /// `result['setupPhase'] != 'git-pending'`.
     pub ready: bool,
 }
 
-/// `deviceLinkObject(reply)`, `deviceLinkString(result, 'id')`,
-/// `result['branchName'] as String?`, in Dart's order.
 pub fn created(reply: &Dv) -> Result<Created, Thrown> {
     let result = object(reply)?;
     let id = link_string(result, "id")?.to_owned();
@@ -155,16 +123,12 @@ pub fn created(reply: &Dv) -> Result<Created, Thrown> {
     })
 }
 
-/// What a fresh project read says about a created worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Readiness {
-    /// `setupPhase == 'git-ready'` or `creation.state == 'complete'`.
     pub ready: bool,
-    /// `creation.state == 'recovery-required'` (checked after `ready`).
     pub recovery: bool,
 }
 
-/// The created row `worktree_id` of a fresh project read.
 pub fn readiness(project: &DvMap, worktree_id: &str) -> Result<Readiness, Thrown> {
     let row = rows(project, "worktrees")?
         .iter()
@@ -183,21 +147,15 @@ pub fn readiness(project: &DvMap, worktree_id: &str) -> Result<Readiness, Thrown
     })
 }
 
-/// A `worktree:git-ready` / `worktree:git-failed` push of an active
-/// project.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GitEvent {
-    /// `row['projectId']` as Dart's map lookup compares it.
     pub project: Dv,
-    /// `'$project/${row['worktreeId']}'`.
     pub key: String,
     pub failed: bool,
-    /// The push's own map.
     pub row: DvMap,
 }
 
 impl GitEvent {
-    /// `event['branchName'] as String?`.
     pub fn branch_name(&self) -> Result<Option<String>, Thrown> {
         self.row
             .get("branchName")
@@ -207,9 +165,6 @@ impl GitEvent {
     }
 }
 
-/// `DeviceWorktreeCreator._event` on one `ipc.push` payload: `None` for any
-/// push it ignores before reading the row. A row that is not a
-/// `Map<String, dynamic>` is ignored too.
 pub fn git_event(channel: &str, args: &Dv) -> Option<GitEvent> {
     let failed = match channel {
         "worktree:git-ready" => false,
@@ -237,17 +192,14 @@ pub fn git_event(channel: &str, args: &Dv) -> Option<GitEvent> {
     })
 }
 
-/// `_git`: pushes kept for a waiter that has not started waiting yet.
 #[derive(Debug, Default)]
 pub struct GitEvents {
     events: HashMap<String, GitEvent>,
 }
 
-/// At most this many keys are kept.
 const GIT_EVENTS: usize = 32;
 
 impl GitEvents {
-    /// `if (_git.length < 32 || _git.containsKey(key)) _git[key] = value`.
     pub fn keep(&mut self, event: GitEvent) {
         if self.events.len() < GIT_EVENTS || self.events.contains_key(&event.key) {
             self.events.insert(event.key.clone(), event);
@@ -264,19 +216,14 @@ impl GitEvents {
     }
 }
 
-/// The archive request of `worktree_id` in project `project_id`
-/// (`DeviceWorktreeArchiver.archive`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArchiveRequest {
     pub multi: bool,
     pub repo_path: Option<String>,
-    /// Every other listed worktree id, in order.
     pub remaining: Vec<String>,
-    /// The target row's `createdAt` when it is a string.
     pub created_at: Option<String>,
 }
 
-/// Reads the archive request from a `projects:load` reply.
 pub fn archive_request(
     reply: &Dv,
     project_id: &str,
@@ -289,7 +236,6 @@ pub fn archive_request(
         Some(p) if p.get("type").is_str("single-repo") || p.get("type").is_str("multi-repo") => p,
         _ => return Err(Fault::Refused(Refusal::ProjectGone)),
     };
-    // `.whereType<Map<String, dynamic>>()`.
     let listed: Vec<&DvMap> = rows(project, "worktrees")?
         .iter()
         .filter_map(|row| match row {
@@ -321,7 +267,6 @@ pub fn archive_request(
     })
 }
 
-/// `response is Map && response['success'] == false`.
 pub fn archive_refused(response: &Dv) -> bool {
     response.is_map() && matches!(response.get("success"), Dv::Bool(false))
 }

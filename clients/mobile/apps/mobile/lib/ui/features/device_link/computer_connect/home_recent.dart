@@ -3,6 +3,7 @@ import 'package:mobile/core/design-system/card/canopy_card.dart';
 import 'package:mobile/core/design-system/skeleton/canopy_skeleton.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/navigation/home_recent_card_row.dart';
+import 'package:mobile/ui/core/navigation/home_decisions_destination.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'home_entrance.dart';
@@ -10,12 +11,6 @@ import 'home_needs_you.dart';
 import 'home_recent_summary.dart';
 import 'home_title.dart';
 
-/// Home's top: its title with what waits on the person, the computer's
-/// [bots], the chats that need them as cards, then Recent, the selected
-/// computer's latest other chats, with See all for the rest. Recent's rows
-/// hold their space from the first frame, whether they are loading or fewer
-/// than [homeRecentChatsShown], so Projects below don't move when they
-/// arrive.
 class HomeRecentSection extends StatelessWidget {
   const HomeRecentSection({
     super.key,
@@ -25,39 +20,44 @@ class HomeRecentSection extends StatelessWidget {
     required this.onSeeAll,
     required this.entrance,
     this.bots,
+    this.decisions,
   });
 
   final HomeRecentChatsSnapshot recents;
 
-  /// The selected context's name, for the empty state.
   final String contextLabel;
   final ValueChanged<HomeRecentChat> onOpen;
 
-  /// Null while See all has nothing to list.
   final VoidCallback? onSeeAll;
 
-  /// Lets the first loaded chats enter; Home keeps it across rebuilds.
   final HomeEntranceGate entrance;
 
-  /// The computer's Bot strip, between the title and the chats that need
-  /// the person, where it stays put as those come and go; null for none.
   final Widget? bots;
+
+  final HomeDecisionsDestination? decisions;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = AppColors.of(context);
-    final summary = summarizeHomeRecents(recents.chats);
+    final decisions = switch (this.decisions) {
+      final it? when it.available && it.waiting.isNotEmpty => it,
+      _ => null,
+    };
+    final summary = summarizeHomeRecents(
+      recents.chats,
+      cardsShown: decisions == null ? homeNeedsYouCardsShown : 0,
+    );
+    final cardCount = decisions?.waiting.length ?? summary.needsYou.length;
     if (recents.chats.isNotEmpty) entrance.closeAfterFrame();
     final rowHeight = HomeRecentCardRow.heightOf(context);
-    // The cards enter after the Bot strip, when it shows.
     final firstCardIndex = bots == null ? 0 : 1;
     return Column(
       key: const ValueKey('home-recent'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         HomeTitle(
-          needsYouCount: summary.needsYouCount,
+          needsYouCount: summary.needsYouCount + (decisions?.waitingCount ?? 0),
           unreadCount: summary.unreadCount,
         ),
         const SizedBox(height: 20),
@@ -70,6 +70,37 @@ class HomeRecentSection extends StatelessWidget {
           ),
           const SizedBox(height: 16),
         ],
+        if (decisions != null) ...[
+          for (final (index, decision) in decisions.waiting.indexed)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: HomeEntrance(
+                key: ValueKey('home-needs-you-entrance-${decision.id}'),
+                gate: entrance,
+                index: firstCardIndex + index,
+                child: HomeNeedsYouCard.decision(
+                  decision: decision,
+                  onOpen: () => decisions.open(context, decision.id),
+                ),
+              ),
+            ),
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: TextButton(
+              key: const ValueKey('home-decisions-see-all'),
+              onPressed: decisions.openAll,
+              style: TextButton.styleFrom(
+                textStyle: theme.textTheme.labelLarge,
+                foregroundColor: colors['fg-accent'],
+              ),
+              child: Text(
+                decisions.waitingCount > decisions.waiting.length
+                    ? 'See all ${decisions.waitingCount} decisions'
+                    : 'See all decisions',
+              ),
+            ),
+          ),
+        ],
         for (final (index, chat) in summary.needsYou.indexed)
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
@@ -77,7 +108,10 @@ class HomeRecentSection extends StatelessWidget {
               key: ValueKey('home-needs-you-entrance-${chat.key}'),
               gate: entrance,
               index: firstCardIndex + index,
-              child: HomeNeedsYouCard(chat: chat, onOpen: () => onOpen(chat)),
+              child: HomeNeedsYouCard.chat(
+                chat: chat,
+                onOpen: () => onOpen(chat),
+              ),
             ),
           ),
         if (summary.needsYou.isNotEmpty) const SizedBox(height: 12),
@@ -115,7 +149,7 @@ class HomeRecentSection extends StatelessWidget {
                 ? HomeEntrance(
                     key: const ValueKey('home-recent-card'),
                     gate: entrance,
-                    index: firstCardIndex + summary.needsYou.length,
+                    index: firstCardIndex + cardCount,
                     child: _RecentCard(
                       rows: [
                         for (final chat in summary.recent)
@@ -165,7 +199,6 @@ class HomeRecentSection extends StatelessWidget {
   }
 }
 
-/// Recent's rows on one card, divided under their text.
 class _RecentCard extends StatelessWidget {
   const _RecentCard({required this.rows});
   final List<Widget> rows;
@@ -193,7 +226,6 @@ class _RecentCard extends StatelessWidget {
   }
 }
 
-/// Sample rows for the loading state, of the lengths real ones have.
 const _sampleRows = [
   ('Investigate the mobile connection drops', 'canopy · relay-reconnect'),
   ('Draft release notes', 'Orchestrator'),
@@ -202,7 +234,6 @@ const _sampleRows = [
   ('Review the pricing page copy', 'web · pricing-copy'),
 ];
 
-/// A loading row: a real row with sample data, measured into a skeleton.
 Widget _sampleRow(int slot) {
   final (title, subtitle) = _sampleRows[slot % _sampleRows.length];
   return HomeRecentCardRow(

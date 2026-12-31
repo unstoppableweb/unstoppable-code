@@ -8,18 +8,10 @@ import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/activity/pr_check_display.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-/// Material's minimum touch target; also keeps rows tappable at large text.
 const double _minRowHeight = 48;
 
-/// Status icons share one slot so check names align.
 const double _iconSlot = 16;
 
-/// A PR's CI checks under its line in Activity & files (CAN-3618): a
-/// `Checks (X/Y passed)` disclosure header and one row per check.
-///
-/// The drawer owns [expanded] so a user's toggle outlives this widget while
-/// the list leaves the tree (a failed refresh, the Files tab) and resets when
-/// the drawer closes.
 class PrChecksList extends StatelessWidget {
   const PrChecksList({
     super.key,
@@ -49,7 +41,6 @@ class PrChecksList extends StatelessWidget {
                 constraints: const BoxConstraints(minHeight: _minRowHeight),
                 child: Row(
                   children: [
-                    // The expanded state is announced; the chevron is not.
                     ExcludeSemantics(
                       child: CanopyIcon(
                         glyph: expanded
@@ -89,9 +80,7 @@ class _PrCheckRow extends StatelessWidget {
   Future<void> _open(BuildContext context, Uri uri) async {
     try {
       if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
-    } catch (_) {
-      /* Report a launch failure without losing the drawer. */
-    }
+    } catch (_) {}
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Could not open the check.')),
@@ -124,8 +113,6 @@ class _PrCheckRow extends StatelessWidget {
       state.label,
       style: theme.textTheme.labelSmall?.copyWith(color: color),
     );
-    // At large text the status moves under the name rather than squeezing
-    // it; the name always stays on one line.
     final stacked = MediaQuery.textScalerOf(context).scale(1) > 1.5;
     return MergeSemantics(
       child: Semantics(

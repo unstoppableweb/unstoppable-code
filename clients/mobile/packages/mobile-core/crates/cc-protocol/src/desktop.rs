@@ -1,11 +1,4 @@
-//! The desktop channel catalog for the overview: one decoder per reply and
-//! push it reads, mapping the bridge's tagged JSON to `cc-domain::overview`
-//! values. Each decoder keeps the Dart reader's strictness: what Dart
-//! rejects with `deviceLinkObject`/`deviceLinkString` fails
-//! [`Unreadable::Invalid`], a failed cast fails [`Unreadable::Unexpected`],
-//! and what Dart reads leniently stays lenient. One exception: an
-//! unreadable `projects:load` worktree row is skipped and reported in
-//! [`Inventory::skipped`] instead of failing the whole roster.
+use cc_domain::chat::bot::BOT_PRIMARY_SCOPE_ID;
 use cc_domain::overview::{
     Catalog, CatalogWorkspace, ChatRef, ChatSummary, Execution, MergeQueue, Owner, PrStatus,
     Project, RecentSnapshot, ScopeQuestion, ScopeSnapshot, ScopeTab, SnapshotWorkspace,
@@ -14,50 +7,33 @@ use cc_domain::overview::{
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
-/// Why a reply could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unreadable {
-    /// `DeviceLinkException('The peer sent an invalid message.')`.
     Invalid,
-    /// Any other failure (a Dart `TypeError`).
     Unexpected,
 }
 type Read<T> = Result<T, Unreadable>;
 
-/// An unreadable reply and the channel that sent it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnreadableReply {
     pub channel: &'static str,
     pub error: Unreadable,
 }
 
-/// Names the channel of a decoder's failure.
 fn on_channel(channel: &'static str) -> impl Fn(Unreadable) -> UnreadableReply {
     move |error| UnreadableReply { channel, error }
 }
 
-/// The fallback words decoders put in names and titles.
 #[derive(Debug, Clone)]
 pub struct Fallbacks {
-    /// A worktree without label or branch (`'Worktree'`).
     pub worktree: String,
-    /// A tab or catalog entry without a title (`'Chat'`).
     pub chat: String,
-    /// A summary or Cowork chat without a title (`'Untitled chat'`).
     pub untitled_chat: String,
-    /// A row without a branch (`'Detached worktree'`).
     pub detached: String,
 }
 
-// ---- Tagged JSON to plain values ----
-
 const OPAQUE: &str = "\u{0}v8";
 
-/// The plain value Dart's reader builds from bridge JSON, after
-/// `deviceChatDto`: references resolved (a cycle reads as null),
-/// `$object` maps, `undefined` map entries dropped (null in lists), lone
-/// surrogates replaced. Dates and byte arrays become opaque values that no
-/// decoder reads as a string, number, list or map.
 pub fn resolve(value: &Value) -> Value {
     let mut ids = HashMap::new();
     resolve_in(value, &mut ids)
@@ -101,7 +77,6 @@ fn plain_map<'a>(
 
 fn tag(map: &Map<String, Value>, ids: &mut HashMap<u64, Value>) -> Value {
     if let (Some(id), Some(inner)) = (map.get("$id").and_then(Value::as_u64), map.get("$value")) {
-        // A cycle back to this object reads as null while it is resolved.
         ids.insert(id, Value::Null);
         let resolved = resolve_in(inner, ids);
         ids.insert(id, resolved.clone());
@@ -136,7 +111,6 @@ fn tag(map: &Map<String, Value>, ids: &mut HashMap<u64, Value>) -> Value {
             }
             Value::Object(out)
         }
-        // `$date`, `$bytes`.
         _ => opaque("value"),
     }
 }
@@ -151,39 +125,30 @@ fn utf16(units: &Value) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// A non-finite number, date or byte array: none of the JSON kinds the
-/// decoders read.
 fn opaque(kind: &str) -> Value {
     let mut map = Map::new();
     map.insert(OPAQUE.into(), Value::String(kind.into()));
     Value::Object(map)
 }
 
-// ---- Dart reader rules ----
-
-/// `value is Map<String, dynamic>`.
 fn map(value: &Value) -> Option<&Map<String, Value>> {
     value.as_object().filter(|m| !m.contains_key(OPAQUE))
 }
-/// `deviceLinkObject`.
 fn object(value: &Value) -> Read<&Map<String, Value>> {
     map(value).ok_or(Unreadable::Invalid)
 }
 fn get<'a>(map: &'a Map<String, Value>, key: &str) -> &'a Value {
     map.get(key).unwrap_or(&Value::Null)
 }
-/// `deviceLinkString`: a non-empty string of at most 4096 UTF-16 units.
 fn link_string(map: &Map<String, Value>, key: &str) -> Read<String> {
     match get(map, key) {
         Value::String(s) if !s.is_empty() && s.encode_utf16().count() <= 4096 => Ok(s.clone()),
         _ => Err(Unreadable::Invalid),
     }
 }
-/// `value is String ? value : null`.
 fn string(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned)
 }
-/// `value as String?`.
 fn cast_string(value: &Value) -> Read<Option<String>> {
     match value {
         Value::Null => Ok(None),
@@ -191,7 +156,6 @@ fn cast_string(value: &Value) -> Read<Option<String>> {
         _ => Err(Unreadable::Unexpected),
     }
 }
-/// `value as List? ?? const []`.
 fn cast_list(value: &Value) -> Read<&[Value]> {
     match value {
         Value::Null => Ok(&[]),
@@ -199,31 +163,26 @@ fn cast_list(value: &Value) -> Read<&[Value]> {
         _ => Err(Unreadable::Unexpected),
     }
 }
-/// `value as List`.
 fn list(value: &Value) -> Read<&[Value]> {
     value
         .as_array()
         .map(Vec::as_slice)
         .ok_or(Unreadable::Unexpected)
 }
-/// `value is List ? value : const []`.
 fn rows(value: &Value) -> impl Iterator<Item = &Map<String, Value>> {
     value.as_array().into_iter().flatten().filter_map(map)
 }
 fn boolean(value: &Value) -> Option<bool> {
     value.as_bool()
 }
-/// `value is num && value.isFinite ? value : null`.
 fn finite(value: &Value) -> Option<f64> {
     value.as_f64().filter(|n| n.is_finite())
 }
-/// `value is num ? value.toInt() : null`.
 fn int(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
 }
-/// Dart string interpolation of a wire value, for keys.
 fn interpolated(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -237,56 +196,38 @@ fn nonempty(value: &Value) -> Option<String> {
     value.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// The field holding a worktree row's ID: `uuid` (remote protocol 29), else
-/// an older desktop's `id`. Matches `hostWorktreeRowId` in
-/// `packages/protocol/src/worktree-reference.ts`.
 fn worktree_id_field(row: &Map<String, Value>) -> &'static str {
     match nonempty(get(row, "uuid")) {
         Some(_) => "uuid",
         None => "id",
     }
 }
-/// A worktree row's ID, read with `deviceLinkString`'s rules.
 fn worktree_id(row: &Map<String, Value>) -> Read<String> {
     link_string(row, worktree_id_field(row))
 }
 
-// ---- Inventory (`worktrees/repository.dart` `refresh`) ----
-
-/// The roster a refresh builds: projects and worktrees in inventory order
-/// (callers sort), and the ids of code projects.
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
     pub projects: Vec<Project>,
     pub worktrees: Vec<Worktree>,
     pub code_project_ids: Vec<String>,
-    /// Cowork projects whose sidebar sorts its Work Entries by recency
-    /// (`itemSortMode: 'last-updated'`); the others keep the manual order.
     pub recency_sorted: Vec<String>,
-    /// Worktree rows left out because they could not be read.
     pub skipped: Vec<SkippedRow>,
 }
 
-/// A `projects:load` worktree row the roster left out. A row without a
-/// usable ID is never listed: requests about it would name a guessed one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedRow {
     pub project_id: String,
-    /// The row's position in the project's `worktrees`.
     pub index: usize,
     pub error: Unreadable,
 }
 
-/// What a listed worktree row needs: its ID, saved status and seen
-/// pipeline runs.
 fn worktree_entry(row: &Value) -> Read<(&Map<String, Value>, String, Option<String>)> {
     let row = object(row)?;
     cast_list(get(row, "seenPipelineExecutionIds"))?;
     Ok((row, worktree_id(row)?, cast_string(get(row, "status"))?))
 }
 
-/// The session snapshot's owner union (`_ownerContext`): absent is
-/// Personal; an organization needs its type and a non-empty id.
 fn owner(value: &Value) -> Option<Owner> {
     if value.is_null() {
         return Some(Owner::Personal);
@@ -315,10 +256,6 @@ fn workspace_row(row: &Map<String, Value>) -> WorkspaceRow {
     }
 }
 
-/// Builds the roster from `projects:load`, the optional
-/// `desktop:session-snapshot` and `pipelines:list-executions` replies.
-/// Chat state comes from `cached` (the previous roster, by key); `instance`
-/// tags the new rows.
 pub fn inventory(
     projects: &Value,
     snapshot: Option<&Value>,
@@ -386,8 +323,6 @@ pub fn inventory(
     for project in &items {
         let rows = cast_list(get(project, "worktrees")).map_err(&loaded)?;
         for row in rows {
-            // Only rows the roster can list: a skipped row's runs must not
-            // reach a listed row's badge through a shared key.
             let Ok((row, worktree_id, _)) = worktree_entry(row) else {
                 continue;
             };
@@ -437,8 +372,6 @@ pub fn inventory(
             color: cast_string(get(project, "color")).map_err(&loaded)?,
             temporary: get(project, "temporary") == &Value::Bool(true),
             always_show: get(project, "alwaysShow") != &Value::Bool(false),
-            // An absent owner in a legacy workspace row is Personal; an
-            // absent row or unrecognized owner stays unknown.
             owner: workspace.and_then(|w| w.owner.clone()),
             order: workspace
                 .and_then(|w| w.order)
@@ -479,8 +412,6 @@ pub fn inventory(
             let hidden =
                 get(row, "hidden") == &Value::Bool(true) || field("hidden") == &Value::Bool(true);
             let pipeline_status = pipelines.get(&key).cloned();
-            // `deviceWorktreeRow`: the name as branch, the projection over
-            // it, then identity, order, hidden and the pipeline status.
             let mut merged = Map::new();
             merged.insert("branch".into(), Value::String(worktree_name.clone()));
             if let Some(projection) = projection {
@@ -518,7 +449,6 @@ pub fn inventory(
     Ok(inventory)
 }
 
-/// `RemoteWorktree.fromJson`.
 fn worktree_row(json: &Map<String, Value>, fallbacks: &Fallbacks) -> WorktreeRow {
     let diff = map(get(json, "diffStats"));
     let known = |value: &Value, wire: &[&str]| {
@@ -562,7 +492,6 @@ fn worktree_row(json: &Map<String, Value>, fallbacks: &Fallbacks) -> WorktreeRow
     }
 }
 
-/// `RemoteWorktree._parsePrStatuses`.
 fn pr_statuses(value: &Value) -> Vec<PrStatus> {
     let Some(repos) = map(value).and_then(|v| get(v, "repos").as_array()) else {
         return Vec::new();
@@ -598,7 +527,6 @@ fn pr_statuses(value: &Value) -> Vec<PrStatus> {
     statuses
 }
 
-/// `RemotePrMergeQueue.tryParse`.
 fn merge_queue(value: &Value) -> Option<MergeQueue> {
     let raw = map(value)?;
     let in_queue = boolean(get(raw, "inQueue"))?;
@@ -617,10 +545,6 @@ fn merge_queue(value: &Value) -> Option<MergeQueue> {
     })
 }
 
-// ---- Chat scope state (`chat:get-state`) ----
-
-/// `deviceChatTitle`: the custom name, else the description, else the
-/// title, trimmed.
 fn chat_title(tab: &Map<String, Value>, fallback: &str) -> String {
     ["customTitle", "description", "title"]
         .into_iter()
@@ -652,8 +576,6 @@ fn runtime(snapshot: &Map<String, Value>) -> Read<Vec<(String, Option<String>)>>
         .collect())
 }
 
-/// A worktree's `chat:get-state` as `DeviceWorktreesRepository.load`
-/// reads it; any failure makes the worktree unavailable.
 pub fn worktree_scope(reply: &Value, fallbacks: &Fallbacks) -> Read<ScopeSnapshot> {
     let reply = resolve(reply);
     let snapshot = object(&reply)?;
@@ -688,9 +610,6 @@ pub fn worktree_scope(reply: &Value, fallbacks: &Fallbacks) -> Read<ScopeSnapsho
     })
 }
 
-/// A Cowork entry's `chat:get-state` (`DeviceChatScopeState.hydrate`) with
-/// its revision. `None` when the revision is not an integer or the state
-/// does not hydrate: the last observation is kept.
 pub fn cowork_scope(reply: &Value, fallbacks: &Fallbacks) -> Option<(i64, ScopeSnapshot)> {
     let reply = resolve(reply);
     let snapshot = map(&reply)?;
@@ -728,11 +647,6 @@ pub fn cowork_scope(reply: &Value, fallbacks: &Fallbacks) -> Option<(i64, ScopeS
     hydrate().ok().map(|state| (revision, state))
 }
 
-// ---- Chat catalog (`chats/catalog.dart`) ----
-
-/// The live chats of `chat-search:catalog` and the workspaces of
-/// `chat-project:list`.
-/// A failure names the channel whose reply could not be read.
 pub fn catalog(
     entries: &Value,
     projects: &Value,
@@ -747,8 +661,6 @@ pub fn catalog(
         updated_at_ms,
     })
 }
-/// The live chats and, by chat key, each one's `updatedAt` when it is a
-/// number.
 fn catalog_chats(
     entries: &Value,
     fallbacks: &Fallbacks,
@@ -793,9 +705,6 @@ fn catalog_workspaces(projects: &Value) -> Read<Vec<CatalogWorkspace>> {
     Ok(workspaces)
 }
 
-// ---- Recents (`desktop:session-snapshot` with chat summaries) ----
-
-/// The parts of `RemoteSessionSnapshot.fromJson` Recents reads.
 pub fn recent_snapshot(reply: &Value, fallbacks: &Fallbacks) -> Read<RecentSnapshot> {
     let reply = resolve(reply);
     let snapshot = object(&reply)?;
@@ -856,8 +765,6 @@ fn summaries(snapshot: &Map<String, Value>, fallbacks: &Fallbacks) -> Vec<ChatSu
                 .as_str()
                 .filter(|s| matches!(*s, "worktree" | "standalone"))
                 .map(str::to_owned),
-            // The chat header's order: the desktop's custom name, its
-            // generated description, then the title from the first prompt.
             display_title: chat_title(c, &fallbacks.untitled_chat),
             workspace_local_id: string(get(c, "workspaceLocalId")),
             worktree_local_id: string(get(c, "worktreeLocalId")),
@@ -875,8 +782,6 @@ fn summaries(snapshot: &Map<String, Value>, fallbacks: &Fallbacks) -> Vec<ChatSu
         .collect()
 }
 
-/// The snapshot's chat summaries scoped to one worktree, for the fallback
-/// read of `readRecentInventory`.
 pub fn worktree_summaries(
     reply: &Value,
     workspace: &str,
@@ -894,31 +799,20 @@ pub fn worktree_summaries(
         .collect())
 }
 
-// ---- Pushes ----
-
-// ---- Orchestrator (`orchestrator/catalog.dart`) ----
-
-/// A `work-entries:list` row as the Orchestrator lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkEntry {
     pub id: String,
-    /// `None` when the desktop sent no title.
     pub title: Option<String>,
     pub running: bool,
     pub unread: bool,
 }
 
-/// `work-entries:list`'s reply as Dart reads it before it asks for the
-/// catalog (`deviceLinkObject`).
 pub fn work_entries_reply(reply: &Value) -> Read<Value> {
     let reply = resolve(reply);
     object(&reply)?;
     Ok(reply)
 }
 
-/// `OrchestratorCatalog.read` after both replies: the live chats of
-/// `project` in `chat-search:catalog`, then the work entries. `entries` is
-/// [`work_entries_reply`]'s value.
 pub fn orchestrator_catalog(
     entries: &Value,
     catalog: &Value,
@@ -959,9 +853,6 @@ pub fn orchestrator_catalog(
     Ok((chats, rows))
 }
 
-// ---- Cowork Work Entries (the desktop sidebar's Chats rows) ----
-
-/// A Cowork project's Work Entry as the desktop sidebar lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoworkEntry {
     pub id: String,
@@ -970,12 +861,6 @@ pub struct CoworkEntry {
     pub working: bool,
 }
 
-/// `work-entries:list`: the entries the desktop sidebar shows, in its order
-/// (`useCoworkChatList`, `orderWorkEntryRows`): one with a message, a pin or
-/// a user change; pinned ones first in list order; then the rest in list
-/// order, or with `by_recency` (`itemSortMode: 'last-updated'`) by
-/// `workEntryRecencyMs`, the latest of the entry's message, touch and
-/// creation times. Sidebar groups' placement is not applied.
 pub fn cowork_entries(
     reply: &Value,
     by_recency: bool,
@@ -986,7 +871,6 @@ pub fn cowork_entries(
     let mut pinned = Vec::new();
     let mut tail = Vec::new();
     for row in list(get(reply, "entries"))? {
-        // A row this phone cannot read is left out; the rest still list.
         let Ok(row) = object(row) else {
             continue;
         };
@@ -1007,16 +891,8 @@ pub fn cowork_entries(
         .flatten()
         .filter_map(|at| cc_domain::dart::date::parse_millis(at))
         .max();
-        let (Ok(id), Ok(unread_chats)) =
-            (link_string(row, "id"), cast_list(get(row, "unreadChats")))
-        else {
+        let Some(entry) = entry_row(row, fallbacks) else {
             continue;
-        };
-        let entry = CoworkEntry {
-            id,
-            title: nonempty(get(row, "title")).unwrap_or_else(|| fallbacks.chat.clone()),
-            unread: !unread_chats.is_empty(),
-            working: get(row, "hasActiveChat") == &Value::Bool(true),
         };
         if is_pinned {
             pinned.push(entry);
@@ -1032,8 +908,42 @@ pub fn cowork_entries(
     Ok(pinned)
 }
 
-/// `sortTail`: the rows with a time, newest first (ties keep their order),
-/// in the slots those rows held; a row without one keeps its slot.
+fn entry_row(row: &Map<String, Value>, fallbacks: &Fallbacks) -> Option<CoworkEntry> {
+    let id = link_string(row, "id").ok()?;
+    let unread_chats = cast_list(get(row, "unreadChats")).ok()?;
+    Some(CoworkEntry {
+        id,
+        title: nonempty(get(row, "title")).unwrap_or_else(|| fallbacks.chat.clone()),
+        unread: !unread_chats.is_empty(),
+        working: get(row, "hasActiveChat") == &Value::Bool(true),
+    })
+}
+
+pub fn bot_entries(reply: &Value, fallbacks: &Fallbacks) -> Read<Vec<CoworkEntry>> {
+    let reply = resolve(reply);
+    let mut rows = Vec::new();
+    for row in list(get(object(&reply)?, "entries"))? {
+        let Ok(row) = object(row) else {
+            continue;
+        };
+        let last_message_at = nonempty(get(row, "lastMessageAt"));
+        if last_message_at.is_none() && get(row, "hasUserChanges") != &Value::Bool(true) {
+            continue;
+        }
+        let Some(entry) = entry_row(row, fallbacks).filter(|e| e.id != BOT_PRIMARY_SCOPE_ID) else {
+            continue;
+        };
+        let parse = |at: String| cc_domain::dart::date::parse_millis(&at);
+        let activity = last_message_at
+            .and_then(parse)
+            .or_else(|| nonempty(get(row, "createdAt")).and_then(parse));
+        let pinned = get(row, "pinned") == &Value::Bool(true);
+        rows.push((std::cmp::Reverse((pinned, activity)), entry));
+    }
+    rows.sort_by_key(|(key, _)| *key);
+    Ok(rows.into_iter().map(|(_, entry)| entry).collect())
+}
+
 fn sort_by_recency(rows: Vec<(Option<i64>, CoworkEntry)>) -> Vec<CoworkEntry> {
     let mut timed: Vec<(i64, usize)> = rows
         .iter()
@@ -1057,8 +967,6 @@ fn sort_by_recency(rows: Vec<(Option<i64>, CoworkEntry)>) -> Vec<CoworkEntry> {
     order.into_iter().filter_map(|i| rows[i].take()).collect()
 }
 
-/// `OrchestratorCatalog.activeChat`: a work entry's active tab (else its
-/// first open one) from `chat:get-state`, as `(id, title)`.
 pub fn active_tab(reply: &Value, fallbacks: &Fallbacks) -> Read<Option<(String, String)>> {
     let reply = resolve(reply);
     let file = tabs_file(&reply)?;
@@ -1077,8 +985,6 @@ pub fn active_tab(reply: &Value, fallbacks: &Fallbacks) -> Read<Option<(String, 
     )))
 }
 
-/// `chat:get-state`: the open chat tab `id` as `(id, title)`, or `None` when
-/// the scope no longer holds it, including when it is archived.
 pub fn open_tab(reply: &Value, id: &str, fallbacks: &Fallbacks) -> Read<Option<(String, String)>> {
     let reply = resolve(reply);
     let tabs = open_chat_tabs(tabs_file(&reply)?)?;
@@ -1095,7 +1001,6 @@ fn tabs_file(reply: &Value) -> Read<&Map<String, Value>> {
     object(get(object(reply)?, "tabsFile"))
 }
 
-/// The scope's chat tabs: no file tabs, none archived.
 fn open_chat_tabs(file: &Map<String, Value>) -> Read<Vec<&Map<String, Value>>> {
     Ok(list(get(file, "tabs"))?
         .iter()
@@ -1106,8 +1011,6 @@ fn open_chat_tabs(file: &Map<String, Value>) -> Read<Vec<&Map<String, Value>>> {
         .collect())
 }
 
-/// `bots:list` (CAN-7400): the Orchestrator's (`app_advisor`) Primary chat
-/// ID. The desktop lists it as null while the Bots experiment is off.
 pub fn orchestrator_primary_chat_id(reply: &Value) -> Read<Option<String>> {
     let reply = resolve(reply);
     let bots = list(get(object(&reply)?, "bots"))?;
@@ -1118,15 +1021,12 @@ pub fn orchestrator_primary_chat_id(reply: &Value) -> Read<Option<String>> {
         .and_then(|bot| nonempty(get(bot, "primaryChatId"))))
 }
 
-/// An `ipc.push` event for the main surface: its channel and arguments.
 #[derive(Debug, Clone)]
 pub struct Push {
     pub channel: String,
     pub args: Vec<Value>,
 }
 
-/// The push a session event carries, when it is an `ipc.push` the main
-/// surface sees (no surface, or `main`).
 pub fn push(message: &Value) -> Option<Push> {
     let message = resolve(message);
     let message = map(&message)?;
@@ -1145,8 +1045,6 @@ pub fn push(message: &Value) -> Option<Push> {
     })
 }
 
-/// `code-graph:build-status-changed`: the worktree key and whether it is
-/// building (`applyCodeGraphStatus`).
 pub fn code_graph_status(push: &Push) -> Option<(String, bool)> {
     let event = map(push.args.first()?)?;
     Some((
@@ -1159,8 +1057,6 @@ pub fn code_graph_status(push: &Push) -> Option<(String, bool)> {
     ))
 }
 
-/// `chat:state-changed`: the scope key when a change can move a row's chat
-/// state (tabs, runtime, unread).
 pub fn chat_state_scope(push: &Push) -> Option<String> {
     let event = map(push.args.first()?)?;
     let relevant = get(event, "changes")
@@ -1175,7 +1071,6 @@ pub fn chat_state_scope(push: &Push) -> Option<String> {
             }
             _ => false,
         });
-    // `event['changes'] as List?` fails the handler for a non-list.
     if !matches!(get(event, "changes"), Value::Null | Value::Array(_)) {
         return None;
     }

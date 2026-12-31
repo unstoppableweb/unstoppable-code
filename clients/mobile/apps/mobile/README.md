@@ -1,234 +1,137 @@
-# mobile
+# Canopy mobile
 
-A new Flutter project.
+The Flutter phone app. It reaches a person's computers through Computer Connect,
+whose Rust core is in `packages/mobile-core`. Contributor rules are in
+[`AGENTS.md`](AGENTS.md).
 
-## Getting Started
+- [Computer Connect data](../../docs/mobile-computer-connect.md): storage,
+  drafts, credentials, project adding and feedback
+- [Remote-control protocol](../../docs/remote-control-protocol.md): messages and
+  reply limits
+- [Mobile releases](../../docs/mobile-release.md): SDK selection, signing, stores
+- [Phone design](DESIGN.md)
 
-This project is a starting point for a Flutter application.
+## Build notes
 
-A few resources to get you started if this is your first Flutter project:
+- iOS builds need Rust 1.86 or later on PATH, because `icu_kit` builds its iOS
+  library from source. An older Homebrew `cargo` earlier on PATH wins over
+  rustup, so check `cargo --version`. The first build needs network access.
+- After changing the CocoaPods post-install hook, run `flutter pub get` and then
+  `ruby ios/test/podfile_test.rb`.
+- `flutter_inappwebview` stays on `6.2.0-beta.3` until a stable release builds
+  with AGP 9 and has `javaScriptBridgeEnabled`.
+- `ImeInsetsRecovery` works around
+  [Flutter #191156](https://github.com/flutter/flutter/issues/191156). Recheck it
+  on an Android emulator with Gboard, in gesture and three-button navigation,
+  before removing it.
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+## File viewer security
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+`lib/ui/core/file_viewer/` renders untrusted worktree HTML. Keep every one of
+these:
 
-## Adaptive mobile navigation
+- Scripts never run. A script on the page's origin could read other files under
+  the root, and no webview setting closes every way to send them out.
+- The page loads from a private random origin, and the webview refuses every
+  request off it. Each document starts with a Content-Security-Policy.
+- Dotfiles and `.git` are never served. Only a link the person taps opens the
+  browser.
+- `desktopMaxMessageBytes` stays above the size of a 5 MiB file sent as UTF-16.
 
-On iOS windows with a vertical navigation-bar edge, the home shell places
-chat-list, new-chat, search and destination controls along that edge. UIKit
-chooses the physical edge, normally the right on iPhone Duo, and the controls
-avoid its status bar, camera occlusions and keyboard.
+## Artifact viewer security
 
-With enough usable width for a 280-point history sidebar, a 72-point rail and
-at least 400 points of chat, the list and selected conversation appear side by
-side. Compact windows alternate between the list and conversation. Both use
-the same detail navigator so resizing keeps the open route and unsent draft.
-Search filters the existing recent chats (up to 30) by title or computer.
-Other compact phones retain the slide-behind menu.
+`lib/ui/core/artifacts/` renders HTML an agent wrote, with scripts on. It is
+separate from the file viewer, whose scripts stay off. Keep every one of these:
 
-The Flutter shell reuses its existing destinations, context selector, recent
-chat source and design-system controls. It adds no backend operation or agent
-action. Desktop and web keep their existing React navigation; Flutter cannot
-mount those components. Release builds need the SDK selection described in
-[mobile releases](../../docs/mobile-release.md) for the expanded Duo window
-and native geometry to be available.
+- Artifact HTML runs only in the inner `sandbox="allow-scripts"` frame of the
+  shell in `assets/artifact_host/`. `pnpm run mobile:artifact-host:generate`
+  writes that shell from the one desktop and web use, and CI fails when it is
+  stale.
+- The webview has no JavaScript bridge, cookies, storage, file access or session
+  token. The app fetches the bytes, checks their size and SHA-256, hands them in,
+  and reads the page's state back by asking for it.
+- Android's private mode (`incognito`) deletes every page's cookies, live shares
+  and web previews included, so artifacts use it on iOS only. On Android their
+  requests carry and keep no cookies, because third-party ones are off and every
+  artifact frame counts as one. Downloads there reach the shared web cache, which
+  the app clears when access ends.
+- An SVG artifact runs as a page, with the scripts and `https:` access an HTML
+  artifact has, as on desktop and web.
+- The webview refuses every navigation. A page can only request a link. After a
+  real tap the app shows the link's address and asks before opening it, because a
+  page can change a link under the finger. It never opens the app's own origin,
+  and says when a link can't be opened.
+  A screen reader's activation leaves no tap to see, so it asks for those too.
+  A link whose hostname isn't plain ASCII never opens, because a browser can turn
+  one into the app's own address.
+- Chat visuals keep `connect-src 'none'`, the level desktop and web give them.
+  They can still load scripts, styles and fonts from the three hosts in
+  `AGENT_VISUAL_CDN_HOSTS`, which charts need. That policy doesn't cover WebRTC, so a
+  start script removes it from every frame. An Android WebView that can't run
+  one in every frame, or can't end a stuck page, shows no artifact and asks for
+  an update.
+- No content policy stops a page's `preconnect` or `dns-prefetch` hints, so chat
+  visuals also need a block on the platform. iOS uses content rules. Android has
+  one proxy setting for every web view: `WebPageRoutes` points it at a dead
+  address, with the three hosts exempt, while visuals run. Artifacts with `https:`
+  access and live shares need another setting, so `WebPageRoutes` closes the
+  visuals first and waits until Android has really ended them. A web preview's
+  route and saved data stay until its own page has ended. Every new web view that
+  needs the network on Android must hold a route there.
+- When any artifact read or availability check says the session is refused or the
+  feature is off, `ArtifactsSession` ends at once: the lists, chat visuals and
+  every open viewer close and reads in progress stop. They come back only when a
+  later check succeeds: on resume, 30 seconds after a refusal, or five minutes
+  after a check that says the feature is off.
+- A page never gets a file from the phone, or its name. Android and iOS 18.4 or
+  later cancel the file picker; on iOS `ArtifactFilePicker.swift` does so for
+  every web view with private storage, which proxied pages don't use. Older iOS
+  has no such switch, so a start script (`artifactNoFilesScript`) stops the usual
+  ways to open the picker and leaves every way to read a choice empty. It
+  leaves the color picker alone. After changing the script, check it in Chromium
+  and WebKit.
+- `ArtifactsSession` holds the account and `canopy-web-mobile-artifacts`. Signing
+  out, switching account or turning the flag off closes open viewers. The app
+  asks for the flag again on resume and every five minutes in the foreground.
+  Each sign-in reads through its own `SharedArtifactSource`. When the account
+  changes, that source ends its reads and refuses new ones, so nothing it started
+  runs as the next person.
+- A server gives each person four artifact reads at once, posters included. The
+  app reads two posters at a time, so opening an artifact has room. Every read
+  waits as long as a full or failing server asks, up to five seconds. Asked for
+  longer, it stops, and the list or viewer offers "Try again". Closing an
+  artifact or the list ends what it was reading.
+- An artifact that doesn't load or answer within ten seconds offers "Try again".
+  Time the app spends in the background doesn't count. On Android every web view
+  shares one process, so a stuck page would stop them all: `WebPagesBridge.kt`
+  ends that process, also three seconds after a stuck page closes. Android kills
+  the app when a web view doesn't handle that, so every `InAppWebView` reports
+  itself through `WebPageProcess` and sets `onRenderProcessGone`. Test a change
+  here on an emulator with a page that runs `while(true){}`.
+- A PDF opens in another app from a temporary file with an address of its own.
+  When its viewer closes or access ends, the app closes the iOS preview, revokes
+  Android's read grant and deletes the file. Each launch does the same for a file
+  a killed app left, signed in or not. An open that was still waiting then writes
+  nothing. The app keeps asking for the flag while a PDF is open, because the
+  app counts as paused behind it. Failure reports carry a code, never the file
+  name.
+- Only visuals on screen load or run, at most three at once, and none behind a
+  full screen page. One that leaves the screen stops at once, even while a finger
+  still drags the chat. A computer is asked for at most two visual ranges at once
+  across all its chats, and a request already sent keeps its place until it's
+  answered, because chat shares that queue. The rest show a picture of themselves
+  or an empty card of the same height.
+- A Markdown artifact's pictures share one limit on count, bytes and pixels,
+  checked before anything is decoded (`ArtifactImages`). Closing the artifact ends
+  its requests, a redirect included.
+- A Markdown artifact is read away from the UI thread for at most ten seconds, and
+  only the blocks near the screen are built (`artifact_markdown.dart`). One that
+  takes longer, or has a block with too many links, styles or formulas to lay out,
+  opens in the browser.
 
-## Computer connect
+## Limits to keep in mind
 
-The **Computer connect** home page is available in every configured build
-mode, including TestFlight release builds. It uses the signed-in personal
-account to discover computers with Remote access enabled. **Connect a computer**
-creates an account API key through the existing API and keeps its ID/secret in
-Keychain/Keystore, separately for each account and server. The key is visible
-and revocable in Account → API keys. It has the existing general account
-permissions, rather than a new connection-only scope.
-
-The app remembers paired computers and selection across launches, keeps
-offline computers visible, and reconnects while active or when resumed.
-**Disconnect** disables automatic reconnect for that computer while preserving
-pairing; **Forget computer** removes its pairing pin after confirmation. The
-initial matching-code approval still happens on desktop. The **Computers**
-menu opens the saved/discovered list. **Developer settings** retains manual
-URL/key entry with an independent device identity and memory-only credentials.
-
-If setup loses its response, it will not silently create another key. Review
-Account → API keys before choosing **Set up access again**. Unreadable saved
-state is preserved. Signing out stops active sessions and recovery; saved
-credentials are only loaded again inside their matching signed-in account and
-server context. Existing installation identity and pairing pins are retained.
-
-Computer connect requires desktop remote protocol 7 or later, with no upper
-version limit. It reads the version from the existing authenticated hello,
-then confirms that exact version before making IPC calls. Each computer keeps
-its own negotiated version, including subsequent status reads. Malformed,
-changing or older connection versions remain blocked. An unavailable operation
-or unreadable application response fails that feature without closing the
-connection. Newer versions can connect, but individual features may still need
-mobile changes if their APIs change. See the
-[compatibility notes](../../docs/planning/2026-11-03-computer-connect-protocol/README.md).
-
-Computer connect chats show thumbs up and down in the footer of each completed
-turn; thumbs down then offers an optional reason and comment. A long press on
-a worktree row or a Cowork chat row opens that space's notification choices
-when the computer has registered its notification space; the choices are
-read-only while the server reports `writesEnabled: false`. A successful turn
-counts toward the satisfaction prompt, which appears once the chat is quiet.
-These features were restored in CAN-7218; see
-[chat feedback and notification choices](../../docs/mobile-computer-connect.md#chat-feedback-and-notification-choices).
-
-A chat's state and pages arrive trimmed toward the 12 MiB a phone reads at
-once (CAN-10193): the computer leaves out tab fields the phone never reads,
-and fits a page by cutting oversized messages to previews or a placeholder
-and leaving its oldest messages for the next older read. A computer older
-than that fix can still fail a very long chat with `reply_too_large`. See
-[a phone's chat reads](../../docs/remote-control-protocol.md#a-phones-chat-reads-fit-what-it-reads-at-once-can-10193).
-
-Run `flutter test test/device_link test/architecture` for regression coverage.
-The native recovery target is
-`integration_test/computer_connect_recovery_test.dart`; the isolated runner and
-captures are described in the
-[recovery notes](../../docs/planning/2026-11-01-computer-connect-recovery/README.md).
-
-### File tabs
-
-Files the computer has open in a worktree, such as agent reports opened with
-ShowFiles, appear under Files in the worktree's chat list. They open in the
-shared viewer in `lib/ui/core/file_viewer/`: Markdown formatted with its
-relative images, image files zoomable, and HTML rendered in a webview.
-Reads use the scoped `file:read-content` channel through
-`lib/device_link/files/reader.dart`. That channel caps each file at 5 MiB,
-which V8 can send as up to 10 MiB of UTF-16, so `desktopMaxMessageBytes` is
-12 MiB; the 25 MiB byte channel is avoided because a reply over that limit
-fails as `reply_too_large`. Such a reply fails only its own request: the
-session keeps serving, since ending it would read the same reply again after
-the reconnect. At most two reads run at once, so a page with many assets
-leaves room in the session's request budget.
-
-The rendered page loads from a private origin the viewer answers itself,
-with a random host per viewer: a `worktree-file://` scheme on iOS, and an
-intercepted `https://<id>.worktree-file.invalid` host on Android, where
-WebView cannot resolve relative links against a custom scheme. Scripts do not
-run: a script on that origin could read other files under the root, and no
-webview setting closes every channel it could send them through. The webview
-also refuses every request off the page's origin (Android answers them in
-`shouldInterceptRequest`; iOS uses WebKit content rules), each HTML document
-starts with a Content-Security-Policy, dotfiles and `.git` are never served,
-and only a link the person taps opens in the browser. Pages that depend on
-scripts, or load assets from a CDN, render without them. `flutter_inappwebview` is
-pinned to `6.2.0-beta.3`: the stable 6.1.5 Android plugin does not build with
-AGP 9, and the beta adds `javaScriptBridgeEnabled`. Move to a stable release
-once one includes both.
-
-## Android keyboard inset regression
-
-`ImeInsetsRecovery` requests fresh Android insets after an IME animation ends,
-including cancellation during background/resume. It runs on the content parent
-so Flutter retains its own animation listeners and normal keyboard avoidance.
-This works around [Flutter #191156](https://github.com/flutter/flutter/issues/191156).
-Re-evaluate the workaround when the upstream engine fix reaches our pinned SDK.
-
-The native keyboard-recovery integration test and its driver were removed in
-the [golden-only test cut](../../docs/golden-tests.md). Re-verify the workaround on an explicit Android emulator with
-Gboard, covering gesture and three-button navigation, using a scratch
-integration test.
-
-## Shared chat stack
-
-The Flutter transcript and composer widgets live under `lib/ui/core/chat/`.
-Computer Connect in `lib/ui/features/device_link/` renders the Rust core's
-transcript rows and forwards composer actions to it. The Rust core stores
-Home and chat drafts, and Flutter holds text edits while Home's draft loads.
-See [Computer Connect](../../docs/mobile-computer-connect.md) for storage
-and upgrade behavior.
-
-### Markdown images
-
-`MessageMarkdown` parses `![alt](src)` and `![alt](src "title")` into
-`MessageImage` spans in paragraphs and table cells. Chat leaves `imageResolver`
-unset, so images render inert alt text without network or desktop reads. Images
-with empty alt text show `Image` instead.
-
-A caller that can read images supplies `imageResolver`, a
-`Future<Uint8List> Function(String source)`. The caller owns source validation,
-authorization and transport. It can throw `MessageImageFailure.notFound`,
-`.unsupported` or `.unavailable` for a short reason; other exceptions show a
-generic failure without exposing their contents. Invalid image bytes show the
-unsupported state. The widget reuses each read across rebuilds and discards
-results from replaced resolvers or sources. While resolving and decoding, it
-reserves a 160×80 logical pixel box. The first 200ms are blank, followed by a
-pulsing skeleton; reduced motion keeps it still. Changing the source or resolver
-restarts the delay. Loaded content uses its decoded dimensions.
-
-Loaded images fit the content column with their aspect ratio preserved. Table
-images use thumbnails capped at 96 logical pixels. `onImageTap(source, bytes)`
-lets a caller open a viewer with the already loaded bytes. The renderer itself
-does not read files; the worktree file viewer below supplies both callbacks. The parser retains its
-32-column and 512-cell table limits.
-
-## Remote Control (retired)
-
-The Portal-based Remote tab, its Portal transport and its on-device transcript
-cache were removed in CAN-5986. Computer connect is the only way to reach a
-computer from mobile. Launch deletes a transcript cache an earlier build left
-behind.
-
-A notification tap for a cloud run opens the run on the web. Any other tap
-shows the Chat home at once. When the push names a chat on a computer
-(`computerId` and `clientChatId`, CAN-7218) and that computer is saved on the
-phone, the tap selects it, waits up to 8 seconds for it to come online, and
-opens the chat through the same row the drawer's Recents uses
-(`computer_connect/push_chat_router.dart`). The Chat home stays, with no error,
-when the push has no valid `computerId`, the computer is not saved, the shell
-has no Computer connect, the computer stays offline, the chat is not listed
-after one inventory refresh, or the chat is outside the phone's current
-context. A newer tap replaces one still resolving.
-
-## Worktree collation
-
-Remote worktree tie-breakers use ICU4X through pinned `icu_kit` 0.2.0 with the
-system locale, tertiary strength, and significant punctuation, matching desktop's
-default `localeCompare` semantics. Saved numeric order still takes precedence.
-Devices with different system locales can have different locale-specific ordering,
-just as two desktop clients can. The collator is cached and rebuilt when the
-locale changes.
-
-The package bundles native collation code/data. For platforms with a matching
-prebuilt library, its build hook downloads the pinned asset from the package's
-GitHub release and verifies its checksum.
-
-iOS builds require Rust 1.86 or later (`rustup` and `cargo` on PATH).
-Check the compiler selected by `cargo`, especially if Homebrew Rust and rustup
-are both installed. A newer rustup toolchain does not replace an older
-Homebrew `cargo` earlier on PATH.
-Flutter requests dynamic native libraries, while the package publishes static
-iOS archives, so the hook builds the dynamic library from its bundled ICU4X
-source. This includes Apple Silicon simulators. Install Rust using
-[the official rustup instructions](https://rustup.rs/); the hook installs the
-matching target and caches the result. First builds need network access and take
-longer than subsequent builds. Flutter unit/widget tests on macOS use the
-prebuilt native library and do not require Rust.
-
-The CocoaPods post-install hook raises older plugin deployment targets to
-Runner's existing iOS 15 minimum. Xcode 27 rejects older simulator targets.
-It preserves plugins that require newer iOS versions. Run
-`ruby ios/test/podfile_test.rb` with the Ruby environment used by CocoaPods
-after changing this hook; run `flutter pub get` first to generate its Flutter
-configuration.
-
-## Foldable displays
-
-The navigator uses `FoldSafeArea` to keep routes, sheets and controls out of
-an active fold. iOS 27.1 builds obtain division regions through
-`FoldRegionsPlugin`; the app uses the leading or upper pane while partially
-folded and the full window when opened. This preserves the existing route
-and draft. The adapter supplies geometry only when Flutter's engine does
-not already report a fold. Older SDKs compile without the new UIKit calls.
-
-The layout and bridge contract tests were removed in the [golden-only test cut](../../docs/golden-tests.md).
-The native verification record and remaining
-physical-device checks are in
-[iPhone Duo readiness](../../docs/planning/2026-10-23-iphone-duo/README.md).
+- Setup never creates a second API key after losing its response. Unreadable
+  saved state is preserved, not reset.
+- `MessageMarkdown` reads no files. Without an `imageResolver` images show only
+  their alt text; a caller that supplies one owns validation and authorization.

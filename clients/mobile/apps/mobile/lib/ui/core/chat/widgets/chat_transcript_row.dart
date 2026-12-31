@@ -7,12 +7,13 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/message_markdown.dart';
-import 'package:mobile/ui/core/chat/view_models/attachment_thumbnail_cache.dart';
 import 'package:mobile/ui/core/chat/view_models/transcript_projection.dart';
 import 'package:mobile/ui/core/chat/view_models/turn_grouping.dart';
 import 'package:mobile/ui/core/chat/view_models/response_action_target.dart';
+import 'package:mobile/ui/core/chat/visuals/chat_visual_row.dart';
 import 'package:mobile/ui/core/chat/widgets/response_actions.dart';
 import 'package:mobile/ui/core/chat/widgets/attachment_thumbnail_scope.dart';
+import 'package:mobile/ui/core/chat/widgets/chat_silent_turn_note.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_voice_turn.dart';
 import 'package:mobile/ui/core/chat/widgets/delivery_footer.dart';
 import 'package:mobile/ui/core/chat/widgets/transcript_inset.dart';
@@ -24,7 +25,6 @@ import 'package:mobile/ui/core/chat/widgets/user_message_bubble.dart';
 import 'package:mobile/ui/core/chat/widgets/watcher_message_bubble.dart';
 import 'package:mobile/ui/core/chat/widgets/working_indicator.dart';
 
-/// Renders a projected row. The viewport owns list identity and scroll anchors.
 class ChatTranscriptRow extends StatelessWidget {
   const ChatTranscriptRow({
     super.key,
@@ -60,6 +60,7 @@ class ChatTranscriptRow extends StatelessWidget {
       :final toolResults,
       :final streamingSpinner,
       :final parts,
+      :final words,
     ) =>
       _MessageBubble(
         key: ValueKey('message-content-${message.messageId}'),
@@ -67,6 +68,7 @@ class ChatTranscriptRow extends StatelessWidget {
         toolResults: toolResults,
         streamingSpinner: streamingSpinner,
         showParts: parts,
+        showWords: words,
         onResend: onResend,
         onDiscard: onDiscard,
       ),
@@ -99,14 +101,10 @@ class ChatTranscriptRow extends StatelessWidget {
       ),
     TranscriptTimerRow(:final timer) => _TurnStatusRow(timer: timer),
     TranscriptTurnFooterRow() => const SizedBox.shrink(),
+    TranscriptVisualRow(:final visual) => ChatVisualRow(visual: visual),
   };
 }
 
-/// A finished turn's header, as desktop's clean `TurnWorkHeader`: "Worked
-/// for 3m 24s" in the step rows' quiet ink with a chevron that opens the
-/// steps the turn folded away, over a hairline that closes the header. The
-/// semantics label names what the steps did. A turn with no steps keeps the
-/// words and nothing to open.
 class _TurnWorkHeader extends StatelessWidget {
   const _TurnWorkHeader({
     required this.turnKey,
@@ -127,7 +125,6 @@ class _TurnWorkHeader extends StatelessWidget {
     final colors = AppColors.of(context);
     final label = turnWorkLabel(timer);
     final opens = counts.isNotEmpty;
-    // The hairline sits on the reply's text inset, as desktop's `px-3`.
     return Padding(
       padding: const EdgeInsets.fromLTRB(
         TranscriptInset.text,
@@ -179,9 +176,6 @@ class _TurnWorkHeader extends StatelessWidget {
   }
 }
 
-/// Bottom-of-turn status while a turn runs: the [WorkingIndicator] while the
-/// agent works, or "Waiting for you" in amber while it waits on input. No elapsed count; a finished turn's duration reads in
-/// its "Worked for" header instead.
 class _TurnStatusRow extends StatelessWidget {
   const _TurnStatusRow({required this.timer});
 
@@ -200,7 +194,6 @@ class _TurnStatusRow extends StatelessWidget {
       child: Align(
         alignment: Alignment.centerLeft,
         child: waiting
-            // Same height as the working line, in the needs-you amber.
             ? SizedBox(
                 height: WorkingIndicator.height,
                 child: Align(
@@ -219,11 +212,6 @@ class _TurnStatusRow extends StatelessWidget {
   }
 }
 
-/// One transcript message. Only the person's prompt lives in a bubble: a
-/// filled, accent-tinted [UserMessageBubble] on the trailing side.
-/// Everything the agent produces is open, full-width text at the shared text
-/// inset; tool calls and thinking render as their own rows, never inside a
-/// bubble.
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     super.key,
@@ -231,6 +219,7 @@ class _MessageBubble extends StatelessWidget {
     this.toolResults = const {},
     this.streamingSpinner = true,
     this.showParts = true,
+    this.showWords = true,
     this.onResend,
     this.onDiscard,
   });
@@ -239,27 +228,22 @@ class _MessageBubble extends StatelessWidget {
 
   final ChatMessage message;
 
-  /// The owning turn's `tool_result` outcomes keyed by `toolUseId`.
   final Map<String, ToolCallResult> toolResults;
 
-  /// Whether a streaming message shows its own spinner; false while the
-  /// turn's working row already does.
   final bool streamingSpinner;
 
-  /// False when the message's steps draw in the run before it.
   final bool showParts;
 
-  /// Resends a not-sent or uncertain user row, by message id.
+  final bool showWords;
+
   final ValueChanged<String>? onResend;
 
-  /// Removes a not-sent or uncertain user row, by message id.
   final ValueChanged<String>? onDiscard;
 
   @override
   Widget build(BuildContext context) {
     if (voiceTurnOf(message) case final turn?) {
       return Padding(
-        // The person's spoken turn opens an exchange, like a typed message.
         padding: EdgeInsets.only(top: turn.agent ? 4 : 12, bottom: 4),
         child: ChatVoiceTurn(messageId: message.messageId, turn: turn),
       );
@@ -272,10 +256,12 @@ class _MessageBubble extends StatelessWidget {
         message.status == ChatMessageStatus.cancelled;
 
     final partRows = _partRows();
-    final text = message.text.trim();
+    final text = showWords ? message.text.trim() : '';
+    final silent = showWords ? silentTurnOf(message) : null;
     final spinner = message.isStreaming && streamingSpinner;
     final showContent =
         text.isNotEmpty ||
+        silent != null ||
         message.attachments.isNotEmpty ||
         message.delivery != null ||
         failed ||
@@ -288,6 +274,7 @@ class _MessageBubble extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               RetainedMessageAttribution(message: message),
+              if (silent != null) ChatSilentTurnNote(input: silent),
               if (text.isNotEmpty)
                 MessageMarkdown(
                   text: text,
@@ -340,7 +327,6 @@ class _MessageBubble extends StatelessWidget {
 
     final Widget? body;
     if (message.watcherFired case final watcherFired? when isUser) {
-      // The title still shows when the watcher posted no visible notice.
       body = WatcherMessageBubble(
         messageId: message.messageId,
         watcherFired: watcherFired,
@@ -359,18 +345,14 @@ class _MessageBubble extends StatelessWidget {
         child: content,
       );
     }
-    // A streaming row with nothing to show yet: the working row carries it.
     if (body == null && partRows.isEmpty) return const SizedBox.shrink();
 
     return Padding(
-      // A person's message opens a new exchange, so it takes more room above.
       padding: EdgeInsets.only(top: isUser ? 12 : 4, bottom: 4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Desktop keeps tool/thinking rows inside the same px-3 wrapper as
-          // the prose, so every agent row shares the bubble text's left edge.
           if (partRows.isNotEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: _textInset),
@@ -390,7 +372,6 @@ class _MessageBubble extends StatelessWidget {
     );
   }
 
-  /// Renders the message's tool/thinking/agent parts in order as flat rows.
   List<Widget> _partRows() {
     if (!showParts) return const [];
     const renderedKinds = {'tool_use', 'thinking', 'agent'};
@@ -402,14 +383,6 @@ class _MessageBubble extends StatelessWidget {
   }
 }
 
-/// Chip for a file the user attached. The filename is the durable part: the
-/// bytes live on the desktop, which is the surface that can open them.
-///
-/// When this device is the one that staged the image, its retained thumbnail
-/// (see [AttachmentThumbnailCache]) stands in for the generic glyph, so a
-/// photo you just sent reads as that photo rather than as a filename. Every
-/// other case — history paged in from the desktop, a desktop-side attachment,
-/// a restart — keeps the glyph.
 class _MessageAttachmentChip extends StatelessWidget {
   const _MessageAttachmentChip({super.key, required this.attachment});
 
@@ -422,8 +395,6 @@ class _MessageAttachmentChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    // The media type is the authority on what this attachment is; a retained
-    // thumbnail can only ever decorate something already known to be an image.
     final thumbnail = _isImage
         ? AttachmentThumbnailScope.maybeOf(
             context,
@@ -455,9 +426,6 @@ class _MessageAttachmentChip extends StatelessWidget {
                 height: _thumbnailSize,
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
-                // The cache re-encoded these bytes itself, so a failure here
-                // is not expected — but an unbounded error placeholder would
-                // blow out the chip's layout, so fall back to the glyph.
                 errorBuilder: (context, error, stackTrace) => SizedBox.square(
                   dimension: _thumbnailSize,
                   child: Center(child: glyph),

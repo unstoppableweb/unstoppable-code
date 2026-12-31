@@ -2,8 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Home's large title, with what waits on the person beneath it: how many
-/// recent chats need them and how many are unread, each only when nonzero.
 class HomeTitle extends StatelessWidget {
   const HomeTitle({
     super.key,

@@ -7,9 +7,6 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/motion.dart';
 
-/// The composer's `+` control: a circle the size of Send with the muted fill,
-/// so it reads as secondary to the solid Send action. Like
-/// [CanopyComposerAction], it takes a 48px touch target.
 class CanopyComposerActionsButton extends StatelessWidget {
   const CanopyComposerActionsButton({
     super.key,

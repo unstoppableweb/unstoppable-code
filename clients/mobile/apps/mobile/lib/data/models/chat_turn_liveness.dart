@@ -1,14 +1,8 @@
-/// Shared with Remote Control. Computer Connect uses the Rust port in
-/// cc-domain::feed::turns; keep both in step until cleanup C5.
 library;
 
 import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/data/models/turn_timer.dart';
 
-/// Agent-turn liveness is separate from individual tool execution. A completed
-/// timer settles its turn even if a tool's completion event was lost. Preserve
-/// those rows and their actual status; a later result can still update them.
-/// A new user prompt or activity positioned after completion starts fresh work.
 bool isChatTurnRunning(Iterable<ChatMessage> messages) {
   var streaming = false;
   var runningTimer = false;
@@ -33,7 +27,6 @@ bool isChatTurnRunning(Iterable<ChatMessage> messages) {
       carriesTimer = true;
       final end = timer.completedAt;
       if (end != null) {
-        // A late timer from the previous turn must not settle a newer prompt.
         final start = timer.startedAt;
         if (userAt != null &&
             (end < userAt ||

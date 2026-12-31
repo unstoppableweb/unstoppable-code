@@ -17,12 +17,6 @@ DeviceChatRef _chat(core.ChatRefView v) => DeviceChatRef(
   title: v.title,
 );
 
-/// The writes of one computer's chats on the core's [core.ChatsService]
-/// (P5b): sends with the pending and confirmed attempt, chat and tab
-/// creation and stop. The core decides and sends each write once; this
-/// model issues the intents, opens what the core created (so the reader's
-/// selection generation moves first, as in Dart) and reads the attempts
-/// from the core's frames.
 final class RustChatSender implements DeviceChatSender {
   RustChatSender(this.reader) : attachments = RustChatAttachments(reader);
   final RustChatReader reader;
@@ -32,14 +26,10 @@ final class RustChatSender implements DeviceChatSender {
   @override
   Stream<void> get updates => reader.updates;
 
-  /// Sends issued here whose frame has not come yet: the composer must not
-  /// offer a second send meanwhile (Dart set `sending` before its first
-  /// await).
   int _issued = 0;
   @override
   bool get sending => _issued > 0 || (reader.frame?.sending ?? false);
 
-  /// One object per attempt, as Dart kept it.
   final _attempts = <String, (core.PendingSendView, DeviceChatPendingSend)>{};
   DeviceChatPendingSend? _attempt(core.PendingSendView? view) {
     if (view == null) return null;
@@ -85,8 +75,6 @@ final class RustChatSender implements DeviceChatSender {
       core.ChatOutcome_Created(:final chat) => _chat(chat),
       _ => throw StateError('A created chat without its ref.'),
     };
-    // The core checked the selection before this host saw its outcome; a
-    // chat opened since keeps it, as in Dart.
     if (generation != reader.selectionGeneration) {
       throw const DeviceLinkException(
         'Reconnect and refresh the chat list to find the new chat.',
@@ -111,8 +99,6 @@ final class RustChatSender implements DeviceChatSender {
     if (settled.outcome case core.ChatOutcome_Created(:final chat)) {
       final ref = _chat(chat);
       final opening = reader.open(ref);
-      // As in Dart: the creation is published once its selection is
-      // established, before the open finishes.
       onCreated?.call(ref);
       await opening;
     }
@@ -157,8 +143,6 @@ final class RustChatSender implements DeviceChatSender {
   Future<void> dispose() async {}
 }
 
-/// Attachments through the core: the bytes the platform picker read go
-/// with the intent; the core sends each file once.
 final class RustChatAttachments implements DeviceChatAttachments {
   RustChatAttachments(this.reader);
   final RustChatReader reader;
@@ -194,10 +178,6 @@ final class RustChatAttachments implements DeviceChatAttachments {
   }
 }
 
-/// The computer's chat drafts in the core's encrypted store (D9; Dart
-/// drafts are not imported). Writes apply here at once and go to the core
-/// in order; a frame that has applied a write shows the core's text, which
-/// the core clears when a send of it is accepted or confirmed.
 final class RustChatDrafts implements DeviceChatDrafts {
   RustChatDrafts(this.reader);
   final RustChatReader reader;
@@ -216,7 +196,6 @@ final class RustChatDrafts implements DeviceChatDrafts {
   @override
   void setDraft(DeviceChatRef ref, String text) {
     if (draftFor(ref) == text) return;
-    // The core's drafts already show every write it applied.
     _local
       ..removeWhere((_, write) => write.$2 <= reader.draftSeq)
       ..[ref.key] = (text, ++_seq);
@@ -236,6 +215,4 @@ final class RustChatDrafts implements DeviceChatDrafts {
       text: text,
     ),
   );
-
-  /// The core keeps one computer's drafts per account; nothing to bind.
 }

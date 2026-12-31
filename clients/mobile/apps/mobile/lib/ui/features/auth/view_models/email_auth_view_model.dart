@@ -7,10 +7,11 @@ import 'package:mobile/data/services/email_auth_api_service.dart';
 
 enum EmailAuthStep { signIn, signUp, verify, forgot, reset, verified }
 
-/// Owns an in-memory attempt. Nothing here is written to preferences or URLs.
 final class EmailAuthViewModel extends ChangeNotifier {
   EmailAuthViewModel({
     required this.repository,
+    required this.onRequest,
+    required this.onRefused,
     required this.onAuthenticated,
     required this.onSignInFailure,
     DateTime Function()? now,
@@ -25,6 +26,8 @@ final class EmailAuthViewModel extends ChangeNotifier {
   }
 
   final EmailAuthRepository repository;
+  final VoidCallback onRequest;
+  final VoidCallback onRefused;
   final Future<void> Function(SocialSignInResult) onAuthenticated;
   final Future<void> Function(Object) onSignInFailure;
   final DateTime Function() _now;
@@ -32,7 +35,6 @@ final class EmailAuthViewModel extends ChangeNotifier {
   int _generation = 0;
   bool _disposed = false;
   bool busy = false;
-  bool available = true;
   EmailAuthStep step = EmailAuthStep.signIn;
   String email = '';
   String password = '';
@@ -70,6 +72,15 @@ final class EmailAuthViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  void closeSignUp() {
+    if (step == EmailAuthStep.signUp && !busy) goTo(EmailAuthStep.signIn);
+  }
+
+  void clearAttempt() {
+    _clearSecrets();
+    error = null;
+  }
+
   void _invalidate() {
     ++_generation;
     repository.cancelEmailSignIn();
@@ -87,22 +98,20 @@ final class EmailAuthViewModel extends ChangeNotifier {
   }
 
   Future<void> _run(Future<void> Function(int generation) action) async {
-    if (busy || !available || _disposed) return;
+    if (busy || _disposed) return;
     final generation = ++_generation;
     busy = true;
     error = null;
     notifyListeners();
+    onRequest();
     try {
       await action(generation);
     } on EmailAuthException catch (failure) {
       if (!_current(generation)) return;
+      if (failure.unavailable) return onRefused();
       error = failure.message;
       if (failure.needsNewCode) code = '';
       if (failure.retryAfterSeconds case final seconds?) _cooldown(seconds);
-      if (failure.unavailable) {
-        available = false;
-        _clearSecrets();
-      }
     } catch (_) {
       if (!_current(generation)) return;
       error = 'Something went wrong. Try again.';
@@ -195,23 +204,14 @@ final class EmailAuthViewModel extends ChangeNotifier {
     });
   }
 
-  /// OS backgrounding drops secrets; resume preserves only email/flow/deadline.
   void suspend() {
     _invalidate();
     _clearSecrets();
     notifyListeners();
   }
 
-  Future<void> resume() async {
+  void cancel() {
     _invalidate();
-    final generation = _generation;
-    final enabled = await repository.emailAuthAvailable();
-    if (!_current(generation)) return;
-    available = enabled;
-    if (!enabled) {
-      _clearSecrets();
-      error = const EmailAuthException('EMAIL_AUTH_UNAVAILABLE').message;
-    }
     notifyListeners();
   }
 

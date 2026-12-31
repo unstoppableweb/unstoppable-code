@@ -9,10 +9,6 @@ import 'package:mobile/ui/features/stats/stats_aggregation.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_palette.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
 
-/// A card holding a stacked bar chart over time buckets, one segment per
-/// series key, with the range's total above it and a legend below. The
-/// series should already be folded to a bounded key count (see
-/// [foldTopKeys]). Pressing a bar shows that bucket's total.
 class StackedBarTimeSeries extends StatelessWidget {
   const StackedBarTimeSeries({
     super.key,
@@ -27,14 +23,11 @@ class StackedBarTimeSeries extends StatelessWidget {
   final PivotedSeries series;
   final TelemetryTimeGranularity granularity;
 
-  /// What the total counts, such as `tokens`, read after the total.
   final String totalLabel;
   final String Function(num) valueFormatter;
 
-  /// The shorter form the axis labels use.
   final String Function(num) axisFormatter;
 
-  /// A quiet note under the chart, such as how a value is measured.
   final String? footnote;
 
   static const double _chartHeight = 188;
@@ -86,13 +79,9 @@ class StackedBarTimeSeries extends StatelessWidget {
                         ),
                       ),
                     )
-                  // The bars read through the tooltip by touch; a screen
-                  // reader hears the peak instead.
                   : Semantics(
                       label: _peakSummary(totals),
                       child: ExcludeSemantics(
-                        // Thin the x-axis labels to what fits the width so
-                        // date ticks never overlap on wide ranges.
                         child: LayoutBuilder(
                           builder: (context, constraints) => _chart(
                             context,
@@ -129,7 +118,6 @@ class StackedBarTimeSeries extends StatelessWidget {
     );
   }
 
-  /// `Peak 1.2M tokens on Jun 28`: the busiest bucket, for screen readers.
   String _peakSummary(List<double> totals) {
     var peak = 0;
     for (var i = 1; i < totals.length; i++) {
@@ -150,7 +138,6 @@ class StackedBarTimeSeries extends StatelessWidget {
     final maxTotal = totals.fold<double>(0, (max, v) => v > max ? v : max);
     final step = niceAxisStep(maxTotal);
     final safeMax = maxTotal <= 0 ? 1.0 : (maxTotal / step).ceil() * step;
-    // Bars fill about 60% of their slot, between a hairline and a thumb.
     final slot = width / series.buckets.length;
     final barWidth = (slot * 0.6).clamp(3.0, 22.0);
     final axisStyle = AppTypography.bodySmall.copyWith(
@@ -245,8 +232,6 @@ class StackedBarTimeSeries extends StatelessWidget {
                 if (index < 0 || index >= series.buckets.length) {
                   return const SizedBox.shrink();
                 }
-                // Only every `labelStride`-th tick; skipped ticks draw
-                // nothing so the rest stay readable and aligned.
                 if (index % labelStride != 0) {
                   return const SizedBox.shrink();
                 }
@@ -343,15 +328,9 @@ class _Legend extends StatelessWidget {
   }
 }
 
-/// Minimum horizontal space one x-axis tick label needs, by granularity. Hour
-/// ticks ("Jun 30, 3 PM") are much wider than day/week ticks ("Jun 30").
 double _minTickLabelWidth(TelemetryTimeGranularity granularity) =>
     granularity == TelemetryTimeGranularity.hour ? 88.0 : 52.0;
 
-/// How many buckets to skip between rendered x-axis labels so short date ticks
-/// never overlap: fit as many evenly-spaced labels as [availableWidth] allows
-/// (each needing [_minTickLabelWidth] for the [granularity]), returning 1 (show
-/// every bucket) when they all fit and never less than 1.
 @visibleForTesting
 int axisLabelStride(
   int bucketCount,
@@ -359,9 +338,6 @@ int axisLabelStride(
   TelemetryTimeGranularity granularity,
 ) {
   if (bucketCount <= 1) return 1;
-  // Without a finite, positive width we can't tell how many labels fit, so fall
-  // back to a single label (stride == bucketCount) rather than an overlapping
-  // smear — or a non-finite floor()/toInt() crash on infinite/NaN widths.
   if (!availableWidth.isFinite || availableWidth <= 0) return bucketCount;
   final maxLabels = (availableWidth / _minTickLabelWidth(granularity)).floor();
   if (maxLabels >= bucketCount) return 1;

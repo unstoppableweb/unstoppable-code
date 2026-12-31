@@ -1,17 +1,9 @@
-/// Dart port of the shared TypeScript progress-checklist derivation.
-///
-/// MIRRORS — keep in sync, these have no compile-time link:
-///  - `derivePhaseStatus`, `PR_ORDERED_PHASES`, `PR_PHASE_LABELS` in
-///    `packages/ui-shared/src/lib/pr-creation-progress.ts`
-///  - `MERGE_PR_ORDERED_PHASES`, `MERGE_PR_PHASE_LABELS` in
-///    `apps/desktop-app/src/renderer/src/lib/git-progress.ts`
 library;
 
 import 'package:mobile/data/models/computer_activity/pr_progress.dart';
 
 enum RemoteProgressStepStatus { completed, active, pending, error }
 
-/// Ordered PR-creation phases shown in the checklist (terminal phases excluded).
 const List<RemotePrCreationPhase> kRemotePrOrderedPhases = [
   RemotePrCreationPhase.gatheringChanges,
   RemotePrCreationPhase.summarizing,
@@ -29,8 +21,6 @@ String remotePrPhaseLabel(RemotePrCreationPhase phase) => switch (phase) {
   RemotePrCreationPhase.error => 'Error',
 };
 
-/// Ordered PR-merge phases. `queued` is deliberately absent: it renders only
-/// when the merge actually waited behind others, and carries a position suffix.
 const List<RemoteMergePrPhase> kRemoteMergeOrderedPhases = [
   RemoteMergePrPhase.checkingMergeability,
   RemoteMergePrPhase.waitingMergeability,
@@ -48,10 +38,6 @@ String remoteMergePhaseLabel(RemoteMergePrPhase phase) => switch (phase) {
   RemoteMergePrPhase.error => 'Error',
 };
 
-/// Phase to row status. Earlier phases are completed, the current phase is
-/// active while the action runs (else completed), later phases are pending. On
-/// error, the last reached ordered phase is marked error — but only when an
-/// error step carrying text exists — and unreached phases stay pending.
 RemoteProgressStepStatus deriveRemotePhaseStatus({
   required String phase,
   required List<String> orderedPhases,

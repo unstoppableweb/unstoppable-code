@@ -13,11 +13,8 @@ import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:provider/provider.dart';
 
-/// The desktop's Settings, Remote Control switch, word for word
-/// (`ALLOW_INCOMING_LABEL` in the desktop's `remote-access-copy.ts`).
 const _allowIncomingLabel = 'Allow your other devices to control this computer';
 
-/// What a person does on the desktop before a computer appears.
 const _setupSteps = [
   'Open ${Brand.productDisplayName} on your computer',
   'In the settings menu, open Remote Control and turn on '
@@ -25,8 +22,6 @@ const _setupSteps = [
   'Sign in with this account on both devices',
 ];
 
-/// "Not seeing your computer?": the setup steps, folded away until asked
-/// for, so they help without crowding the search.
 class SetupHelpCard extends StatefulWidget {
   const SetupHelpCard({super.key});
 
@@ -126,12 +121,10 @@ class _SetupHelpCardState extends State<SetupHelpCard> {
   }
 }
 
-/// Numbered steps, each a circled number beside its sentence.
 class SetupSteps extends StatelessWidget {
   const SetupSteps({super.key, required this.steps, this.first = 1});
   final List<String> steps;
 
-  /// The number of the first step, when a list continues another.
   final int first;
 
   @override
@@ -183,9 +176,6 @@ class SetupSteps extends StatelessWidget {
   }
 }
 
-/// A search came back empty: one path for people who already run the
-/// desktop app (turn on Remote Control), one for people who don't (send the
-/// download to the computer).
 class SetupNoneFound extends StatelessWidget {
   const SetupNoneFound({super.key});
 
@@ -279,7 +269,6 @@ class SetupNoneFound extends StatelessWidget {
   }
 }
 
-/// Where to build the desktop app instead: its source on GitHub.
 class SetupSourceLink extends StatelessWidget {
   const SetupSourceLink({super.key});
 
@@ -339,16 +328,12 @@ class _ChoiceCard extends StatelessWidget {
   }
 }
 
-/// The desktop's Remote Control switch, drawn dark and turned on, labeled
-/// with the desktop's own words. Decoration: the step above says it.
 class _RemoteControlSketch extends StatelessWidget {
   const _RemoteControlSketch();
 
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    // Dark in both themes, like the desktop's own dark settings: the page's
-    // ink inverted in light mode, the deepest surface with an edge in dark.
     final dark = Theme.of(context).brightness == Brightness.dark;
     final ink = dark ? colors.foreground : colors.background;
     return ExcludeSemantics(
@@ -379,7 +364,6 @@ class _RemoteControlSketch extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  // A switch, on.
                   DecoratedBox(
                     decoration: BoxDecoration(
                       color: colors.accent,

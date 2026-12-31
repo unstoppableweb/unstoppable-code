@@ -25,13 +25,6 @@ import 'voice_call/voice_mode_controls.dart';
 
 enum _Busy { sending, startingVoice }
 
-/// Home's composer, floating in the dock at the bottom of the selected
-/// computer's Home.
-/// It always sends to the computer's Orchestrator: Send opens its Primary
-/// chat (a new chat when it has none) with the draft, and voice mode opens
-/// it already listening. Its face leads the pill and opens the Orchestrator,
-/// which the menu no longer lists beside a computer. Home shows it only where
-/// the Orchestrator is available.
 class ComputerHomeComposer extends StatefulWidget {
   const ComputerHomeComposer({
     super.key,
@@ -57,8 +50,6 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
 
   ComputerHomeLauncher get _launcher => widget.account.sessions.homeLauncher;
 
-  /// The draft of this computer and navigation context. It isn't kept per
-  /// destination, so it survives the Orchestrator coming and going.
   TextEditingController get _draft =>
       _launcher.draftFor(widget.workspaceContext);
 
@@ -66,9 +57,6 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
       "Orchestrator isn't available on this computer right now. Try again.";
   static const _openFailed = "Couldn't open an Orchestrator chat. Try again.";
 
-  /// Ends Home's part once the Orchestrator chat has the message. [draft] is
-  /// the one the send started from: the selected computer may change
-  /// meanwhile.
   void _handedOff(TextEditingController draft) {
     draft.clear();
     if (mounted) setState(() => _busy = null);
@@ -97,7 +85,6 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
       );
       if (!opened) _fail(_openFailed);
     } catch (error) {
-      // Started unawaited from a tap: report it rather than lose it.
       debugPrint('Home could not open an Orchestrator chat: $error');
       _fail(_openFailed);
     } finally {
@@ -124,7 +111,6 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
         _fail("Couldn't open an Orchestrator chat for voice mode. Try again.");
       }
     } catch (error) {
-      // Started unawaited from a tap: report it rather than lose it.
       debugPrint('Home could not open an Orchestrator chat: $error');
       _fail(_openFailed);
     } finally {
@@ -136,7 +122,6 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
     if (mounted) setState(() => _error = message);
   }
 
-  /// This computer's name for its Orchestrator (CAN-10102).
   String get _orchestratorName => orchestratorDisplayName(
     widget.controller.chats.connection.orchestratorName,
   );
@@ -205,7 +190,6 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
               : 'Ask $_orchestratorName…',
         ),
       );
-      // One tree with or without notices, so dictation keeps its state.
       return Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -228,9 +212,6 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
   );
 }
 
-/// The Orchestrator's face at the start of Home's composer, in a composer
-/// button's touch target. A tap opens the Orchestrator; without a way to
-/// open it the face only names who the composer asks.
 class _OrchestratorFace extends StatelessWidget {
   const _OrchestratorFace({
     required this.avatar,
@@ -269,9 +250,6 @@ class _OrchestratorFace extends StatelessWidget {
   }
 }
 
-/// Lifts the composer's pill off the lists scrolling under it: the dock's
-/// raised shadow in light mode (dark mode keeps the pill's hairline). The
-/// pill sits inside the composer's own 8px margin, which the shadow follows.
 class _DockShadow extends StatelessWidget {
   const _DockShadow({required this.child});
   final Widget child;

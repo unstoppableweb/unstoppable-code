@@ -1,20 +1,14 @@
-//! `RemotePipelineRun` and its parts (`data/models/computer_activity/
-//! pipeline_run.dart`, shared with Remote Control): `fromJson` over the
-//! [`super::display`] map, `mergeWith` and `comparePipelineRunRecency`.
 use crate::dart::{Dv, DvMap, parse_datetime};
 use std::cmp::Ordering;
 
-/// `_stringOrNull`.
 fn string_or_null(value: &Dv) -> Option<String> {
     value.as_str().map(str::to_owned)
 }
 
-/// `_string(value, fallback)`.
 fn string(value: &Dv, fallback: &str) -> String {
     value.as_str().unwrap_or(fallback).to_owned()
 }
 
-/// `_intOrNull`: `value is num ? value.toInt() : null`.
 fn int_or_null(value: &Dv) -> Option<i64> {
     match value {
         Dv::Int(n) => Some(*n),
@@ -28,7 +22,6 @@ fn non_empty(value: &Dv) -> Option<String> {
     string_or_null(value).filter(|s| !s.is_empty())
 }
 
-/// `value is List`.
 fn list(value: &Dv) -> Option<Vec<&Dv>> {
     value.elements()
 }
@@ -94,7 +87,6 @@ pub struct Variant {
     pub job_id: String,
     pub name: String,
     pub status: String,
-    /// The matrix values (no surface draws them).
     pub matrix: DvMap,
     pub steps: Vec<Step>,
 }
@@ -118,7 +110,6 @@ pub struct Job {
     pub job_id: String,
     pub name: String,
     pub status: String,
-    /// `None`: the desktop sent no `needs`.
     pub needs: Option<Vec<String>>,
     pub steps: Vec<Step>,
     pub variants: Vec<Variant>,
@@ -216,7 +207,6 @@ impl Pause {
 pub struct ChatTurn {
     pub chat_id: String,
     pub user_message_id: String,
-    /// `launched` | `watching`.
     pub relation: String,
 }
 
@@ -241,7 +231,6 @@ pub struct ChatFollowUp {
     pub report_available: bool,
 }
 
-/// `RemotePipelineRun`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Run {
     pub local_id: String,
@@ -260,15 +249,12 @@ pub struct Run {
     pub progress: Option<Progress>,
     pub status_reasons: Vec<StatusReason>,
     pub pending_pauses: Vec<Pause>,
-    /// `None`: this desktop sent no detail.
     pub jobs: Option<Vec<Job>>,
-    /// `None`: this update did not say.
     pub chat_turns: Option<Vec<ChatTurn>>,
     pub chat_follow_up: Option<ChatFollowUp>,
 }
 
 impl Run {
-    /// `RemotePipelineRun.fromJson`.
     pub fn from_json(json: &DvMap) -> Option<Self> {
         let local_id =
             string_or_null(json.get("localId")).or_else(|| string_or_null(json.get("runId")))?;
@@ -323,17 +309,14 @@ impl Run {
         })
     }
 
-    /// `isRoot`.
     pub fn is_root(&self) -> bool {
         self.parent_execution_id.is_none()
     }
 
-    /// `hasDetail`.
     pub fn has_detail(&self) -> bool {
         self.jobs.is_some()
     }
 
-    /// `mergeWith(incoming)`.
     #[must_use]
     pub fn merge_with(&self, incoming: &Run) -> Run {
         let running = incoming.status == "pending" || incoming.status == "running";
@@ -406,7 +389,6 @@ impl Run {
     }
 }
 
-/// `_mergePendingPauses`.
 fn merge_pauses(held: &[Pause], incoming: &Run) -> Vec<Pause> {
     if !incoming.truncated {
         return incoming.pending_pauses.clone();
@@ -417,22 +399,17 @@ fn merge_pauses(held: &[Pause], incoming: &Run) -> Vec<Pause> {
     incoming
         .pending_pauses
         .iter()
-        .map(|pause| {
-            // `heldById`: the last held pause with this id.
-            match held.iter().rev().find(|h| h.id == pause.id) {
-                Some(existing) if !pause.has_detail() && existing.has_detail() => existing.clone(),
-                _ => pause.clone(),
-            }
+        .map(|pause| match held.iter().rev().find(|h| h.id == pause.id) {
+            Some(existing) if !pause.has_detail() && existing.has_detail() => existing.clone(),
+            _ => pause.clone(),
         })
         .collect()
 }
 
-/// A map from id to the last entry with that id (`{for (x in xs) x.id: x}`).
 fn last_by<'a, T>(items: &'a [T], id: impl Fn(&T) -> &str, key: &str) -> Option<&'a T> {
     items.iter().rev().find(|item| id(item) == key)
 }
 
-/// `_mergeJobs`.
 fn merge_jobs(existing: Option<&[Job]>, incoming: &[Job]) -> Vec<Job> {
     let Some(existing) = existing.filter(|e| !e.is_empty()) else {
         return incoming.to_vec();
@@ -450,7 +427,6 @@ fn merge_jobs(existing: Option<&[Job]>, incoming: &[Job]) -> Vec<Job> {
         .collect()
 }
 
-/// `_mergeVariants`.
 fn merge_variants(existing: &[Variant], incoming: &[Variant]) -> Vec<Variant> {
     if existing.is_empty() {
         return incoming.to_vec();
@@ -469,7 +445,6 @@ fn merge_variants(existing: &[Variant], incoming: &[Variant]) -> Vec<Variant> {
         .collect()
 }
 
-/// `_mergeSteps`.
 fn merge_steps(existing: &[Step], incoming: &[Step]) -> Vec<Step> {
     if existing.is_empty() {
         return incoming.to_vec();
@@ -496,8 +471,6 @@ fn merge_steps(existing: &[Step], incoming: &[Step]) -> Vec<Step> {
         .collect()
 }
 
-/// `comparePipelineRunRecency(a, b)`: newest first; runs without a start
-/// time last.
 pub fn compare_recency(a: &Run, b: &Run) -> Ordering {
     let left = b.started_at.as_deref().and_then(parse_datetime);
     let right = a.started_at.as_deref().and_then(parse_datetime);

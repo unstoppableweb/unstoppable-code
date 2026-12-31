@@ -7,27 +7,19 @@ import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// The most tiles the strip shows. Past it, the last tile opens every Bot.
 const int homeBotStripLimit = 8;
 
-/// The strip's Bots: [orchestrator] ahead of [custom], or none without a
-/// custom Bot, since the Orchestrator alone is Home's composer.
 List<HomeBotDestination> homeBotStripBots(
   HomeBotDestination orchestrator,
   List<HomeBotDestination> custom,
 ) => custom.isEmpty ? const [] : [orchestrator, ...custom];
 
-/// The Bots the strip shows as faces, in the computer's order, and whether
-/// an All tile ends it: [homeBotStripLimit] faces at most, one fewer when
-/// the All tile takes the last place.
 ({List<HomeBotDestination> faces, bool showsAll}) homeBotStripTiles(
   List<HomeBotDestination> bots,
 ) => bots.length <= homeBotStripLimit
     ? (faces: bots, showsAll: false)
     : (faces: bots.sublist(0, homeBotStripLimit - 1), showsAll: true);
 
-/// The Bots whose name contains [query], ignoring case and surrounding
-/// spaces; every Bot for an empty query.
 List<HomeBotDestination> filterHomeBots(
   List<HomeBotDestination> bots,
   String query,
@@ -40,12 +32,6 @@ List<HomeBotDestination> filterHomeBots(
   ];
 }
 
-/// Home's row of the selected computer's Bots, under its title: each Bot's
-/// face and name, which a tap opens at its Primary chat. It scrolls
-/// sideways, and past [homeBotStripLimit] Bots ends with an All tile that
-/// lists and searches every one. The Orchestrator leads it while there is
-/// a custom Bot; without one nothing shows, as the Orchestrator alone is
-/// Home's composer.
 class HomeBotStrip extends StatelessWidget {
   const HomeBotStrip({super.key, required this.bots, required this.onOpen});
 
@@ -157,7 +143,6 @@ class _Tile extends StatelessWidget {
   }
 }
 
-/// The All tile's face: how many Bots there are, on a muted circle.
 class _AllFace extends StatelessWidget {
   const _AllFace({required this.count});
 
@@ -184,8 +169,6 @@ class _AllFace extends StatelessWidget {
   }
 }
 
-/// Every Bot in the strip, with a search by name. A tap closes
-/// the sheet with the Bot's Primary chat.
 class _AllBotsSheet extends StatefulWidget {
   const _AllBotsSheet({required this.bots});
 

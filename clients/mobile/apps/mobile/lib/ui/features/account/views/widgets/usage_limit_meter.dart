@@ -2,8 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/features/account/view_models/usage_limits_policy.dart';
 
-/// A thin used-percentage bar coloured by the desktop thresholds: accent
-/// below 80%, attention from 80%, destructive from 98%.
 class UsageLimitMeter extends StatelessWidget {
   const UsageLimitMeter({
     required this.usedPercent,
@@ -14,7 +12,6 @@ class UsageLimitMeter extends StatelessWidget {
   final num usedPercent;
   final double height;
 
-  /// The semantic fill for [usedPercent]'s tone.
   static Color fillFor(AppColors colors, num usedPercent) =>
       switch (usageToneFor(usedPercent)) {
         UsageTone.normal => colors.accent,

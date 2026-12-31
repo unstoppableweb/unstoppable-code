@@ -1,31 +1,19 @@
-//! The selected chat's composer (P5c): the settings catalog, the queued
-//! picks, the composer controls and the model picker's presentation, the
-//! chat's pending questions, and the pure composer rules (slash-command
-//! and model search). The composer rides in `ChatFrame.composer`; its
-//! intents are `ChatIntent` variants.
 use super::overview::ChatRefView;
 use flutter_rust_bridge::frb;
 
-/// The composer's pure search rules (P5c): slash-command search, its
-/// limits and runs, and the model picker search. The shared composer
-/// widgets still search with the Dart helpers they share with Remote
-/// Control; the comparisons check that these agree (C5 switches them).
 #[frb(opaque)]
 pub struct ComposerSearch;
 
 impl ComposerSearch {
     #[frb(sync)]
-    #[allow(clippy::new_without_default)] // A binding constructor.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self
     }
-    /// `searchComposerItems`: the positions of the matching rows, ranked
-    /// (every row in order for an empty query).
     #[frb(sync)]
     pub fn commands(&self, rows: Vec<CommandSearchRow>, query: String) -> Vec<u32> {
         cc_core::search_commands(rows.into_iter().map(Into::into).collect(), query)
     }
-    /// `limitSlashResults` over the rows' group keys.
     #[frb(sync)]
     pub fn limit(
         &self,
@@ -35,7 +23,6 @@ impl ComposerSearch {
     ) -> CommandLimitView {
         cc_core::limit_commands(groups, total, per_group).into()
     }
-    /// `groupContiguousRuns` over the rows' group keys.
     #[frb(sync)]
     pub fn runs(&self, groups: Vec<String>) -> Vec<CommandRunView> {
         cc_core::command_runs(groups)
@@ -43,7 +30,6 @@ impl ComposerSearch {
             .map(Into::into)
             .collect()
     }
-    /// `modelPickerSearch` over `rows`.
     #[frb(sync)]
     pub fn models(&self, rows: Vec<ModelRowView>, query: String) -> Vec<PickerSectionView> {
         cc_core::search_models(rows.into_iter().map(Into::into).collect(), query)
@@ -53,7 +39,6 @@ impl ComposerSearch {
     }
 }
 
-/// A composer pick (`chat_controls.dart`'s `changeSetting` calls).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsPick {
     Effort {
@@ -63,8 +48,6 @@ pub enum SettingsPick {
     PlanMode {
         enabled: bool,
     },
-    /// The catalog row `id`, run on `execution_harness` (else the chat's
-    /// locked harness).
     Model {
         id: String,
         execution_harness: Option<String>,
@@ -74,29 +57,21 @@ pub enum SettingsPick {
     },
 }
 
-/// A composer catalog read (`DeviceComposerSources`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerSource {
-    /// `invocable-inventory:load` for the chat's harness.
     Inventory,
-    /// The plugin picker's catalog.
     PluginCatalog,
-    /// The chat's plugin selections.
     Selections,
 }
 
-/// What a composer source captured when the host built it: a read fails
-/// when the shown chat no longer matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceScopeView {
     pub chat: ChatRefView,
     pub generation: u64,
-    /// The tab's `model` and `executionHarness`, in bridge-form JSON.
     pub model_json: String,
     pub harness_json: String,
 }
 
-/// One invocable row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRowView {
     pub name: String,
@@ -105,7 +80,6 @@ pub struct CommandRowView {
     pub entry_id: String,
 }
 
-/// A harness choice of a model row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HarnessChoiceView {
     pub harness: String,
@@ -115,21 +89,18 @@ pub struct HarnessChoiceView {
     pub context_window: Option<i64>,
 }
 
-/// An Agent's supported model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentModelView {
     pub model_id: String,
     pub harnesses: Vec<String>,
 }
 
-/// An Agent's supported models (`AgentCatalogSelection`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSelectionView {
     pub preferred_model: Option<String>,
     pub supported_models: Vec<AgentModelView>,
 }
 
-/// One model catalog row (`ModelOption`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRowView {
     pub id: String,
@@ -157,7 +128,6 @@ pub struct ModelRowView {
     pub unavailable_reason: Option<String>,
 }
 
-/// The host's provider availability (`None` is unknown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AvailabilityView {
     pub claude: Option<bool>,
@@ -167,7 +137,6 @@ pub struct AvailabilityView {
     pub copilot: Option<bool>,
 }
 
-/// `CanopyEffortSpeed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeedView {
     Regular,
@@ -175,7 +144,6 @@ pub enum SpeedView {
     UltraFast,
 }
 
-/// `ModelCatalogStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogStatusView {
     Absent,
@@ -184,7 +152,6 @@ pub enum CatalogStatusView {
     Failed,
 }
 
-/// `ModelPickerTab`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerTabKind {
     All,
@@ -195,7 +162,6 @@ pub enum PickerTabKind {
     Other,
 }
 
-/// A picker section: rows by their index in [`PickerView::rows`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerSectionView {
     pub key: String,
@@ -204,7 +170,6 @@ pub struct PickerSectionView {
     pub legacy: Vec<u32>,
 }
 
-/// One picker tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerTabView {
     pub tab: PickerTabKind,
@@ -213,26 +178,21 @@ pub struct PickerTabView {
     pub sections: Vec<PickerSectionView>,
 }
 
-/// One picker row's facts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickerRowView {
     pub row: ModelRowView,
-    /// Why it cannot be picked, if so.
     pub reason: Option<String>,
     pub context_window: Option<String>,
     pub ai_credits: bool,
     pub unlock_label: Option<String>,
 }
 
-/// The Auto row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoRowView {
     pub selected: bool,
     pub reason: Option<String>,
 }
 
-/// What the model picker shows when not searching
-/// (`model_picker_catalog.dart` over the controls' picker rows).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickerView {
     pub rows: Vec<PickerRowView>,
@@ -240,49 +200,38 @@ pub struct PickerView {
     pub auto: Option<AutoRowView>,
 }
 
-/// The composer controls (`deviceComposerControls`), without callbacks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlsView {
     pub provider_type: Option<String>,
     pub model_label: Option<String>,
     pub selected_model_id: Option<String>,
-    /// The catalog rows the controls offer (empty for another chat's).
     pub models: Vec<ModelRowView>,
     pub provider_availability: Option<AvailabilityView>,
-    /// `Some(selected)` when Auto is offered.
     pub auto: Option<bool>,
-    /// `Some(enabled)` when Plan mode is offered.
     pub plan_mode: Option<bool>,
-    /// Weakest first; empty hides the effort control.
     pub effort_levels: Vec<String>,
     pub effort_level: String,
     pub speed: SpeedView,
     pub supports_fast_mode: bool,
     pub running: bool,
     pub catalog_status: CatalogStatusView,
-    /// The captured harness for the current selection, even when unlocked.
     pub execution_harness: Option<String>,
     pub locked_harness: Option<String>,
     pub picker: PickerView,
 }
 
-/// A settings write's failure (`DeviceSettingsFailure`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsFailureView {
     pub message: String,
-    /// The desktop refused it (else it is unconfirmed).
     pub reported: bool,
     pub model_change: bool,
 }
 
-/// The selected chat's composer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComposerView {
-    /// The chat key the catalog was read for (`scopeKey`).
     pub catalog_key: Option<String>,
     pub catalog_loading: bool,
     pub catalog_loaded: bool,
-    /// The catalog read's failure (`settingsCatalogError`).
     pub catalog_error: Option<String>,
     pub models: Vec<ModelRowView>,
     pub default_model_id: Option<String>,
@@ -291,17 +240,14 @@ pub struct ComposerView {
     pub execution_harness: Option<String>,
     pub model_label: Option<String>,
     pub routing_supported: bool,
-    /// `None` when the host omits it (the captured harness stays locked).
     pub harness_locked: Option<bool>,
     pub saving: bool,
     pub refreshing: bool,
     pub failure: Option<SettingsFailureView>,
-    /// Bumped by `invocable-inventory:changed`.
     pub inventory_revision: u64,
     pub controls: ControlsView,
 }
 
-/// One question of a pending request (`AskUserQuestion`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionItemView {
     pub id: Option<String>,
@@ -314,7 +260,6 @@ pub struct QuestionItemView {
     pub secret: bool,
 }
 
-/// A display-safe answer (`AskUserQuestionAnswer`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionAnswerView {
     pub question_id: Option<String>,
@@ -323,7 +268,6 @@ pub struct QuestionAnswerView {
     pub freeform_text: Option<String>,
 }
 
-/// A pending question request on the chat (`AskUserQuestionState`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionView {
     pub request_id: String,
@@ -333,7 +277,6 @@ pub struct QuestionView {
     pub answers: Vec<QuestionAnswerView>,
 }
 
-/// A row for [`search_commands`] (`ComposerSearchFields`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSearchRow {
     pub name: String,
@@ -345,14 +288,12 @@ pub struct CommandSearchRow {
     pub available: bool,
 }
 
-/// [`limit_commands`]'s result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandLimitView {
     pub visible: Vec<u32>,
     pub hidden_count: u32,
 }
 
-/// A run of same-group rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRunView {
     pub key: String,

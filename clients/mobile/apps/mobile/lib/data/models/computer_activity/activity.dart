@@ -1,8 +1,3 @@
-/// Worktree-scoped "activity" and "files" slices projected in the Portal shell
-/// state (`RemoteControlSessionShellState`), parsed for the mobile Remote Control
-/// activity/files sidebar. All fields the desktop already projects into the
-/// worktree-scoped `/state` snapshot; the mobile sidebar reads them straight
-/// from the fetched snapshot without extra round trips.
 library;
 
 export '../changed_file.dart';
@@ -12,8 +7,6 @@ import 'package:mobile/data/models/computer_activity/watcher.dart';
 import 'package:mobile/data/models/computer_activity/pipeline_dispatch.dart';
 import 'package:mobile/data/models/computer_activity/pipeline_run.dart';
 
-/// One-line status entity: a name + a coarse status string, shared by script
-/// rows and hook runs. An empty status renders no trailing label.
 class RemoteActivityRun {
   const RemoteActivityRun({required this.name, required this.status});
 
@@ -21,8 +14,6 @@ class RemoteActivityRun {
   final String status;
 }
 
-/// A configured script visible in a worktree (`RemoteControlScriptDescriptor`). Run
-/// rows (`RemoteControlScriptRunProjection`) carry the same identity fields.
 class RemoteScriptDescriptor {
   const RemoteScriptDescriptor({
     required this.scriptKey,
@@ -46,12 +37,10 @@ class RemoteScriptDescriptor {
     );
   }
 
-  /// Joins runs to their script.
   final String scriptKey;
   final String scriptName;
   final String name;
 
-  /// `workspace-root | workspace-repo`; anything else is a project script.
   final String? target;
 
   static String _nameFromKey(String scriptKey) {
@@ -59,9 +48,6 @@ class RemoteScriptDescriptor {
     return last.isEmpty ? scriptKey : last;
   }
 
-  /// Workspace setup/launch/teardown sort first, in that order
-  /// (`workspaceLifecycleRank` in the shared portal scripts mapper). A repo
-  /// script that happens to share one of these names is not ranked.
   int? get lifecycleRank {
     final rank = const ['setup', 'launch', 'teardown'].indexOf(scriptName);
     if (rank < 0) return null;
@@ -76,7 +62,6 @@ class RemoteScriptDescriptor {
   }
 }
 
-/// One run of a script (`RemoteControlScriptRunProjection`).
 class RemoteScriptRun {
   const RemoteScriptRun({
     required this.script,
@@ -98,11 +83,6 @@ class RemoteScriptRun {
       status == 'running' || status == 'queued' || status == 'pending';
 }
 
-/// The Scripts card rows, matching the shared portal scripts mapper
-/// (`remoteControlScriptsToSectionModel`): one row per configured script with the
-/// status of its latest run (empty if it never ran), then one row per script
-/// that ran without a descriptor. Workspace lifecycle scripts come first,
-/// then projection order.
 List<RemoteActivityRun> scriptActivityRows(
   List<RemoteScriptDescriptor> descriptors,
   List<RemoteScriptRun> runs,
@@ -125,7 +105,6 @@ List<RemoteActivityRun> scriptActivityRows(
       if (!descriptorKeys.contains(run.script.scriptKey))
         (run.script, run.status),
   ];
-  // List.sort is not stable, so the projection index breaks ties.
   final indexed = entries.indexed.toList()
     ..sort((left, right) {
       final leftRank = left.$2.$1.lifecycleRank;
@@ -143,7 +122,6 @@ List<RemoteActivityRun> scriptActivityRows(
   ];
 }
 
-/// The desktop's generated per-worktree summary card.
 class RemoteWorktreeSummary {
   const RemoteWorktreeSummary({
     required this.title,
@@ -158,7 +136,6 @@ class RemoteWorktreeSummary {
   final bool generating;
 }
 
-/// A tracked plan surfaced in the activity sidebar.
 class RemoteActivityPlan {
   const RemoteActivityPlan({required this.title, required this.status});
 
@@ -166,7 +143,6 @@ class RemoteActivityPlan {
   final String status;
 }
 
-/// One TODO row from a chat's `chat_todo` projection (`RemoteControlTodoItem`).
 class RemoteTodoItem {
   const RemoteTodoItem({
     required this.id,
@@ -177,12 +153,9 @@ class RemoteTodoItem {
   final String id;
   final String content;
 
-  /// `pending | in_progress | completed` (open set).
   final String status;
 }
 
-/// Per-chat TODO list (`RemoteControlChatTodoProjection`), surfaced on
-/// `RemoteControlSessionShellState.todoLists`.
 class RemoteChatTodoList {
   const RemoteChatTodoList({required this.chatId, this.items = const []});
 
@@ -190,7 +163,6 @@ class RemoteChatTodoList {
   final List<RemoteTodoItem> items;
 }
 
-/// A configured hook visible in a worktree (`RemoteControlHookDescriptor`).
 class RemoteHookDescriptor {
   const RemoteHookDescriptor({
     required this.name,
@@ -214,15 +186,12 @@ class RemoteHookDescriptor {
   final String hookKey;
   final String triggerName;
 
-  /// Paused hooks stay visible but do not auto-run.
   final bool paused;
 
-  /// Host-computed manual-run availability; absent on the wire = runnable.
   final bool runDisabled;
   final String? runDisabledReason;
 }
 
-/// Aggregated activity + files slices for a single worktree.
 class RemoteWorktreeActivity {
   const RemoteWorktreeActivity({
     this.summary,
@@ -242,25 +211,19 @@ class RemoteWorktreeActivity {
   final RemoteWorktreeSummary? summary;
   final List<RemoteActivityPlan> plans;
 
-  /// Per-chat TODO lists for this worktree, in projection order.
   final List<RemoteChatTodoList> todoLists;
 
-  /// Configured scripts, in projection order.
   final List<RemoteScriptDescriptor> scriptDescriptors;
   final List<RemoteScriptRun> scriptRuns;
   final List<RemotePipelineRun> pipelineRuns;
 
-  /// Configured hooks (with paused/runDisabled state), ahead of [hookRuns].
   final List<RemoteHookDescriptor> hookDescriptors;
   final List<RemoteActivityRun> hookRuns;
 
-  /// Uncommitted changes first, then committed, mirroring the desktop order.
   final List<RemoteChangedFile> changedFiles;
 
-  /// Pipelines the desktop offers for this worktree (the `pipelines` rows).
   final List<RemotePipelineDescriptor> pipelines;
 
-  /// The worktree chats' background processes, in projection order.
   final List<RemoteBackgroundProcess> backgroundProcesses;
 
   final List<RemoteWatcher> watchers;
@@ -285,8 +248,6 @@ class RemoteWorktreeActivity {
     watchers: watchers,
   );
 
-  /// [chatId]'s background processes. Worktree ids can repeat across
-  /// workspaces, so the workspace must match too.
   List<RemoteBackgroundProcess> backgroundProcessesForChat({
     required String workspaceLocalId,
     required String chatId,
@@ -297,13 +258,11 @@ class RemoteWorktreeActivity {
         process,
   ];
 
-  /// The subset the Run picker lists (CAN-3174).
   List<RemotePipelineDescriptor> get dispatchablePipelines => [
     for (final pipeline in pipelines)
       if (pipeline.isDispatchable) pipeline,
   ];
 
-  /// The Scripts card rows; see [scriptActivityRows].
   List<RemoteActivityRun> get scriptRows =>
       scriptActivityRows(scriptDescriptors, scriptRuns);
 

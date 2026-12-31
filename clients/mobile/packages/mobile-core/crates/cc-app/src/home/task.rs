@@ -1,19 +1,3 @@
-//! One new task attempt, ported from `computer_connect/new_task_model.dart`
-//! (`DeviceNewTaskModel`): it makes the first chat (a new worktree, a new
-//! tab in an existing one, or a Cowork chat), applies Home's model and
-//! effort, uploads Home's files, then sends the first message and observes
-//! its delivery. Comments cite the Dart rule they keep.
-//!
-//! One actor task per attempt owns its state by value. A flow (`prepare`,
-//! `send`) runs inline and awaits two kinds of steps: the core's own
-//! (worktree creation on the worktrees actor; settings, picks and file
-//! imports and sends on the chats actor) and host steps ([`TaskStep`])
-//! for navigation, overview rows, and composer state.
-//! A host step settles the request that drives the flow with
-//! `Step`; the host's `StepDone` request carries the result and drives the
-//! rest. While a flow waits, the actor still applies inventory, disposal
-//! and delivery messages, and joins or queues further intents as Dart's
-//! shared `_preparation` future did.
 use super::{Msg as HomeMsg, Outcome, Waiter};
 use crate::{
     account::View,
@@ -44,9 +28,6 @@ use tokio::{
     time::Instant,
 };
 
-/// How long a closed attempt waits for the host to report the step it was
-/// taking: twice a desktop request's 15 s limit. Past it the step's outcome
-/// is unknown, so a send keeps its uploads.
 const CLOSED_STEP_LIMIT: Duration = Duration::from_secs(30);
 
 pub(crate) enum TaskMsg {
@@ -64,12 +45,10 @@ pub(crate) enum TaskMsg {
         waiter: Option<Waiter>,
     },
     Inventory(Inventory),
-    /// The task's own delivery was confirmed (`onSent`).
     Confirmed,
     Dispose,
 }
 
-/// A failure as the flow throws it: Dart's exception kind and its message.
 #[derive(Debug, Clone)]
 struct Thrown {
     kind: TaskFailureKind,
@@ -100,15 +79,12 @@ impl Thrown {
             message: f.message.clone(),
         }
     }
-    /// `DeviceLinkException` (every kind but `Other`).
     fn is_link(&self) -> bool {
         self.kind != TaskFailureKind::Other
     }
 }
 
-/// Where a flow stopped early.
 enum Stop {
-    /// `return` (disposed or offline): nothing shown.
     Quiet,
     Thrown(Thrown),
 }
@@ -121,12 +97,8 @@ impl From<Thrown> for Stop {
 
 type Flow<T = ()> = Result<T, Stop>;
 
-/// Why a host step has no result.
 enum Unanswered {
-    /// No request drives the flow, so the host was never asked.
     Unasked,
-    /// The host did not report, because Home closed or a closed attempt
-    /// waited [`CLOSED_STEP_LIMIT`]: the step may have run.
     Dropped,
 }
 
@@ -134,13 +106,11 @@ enum Unanswered {
 enum Prep {
     Idle,
     Running,
-    /// Finished with the chat ready.
     Done,
 }
 
 enum Queued {
     Prepare(Option<Waiter>),
-    /// A send; `joined` when it already joined the preparation that ran.
     Send {
         text: String,
         waiter: Option<Waiter>,
@@ -178,8 +148,6 @@ pub(crate) fn start(deps: Deps, request: NewTaskRequest) -> Handle {
         id: request.project.id.clone(),
         kind: request.project.kind.clone(),
     };
-    // `late final _attempt`: Dart begins it on the first read, which the
-    // screen's first build makes.
     let attempt = deps
         .worktrees
         .as_ref()
@@ -255,9 +223,7 @@ struct Task {
     scoped: bool,
     inv: Inventory,
     attachments: Vec<HomeAttachmentView>,
-    /// Computer paths by Home file, kept across retries in the same target.
     uploaded: Vec<(String, String)>,
-    /// A send that has or may have reached the computer named the uploads.
     uploads_spent: bool,
     prep: Prep,
     created: Option<CreatedWorktreeView>,
@@ -267,14 +233,10 @@ struct Task {
     send_requested: bool,
     error: Option<String>,
     disposed: bool,
-    /// The computer has or may have the first message: the steps that
-    /// settle it run also once the attempt closed.
     settling: bool,
     confirmed: bool,
     target: Option<ChatRef>,
-    /// The request the running flow's next step or end settles.
     driver: Option<Waiter>,
-    /// `prepare` callers that joined the running preparation.
     joiners: Vec<Waiter>,
     queue: VecDeque<Queued>,
 }
@@ -352,7 +314,6 @@ impl Task {
         }
     }
 
-    /// The flow's end, with the view that shows it.
     fn done(&self) -> HomeOutcome {
         HomeOutcome::Task {
             task: self.id,
@@ -373,13 +334,11 @@ impl Task {
         });
     }
 
-    /// `_scopeValid`.
     fn scope_valid(&self) -> bool {
         !self.scoped
             || (self.inv.active && !self.inv.scope_pending && self.inv.owns(&self.project.id))
     }
 
-    /// `_requireScope`.
     fn require_scope(&self) -> Flow {
         if self.scope_valid() {
             Ok(())
@@ -388,7 +347,6 @@ impl Task {
         }
     }
 
-    /// `if (_disposed || !model.online) return;`.
     fn live(&self) -> Flow {
         if self.disposed || !self.inv.online {
             Err(Stop::Quiet)
@@ -400,7 +358,6 @@ impl Task {
     async fn run(mut self) {
         loop {
             if self.disposed && self.queue.is_empty() {
-                // Late intents get their answers until the inbox closes.
                 while let Ok(msg) = self.inbox.try_recv() {
                     self.idle(msg);
                 }
@@ -441,7 +398,6 @@ impl Task {
                 }
                 TaskMsg::Retry { text, waiter } => {
                     self.driver = waiter;
-                    // `retryCreation`.
                     if self.can_retry() {
                         if self.flat() || self.send_requested {
                             self.send(text).await;
@@ -456,7 +412,6 @@ impl Task {
         }
     }
 
-    /// The next message, also waking when the attempt's view changed.
     async fn next(&mut self) -> Option<TaskMsg> {
         loop {
             let changed = async {
@@ -471,21 +426,17 @@ impl Task {
                     if !alive {
                         self.wt_view = None;
                     }
-                    // Dart's attempt notified the task when the computer
-                    // answered its create.
                     self.publish();
                 }
             }
         }
     }
 
-    /// Settles the flow's driver once the flow ended.
     fn finish(&mut self) {
         self.publish();
         answer(self.driver.take(), self.done());
     }
 
-    /// A message while no flow runs, or one a flow does not wait for.
     fn idle(&mut self, msg: TaskMsg) {
         match msg {
             TaskMsg::Inventory(inv) => self.inv = inv,
@@ -495,18 +446,15 @@ impl Task {
                 answer(waiter, self.done());
             }
             TaskMsg::Prepare(waiter) => match self.prep {
-                // `_preparation` is the running future: join it.
                 Prep::Running => {
                     if let Some(w) = waiter {
                         self.joiners.push(w);
                     }
                 }
-                // A ready preparation stays.
                 Prep::Done => answer(waiter, self.done()),
                 Prep::Idle => self.queue.push_back(Queued::Prepare(waiter)),
             },
             TaskMsg::Send { text, waiter } => {
-                // `send()`'s synchronous start, then it awaits `prepare()`.
                 if text.trim().is_empty() || self.sending || !self.inv.online {
                     answer(waiter, self.done());
                 } else {
@@ -533,7 +481,6 @@ impl Task {
         self.publish();
     }
 
-    /// Awaits `work` while applying the messages that arrive meanwhile.
     async fn wait<T>(&mut self, work: impl Future<Output = T>) -> T {
         tokio::pin!(work);
         loop {
@@ -553,18 +500,14 @@ impl Task {
                     if !alive {
                         self.wt_view = None;
                     }
-                    // Dart's attempt notified the task when the computer
-                    // answered its create.
                     self.publish();
                 }
             }
         }
     }
 
-    /// Asks the host to take `step` and waits for its result.
     async fn ask(&mut self, step: TaskStep) -> Result<TaskStepResult, Unanswered> {
         self.publish();
-        // A closed attempt takes no chat action: it only settles a send.
         if self.disposed && !self.settling {
             return Err(Unanswered::Unasked);
         }
@@ -602,7 +545,6 @@ impl Task {
         }
     }
 
-    /// [`Task::ask`], failing a step the host did not answer.
     async fn host(&mut self, step: TaskStep) -> TaskStepResult {
         let failure = Some(crate::api::TaskFailure {
             kind: TaskFailureKind::Other,
@@ -621,7 +563,6 @@ impl Task {
         }
     }
 
-    /// A host step that throws its failure.
     async fn host_ok(&mut self, step: TaskStep) -> Flow<TaskStepResult> {
         let result = self.host(step).await;
         if let Some(f) = &result.failure {
@@ -634,7 +575,6 @@ impl Task {
         Ok(result)
     }
 
-    /// A chats-actor intent, its failure thrown as Dart's `settle` threw.
     async fn chat(&mut self, intent: ChatIntent) -> Flow<Option<ChatOutcome>> {
         let Some(chats) = self.chats.clone() else {
             return Err(Thrown::other().into());
@@ -659,7 +599,6 @@ impl Task {
         self.chats_view.as_ref().and_then(View::current)
     }
 
-    /// The task's target, while the chats actor still has it selected.
     fn state_ref(&self) -> Flow<ChatRef> {
         let selected = self
             .published()
@@ -685,7 +624,6 @@ impl Task {
         }
         let accepted = rx.await.unwrap_or(false);
         if tracking && accepted {
-            // Home can forward a cancellation before acknowledging tracking.
             while let Ok(msg) = self.inbox.try_recv() {
                 self.idle(msg);
             }
@@ -693,13 +631,9 @@ impl Task {
         accepted
     }
 
-    // ---- prepare ----
-
-    /// `prepare()`: joins the running preparation, keeps a ready one.
     async fn prepare(&mut self) {
         match self.prep {
             Prep::Done => return,
-            // Joined: the queue runs it after the running flow.
             Prep::Running => return,
             Prep::Idle => {}
         }
@@ -715,7 +649,6 @@ impl Task {
         }
     }
 
-    /// `_prepareTarget`, with its `catch`.
     async fn prepare_target(&mut self) {
         match self.prepare_steps().await {
             Ok(()) | Err(Stop::Quiet) => {}
@@ -759,9 +692,6 @@ impl Task {
         self.live()?;
         self.require_scope()?;
         self.state_ref()?;
-        // Resolve options from the created chat before applying the first
-        // send's settings, including when the composer inherited the
-        // desktop model.
         let settings = self.model.is_some() || self.thinking_level.is_some();
         if settings {
             self.chat(ChatIntent::Composer(ComposerIntent::LoadSettings {
@@ -790,7 +720,6 @@ impl Task {
                     harness: current.harness,
                 }))
                 .await?;
-            // `_saved`: a save without its revision threw.
             if !matches!(outcome, Some(ChatOutcome::Saved { .. })) {
                 return Err(Thrown::other().into());
             }
@@ -847,9 +776,6 @@ impl Task {
         self.live()?;
         self.require_scope()?;
         self.state_ref()?;
-        // Home's files upload before the chat is shown, so a refusal keeps
-        // this creation view with its error and Retry, and the chat
-        // composer cannot send the text without them.
         self.upload_attachments().await?;
         self.live()?;
         self.require_scope()?;
@@ -909,8 +835,6 @@ impl Task {
         self.open(chat, expected).await
     }
 
-    /// The code project branch: create the worktree, load it, open its
-    /// active chat or a new tab.
     async fn create_worktree(&mut self, expected: u64) -> Flow {
         let (Some(worktrees), Some(attempt)) = (self.worktrees.clone(), self.attempt) else {
             return Err(Thrown::other().into());
@@ -975,8 +899,6 @@ impl Task {
         }
     }
 
-    /// `_uploadAttachments`: each Home file not yet stored in the target,
-    /// one at a time.
     async fn upload_attachments(&mut self) -> Flow {
         let Some(target) = self.target.clone() else {
             return Ok(());
@@ -995,8 +917,6 @@ impl Task {
             match result {
                 Ok(Some(ChatOutcome::Stored { path, .. })) => {
                     if self.disposed {
-                        // This attempt is gone; nothing will send the late
-                        // copy.
                         self.delete_upload(&target, &path);
                         return Ok(());
                     }
@@ -1021,8 +941,6 @@ impl Task {
         Ok(())
     }
 
-    /// Best effort: a copy left behind only takes space in the chat's
-    /// folder. The stored name is the path's last segment.
     fn delete_upload(&self, scope: &ChatRef, path: &str) {
         let Some(chats) = &self.chats else {
             return;
@@ -1064,9 +982,6 @@ impl Task {
         }
     }
 
-    // ---- send ----
-
-    /// `send()`.
     async fn send(&mut self, text: String) {
         if text.trim().is_empty() || self.sending || !self.inv.online {
             return;
@@ -1078,7 +993,6 @@ impl Task {
         self.send_after_prepare(text, joined).await;
     }
 
-    /// The rest of `send()` from its `await prepare()`.
     async fn send_after_prepare(&mut self, text: String, joined: bool) {
         let text = text.trim().to_owned();
         if !joined {
@@ -1089,9 +1003,6 @@ impl Task {
             self.publish();
             return;
         }
-        // The first message must reach the chat this attempt created or
-        // opened: the draft and send name it, and the send fails if another
-        // chat is open by then.
         let target = self.target.clone();
         let selection = self.published().and_then(|view| {
             view.selected
@@ -1112,7 +1023,6 @@ impl Task {
             self.publish();
             return;
         };
-        // Set once the computer may have the message.
         let mut reached = false;
         let spent = self.uploads_spent;
         let attachments: Vec<SentAttachmentView> = self
@@ -1139,7 +1049,6 @@ impl Task {
                 .delivery(super::DeliveryCmd::Track(target.clone(), text.clone()))
                 .await
             {
-                // Delivery tracking belongs to one chat and prompt.
                 return Err(Thrown::other().into());
             }
             self.live()?;
@@ -1161,8 +1070,6 @@ impl Task {
                 )
                 .map_err(|_| Thrown::other())?;
 
-            // Keep the uploads while the send is outstanding, including
-            // if the screen closes or the actor disappears before replying.
             reached = true;
             self.uploads_spent = true;
             let settled = self.wait(rx).await.map_err(|_| Thrown::other())?;
@@ -1189,22 +1096,16 @@ impl Task {
                 Stop::Thrown(t) => t,
                 Stop::Quiet => Thrown::other(),
             };
-            // The computer does not have this message: only an earlier send
-            // can name the uploads.
             if !reached {
                 self.uploads_spent = spent;
                 if self.disposed && !spent {
                     self.delete_uploads();
                 }
-                // Only this view's Retry can send an edited prompt.
                 if !self.attachments.is_empty() {
                     self.delivery(super::DeliveryCmd::Release).await;
                 }
             }
             if !self.disposed {
-                // The chat's own composer cannot carry Home's files, and
-                // another open chat is not this attempt's: return to this
-                // view, whose Retry opens the chat and resends.
                 let still_open = self.published().is_some_and(|p| {
                     p.generation == generation
                         && p.selected

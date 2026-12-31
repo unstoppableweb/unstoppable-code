@@ -1,5 +1,3 @@
-/// A fired watcher's combined visible notice, using the same part parser as
-/// retained subagent prompts. Steering requests remain a separate message kind.
 library;
 
 import 'package:mobile/data/models/chat_message.dart';
@@ -28,11 +26,6 @@ import 'visible_message_parts.dart';
   return null;
 }
 
-/// A fired watcher's message whose event block the host stored apart from its
-/// visible [notice], when the host supplies it. The host's [marker] names the
-/// watcher when it sent one; otherwise the stored [event] block does. A block
-/// inline in the text alone could have been typed by anyone, so it is only
-/// hidden and earns no watcher title.
 ({String text, ChatWatcherFiredInfo? watcherFired})?
 storedWatcherMessagePresentation(
   String notice, {

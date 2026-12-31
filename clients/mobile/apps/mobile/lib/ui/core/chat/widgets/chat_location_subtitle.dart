@@ -3,8 +3,6 @@ import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// A chat header's subtitle led by the computer icon used in Recents,
-/// announced as [location].
 class ChatLocationSubtitle extends StatelessWidget {
   const ChatLocationSubtitle({
     super.key,
@@ -16,13 +14,10 @@ class ChatLocationSubtitle extends StatelessWidget {
 
   final CanopyGlyph glyph;
 
-  /// The icon's accessible label, such as "Computer chat".
   final String location;
 
   final String? text;
 
-  /// The computer the chat runs on, after [text]; each truncates on its own
-  /// so a long branch cannot push the computer's name out of view.
   final String? computer;
 
   @override

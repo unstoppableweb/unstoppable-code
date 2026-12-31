@@ -10,10 +10,6 @@ const _markdownExtensions = {'md', 'markdown', 'mdx'};
 const _htmlExtensions = {'html', 'htm'};
 const _imageExtensions = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'};
 
-/// Files the viewer cannot preview, so it offers them as downloads without
-/// reading them first: documents, video, audio, archives and photo formats
-/// the viewer does not draw. Unknown files are read as text and offered as
-/// downloads only when they turn out to be binary.
 const _downloadExtensions = {
   'pdf',
   'doc',
@@ -57,20 +53,12 @@ const _downloadExtensions = {
   'psd',
 };
 
-/// Text the viewer shows as source and also offers to download, to open
-/// in a spreadsheet app.
 const _sheetExtensions = {'csv', 'tsv'};
 
-/// Default budget for the encoded image bytes one viewer keeps in memory.
 const fileViewerImageCacheBytes = 20 * 1024 * 1024;
 
-/// How the file is shown. A [download] is offered to download instead.
 enum FileViewerKind { text, markdown, html, image, download }
 
-/// Reads one root-scoped file and the files it links to: the images in its
-/// Markdown, or the assets of a rendered page (CAN-5130). Images are kept in memory only, under an encoded-byte budget,
-/// and only for this screen's session: [endSession] and [dispose] drop them
-/// and make every pending read answer with a failure.
 class FileViewerViewModel extends ChangeNotifier {
   FileViewerViewModel({
     required this.source,
@@ -82,12 +70,10 @@ class FileViewerViewModel extends ChangeNotifier {
 
   final FileViewerSource source;
 
-  /// Upper bound on retained encoded image bytes.
   final int imageCacheBytes;
 
   final String _requestedPath;
 
-  /// Null when the requested path is unsafe; nothing is read then.
   final String? _path;
 
   bool _online;
@@ -98,13 +84,10 @@ class FileViewerViewModel extends ChangeNotifier {
   bool _imagesUnavailable = false;
   int _loadSeq = 0;
 
-  /// Bumped by [endSession] and [dispose]; reads from an older epoch are
-  /// discarded.
   int _epoch = 0;
   bool _ended = false;
   bool _disposed = false;
 
-  /// Least recently used first.
   final _images = <String, Uint8List>{};
   int _retainedBytes = 0;
   final _pendingImages = <String, Future<Uint8List>>{};
@@ -116,10 +99,8 @@ class FileViewerViewModel extends ChangeNotifier {
 
   String get fileName => _segments.lastOrNull ?? _requestedPath;
 
-  /// The normalized root-relative path, or null when it was unsafe.
   String? get path => _path;
 
-  /// Folder names from the root to the file, for the breadcrumb.
   List<String> get folders {
     final segments = _segments;
     return segments.isEmpty
@@ -142,54 +123,41 @@ class FileViewerViewModel extends ChangeNotifier {
     return FileViewerKind.text;
   }
 
-  /// Whether the viewer offers to download this file instead of showing
-  /// it: a kind it never previews, or a file it could not show, such as a
-  /// binary file or an image larger than the computer sends for preview.
   bool get offersDownloadOnly =>
       kind == FileViewerKind.download ||
       _problem == FileViewerProblem.unsupported;
 
-  /// A spreadsheet's text, which shows as source with a Download action.
   bool get offersDownloadBesidePreview => _sheetExtensions.contains(_extension);
 
   bool get isMarkdown => kind == FileViewerKind.markdown;
 
-  /// Markdown and HTML show only their formatted view: rendered Markdown, or
-  /// the rendered page. Other text shows as source.
   bool get hasFormattedView =>
       kind == FileViewerKind.markdown || kind == FileViewerKind.html;
 
   bool get loading => _loading;
   FileViewerText? get contents => _contents;
 
-  /// The loaded bytes of an image file.
   Uint8List? get image => _image;
   FileViewerProblem? get problem => _problem;
 
-  /// The session that served this file ended; the screen closes anything it
-  /// opened from it.
   bool get ended => _ended;
 
-  /// The computer cannot serve images; Markdown shows alt text instead.
   bool get imagesUnavailable => _imagesUnavailable;
 
   @visibleForTesting
   int get retainedImageBytes => _retainedBytes;
 
-  /// Reading again when the computer returns replaces the offline notice.
   void setOnline(bool online) {
     final returned = online && !_online;
     _online = online;
     if (returned && _problem == FileViewerProblem.offline) unawaited(load());
   }
 
-  /// Loads the file, or reloads it after a failure.
   Future<void> load() async {
     if (_ended || _disposed) return;
     final seq = ++_loadSeq;
     final epoch = _epoch;
     final path = _path;
-    // Nothing to preview; the screen offers the download.
     if (kind == FileViewerKind.download && path != null) {
       _settle();
       return;
@@ -202,7 +170,6 @@ class FileViewerViewModel extends ChangeNotifier {
       );
       return;
     }
-    // A failure stays visible while it is retried, so nothing blanks.
     _loading = true;
     notifyListeners();
     FileViewerText? contents;
@@ -235,7 +202,6 @@ class FileViewerViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// The session changed; nothing read under it may stay visible.
   void endSession() {
     if (_ended || _disposed) return;
     _ended = true;
@@ -257,8 +223,6 @@ class FileViewerViewModel extends ChangeNotifier {
     _pendingImages.clear();
   }
 
-  /// [MessageImageResolver] for the formatted Markdown. Rejected sources,
-  /// remote URLs and failures throw a [MessageImageFailure] without I/O.
   Future<Uint8List> readImage(String reference) {
     if (_ended || _disposed) {
       return Future.error(MessageImageFailure.unavailable);
@@ -308,9 +272,6 @@ class FileViewerViewModel extends ChangeNotifier {
     return bytes;
   }
 
-  /// A file the rendered page asks for, by root-relative [path]. Null when
-  /// it cannot be read; the page then sees an empty response. The page
-  /// itself comes from the text already loaded.
   Future<Uint8List?> readPageAsset(String path) async {
     if (_ended || _disposed) return null;
     if (path == _path) {

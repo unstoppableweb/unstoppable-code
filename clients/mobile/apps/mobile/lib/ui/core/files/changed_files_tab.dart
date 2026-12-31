@@ -8,16 +8,10 @@ import 'package:mobile/ui/core/typography.dart';
 import 'changed_files_grouping.dart';
 import 'changed_files_load_status.dart';
 
-/// Shown while the changed-file list is unknown (CAN-3644).
 const kChangedFilesLoadingLabel = 'Loading changed files…';
 
-/// Shown above a cached list while its refresh is outstanding.
 const kChangedFilesRefreshingLabel = 'Checking for changes…';
 
-/// The activity sidebar's Files tab: the worktree's changed files grouped by
-/// section and directory. [status] decides what an empty list means: still
-/// loading, failed to load, or a worktree without changes. A cached list
-/// stays visible, with a compact status line, while it is refreshed.
 class ChangedFilesTab extends StatelessWidget {
   const ChangedFilesTab({
     super.key,
@@ -30,8 +24,6 @@ class ChangedFilesTab extends StatelessWidget {
   final ValueChanged<RemoteChangedFile> onOpenDiff;
   final ChangedFilesLoadStatus status;
 
-  /// Starts a fresh load after a failure. Offered only when [status] can
-  /// be retried; offline, the message explains how to recover instead.
   final VoidCallback? onRetry;
 
   final List<ChangedFilesSection> sections;
@@ -57,11 +49,6 @@ class ChangedFilesTab extends StatelessWidget {
         ),
       );
     }
-    // Web parity: uncommitted working-tree changes first, committed changes
-    // under their own header. Within a section, files sit under one header
-    // per directory so rows show short names instead of repeating a long,
-    // truncated prefix. Flattened into one row list so the builder stays
-    // lazy — a large refactor can carry hundreds of files.
     final rows = <Object>[
       for (final section in sections) ...[
         _SectionHeader(
@@ -93,15 +80,12 @@ class ChangedFilesTab extends StatelessWidget {
           const _ChangedFilesRefreshing()
         else if (error != null)
           _ChangedFilesRefreshFailed(message: error, onRetry: retry),
-        // Keyed so the list, and its scroll position, survive the status
-        // line coming and going.
         Expanded(key: const ValueKey('changed-files-list'), child: list),
       ],
     );
   }
 }
 
-/// Spinner and label while no list is known yet.
 class _ChangedFilesLoading extends StatelessWidget {
   const _ChangedFilesLoading();
 
@@ -109,8 +93,6 @@ class _ChangedFilesLoading extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Center(
-      // One announcement for the state; the spinner's own label would repeat
-      // it.
       child: Semantics(
         liveRegion: true,
         label: kChangedFilesLoadingLabel,
@@ -134,7 +116,6 @@ class _ChangedFilesLoading extends StatelessWidget {
   }
 }
 
-/// A failed load with no list to show: never the empty state.
 class _ChangedFilesFailed extends StatelessWidget {
   const _ChangedFilesFailed({required this.message, this.onRetry});
 
@@ -179,7 +160,6 @@ class _ChangedFilesFailed extends StatelessWidget {
   }
 }
 
-/// One compact line above a cached list while it is refreshed.
 class _ChangedFilesRefreshing extends StatelessWidget {
   const _ChangedFilesRefreshing();
 
@@ -214,7 +194,6 @@ class _ChangedFilesRefreshing extends StatelessWidget {
   }
 }
 
-/// A failed refresh above the cached list it could not confirm.
 class _ChangedFilesRefreshFailed extends StatelessWidget {
   const _ChangedFilesRefreshFailed({required this.message, this.onRetry});
 
@@ -260,7 +239,6 @@ class _ChangedFilesRefreshFailed extends StatelessWidget {
   }
 }
 
-/// `UNCOMMITTED` / `COMMITTED` with the section's file count and totals.
 class _SectionHeader extends StatelessWidget {
   const _SectionHeader(this.label, this.summary);
 
@@ -304,8 +282,6 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-/// Directory (and owning repo in multi-repo worktrees) shared by the rows
-/// below it. The root directory reads as `/`.
 class _DirectoryHeader extends StatelessWidget {
   const _DirectoryHeader(this.group);
 
@@ -333,8 +309,6 @@ class _DirectoryHeader extends StatelessWidget {
   }
 }
 
-/// One compact file row: status dot, file name over its status word, line
-/// counts.
 class _ChangedFileRow extends StatelessWidget {
   const _ChangedFileRow({required this.entry, required this.onTap});
 
@@ -355,16 +329,12 @@ class _ChangedFileRow extends StatelessWidget {
       child: InkWell(
         key: ValueKey('changed-file:${file.repoId ?? ''}:${file.filePath}'),
         onTap: onTap,
-        // DESIGN.md: touch targets at least 44 x 44.
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 44),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 7, 16, 7),
             child: Row(
               children: [
-                // A colored status DOT, not an action glyph — matches the
-                // desktop changed-files section. The status word under the
-                // name keeps the status readable without color.
                 Container(
                   width: 8,
                   height: 8,
@@ -450,9 +420,6 @@ class _LineCounts extends StatelessWidget {
   }
 }
 
-/// Both status vocabularies are live on the wire (`RemoteControlChangedFile.status`):
-/// word statuses (`'modified'`) from the snapshot path and porcelain codes
-/// (`'M'`) from other producers. Accept both everywhere.
 Color _statusColor(String status, StatusColors colors) => switch (status) {
   'added' || 'A' || 'untracked' || '?' || '??' => colors.success,
   'deleted' || 'D' => colors.destructive,

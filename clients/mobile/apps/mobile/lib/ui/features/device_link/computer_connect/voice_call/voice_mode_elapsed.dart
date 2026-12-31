@@ -4,8 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// A call's length as `m:ss`, then `h:mm:ss` past an hour, as the shared
-/// `useElapsed` formats it on desktop and web.
 String formatVoiceElapsed(Duration elapsed) {
   final seconds = elapsed.inSeconds < 0 ? 0 : elapsed.inSeconds;
   final h = seconds ~/ 3600;
@@ -14,9 +12,6 @@ String formatVoiceElapsed(Duration elapsed) {
   return h > 0 ? '$h:${m.toString().padLeft(2, '0')}:$s' : '$m:$s';
 }
 
-/// How long the call has run since [startedAt] (epoch milliseconds), redrawn
-/// every second from the clock so it never drifts. Nothing until the call
-/// first connects. Not a live region: a screen reader isn't told each tick.
 class VoiceModeElapsed extends StatefulWidget {
   const VoiceModeElapsed({super.key, required this.startedAt});
 

@@ -1,20 +1,3 @@
-/// Hand-written Dart mirrors of the Portal chat wire contract consumed by the
-/// mobile Remote Control chat screen.
-///
-/// The same chat message arrives in two spellings (see
-/// `packages/protocol/src/remote-control/shell/index.ts`):
-///
-///  * `RemoteControlChatMessage` — the live wire shape carried by `portal.chat.event`
-///    payloads and `portal.state.snapshot` `chatMessages` arrays
-///    (`messageId`, `chatId`, `text`, `createdAtMs`).
-///  * `RemoteControlChatMessageView` — the server state projection returned inside
-///    `GET .../state` under `state.chatMessages`
-///    (`localMessageId`, `localChatId`, `content`, `occurredAt`).
-///
-/// [RemoteChatMessage] normalizes both via [RemoteChatMessage.fromWireJson]
-/// and [RemoteChatMessage.fromViewJson] so the rest of the app renders one
-/// shape. JSON keys are kept wire-accurate; parsing is null-tolerant like
-/// `remote_session.dart`.
 library;
 
 import 'chat_tab_item.dart';
@@ -22,16 +5,10 @@ import 'chat_tab_item.dart';
 import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/data/models/chat_attachment.dart';
 
-/// Remote Control consumers historically imported every chat type from this
-/// file. The neutral types now live in `chat_message.dart`; re-export them so
-/// the remote feature keeps a single import.
 export 'package:mobile/data/models/chat_message.dart';
 
-/// The attachment limits and ready-upload reference are shared with cloud
-/// chats; re-exported for the same single-import reason.
 export 'package:mobile/data/models/chat_attachment.dart';
 
-/// Worktree- vs standalone-scoped chat thread (`RemoteControlChatScope`).
 enum RemoteChatScope {
   worktree('worktree'),
   standalone('standalone');
@@ -40,7 +17,6 @@ enum RemoteChatScope {
 
   final String wire;
 
-  /// Parses a wire value, returning `null` for absent/unknown values.
   static RemoteChatScope? fromWire(String? wire) {
     if (wire == null) return null;
     for (final value in values) {
@@ -50,9 +26,6 @@ enum RemoteChatScope {
   }
 }
 
-/// The chat's canonical turn phase (`ChatTurnPhase`, turn-state phase 41a).
-/// [background] means only background work runs: there is no turn, so the
-/// composer is open and there is no Stop.
 enum RemoteChatTurnPhase {
   idle('idle'),
   background('background'),
@@ -62,7 +35,6 @@ enum RemoteChatTurnPhase {
 
   final String wire;
 
-  /// Parses a wire value, returning `null` for absent/unknown values.
   static RemoteChatTurnPhase? fromWire(Object? wire) {
     for (final value in values) {
       if (value.wire == wire) return value;
@@ -71,9 +43,6 @@ enum RemoteChatTurnPhase {
   }
 }
 
-/// Remote Control's chat row: the neutral [ChatMessage] plus the desktop's
-/// worktree/standalone [scope], which the view model uses to key incoming,
-/// snapshot, and history rows to a chat.
 class RemoteChatMessage extends ChatMessage {
   const RemoteChatMessage({
     required super.messageId,
@@ -95,19 +64,12 @@ class RemoteChatMessage extends ChatMessage {
 
   final RemoteChatScope? scope;
 
-  /// Proven host revision time, distinct from the message's position in the
-  /// chat. Live rows expose this as `updatedAtMs`; state-view `occurredAt`
-  /// does not establish a revision time.
   final DateTime? updatedAt;
 
-  // Runtime timer/tool revisions can change createdAtMs. Keep their first
-  // observed position separately from the timestamp used by the live timer.
   final DateTime? orderingAt;
   @override
   DateTime? get positionAt => orderingAt ?? occurredAt;
 
-  /// Parses the live wire shape (`RemoteControlChatMessage`): `portal.chat.event`
-  /// payload `message` and snapshot `chatMessages` rows.
   factory RemoteChatMessage.fromWireJson(Map<String, dynamic> json) {
     final updatedAtMs = json['updatedAtMs'];
     final parts = _parseParts(json['parts']);
@@ -129,8 +91,6 @@ class RemoteChatMessage extends ChatMessage {
     );
   }
 
-  /// Parses the server state projection (`RemoteControlChatMessageView`) returned by
-  /// `GET .../state` under `state.chatMessages`.
   factory RemoteChatMessage.fromViewJson(Map<String, dynamic> json) {
     final occurredAt = _stringOrNull(json['occurredAt']);
     final parts = _parseParts(json['parts']);
@@ -203,7 +163,6 @@ class RemoteChatMessage extends ChatMessage {
   );
 }
 
-/// One host-owned message waiting behind the active turn.
 class RemoteQueuedMessage {
   const RemoteQueuedMessage({
     required this.id,
@@ -236,9 +195,7 @@ class RemoteQueuedMessage {
   }
 }
 
-/// One chat tab row from `state.chatSummaries` (`RemoteControlChatSummaryEntity`).
 class RemoteChatSummary implements ChatTabItem {
-  /// Desktop-owned unread state.
   final bool? hasUnread;
   const RemoteChatSummary({
     required this.chatId,
@@ -276,23 +233,14 @@ class RemoteChatSummary implements ChatTabItem {
     this.pluginSelectionsDetail,
   });
 
-  /// Desktop turn liveness; null means an older host omitted the signal.
   final bool? turnActive;
 
-  /// Desktop-measured active-turn duration at summary projection time.
   final int? turnElapsedMs;
 
-  /// Canonical turn phase; null when an older host omits it or sends an
-  /// unknown phase.
   final RemoteChatTurnPhase? turnPhase;
 
-  /// The chat's background tasks: delegations plus every provider background
-  /// task. The desktop sends it with canonical turn state, zero included;
-  /// null means an older host did not send it.
   final int? backgroundTasks;
 
-  /// The queued and live managed delegations among [backgroundTasks]. Null
-  /// means an older host did not send it.
   final int? backgroundDelegations;
 
   @override
@@ -301,113 +249,56 @@ class RemoteChatSummary implements ChatTabItem {
   final String title;
   final String? description;
 
-  /// Matches the desktop chat tab label.
   @override
   String get displayTitle => description ?? title;
 
-  /// Owning workspace local id (worktree-scoped chats only).
   final String? workspaceLocalId;
 
-  /// Owning worktree local id (worktree-scoped chats only).
   final String? worktreeLocalId;
 
-  /// Authoritative 0-based tab position within the worktree's chat-tab list.
   final int? order;
 
-  /// ISO-8601 creation timestamp; secondary ordering key after [order].
   final String? createdAt;
 
-  /// ISO-8601 timestamp of the most recent message.
   final String? lastMessageAt;
   final String? modelLabel;
   final String? providerType;
 
-  /// True when this is the desktop's active chat for its scope.
   final bool? active;
 
-  /// Projected composer state (CAN-1217) mirrored from the desktop chat tab so
-  /// the mobile composer chips seed from and reconcile against desktop flips.
-
-  /// Current model id (registry key), distinct from [modelLabel].
   final String? model;
 
-  /// Whether plan mode is engaged for this chat.
   final bool? planMode;
 
-  /// Current thinking level (`off|low|medium|high|xhigh|max|ultra`).
   final String? thinkingLevel;
 
-  /// Whether Codex fast mode is engaged (Codex provider only). The legacy
-  /// projection of [speed]: never true for Ultra fast.
   final bool? fastMode;
 
-  /// Exact requested Codex speed (`standard | fast | ultrafast`), which wins
-  /// over [fastMode]. Null when an older host omits it or sends another value.
   final String? speed;
 
   static const _speeds = {'standard', 'fast', 'ultrafast'};
 
-  /// Provider availability the desktop cheaply projects from cached auth.
   final ProviderAvailability? providerAvailability;
 
-  /// The desktop's projected model catalog for the picker; empty until the
-  /// desktop has hydrated its registry.
   final List<ModelOption> availableModels;
 
-  /// Whether the wire actually carried an `availableModels` array.
-  ///
-  /// Empty and absent are NOT the same thing, and the difference decides
-  /// whether a selection that is missing from the catalog should be dropped:
-  ///
-  /// * **Absent** (`false`) — the desktop skips building the catalog entirely
-  ///   when no portal client is active, and a snapshot can simply not have
-  ///   hydrated yet. Nothing is known about which models are permitted.
-  /// * **Explicitly empty** (`true` with an empty [availableModels]) — the
-  ///   desktop built the catalog and it really is empty, e.g. an org model
-  ///   policy blocked every remote model and no Ollama model is selectable.
-  ///   One caveat: the desktop also projects `[]` during the brief startup
-  ///   window before its model registry is initialized, so acting on this is
-  ///   *usually* right rather than provably right. The cost of being wrong is
-  ///   bounded — a cleared selection falls back to the desktop default, and
-  ///   the host still refuses a blocked default before persisting anything.
-  ///
-  /// Same omission-vs-empty contract as [pendingQuestions].
   final bool modelCatalogProjected;
 
-  /// Whether the desktop projected this chat's model catalog. A non-empty
-  /// catalog implies the desktop projected the array (`fromJson` derives the
-  /// flag from the same field), so deriving it here rather than trusting the
-  /// flag alone stays robust against a hand-built summary that sets one
-  /// without the other.
   bool get hasProjectedModelCatalog =>
       modelCatalogProjected || availableModels.isNotEmpty;
 
-  /// Projected AskUserQuestion lifecycle for this chat
-  /// (`RemoteControlChatSummaryEntity.pendingQuestions`). Null means the wire
-  /// omitted the field (older desktop / partial delta) — consumers must
-  /// preserve previously cached state; an empty list explicitly clears it.
   final List<AskUserQuestionState>? pendingQuestions;
 
-  /// Host-authoritative FIFO queue. Null means an older host or partial delta
-  /// omitted the field; an empty list explicitly clears the cached queue.
   final List<RemoteQueuedMessage>? queuedMessages;
 
-  /// Desktop-captured harness of a started chat.
-  /// Null for an unstarted chat or an older host.
   final String? executionHarness;
 
-  /// False permits changing harness; absent keeps the captured-harness lock.
   final bool? modelHarnessLocked;
 
-  /// The chat is in Auto (`modelSelectionMode: 'auto'`); [model] stays the
-  /// concrete fallback. False for manual chats and older hosts.
   final bool modelAuto;
 
-  /// The paired desktop can route this chat (`modelRoutingSupported`).
   final bool modelRoutingSupported;
 
-  /// The chat's complete plugin selection (`pluginSelectionsDetail`). The
-  /// desktop omits it when the chat has no selections.
   final Map<String, Object?>? pluginSelectionsDetail;
 
   factory RemoteChatSummary.fromJson(Map<String, dynamic> json) {
@@ -503,8 +394,6 @@ class RemoteChatSummary implements ChatTabItem {
     pluginSelectionsDetail: pluginSelectionsDetail,
   );
 
-  /// Returns this summary, inheriting cached partial-projection fields when
-  /// the wire omitted them (omission = preserve; `[]` = clear).
   RemoteChatSummary inheritPendingQuestions(RemoteChatSummary? previous) {
     final inheritedQuestions = pendingQuestions ?? previous?.pendingQuestions;
     final inheritedQueue = queuedMessages ?? previous?.queuedMessages;
@@ -550,9 +439,6 @@ class RemoteChatSummary implements ChatTabItem {
   }
 }
 
-/// Routing target for transcript requests and sends. Mirrors the two routing
-/// namespaces the Portal command layer uses: worktree chats need the owning
-/// workspace + worktree local ids, standalone chats just the chat id.
 sealed class RemoteChatTarget {
   const RemoteChatTarget();
 
@@ -561,9 +447,6 @@ sealed class RemoteChatTarget {
   String? get chatId;
 }
 
-/// A chat tab inside a worktree. [chatId] may be null on send, letting the
-/// desktop mint a new chat thread (`RemoteControlChatSendPayload.chatId` omitted);
-/// transcript requests require it.
 final class RemoteWorktreeChatTarget extends RemoteChatTarget {
   const RemoteWorktreeChatTarget({
     required this.workspaceLocalId,
@@ -580,7 +463,6 @@ final class RemoteWorktreeChatTarget extends RemoteChatTarget {
   RemoteChatScope get scope => RemoteChatScope.worktree;
 }
 
-/// A standalone (cowork) chat.
 final class RemoteStandaloneChatTarget extends RemoteChatTarget {
   const RemoteStandaloneChatTarget({required this.chatId, this.projectLocalId});
 
@@ -590,14 +472,9 @@ final class RemoteStandaloneChatTarget extends RemoteChatTarget {
   @override
   RemoteChatScope get scope => RemoteChatScope.standalone;
 
-  /// The owning chat-project's local id, when known.
   final String? projectLocalId;
 }
 
-/// Result of a chat send (`SubmitBrowserRemoteControlCommandResponse` subset).
-/// Optional composer selections and input metadata carried with a chat send.
-/// An unset field stays off the wire so the desktop's persisted defaults keep
-/// applying.
 class RemoteChatSendOptions {
   const RemoteChatSendOptions({
     this.userMessageId,
@@ -611,22 +488,17 @@ class RemoteChatSendOptions {
     this.attachments,
   });
 
-  /// Client-owned identity used to reconcile the authoritative user echo.
   final String? userMessageId;
   final String? model;
   final String? providerType;
 
-  /// Local setup intent, applied with set-model before sending; never a send payload field.
   final String? executionHarness;
   final bool? planMode;
   final String? thinkingLevel;
   final bool? fastMode;
 
-  /// `'voice'` when the draft was dictated; the desktop marks such messages
-  /// with a mic badge. Omitted for typed drafts.
   final String? inputMode;
 
-  /// Ready uploads sent as `cloudAttachments` for either chat scope.
   final List<ChatAttachmentRef>? attachments;
 
   bool get isEmpty =>
@@ -666,10 +538,6 @@ class RemoteChatSendOptions {
   );
 }
 
-/// One page of lazily-loaded transcript history
-/// (`RemoteControlChatHistoryChunk` from `POST .../chat/history`): turn-aligned
-/// messages in ascending order plus the opaque cursor for the next-older
-/// page (`null` when the transcript start was reached).
 class RemoteChatHistoryChunk {
   const RemoteChatHistoryChunk({required this.messages, this.nextCursor});
 
@@ -686,12 +554,8 @@ class RemoteChatSendResult {
 
   final String commandId;
 
-  /// Canonical chat thread id echoed by the desktop; present when the send
-  /// resolved (or created) the chat within the submit round trip.
   final String? chatId;
 
-  /// True when the desktop was reconnecting at submit time — the message is
-  /// queued and delivers when it resumes polling.
   final bool queuedWhileReconnecting;
 
   factory RemoteChatSendResult.fromJson(Map<String, dynamic> json) =>
@@ -710,7 +574,6 @@ String _stringValue(Object? value, {String fallback = ''}) =>
 
 bool? _boolOrNull(Object? value) => value is bool ? value : null;
 
-// Dart DateTime supports ±100,000,000 days from the Unix epoch.
 const int _maxDateTimeEpochMilliseconds = 8640000000000000;
 
 DateTime? _dateTimeFromEpochMilliseconds(Object? value) {
@@ -722,6 +585,5 @@ DateTime? _dateTimeFromEpochMilliseconds(Object? value) {
   return DateTime.fromMillisecondsSinceEpoch(value.toInt());
 }
 
-/// A non-negative whole count, or null when the wire sent none.
 int? _countOrNull(Object? value) =>
     value is num && value.isFinite && value >= 0 ? value.toInt() : null;

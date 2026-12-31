@@ -8,18 +8,10 @@ import 'package:mobile/ui/features/auth/views/auth_header.dart';
 import 'package:mobile/ui/features/auth/views/sign_in_methods.dart';
 import 'package:provider/provider.dart';
 
-/// Where a guest signs in (CAN-2872), pushed over their app from Settings.
-///
-/// The guest stays signed in as a guest while this is open, so backing out or
-/// a failed sign-in leaves them where they were. Signing in merges the guest's
-/// session into the account, and this screen removes itself as soon as the
-/// session is no longer a guest's: the app behind it has become the account's,
-/// or the root gate has moved on to two-factor entry.
 class GuestSignInScreen extends StatefulWidget {
   const GuestSignInScreen({super.key});
 
   static Future<void> open(BuildContext context) {
-    // A failure from an earlier attempt belongs to that attempt.
     context.read<AuthViewModel>().clearError();
     return Navigator.of(
       context,
@@ -52,7 +44,6 @@ class _GuestSignInScreenState extends State<GuestSignInScreen> {
     final route = ModalRoute.of(context);
     if (route == null) return;
     _left = true;
-    // Removed rather than popped: the route may no longer be the top one.
     Navigator.of(context).removeRoute(route);
   }
 

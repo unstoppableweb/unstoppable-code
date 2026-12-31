@@ -2,8 +2,6 @@ import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:flutter/material.dart';
 
-/// Consistent, scrollable layout for local design references. Inherits the
-/// app's appearance and accessibility text scale without changing either.
 class TypographyPreviewPage extends StatelessWidget {
   const TypographyPreviewPage({
     super.key,

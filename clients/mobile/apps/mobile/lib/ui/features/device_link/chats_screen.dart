@@ -1,10 +1,12 @@
 import 'package:mobile/ui/core/navigation/app_route_scope.dart';
 import 'package:mobile/services/speech_recognizer.dart';
+import 'package:mobile/ui/core/chat/visuals/chat_visual_scope.dart';
 import 'package:mobile/ui/core/chat/widgets/voice_composer_binding.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
 import 'package:mobile/ui/core/navigation/home_back_handlers.dart';
 import 'package:mobile/ui/core/activity/worktree_activity_context.dart';
 import 'computer_connect/activity_drawer.dart';
+import 'computer_connect/preview/preview_screen.dart';
 import 'pipelines/chat_activity.dart';
 import 'computer_connect/work_composer.dart';
 import 'computer_connect/voice_call/voice_mode_binding.dart';
@@ -40,7 +42,9 @@ import 'package:mobile/ui/core/chat/view_models/prompt_suggestion.dart';
 import 'package:mobile/ui/core/widgets/transcript_file_links.dart';
 import 'chats_view_model.dart';
 import 'device_chat_satisfaction_host.dart';
+import 'computer_connect/bot_conversations.dart';
 import 'computer_connect/chat_controls.dart';
+import 'computer_connect/computer_chat_visuals.dart';
 import 'computer_connect/chat_feed_view.dart';
 import 'computer_connect/file_browser_screen.dart';
 import 'computer_connect/file_screen.dart';
@@ -50,17 +54,16 @@ import 'computer_connect/transcript_file_opener.dart';
 import 'device_chat_attachment_uploader.dart';
 import 'turn_feedback/turn_feedback_footers.dart';
 
-/// Shown on the attach control while the computer is unreachable.
 const String kDeviceAttachmentsNeedReconnect =
     'Reconnect to your computer to attach files.';
 
-/// Remote Control's shared chat presentation, backed by device-link state.
 class DeviceChatScreen extends StatefulWidget {
   const DeviceChatScreen({
     super.key,
     required this.model,
     this.locationLabel,
     this.worktree,
+    this.botConversations,
     this.speechRecognizer,
     this.attachmentPicker,
     this.cachedTranscript,
@@ -68,16 +71,14 @@ class DeviceChatScreen extends StatefulWidget {
   });
   final DeviceChatsViewModel model;
 
-  /// Starts voice mode in the chat once it can: a call placed from the
-  /// computer screen.
   final bool startVoiceMode;
   final SpeechRecognizer? speechRecognizer;
 
-  /// Device pickers behind the composer's attach control. Null uses
-  /// [PlatformAttachmentPicker].
   final AttachmentPicker? attachmentPicker;
   final String? locationLabel;
   final WorktreeActivityContext? worktree;
+
+  final BotConversations? botConversations;
   final ({String chatKey, Widget preview})? cachedTranscript;
   @override
   State<DeviceChatScreen> createState() => _DeviceChatScreenState();
@@ -116,22 +117,18 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
     _composer.addListener(_draftChanged);
     widget.model.addListener(_syncSelectedChat);
     _syncSelectedChat();
-    // Android may have killed the app while a picker was open.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_attachments?.recoverLostMedia());
     });
     unawaited(widget.model.loadSettings());
   }
 
-  /// Files staged for the selected chat. A chat's files are stored in its
-  /// scope's attachments folder on the computer, and stay with that chat.
   ChatAttachmentController? _attachments;
   String? _attachmentsKey;
 
   void _syncSelectedChat() {
     final ref = widget.model.state?.ref;
     if (_openingTranscript?.chatKey != ref?.key) _openingTranscript = null;
-    // Keep staged files while a reconnect clears the selection.
     if (ref == null || ref.key == _attachmentsKey) return;
     final previous = _attachments;
     if (previous != null) _discardAttachments(previous);
@@ -143,7 +140,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
     )..addListener(_onAttachmentsChanged);
   }
 
-  /// Runs before each upload, so a retried file waits for the connection.
   Future<void> _prepareAttachmentUpload() async {
     if (!widget.model.online) {
       throw const DeviceLinkException(kDeviceAttachmentsNeedReconnect);
@@ -155,8 +151,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
     unawaited(attachments.discardAll().whenComplete(attachments.dispose));
   }
 
-  /// Surfaces a staging issue or an upload failure once; the strip can be
-  /// scrolled out of view.
   void _onAttachmentsChanged() {
     final attachments = _attachments;
     if (attachments == null || !mounted) return;
@@ -180,7 +174,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
     );
     if (sent || attachments == null || drafts.isEmpty) return;
     attachments.restore(drafts);
-    // The chat changed while sending: its files go with its discarded strip.
     if (!identical(_attachments, attachments)) {
       unawaited(attachments.discardAll());
     }
@@ -240,7 +233,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
     widget.model.setTranscriptVisible(false);
     widget.model.removeListener(_syncSelectedChat);
     if (_attachments case final attachments?) _discardAttachments(attachments);
-    // A send still in flight then discards its files if it is refused.
     _attachments = null;
     _composer.removeListener(_draftChanged);
     _composerSources.dispose();
@@ -303,12 +295,35 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
               .firstOrNull;
           if (tab != null) unawaited(_openFile(tab));
         },
+        more: switch (widget.botConversations) {
+          final bot? => BotConversationsSection(
+            conversations: bot,
+            shownScopeId: model.state?.ref.worktreeId,
+            onOpenPrimary: () => unawaited(model.open(bot.primary)),
+            onOpen: (entry) => unawaited(_openBotEntry(bot, entry)),
+          ),
+          null => null,
+        },
       ),
     );
   }
 
-  /// Finds the file's worktree root first, so the viewer can resolve the
-  /// files it links to.
+  Future<void> _openBotEntry(
+    BotConversations bot,
+    DeviceCoworkEntry entry,
+  ) async {
+    final route = ModalRoute.of(context);
+    final problem = await bot.open(
+      widget.model,
+      entry,
+      active: () => mounted && route?.isActive != false,
+    );
+    if (problem == null || !mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(problem)));
+  }
+
   Future<void> _openFile(ComputerFileTab tab) async {
     final model = widget.model;
     final messenger = ScaffoldMessenger.of(context);
@@ -340,7 +355,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
   @override
   Widget build(BuildContext context) => DeviceChatSatisfactionHost(
     model: widget.model,
-    // Agent links to files in a worktree chat open them in the viewer.
     child: TranscriptFileLinks(
       open: widget.worktree == null ? null : _openFileLink,
       files: _fileChecks,
@@ -380,8 +394,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
           : model.pendingQuestionsFor(state.ref.id);
       final openingTranscript = _openingTranscript;
       final cachedPreview = openingTranscript?.preview;
-      // An opening preview owns the transcript until hydration. The first
-      // Rust frame can replace Flutter's cached rows with an empty feed.
       final transcriptLoading =
           model.chats.loading &&
           (cachedPreview != null ||
@@ -455,16 +467,15 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
             model.settingsCatalogError != null)
           DeviceSettingsNotice(model: model),
       ];
-      final hasTabs = model.tabs.isNotEmpty;
-      // The overlay row holds the tabs button and the work bar. Its space is
-      // always reserved, so neither moves the transcript when it appears.
+      final hasTabs =
+          state != null &&
+          (model.tabs.isNotEmpty || widget.botConversations != null);
       const transcriptBottomInset = CanopyOverlayAction.stackOffset;
       return CanopyScaffold(
         scaffoldKey: _scaffoldKey,
         onEndDrawerChanged: (open) {
           _drawerOpen = open;
           _backHandlers?.remove(_consumeDrawerBack);
-          // The open drawer consumes Back before controls underneath it.
           if (open) _backHandlers?.add(_consumeDrawerBack);
           _syncVisibility();
           if (open && state != null) unawaited(model.activity.load(state.ref));
@@ -486,6 +497,21 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                     ),
                   ),
                 ),
+                onOpenPreview: switch (model.preview) {
+                  final preview? => () => unawaited(
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => ComputerPreviewScreen(
+                          preview: preview,
+                          projectId: state.ref.projectId,
+                          worktreeId: state.ref.worktreeId,
+                          computerName: model.connection.hostName,
+                        ),
+                      ),
+                    ),
+                  ),
+                  null => null,
+                },
               ),
         appBar: CanopyAppBar(
           leading: HomeMenuButton.maybeOf(context, designSystem: true),
@@ -500,7 +526,8 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
             location: 'Computer chat',
             text:
                 _locationTarget?.projectId == state?.ref.projectId &&
-                    _locationTarget?.worktreeId == state?.ref.worktreeId
+                    (widget.botConversations != null ||
+                        _locationTarget?.worktreeId == state?.ref.worktreeId)
                 ? widget.locationLabel
                 : null,
             computer: model.connection.hostName,
@@ -514,16 +541,11 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                 )
               : null,
         ),
-        // Voice mode wraps the whole body: its view covers the chat, and the
-        // composer gets its button and bar. Leaving the chat or the screen
-        // ends the call.
         body: VoiceModeBinding(
           connection: model.connection,
           chat: state?.ref,
           title: state?.title,
           bot: state?.bot,
-          // A question or decision renders in the chat: the view minimizes
-          // so it isn't hidden.
           attention: questions.isEmpty && state?.hasPendingDecision != true
               ? null
               : [
@@ -537,19 +559,21 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
             fit: StackFit.expand,
             children: [
               ExcludeSemantics(
-                // The view covers the chat.
                 excluding: voiceMode.view != null,
-                child: _body(
-                  context,
-                  voiceMode: voiceMode,
-                  notices: notices,
-                  questions: questions,
-                  transcriptLoading: transcriptLoading,
-                  openingTranscript: openingTranscript,
-                  cachedPreview: cachedPreview,
-                  hasTabs: hasTabs,
-                  transcriptBottomInset: transcriptBottomInset,
-                  sources: sources,
+                child: ChatVisualCover(
+                  covered: voiceMode.view != null,
+                  child: _body(
+                    context,
+                    voiceMode: voiceMode,
+                    notices: notices,
+                    questions: questions,
+                    transcriptLoading: transcriptLoading,
+                    openingTranscript: openingTranscript,
+                    cachedPreview: cachedPreview,
+                    hasTabs: hasTabs,
+                    transcriptBottomInset: transcriptBottomInset,
+                    sources: sources,
+                  ),
                 ),
               ),
               ?voiceMode.view,
@@ -577,7 +601,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
     final state = model.state;
     return Builder(
       builder: (context) => Padding(
-        // Only the feed scrolls under the app bar; loading centers below it.
         padding: CanopyScaffold.contentPaddingOf(
           context,
         ).copyWith(top: notices.isEmpty && !transcriptLoading ? 0 : null),
@@ -587,7 +610,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
               children: [
                 if (notices.isNotEmpty)
                   ConstrainedBox(
-                    // Cap tall notices without reserving unused flex space.
                     constraints: BoxConstraints(
                       maxHeight: constraints.maxHeight / 2,
                     ),
@@ -605,77 +627,81 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                                   key: ValueKey('device-transcript-loading'),
                                   label: 'Loading conversation…',
                                 )
-                              // The preview reserves the overlay row.
                               : openingTranscript.preview,
                         )
                       else if (state != null)
                         Positioned.fill(
-                          child: AttachmentThumbnailScope(
-                            thumbnails: model.attachmentThumbnails,
-                            child: DevicePipelineChatActivity(
-                              repository: model.activity.pipelines,
-                              ref: widget.worktree == null ? null : state.ref,
-                              online: model.online && model.chats.ready,
-                              builder: (footers) => DeviceTurnFeedbackFooters(
-                                ref: state.ref,
-                                header: state.header,
-                                workspaceKind: model.activity.workspaceKind(
-                                  state.ref.projectId,
-                                ),
-                                footers: footers,
-                                builder: (footers) => ComputerChatFeedView(
-                                  turnFooters: footers,
-                                  key: ValueKey(
-                                    'device-chat-transcript-${state.ref.key}',
+                          child: ComputerChatVisuals(
+                            feed: model.feed,
+                            online: model.online && model.chats.ready,
+                            child: AttachmentThumbnailScope(
+                              thumbnails: model.attachmentThumbnails,
+                              child: DevicePipelineChatActivity(
+                                repository: model.activity.pipelines,
+                                ref: widget.worktree == null ? null : state.ref,
+                                online: model.online && model.chats.ready,
+                                builder: (footers) => DeviceTurnFeedbackFooters(
+                                  ref: state.ref,
+                                  header: state.header,
+                                  workspaceKind: model.activity.workspaceKind(
+                                    state.ref.projectId,
                                   ),
-                                  chatId: state.ref.id,
-                                  onForkResponse: state.readOnly
-                                      ? null
-                                      : model.forkResponse,
-                                  forkEnabled:
-                                      model.online &&
-                                      model.chats.ready &&
-                                      !state.closed,
-                                  topContentInset: notices.isEmpty
-                                      ? CanopyScaffold.contentPaddingOf(
-                                          context,
-                                        ).top
-                                      : 0,
-                                  bottomActionInset: transcriptBottomInset,
-                                  feed: model.feed,
-                                  landingPlaceholder: cachedPreview,
-                                  onInitialLanding: () =>
-                                      _openingTranscript = null,
-                                  onToggleTurn: model.toggleTurn,
-                                  onLoadOlder:
-                                      state.header?.hasOlder == true &&
-                                          model.online
-                                      ? () => unawaited(model.chats.loadOlder())
-                                      : null,
-                                  loadingOlder: model.chats.loadingOlder,
-                                  trailing: [
-                                    for (final question in questions)
-                                      PendingQuestionCard(
-                                        key: ValueKey(
-                                          'question-${question.requestId}',
-                                        ),
-                                        request: question,
-                                        onSubmit:
-                                            model.online && !model.deciding
-                                            ? (answers) => unawaited(
-                                                model.answer(
-                                                  question.requestId,
-                                                  answers,
-                                                ),
-                                              )
-                                            : null,
-                                        onDismiss: () => unawaited(
-                                          model.dismissQuestion(
-                                            question.requestId,
+                                  footers: footers,
+                                  builder: (footers) => ComputerChatFeedView(
+                                    turnFooters: footers,
+                                    key: ValueKey(
+                                      'device-chat-transcript-${state.ref.key}',
+                                    ),
+                                    chatId: state.ref.id,
+                                    onForkResponse: state.readOnly
+                                        ? null
+                                        : model.forkResponse,
+                                    forkEnabled:
+                                        model.online &&
+                                        model.chats.ready &&
+                                        !state.closed,
+                                    topContentInset: notices.isEmpty
+                                        ? CanopyScaffold.contentPaddingOf(
+                                            context,
+                                          ).top
+                                        : 0,
+                                    bottomActionInset: transcriptBottomInset,
+                                    feed: model.feed,
+                                    landingPlaceholder: cachedPreview,
+                                    onInitialLanding: () =>
+                                        _openingTranscript = null,
+                                    onToggleTurn: model.toggleTurn,
+                                    onLoadOlder:
+                                        state.header?.hasOlder == true &&
+                                            model.online
+                                        ? () =>
+                                              unawaited(model.chats.loadOlder())
+                                        : null,
+                                    loadingOlder: model.chats.loadingOlder,
+                                    trailing: [
+                                      for (final question in questions)
+                                        PendingQuestionCard(
+                                          key: ValueKey(
+                                            'question-${question.requestId}',
+                                          ),
+                                          request: question,
+                                          onSubmit:
+                                              model.online && !model.deciding
+                                              ? (answers) => unawaited(
+                                                  model.answer(
+                                                    question.requestId,
+                                                    answers,
+                                                  ),
+                                                )
+                                              : null,
+                                          onDismiss: () => unawaited(
+                                            model.dismissQuestion(
+                                              question.requestId,
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
@@ -694,10 +720,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                             onPressed: _tabs,
                           ),
                         ),
-                      // Work floats in the overlay row beside the tabs
-                      // button, so it never pushes the composer or the
-                      // transcript when it arrives. Keyed, so the
-                      // tabs button coming and going never remounts it.
                       Positioned(
                         key: const ValueKey('chat-work-overlay'),
                         left: CanopyOverlayAction.gutter,
@@ -727,7 +749,6 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                 VoiceComposerBinding(
                   draft: _composer,
                   target: state?.ref.key,
-                  // Dictation stops while voice mode has the microphone.
                   active:
                       model.online &&
                       state?.closed != true &&

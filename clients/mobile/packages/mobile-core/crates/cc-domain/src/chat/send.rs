@@ -1,18 +1,10 @@
-//! Sends to one computer's chats (P5b), ported from the write half of
-//! `device_link/chats/repository.dart` (now `dart_sender.dart`): one
-//! unconfirmed send per computer, a UUID v4 sent as both message ids,
-//! confirmation by message id, `lastAcceptedUserMessageId` or
-//! `queuedMessageIds`, the 32,000-unit limit, the tab settings copied into
-//! the send, and the release of an attempt whose chat closed. A
-//! transmitted send is never retried automatically: the user retries the
-//! same attempt (same ids and files).
 use super::{ChatRef, ChatState, trim};
 use crate::dart::{Dv, DvMap};
 
-/// `text.length > 32000` (UTF-16 code units).
+pub const NOT_SENT: &str = "external.chat_message_not_sent";
+
 pub const MAX_TEXT_UNITS: usize = 32_000;
 
-/// The tab settings a send carries, in Dart's order.
 pub const SETTINGS_KEYS: [&str; 15] = [
     "model",
     "modelSelectionMode",
@@ -31,31 +23,23 @@ pub const SETTINGS_KEYS: [&str; 15] = [
     "subscriptionBillingOverride",
 ];
 
-/// One send attempt (`DeviceChatPendingSend`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSend {
     pub chat: ChatRef,
     pub id: String,
     pub text: String,
     pub dictated: bool,
-    /// Files already stored on the computer; a retry sends the same paths.
     pub attachment_paths: Vec<String>,
 }
 
-/// Why a send was not made (nothing was sent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendRefusal {
-    /// Not ready, no chat, a closed chat or a send in flight.
     NotReady,
-    /// Empty without files, or longer than [`MAX_TEXT_UNITS`].
     TooLong,
-    /// Another attempt is unconfirmed.
     PreviousUnconfirmed,
-    /// A retry from another chat, of other text, or with nothing pending.
     OpenOriginal,
 }
 
-/// A send the host asks for.
 #[derive(Debug, Clone, Copy)]
 pub struct SendRequest<'a> {
     pub text: &'a str,
@@ -64,8 +48,6 @@ pub struct SendRequest<'a> {
     pub attachment_paths: &'a [String],
 }
 
-/// The attempt `request` makes, in Dart's check order; `new_id` names a
-/// new one.
 pub fn attempt(
     ready: bool,
     state: Option<&ChatState>,
@@ -110,7 +92,10 @@ pub fn attempt(
     }
 }
 
-/// The tab settings a send of `tab` carries (non-null values).
+pub fn drop_refused(pending: &mut Option<PendingSend>, attempt: &PendingSend) -> bool {
+    pending.take_if(|p| p.id == attempt.id).is_some()
+}
+
 pub fn send_settings(tab: &DvMap) -> Vec<(&'static str, Dv)> {
     SETTINGS_KEYS
         .iter()
@@ -122,9 +107,6 @@ pub fn send_settings(tab: &DvMap) -> Vec<(&'static str, Dv)> {
 }
 
 impl ChatState {
-    /// `containsUserMessage`: a user message with the id, the tab's
-    /// `lastAcceptedUserMessageId` or the runtime's `queuedMessageIds`.
-    /// A message without a valid id never matches (Dart threw there).
     pub fn contains_user_message(&self, id: &str) -> bool {
         self.messages
             .iter()
@@ -137,7 +119,6 @@ impl ChatState {
     }
 }
 
-/// `_readerChanged`: the selected chat confirms `pending`.
 pub fn confirms(state: Option<&ChatState>, hydrating: bool, pending: &PendingSend) -> bool {
     !hydrating
         && state.is_some_and(|s| {
@@ -145,8 +126,6 @@ pub fn confirms(state: Option<&ChatState>, hydrating: bool, pending: &PendingSen
         })
 }
 
-/// `_releaseClosedSend`: `pending`'s chat is closed in the selected scope,
-/// so the attempt is dropped (its draft is kept).
 pub fn released(
     state: Option<&ChatState>,
     pending: &PendingSend,

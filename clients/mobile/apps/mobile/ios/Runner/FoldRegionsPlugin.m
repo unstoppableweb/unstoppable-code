@@ -1,7 +1,6 @@
 #import "FoldRegionsPlugin.h"
 #import <UIKit/UIKit.h>
 
-// Keep older SDK builds working; only iOS 27.1 can supply reserved regions.
 @interface FoldRegionObserver : UIView
 @property(nonatomic, copy) FlutterEventSink sink;
 @property(nonatomic, copy) NSDictionary *lastSnapshot;
@@ -19,7 +18,6 @@
       __weak FoldRegionObserver *weakSelf = self;
       UIHingeInteraction *hinge = [[UIHingeInteraction alloc]
           initWithUpdateHandler:^(UIHingeInteraction *interaction, UIHingeInteractionUpdate *update) {
-            // Query after UIKit has applied the corresponding scene geometry.
             [weakSelf setNeedsLayout];
           }];
       [self addInteraction:hinge];
@@ -63,7 +61,6 @@ static NSDictionary *RectSnapshot(CGRect frame) {
     for (UIViewReservedRegion *region in
          [self reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind]) {
       if (!region.isActive) continue;
-      // UIKit includes the interactive-content margin in this frame.
       [regions addObject:RectSnapshot(region.frame)];
     }
     for (UIViewReservedRegion *region in

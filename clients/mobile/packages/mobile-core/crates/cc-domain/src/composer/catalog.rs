@@ -1,20 +1,10 @@
-//! The composer's catalogs from existing desktop reads
-//! (`DeviceChatComposerRepository`, `device_link/chats/composer.dart`, and
-//! `deviceComposerCatalog`, `composer_catalog.dart`): the plugin picker's
-//! catalog, the chat's plugin selections and the invocable inventory.
-//! Paths, install state and credentials are not presentation data.
 use crate::chat::{ChatRef, Thrown, link_string, object};
 use crate::dart::{Dv, DvMap};
 
-/// Why a composer read failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogError {
-    /// The reply had the wrong shape (`deviceLinkObject`, a cast or a
-    /// `FormatException`).
     Thrown(Thrown),
-    /// `_data`: the call did not succeed ("Couldn't load choices…").
     NoData,
-    /// The chat is a file tab or archived ("The chat is closed…").
     Closed,
 }
 
@@ -24,7 +14,6 @@ impl From<Thrown> for CatalogError {
     }
 }
 
-/// `_data`: `{success: true, data}`.
 pub fn data(value: &Dv) -> Result<&Dv, CatalogError> {
     let result = object(value)?;
     if !result.get("success").is_true() || !result.contains_key("data") {
@@ -33,7 +22,6 @@ pub fn data(value: &Dv) -> Result<&Dv, CatalogError> {
     Ok(result.get("data"))
 }
 
-/// `_rows`: a list of maps; anything else is a `FormatException`.
 fn rows(value: &Dv) -> Result<Vec<&DvMap>, Thrown> {
     let items = match value {
         Dv::List(items) => items,
@@ -50,7 +38,6 @@ fn map(entries: Vec<(&str, Dv)>) -> Dv {
     Dv::Map(out)
 }
 
-/// `deviceComposerCatalog`: the input of `ComposerPluginCatalog.fromJson`.
 pub fn plugin_catalog(
     collections: &Dv,
     skills: &Dv,
@@ -78,7 +65,6 @@ pub fn plugin_catalog(
     for marketplace in marketplaces {
         for plugin in rows(marketplace.get("plugins"))? {
             let support = object(plugin.get("providerSupport"))?;
-            // Missing support is unknown, not permission to enable it.
             let claude = support.get("claude").is_str("native");
             let codex = matches!(support.get("codex").as_str(), Some("native" | "compat"));
             plugin_rows.push(map(vec![
@@ -113,8 +99,6 @@ pub fn plugin_catalog(
     ]))
 }
 
-/// `snapshot`: the chat tab's revision, model, harness and plugin
-/// selections (`None` when absent) from `chat:get-state`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub revision: i64,
@@ -123,7 +107,6 @@ pub struct Snapshot {
     pub selections: Option<DvMap>,
 }
 
-/// `snapshot(ref)`.
 pub fn snapshot(chat: &ChatRef, state: &Dv) -> Result<Snapshot, CatalogError> {
     let result = object(state)?;
     let file = object(result.get("tabsFile"))?;
@@ -159,7 +142,6 @@ pub fn snapshot(chat: &ChatRef, state: &Dv) -> Result<Snapshot, CatalogError> {
     })
 }
 
-/// One invocable row (`ComposerCommand` of a raw inventory entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
     pub name: String,
@@ -168,8 +150,6 @@ pub struct Command {
     pub entry_id: String,
 }
 
-/// `inventory(harness)`: the rows for `harness` and whether a later load
-/// can change them (stale or rebuilding).
 pub fn inventory(harness: &str, reply: &Dv) -> Result<(Vec<Command>, bool), CatalogError> {
     let result = object(data(reply)?)?;
     let (Dv::List(entries), Dv::Bool(stale), Dv::Bool(rebuilding)) = (

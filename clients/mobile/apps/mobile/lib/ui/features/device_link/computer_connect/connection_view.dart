@@ -18,13 +18,6 @@ import 'setup_policy.dart';
 import 'setup_progress.dart';
 import 'setup_radar.dart';
 
-/// Saved and available computers share one list in setup and the switcher.
-/// Relay access comes from the sign-in session through
-/// [ComputerAccountModel]; this view never asks for a credential.
-///
-/// Setup searches on arrival and again when the app returns to the
-/// foreground, then walks the person through the computers found, the
-/// pairing code and, on first setup, a connected screen before Home.
 class ComputerConnectionView extends StatefulWidget {
   const ComputerConnectionView({super.key, required this.account});
   final ComputerAccountModel account;
@@ -37,8 +30,6 @@ class _ComputerConnectionViewState extends State<ComputerConnectionView>
     with WidgetsBindingObserver {
   final _completion = SetupCompletion();
 
-  /// Setup completed while another route covered this view; the connected
-  /// screen shows once the view is in front again.
   bool _connectedPending = false;
   bool _searchedOnArrival = false;
   bool _shown = true;
@@ -56,10 +47,6 @@ class _ComputerConnectionViewState extends State<ComputerConnectionView>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // Home and the Orchestrator tab may both hold setup (an IndexedStack on
-    // phones, Offstage panes with tickers off on tablets), and a pushed
-    // Computers page can sit above Home's. Only the one in front acts: it
-    // searches on arrival and shows the connected screen.
     final shown =
         Visibility.of(context) &&
         TickerMode.valuesOf(context).enabled &&
@@ -89,8 +76,6 @@ class _ComputerConnectionViewState extends State<ComputerConnectionView>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // After every observer has heard the resume, so the account has queued
-    // its own resume ahead of this search.
     if (state == AppLifecycleState.resumed) scheduleMicrotask(() => _search());
   }
 
@@ -109,8 +94,6 @@ class _ComputerConnectionViewState extends State<ComputerConnectionView>
     if (!_searchedOnArrival) _searchedOnArrival = _search();
   }
 
-  /// The same search the Find computers button runs, once nothing is in
-  /// flight and the saved computers have been read. True when it started.
   bool _search() {
     final account = _account;
     if (!_visible ||
@@ -125,8 +108,6 @@ class _ComputerConnectionViewState extends State<ComputerConnectionView>
     return true;
   }
 
-  /// Home replaces setup on the next frame, so the connected screen goes on
-  /// the root navigator above it.
   void _showConnected() {
     if (!_visible) {
       _connectedPending = true;
@@ -166,8 +147,6 @@ class _ComputerConnectionViewState extends State<ComputerConnectionView>
     listenable: _account,
     builder: (context, _) {
       final account = _account;
-      // Local restore decides whether setup is needed. Do not flash setup
-      // before a returning person's saved computer has been read.
       if (!account.ready && account.busy) return const SizedBox.shrink();
       final rows = account.setupRows;
       final notice = account.notice;
@@ -197,7 +176,6 @@ class _ComputerConnectionViewState extends State<ComputerConnectionView>
     },
   );
 
-  /// The label of the button that searches, as it reads in each state.
   String get _searchLabel => _account.notice != null || _account.accessDenied
       ? 'Try again'
       : 'Search again';

@@ -8,9 +8,6 @@ import 'package:provider/provider.dart';
 
 import 'chats_view_model.dart';
 
-/// True when nothing on a computer chat competes with a prompt: connected,
-/// with a transcript, idle, nothing being sent, nothing awaiting the user, and
-/// no error or delivery notice showing.
 bool deviceChatIsQuiet(DeviceChatsViewModel model) {
   final state = model.state;
   return state != null &&
@@ -28,10 +25,6 @@ bool deviceChatIsQuiet(DeviceChatsViewModel model) {
       state.runtimeError == null;
 }
 
-/// Counts the computer chat's successful turns toward the satisfaction prompt
-/// and presents it (surface `remote_chat`) once the chat is quiet and its
-/// route is on top. A pass-through when no [SatisfactionPromptController] is
-/// provided.
 class DeviceChatSatisfactionHost extends StatefulWidget {
   const DeviceChatSatisfactionHost({
     super.key,
@@ -93,8 +86,6 @@ class _DeviceChatSatisfactionHostState
   }
 
   @override
-  // One tree shape with or without a controller, so the chat keeps its state;
-  // without one, SatisfactionPromptHost is inert.
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.model,
     builder: (context, child) => SatisfactionPromptHost(

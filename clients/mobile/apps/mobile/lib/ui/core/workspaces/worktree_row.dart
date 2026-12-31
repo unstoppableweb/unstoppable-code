@@ -12,13 +12,6 @@ import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/workspaces/workspace_navigation_row.dart';
 
-/// Desktop's classic two-line sidebar row (`WorktreeRow.tsx`, see
-/// docs/sidebar-worktree-status.md): one leading status glyph, the working
-/// spinner and one attention dot after the title, then the branch with the
-/// done label or PR badge, and diff counters. On the phone the title says
-/// what the task is: the worktree's label, else its latest chat's title,
-/// else the branch; and the worktree id is left out (a deliberate mobile
-/// divergence recorded in the parity registry).
 class WorktreeRow extends StatelessWidget {
   const WorktreeRow({
     super.key,
@@ -31,12 +24,9 @@ class WorktreeRow extends StatelessWidget {
 
   final RemoteWorktree worktree;
 
-  /// The worktree's latest chat title, its title when it has no label.
   final String? chatTitle;
   final bool needsAnswer;
 
-  /// A code-graph build is in flight. Only hosts that observe build pushes
-  /// can say so.
   final bool codeGraphBuilding;
   final VoidCallback? onTap;
 
@@ -47,7 +37,6 @@ class WorktreeRow extends StatelessWidget {
     final done = isWorktreeDone(worktree);
     final pr = _prBadge(worktree.prStatuses);
     final title = worktreeRowTitle(worktree, chatTitle: chatTitle);
-    // A row titled by its branch doesn't repeat it.
     final lead = title == worktree.branch ? null : worktree.branch;
     final metadataStyle = theme.textTheme.bodySmall?.copyWith(
       color: theme.colorScheme.onSurfaceVariant,
@@ -58,8 +47,6 @@ class WorktreeRow extends StatelessWidget {
       colors,
       codeGraphBuilding: codeGraphBuilding,
     );
-    // Promotion fallbacks claim the leading slot only when nothing above
-    // them does; the promoted subject leaves the subtitle.
     final promoted = leading == null ? fallbacks.firstOrNull : null;
     final badges = promoted == null ? fallbacks : fallbacks.skip(1).toList();
     final doneGlyph = done && leading == null && promoted == null
@@ -73,12 +60,9 @@ class WorktreeRow extends StatelessWidget {
     return WorkspaceNavigationRow(
       onTap: onTap,
       title: title,
-      // Unread rows read strong at the same metrics, so nothing moves.
       titleStyle: (unread ? AppTypography.strongTitle : _titleStyle).copyWith(
         color: AppColors.of(context).foreground,
       ),
-      // The status glyph trails the title with the activity and attention
-      // marks, so every row's title starts in the project name's column.
       titleSignals: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -155,7 +139,6 @@ class WorktreeRow extends StatelessWidget {
               if (hasDiff) ...[
                 const SizedBox(width: 8),
                 ConstrainedBox(
-                  // Leave room for the branch even with large diffs.
                   constraints: BoxConstraints(
                     maxWidth: constraints.maxWidth * 0.6,
                   ),
@@ -178,8 +161,6 @@ final _titleStyle = AppTypography.emphasis.copyWith(
   height: 20 / 15,
 );
 
-/// The row's title: the worktree's label, else [chatTitle], else the
-/// branch.
 String worktreeRowTitle(RemoteWorktree worktree, {String? chatTitle}) {
   for (final candidate in [worktree.label, chatTitle]) {
     final text = candidate?.trim();
@@ -188,8 +169,6 @@ String worktreeRowTitle(RemoteWorktree worktree, {String? chatTitle}) {
   return worktree.branch;
 }
 
-/// Desktop `isWorktreeDone`: the saved done status, or for rows without a
-/// status, every known PR merged.
 bool isWorktreeDone(RemoteWorktree worktree) {
   if (worktree.status == 'done') return true;
   if (worktree.status != null) return false;
@@ -207,7 +186,6 @@ List<InlineSpan> _statusSpans(
   required TextStyle? style,
   required StatusColors colors,
 }) {
-  // Desktop keeps the subtitle's weight and changes only the ink.
   TextStyle? ink(Color color) => style?.copyWith(color: color);
   const separator = TextSpan(text: ' · ');
   if (worktree.mergeProgressLabel case final progress?) {
@@ -263,9 +241,6 @@ class _RowSignal {
   );
 }
 
-// Desktop leading chain above the promotion fallbacks: pipeline paused,
-// unseen result or running, then a waiting question. A tool approval is
-// dot-only by design.
 _RowSignal? _leadingSignal(
   RemoteWorktree worktree,
   StatusColors colors, {
@@ -287,8 +262,6 @@ _RowSignal? _leadingSignal(
   return null;
 }
 
-// Desktop promotion fallbacks for subjects a snapshot carries, in priority
-// order. Running scripts and hooks use the info ink, shared with unread.
 List<_RowSignal> _fallbackSignals(
   RemoteWorktree worktree,
   StatusColors colors, {
@@ -328,8 +301,6 @@ List<_RowSignal> _fallbackSignals(
     ),
 ];
 
-// The quiet-state fallback: a green check, or the purple merge glyph when
-// every known PR merged.
 _RowSignal _doneSignal(RemoteWorktree worktree, StatusColors colors) =>
     _allMerged(worktree.prStatuses)
     ? _RowSignal('Merged', glyph: CanopyGlyph.mergedSimple, tint: colors.merged)
@@ -350,7 +321,6 @@ class _TitleSignals extends StatelessWidget {
       _ => null,
     };
     final background = worktree.backgroundTasks ?? 0;
-    // Activity spins in the primary ink, as desktop's comet draws it.
     final activity = AppColors.of(context).foreground;
     final spinner = setup != null
         ? (setup, activity)
@@ -364,8 +334,6 @@ class _TitleSignals extends StatelessWidget {
             colors.neutral,
           )
         : null;
-    // One severity dot: question, tool approval, unseen pipeline failure,
-    // unread, unseen pipeline result.
     final attention = switch (worktree.pipelineStatus) {
       _ when needsAnswer => (PendingQuestionIndicator.message, colors.warning),
       _ when worktree.awaitingApproval == true => (
@@ -396,8 +364,6 @@ class _TitleSignals extends StatelessWidget {
               child: Tooltip(
                 key: const ValueKey('worktree-working'),
                 message: spinner.$1,
-                // The agent's work reads as the working dots Home's rows
-                // share; setup and background tasks keep the spinner.
                 child: setup == null && worktree.isWorking
                     ? CanopyWorkingDots(
                         semanticsLabel: spinner.$1,
@@ -430,8 +396,6 @@ class _TitleSignals extends StatelessWidget {
   }
 }
 
-/// Desktop's approval check after the PR label: neutral until mergeable,
-/// then warning with unresolved comments, otherwise success.
 class _PrApproval extends StatelessWidget {
   const _PrApproval({required this.approval});
   final ({bool mergeReady, bool unresolved}) approval;
@@ -467,8 +431,6 @@ class _PrApproval extends StatelessWidget {
   }
 }
 
-/// The merge queue glyph replaces the approval check of a queued PR. A
-/// tooltip is not a semantics label, so the glyph names its state itself.
 class _PrMergeQueue extends StatelessWidget {
   const _PrMergeQueue({required this.queue});
   final RemotePrMergeQueue queue;
@@ -495,9 +457,6 @@ class _PrMergeQueue extends StatelessWidget {
   }
 }
 
-/// Desktop `derivePrBadgeStatus` for rows that are not done: the open PR
-/// (`PR #N`, or `N PRs` across repositories) tinted by its checks, else the
-/// terminal PR in the secondary ink. A queued PR reads as pending.
 class _PrBadge {
   const _PrBadge(this.label, this._kind, {this.mergeQueue, this.approval});
 
@@ -522,7 +481,6 @@ _PrBadge? _prBadge(List<RemoteWorktreePr> statuses) {
       .where((pr) => pr.state == 'open' || pr.state == 'draft')
       .toList();
   if (open.isEmpty) {
-    // `state` is an open wire set: only explicit terminal states get a badge.
     final terminal = statuses
         .where((pr) => pr.state == 'merged' || pr.state == 'closed')
         .toList();
@@ -535,8 +493,6 @@ _PrBadge? _prBadge(List<RemoteWorktreePr> statuses) {
     );
   }
   final first = open.first;
-  // A draft keeps its marker: the secondary ink alone does not distinguish
-  // it from an open PR without checks.
   final label = statuses.length > 1
       ? '${open.length} ${open.length == 1 ? 'PR' : 'PRs'}'
       : first.state == 'draft'
@@ -561,8 +517,6 @@ _PrBadge? _prBadge(List<RemoteWorktreePr> statuses) {
         : 'none',
     approval: approved
         ? (
-            // Desktop `isMergeReady`: open, approved, passing checks and no
-            // conflicts (queued PRs are handled above).
             mergeReady: open.every(
               (pr) =>
                   pr.state == 'open' &&
@@ -577,14 +531,12 @@ _PrBadge? _prBadge(List<RemoteWorktreePr> statuses) {
   );
 }
 
-/// Desktop's condensed sidebar count: `1234` -> `1k`, `1234567` -> `1M`.
 String condensedDiffCount(int value) => value >= 1000000
     ? '${value ~/ 1000000}M'
     : value >= 1000
     ? '${value ~/ 1000}k'
     : '$value';
 
-/// Plain counters inherit the subtitle's typography and have no pill surface.
 class _DiffCounters extends StatelessWidget {
   const _DiffCounters({required this.insertions, required this.deletions});
   final int insertions;
@@ -630,8 +582,6 @@ String _pipelineTooltip(RemoteWorktreePipelineStatus status) =>
       RemoteWorktreePipelineStatus.paused => 'Pipeline paused',
     };
 
-// Desktop pipeline glyph vocabulary: one glyph, tinted by state. Running is
-// a static secondary glyph (only the agent gets a spinner, CAN-2808).
 Color _pipelineColor(
   RemoteWorktreePipelineStatus status,
   StatusColors colors,

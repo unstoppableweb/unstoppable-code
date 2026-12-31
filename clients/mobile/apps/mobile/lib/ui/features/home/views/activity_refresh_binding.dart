@@ -3,13 +3,6 @@ import 'package:mobile/ui/features/home/home_tab.dart';
 import 'package:mobile/ui/features/home/home_tab_controller.dart';
 import 'package:provider/provider.dart';
 
-/// Calls [refresh] when the user comes back to Activity: on every Activity
-/// selection, including reselection and the push-tap fallback, and when the
-/// app resumes while Activity is selected.
-///
-/// Without a [HomeTabController] (a standalone feed) every resume counts.
-/// The feed joins overlapping reloads, so simultaneous signals cost one
-/// request.
 class ActivityRefreshBinding extends StatefulWidget {
   const ActivityRefreshBinding({
     super.key,
@@ -17,9 +10,6 @@ class ActivityRefreshBinding extends StatefulWidget {
     required this.child,
   });
 
-  /// Reloads Activity. It receives this binding's context, so it reaches the
-  /// feed of the current account context. The app composition owns the feed,
-  /// so the home feature does not import it.
   final void Function(BuildContext context) refresh;
 
   final Widget child;
@@ -44,8 +34,6 @@ class _ActivityRefreshBindingState extends State<ActivityRefreshBinding>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // The shell replaces its controller when the visible tab set changes, so
-    // follow the current one.
     final tabs = Provider.of<HomeTabController?>(context);
     if (identical(tabs, _tabs)) return;
     _tabs?.removeListener(_onTabSelected);

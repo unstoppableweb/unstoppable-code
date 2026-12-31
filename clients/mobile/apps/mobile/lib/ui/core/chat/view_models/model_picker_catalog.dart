@@ -1,15 +1,8 @@
-/// Shared with Remote Control. Computer Connect uses the Rust port in
-/// cc-domain::composer (picker); keep both in step until cleanup C5.
 library;
 
 import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/data/models/model_routing_availability.dart';
 
-/// Pure model-picker policy, mirroring the desktop composer picker
-/// (`ModelPickerMenu` harness browser): tabs, vendor sections, Legacy
-/// partitioning, fuzzy search and row explanations. Widgets only render it.
-
-/// Harness tabs, in desktop rail order after All models.
 enum ModelPickerTab {
   all('All models'),
   claude('Claude'),
@@ -22,7 +15,6 @@ enum ModelPickerTab {
 
   final String label;
 
-  /// The tab for a harness or provider id; unknown ids belong to Other.
   static ModelPickerTab forHarness(String? harness) => switch (harness) {
     'claude' => claude,
     'codex' => codex,
@@ -35,7 +27,6 @@ enum ModelPickerTab {
       values.where((tab) => tab.name == name).firstOrNull;
 }
 
-/// One titled group of rows. [legacy] rows sit in a collapsed group at the end.
 class ModelPickerSection {
   const ModelPickerSection({
     required this.key,
@@ -67,7 +58,6 @@ const _vendorLabels = {
   'qwen': 'Qwen',
 };
 
-/// Desktop vendor heading. The ticket shows Anthropic as Claude.
 String modelVendorLabel(String vendor) {
   final normalized = vendor.trim().toLowerCase();
   if (normalized.isEmpty) return 'Other';
@@ -75,7 +65,6 @@ String modelVendorLabel(String vendor) {
       '${normalized[0].toUpperCase()}${normalized.substring(1)}';
 }
 
-/// Desktop provider (harness) label.
 String modelProviderLabel(String provider) => switch (provider) {
   'claude' => 'Claude',
   'codex' => 'Codex',
@@ -86,7 +75,6 @@ String modelProviderLabel(String provider) => switch (provider) {
   _ => 'Model',
 };
 
-/// Desktop compact context window: `200K`, `1M`, `1.5M`.
 String? formatModelContextWindow(int? tokens) {
   if (tokens == null || tokens <= 0) return null;
   String compact(double value, String suffix) {
@@ -101,18 +89,14 @@ String? formatModelContextWindow(int? tokens) {
   return '$tokens';
 }
 
-/// Rows billed to AI Credits carry the `AI credits` tag.
 bool modelUsesAiCredits(ModelOption row) => row.source == 'ai-gateway';
 
-/// The harness that runs [row]: its declared harness, else its source, else
-/// its provider.
 String modelRowHarness(ModelOption row) {
   final source = row.source;
   return row.harness ??
       (source != null && source != 'ai-gateway' ? source : row.provider);
 }
 
-/// A captured runtime describes the selected chat, not every candidate model.
 String? modelCandidateHarness(ModelOption row, String? lockedHarness) =>
     lockedHarness != null &&
         (modelRowHarness(row) == lockedHarness ||
@@ -120,20 +104,15 @@ String? modelCandidateHarness(ModelOption row, String? lockedHarness) =>
     ? lockedHarness
     : null;
 
-/// The harness id that owns [row]'s tab. Like desktop, a native catalog source
-/// keeps its tab even when another harness runs the row.
 String modelRowTabHarness(ModelOption row) => switch (row.source) {
   'ai-gateway' => modelRowHarness(row),
   final String source => source,
   null => row.provider,
 };
 
-/// The tab that owns [row].
 ModelPickerTab modelRowTab(ModelOption row) =>
     ModelPickerTab.forHarness(modelRowTabHarness(row));
 
-/// Whether [harness] is connected on the host. Cursor is a managed runtime
-/// that must be confirmed; the others are optimistic when unknown.
 bool modelHarnessConnected(
   ModelPickerTab tab,
   ProviderAvailability? availability,
@@ -145,12 +124,9 @@ bool modelHarnessConnected(
   ModelPickerTab.all || ModelPickerTab.other => true,
 };
 
-/// Disconnected-harness guidance, adapted from the web Portal picker.
 String modelHarnessConnectHint(ModelPickerTab tab) =>
     'Connect ${tab.label} in the desktop app to use it here.';
 
-/// The tabs to show: All, then tabs with rows or a known disconnected state.
-/// Connected tabs come first; disconnected tabs come last.
 List<ModelPickerTab> modelPickerTabs(
   List<ModelOption> rows,
   ProviderAvailability? availability,
@@ -168,7 +144,6 @@ List<ModelPickerTab> modelPickerTabs(
   ];
 }
 
-/// The host explicitly reported [tab]'s harness as not connected.
 bool _reportedDisconnected(
   ModelPickerTab tab,
   ProviderAvailability? availability,
@@ -180,7 +155,6 @@ bool _reportedDisconnected(
   ModelPickerTab.all || ModelPickerTab.other => false,
 };
 
-/// Why [row] cannot be picked, or null when it can.
 String? modelRowDisabledReason(
   ModelOption row, {
   required ProviderAvailability? availability,
@@ -191,8 +165,6 @@ String? modelRowDisabledReason(
       !modelHarnessConnected(tab, availability)) {
     return modelHarnessConnectHint(tab);
   }
-  // Copilot rows sit under Other models; like the web Portal picker, they
-  // need the host to confirm that Copilot is connected.
   if ([row.provider, row.harness, row.source].contains('copilot') &&
       !(availability?.isAvailable('copilot') ?? false)) {
     return 'Connect Copilot in the desktop app to use it here.';
@@ -223,33 +195,22 @@ String? modelRowDisabledReason(
   return null;
 }
 
-/// The server's model library access (`CloudModelCatalog.modelLibrary`) when
-/// it locks models until the user signs in (CAN-2872); null otherwise. A
-/// purchase-only lock is not one: mobile has no purchase flow.
 String? modelLibrarySignInLock(String? access) => switch (access) {
   'needs_sign_in' || 'needs_sign_in_then_purchase' => access,
   _ => null,
 };
 
-/// The visible remedy on a sign-in-locked row, in place of its credits tag,
-/// like the web picker's `modelLibraryUnlockLabel`; null for anything else.
 String? modelLibraryUnlockLabel(String? lock) =>
     modelLibraryUnlockHint(lock) == null ? null : 'Sign in';
 
-/// The row hint for a sign-in lock, worded like the web and desktop pickers'
-/// `modelLibraryUnlockHint`; null for anything else.
 String? modelLibraryUnlockHint(String? lock) => switch (lock) {
   'needs_sign_in' => 'Unlock with sign-in',
   'needs_sign_in_then_purchase' => 'Unlock with sign-in and a credits purchase',
   _ => null,
 };
 
-/// The picker's Auto row: whether it is selected and why it cannot be picked.
 typedef ModelAutoRow = ({bool selected, String? reason});
 
-/// The Auto row for a host that supports Auto, or null when it is hidden.
-/// Mirrors the desktop and web pickers: a chat already in Auto keeps its row,
-/// and fewer than two pickable models (Agents excluded) make Auto pointless.
 ModelAutoRow? modelAutoRow({
   required bool selected,
   required ModelRoutingAvailability availability,
@@ -281,8 +242,6 @@ ModelAutoRow? modelAutoRow({
   );
 }
 
-/// Sections for [tab] when not searching. Agents come first; a harness tab
-/// keeps only its own Agents, like the desktop `sectionsForHarness`.
 List<ModelPickerSection> modelPickerSections(
   List<ModelOption> rows,
   ModelPickerTab tab,
@@ -312,7 +271,6 @@ List<ModelPickerSection> modelPickerSections(
   return sections;
 }
 
-/// Search results grouped by harness tab. Empty when nothing matches.
 List<ModelPickerSection> modelPickerSearch(
   List<ModelOption> rows,
   String query,
@@ -338,9 +296,6 @@ List<ModelPickerSection> modelPickerSearch(
   ];
 }
 
-/// Desktop fuzzy score over label, id and vendor: lower is better, and
-/// infinity means no match. A contiguous match scores its index; otherwise an
-/// in-order subsequence scores 100 plus its gaps.
 double fuzzyModelScore(ModelOption row, String query) {
   final needle = query.trim().toLowerCase();
   if (needle.isEmpty) return 0;
@@ -358,8 +313,6 @@ double fuzzyModelScore(ModelOption row, String query) {
   return 100.0 + gaps;
 }
 
-/// Desktop section key: Cursor and Ollama keep their own heading; other rows
-/// group by declared vendor, and undeclared vendors go to Other models.
 (String, String) _sectionOf(ModelOption row) {
   if (row.provider == 'cursor' &&
       (row.source == null || row.source == 'cursor')) {

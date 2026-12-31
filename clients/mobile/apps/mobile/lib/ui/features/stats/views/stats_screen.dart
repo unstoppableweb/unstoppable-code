@@ -24,20 +24,13 @@ import 'package:mobile/ui/features/stats/views/widgets/stats_header.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_metric_tile.dart';
 import 'package:provider/provider.dart';
 
-/// One Statistics section: a label plus a builder that renders it from the
-/// shared [TeamUsageResponse].
 typedef _StatsSection = ({
   String label,
   Widget Function(TeamUsageResponse) build,
 });
 
-/// Maximum width Statistics lets its content occupy. Past it the surplus
-/// becomes symmetric gutters, so a tablet shows one readable column.
 const double kStatsContentMaxWidth = 840;
 
-/// The organization's Statistics: a large title over the range and scope,
-/// section pills, and the selected section, all from the one
-/// [TeamUsageResponse] the app fetches. Pull to refresh reloads it.
 class StatsScreen extends StatefulWidget {
   const StatsScreen({super.key});
 
@@ -65,7 +58,6 @@ class _StatsScreenState extends State<StatsScreen> {
         alignment: Alignment.centerLeft,
         child: HomeMenuButton.maybeOf(context, designSystem: true),
       ),
-      // The large title below names the screen; a bar title would repeat it.
       content: const SizedBox.shrink(),
     ),
     body: Builder(builder: _body),
@@ -104,8 +96,6 @@ class _StatsScreenState extends State<StatsScreen> {
                     subtitle: scope.teamName ?? organization?.name,
                     range: viewModel.range,
                     onRange: (range) => unawaited(viewModel.setRange(range)),
-                    // Single-team organizations and viewers who can't see
-                    // team statistics get no scope chrome.
                     scope: subTeams.isEmpty
                         ? null
                         : StatsScopePill(
@@ -168,8 +158,6 @@ class _StatsScreenState extends State<StatsScreen> {
       }
       return const _StatsSkeleton();
     }
-    // A reload keeps the last numbers in place, a step back, until the new
-    // ones land, so changing the range never blanks the screen.
     final section = StatsScreen._sections[_section];
     return AnimatedOpacity(
       opacity: viewModel.isLoading ? 0.45 : 1,
@@ -182,8 +170,6 @@ class _StatsScreenState extends State<StatsScreen> {
   }
 }
 
-/// The Overview's shape while the first numbers load: the hero and the
-/// grid of headline cards as still bars.
 class _StatsSkeleton extends StatelessWidget {
   const _StatsSkeleton();
 

@@ -6,14 +6,9 @@ import 'package:mobile/device_link/desktop/saved_computer.dart';
 import 'package:mobile/ui/core/navigation/home_chat_open_request.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'account_model.dart';
+import 'account_wait.dart';
 import 'computer_chat_row.dart';
 
-/// Opens a notification's chat on the saved computer that owns it.
-///
-/// Selecting the computer is the visible part of the tap: it stays selected
-/// even when the computer is offline or no longer lists the chat, and the
-/// shell keeps the Chat home on screen. A computer this phone has not saved
-/// leaves the selection alone.
 final class ComputerPushChatRouter implements PushChatRouter {
   ComputerPushChatRouter({
     required this.account,
@@ -25,8 +20,6 @@ final class ComputerPushChatRouter implements PushChatRouter {
   final ComputerAccountModel account;
   final ComputerChatRows rows;
 
-  /// The whole budget for one tap: restoring saved computers, reconnecting,
-  /// and one refresh when the chat is newer than the cached inventory.
   final Duration timeout;
   final Timer Function(Duration, void Function()) createTimer;
 
@@ -41,16 +34,20 @@ final class ComputerPushChatRouter implements PushChatRouter {
       if (!expired.isCompleted) expired.complete();
     });
     try {
-      // On a cold start the saved computers are still being read.
-      if (!await _until(() => account.ready, expired.future)) return null;
+      if (!await untilAccount(account, () => account.ready, expired.future)) {
+        return null;
+      }
       if (_saved(computerId) == null) return null;
-      // The resolved row waits for the selection before it opens the chat;
-      // persisting it must not hold the tap on secure storage I/O.
       unawaited(account.select(computerId));
-      if (!await _until(() => _ready(computerId), expired.future)) return null;
+      if (!await untilAccount(
+        account,
+        () => _ready(computerId),
+        expired.future,
+      )) {
+        return null;
+      }
       final found = _find(computerId, clientChatId, workspaceContext);
       if (found != null) return found;
-      // A push often names a chat newer than the cached inventory.
       final controller = account.sessions.sessions[computerId];
       if (controller == null || expired.isCompleted) return null;
       await Future.any<void>([
@@ -75,22 +72,6 @@ final class ComputerPushChatRouter implements PushChatRouter {
         (controller.overview.hasRecents || !controller.scopePending);
   }
 
-  /// [account] notifies when a session connects or its inventory changes.
-  Future<bool> _until(bool Function() ready, Future<void> expired) async {
-    if (ready()) return true;
-    final done = Completer<bool>();
-    void check() {
-      if (!done.isCompleted && ready()) done.complete(true);
-    }
-
-    account.addListener(check);
-    try {
-      return await Future.any([done.future, expired.then((_) => false)]);
-    } finally {
-      account.removeListener(check);
-    }
-  }
-
   HomeRecentChat? _find(
     String computerId,
     String chatId,
@@ -106,8 +87,6 @@ final class ComputerPushChatRouter implements PushChatRouter {
           .where((chat) => chat.ref.id == chatId)
           .firstOrNull;
     }
-    // The search catalog follows the computer's own context; the row opens
-    // only if the phone's context includes it.
     chat ??= switch (controller.overview.catalog
         .where((ref) => ref.id == chatId)
         .firstOrNull) {

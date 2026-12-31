@@ -3,7 +3,6 @@ import 'package:mobile/core/design-system/search-field/canopy_search_field.dart'
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// One on/off row of the plugins sheet.
 final class CanopyPluginToggle {
   const CanopyPluginToggle({
     required this.id,
@@ -16,34 +15,23 @@ final class CanopyPluginToggle {
     this.error,
   });
 
-  /// Names the row's widget key, `composer-plugin-<id>`.
   final String id;
   final String label;
   final String detail;
   final bool selected;
 
-  /// The row's write is in flight.
   final bool saving;
   final bool enabled;
 
-  /// Why the chat cannot use this row, shown in place of [detail].
   final String? unavailableReason;
 
-  /// Why the row's last change failed, naming the row. It takes the place
-  /// of [label], and its tooltip and accessible name carry it in full.
   final String? error;
 }
 
-/// A titled group of rows, such as Plugins or MCP servers.
 typedef CanopyPluginSection = ({String title, List<CanopyPluginToggle> rows});
 
-/// The state the plugins sheet shows.
 enum CanopyPluginsSheetState { loading, failed, ready }
 
-/// The composer's plugins sheet: grouped on/off rows under a search field
-/// that filters them by name, each row showing its own failed change. The
-/// sheet holds only the search text; the owner supplies rows and handles
-/// each toggle.
 class CanopyComposerPluginsSheet extends StatefulWidget {
   const CanopyComposerPluginsSheet({
     super.key,
@@ -99,9 +87,6 @@ class _CanopyComposerPluginsSheetState
         style: AppTypography.body.copyWith(color: colors.foregroundSecondary),
       ),
     );
-    // The sheet stops below the top of the screen, so the chat stays in view.
-    // A modal sheet is not resized for the keyboard the way the chat's
-    // Scaffold is, so the sheet lifts its own content above it.
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: ConstrainedBox(
@@ -163,8 +148,6 @@ class _CanopyComposerPluginsSheetState
                   padding: const EdgeInsets.only(bottom: 16),
                   children: [
                     for (final (index, section) in rows.indexed) ...[
-                      // A leading section named like the sheet would repeat
-                      // its title.
                       if (index > 0 ||
                           section.title != CanopyComposerPluginsSheet._title)
                         Padding(
@@ -222,8 +205,6 @@ class _CanopyComposerPluginsSheetState
     );
   }
 
-  /// A failed change in place of the row's label, on one line so the row
-  /// keeps its height; the tooltip and screen readers get the full text.
   Widget _errorLabel(BuildContext context, String id, String error) => Tooltip(
     message: error,
     excludeFromSemantics: true,

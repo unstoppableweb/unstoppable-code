@@ -2,8 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Model detail card, the mobile form of the desktop picker hover card:
-/// a title, label / value facts, an optional description and a footer note.
 class CanopyModelDetails extends StatelessWidget {
   const CanopyModelDetails({
     super.key,
@@ -35,8 +33,6 @@ class CanopyModelDetails extends StatelessWidget {
             title,
             style: AppTypography.title.copyWith(color: colors.foreground),
           ),
-          // The label column fits its widest label (up to half the width), so
-          // labels do not break mid-word at large text; values wrap instead.
           Table(
             columnWidths: const {
               0: MinColumnWidth(

@@ -9,7 +9,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_palette.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
 
-/// The glyph for a server headline card, by its stable key.
 CanopyGlyph headlineGlyph(String key) => switch (key) {
   'totalCostUsd' => CanopyGlyph.dollar,
   'totalTokens' => CanopyGlyph.chipSimple,
@@ -20,8 +19,6 @@ CanopyGlyph headlineGlyph(String key) => switch (key) {
   _ => CanopyGlyph.chart4,
 };
 
-/// The leading headline card, full width: its value large, its change from
-/// the previous range, and a sparkline of the range when one backs it.
 class StatsHeroMetric extends StatelessWidget {
   const StatsHeroMetric({super.key, required this.card, this.series});
 
@@ -91,7 +88,6 @@ class StatsHeroMetric extends StatelessWidget {
   }
 }
 
-/// A headline card in the Overview grid: glyph, value, label and change.
 class StatsMetricTile extends StatelessWidget {
   const StatsMetricTile({super.key, required this.card});
 
@@ -142,8 +138,6 @@ class StatsMetricTile extends StatelessWidget {
   }
 }
 
-/// A headline's 32px glyph tile, a neutral wash like settings rows: the
-/// metrics are not categories, so they take no color of their own.
 class _MetricGlyph extends StatelessWidget {
   const _MetricGlyph({required this.glyph});
 
@@ -170,14 +164,11 @@ class _MetricGlyph extends StatelessWidget {
   }
 }
 
-/// A headline's change from the previous range as a neutral pill: whether
-/// up is good depends on the metric, so the direction carries no color.
 class _TrendLine extends StatelessWidget {
   const _TrendLine({required this.card, required this.long});
 
   final TelemetryHeadlineCard card;
 
-  /// Adds "vs previous period" after the pill.
   final bool long;
 
   @override
@@ -224,8 +215,6 @@ class _TrendLine extends StatelessWidget {
   }
 }
 
-/// A bar per value, scaled to the largest, the latest in full [color] and
-/// the rest a step back so the shape reads before the detail.
 class StatsSparkline extends StatelessWidget {
   const StatsSparkline({super.key, required this.values, required this.color});
 
@@ -265,7 +254,6 @@ class _SparklinePainter extends CustomPainter {
     final radius = Radius.circular((width / 2).clamp(1.0, 4.0));
     for (var i = 0; i < values.length; i++) {
       final share = max <= 0 ? 0.0 : values[i] / max;
-      // Empty buckets keep a stub on the track so the range stays legible.
       final height = (size.height * share).clamp(3.0, size.height);
       final left = i * slot + gap / 2;
       final rect = RRect.fromRectAndCorners(

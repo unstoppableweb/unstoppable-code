@@ -1,21 +1,3 @@
-/// Lightweight markdown for chat transcript messages.
-///
-/// A deliberate, conservative subset of what the shared web transcript
-/// renderer supports (`packages/ui-shared/src/components/Markdown.tsx`):
-/// fenced code blocks, inline code, ATX headings, nested bullet/numbered
-/// lists, blockquotes, GFM pipe tables, TeX math, `**bold**`, `*italic*`, and
-/// `[text](href)` links, and GFM autolinks (bare `https://` and `www.` URLs,
-/// and `<https://…>`). Mermaid fences show their labeled diagram text, since
-/// the phone does not draw diagrams. Images use caller-supplied bytes and
-/// never read sources directly.
-/// Raw HTML is never parsed, underscore emphasis is ignored (agent output is full of
-/// `snake_case` identifiers), and the transcript link policy is a
-/// deliberately NARROWED port of web's `isNavigableTranscriptHref`: only
-/// fully-qualified http(s)/mailto targets are navigable (web also allows
-/// irc/xmpp and fragments, which are useless on mobile). Filesystem paths
-/// open the computer's file only under a `TranscriptFileLinks` scope, as do
-/// inline-code paths the scope confirms exist; without one, and for other
-/// schemes, they render as inert styled text.
 library;
 
 import 'dart:math' as math;
@@ -24,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_math_fork/tex.dart';
+import 'package:mobile/ui/core/artifacts/artifacts_scope.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/external_links.dart';
@@ -35,7 +18,6 @@ import 'package:mobile/ui/core/widgets/transcript_file_links.dart';
 export 'message_markdown_image.dart'
     show MessageImageResolver, MessageImageTap, MessageImageFailure;
 
-/// One inline run with its resolved emphasis.
 class MessageSpan {
   const MessageSpan(
     this.text, {
@@ -50,11 +32,8 @@ class MessageSpan {
   final bool italic;
   final bool code;
 
-  /// Raw link target for `[text](href)` spans; null for non-links.
   final String? linkHref;
 
-  /// Transcript link policy: navigable only for fully-qualified safe
-  /// schemes. Everything else stays inert.
   bool get linkNavigable {
     final href = linkHref;
     if (href == null) return false;
@@ -68,7 +47,6 @@ class MessageSpan {
   }
 }
 
-/// An image node, including when it is the only span in a paragraph.
 final class MessageImage extends MessageSpan {
   const MessageImage(super.text, {required this.source, this.title});
 
@@ -76,8 +54,6 @@ final class MessageImage extends MessageSpan {
   final String? title;
 }
 
-/// An inline TeX expression; [text] is its delimited source and
-/// [linkHref] the link around it, if any.
 final class MessageMath extends MessageSpan {
   const MessageMath(
     super.text, {
@@ -88,11 +64,9 @@ final class MessageMath extends MessageSpan {
 
   final String tex;
 
-  /// `$$…$$` renders in display style even inside a line.
   final bool display;
 }
 
-/// Block-level structure of a message.
 sealed class MessageBlock {
   const MessageBlock();
 }
@@ -114,23 +88,18 @@ final class MessageCodeBlock extends MessageBlock {
   final String? language;
 }
 
-/// A display equation from `$$`, `\[` or a `math`, `latex` or `tex` fence.
 final class MessageMathBlock extends MessageBlock {
   const MessageMathBlock(this.tex, {required this.source});
   final String tex;
 
-  /// The block as written, delimiters included, shown if [tex] won't render.
   final String source;
 }
 
 final class MessageListItem extends MessageBlock {
   const MessageListItem(this.spans, {required this.marker, this.depth = 0});
 
-  /// The rendered bullet/number prefix (`•` or `3.`), or null for a later
-  /// paragraph of the item at [depth].
   final String? marker;
 
-  /// Nesting level; 0 is a top-level list.
   final int depth;
   final List<MessageSpan> spans;
 }
@@ -140,9 +109,6 @@ final class MessageQuote extends MessageBlock {
   final List<MessageSpan> spans;
 }
 
-/// A GFM pipe table. Every row has exactly `header.length` cells; short
-/// rows are padded with empty cells and long rows are truncated, matching
-/// the GFM spec (and the desktop renderer).
 final class MessageTable extends MessageBlock {
   const MessageTable({
     required this.header,
@@ -152,26 +118,18 @@ final class MessageTable extends MessageBlock {
 
   final List<List<MessageSpan>> header;
 
-  /// Per-column alignment from the delimiter row (`:--`, `:-:`, `--:`).
   final List<TextAlign> alignments;
   final List<List<List<MessageSpan>>> rows;
 }
 
 final RegExp _headingPattern = RegExp(r'^(#{1,6})\s+(.*)$');
 final RegExp _quotePattern = RegExp(r'^>\s?(.*)$');
-// Fences may sit at any indentation so a code block inside a nested list item
-// still opens; the phone has no indented code blocks for it to clash with.
-final RegExp _fencePattern = RegExp(
-  r'^([ \t]*)(`{3,})\s*([A-Za-z0-9_+-]*)\s*$',
-);
+final RegExp _fencePattern = RegExp(r'^([ \t]*)(`{3,})');
+final RegExp _fenceLanguage = RegExp(r'^[A-Za-z0-9_+-]*$');
 final RegExp _tableDelimiterCell = RegExp(r'^:?-+:?$');
 const int _maxTableColumns = 32;
 const int _maxTableCells = 512;
 
-/// Splits one pipe-table row into trimmed cells, dropping the optional
-/// leading/trailing bars; `\|` yields a literal pipe. Returns null for a
-/// line with no pipe at all (which is what ends a table). Single linear pass,
-/// so a pathological line of pipes costs its own length and nothing more.
 List<String>? _splitTableCells(String line) {
   var text = line.trim();
   if (!text.contains('|')) return null;
@@ -207,38 +165,25 @@ TextAlign _tableAlignment(String delimiter) {
   return TextAlign.left;
 }
 
-// Inline scans are length-bounded so a pathological single line (e.g. 6,000
-// unmatched `[` at the wire cap) cannot backtrack quadratically; labels or
-// snippets longer than the caps simply render as plain text.
 final RegExp _codeSpan = RegExp(r'`([^`\n]{1,400})`');
 final RegExp _linkOrImageSpan = RegExp(
-  // `[` is excluded from the label class so a run of unmatched brackets
-  // fails at length 0 per position instead of backtracking through the cap.
   r'(!?)\[([^\[\]\n]{0,400})\]\(([^)\s]{1,1000})(?:[ \t]+"([^"\n]{0,400})")?\)',
 );
 final RegExp _boldSpan = RegExp(r'\*\*([^*\n]{1,400})\*\*');
 final RegExp _italicSpan = RegExp(r'\*([^*\s][^*\n]{0,400}?)\*');
 
-/// GFM autolinks: `<https://…>`, and bare `http(s)://` or `www.` URLs that
-/// do not continue a word or path.
 final RegExp _autolink = RegExp(
   r'<(https?://[^\s<>]{1,2000})>|(?<![\w/@.])((?:https?://|www\.)[^\s<>]{1,2000})',
   caseSensitive: false,
 );
 
-/// Characters GFM drops from the end of a bare URL, since they usually end
-/// the sentence around it rather than the URL.
 const _autolinkTrailing = '?!.,:;*_~\'"';
 
-/// Something left after the scheme or `www.` once punctuation is trimmed.
 final RegExp _autolinkTarget = RegExp(
   r'^(?:https?://|www\.).',
   caseSensitive: false,
 );
 
-/// Parses [text] into blocks. Never throws; unrecognized structure falls
-/// back to plain paragraphs, and an unclosed fence (a streaming message cut
-/// mid-block) treats the remainder as code.
 List<MessageBlock> parseMessageMarkdown(String text) {
   final blocks = <MessageBlock>[];
   final mathBudget = MessageMathBudget();
@@ -246,11 +191,8 @@ List<MessageBlock> parseMessageMarkdown(String text) {
       parseMessageSpans(text, mathBudget: mathBudget);
   final paragraph = <String>[];
   final lists = MessageListNesting();
-  // The list item being collected: its position, then its text lines.
   ({int depth, String? marker})? item;
   final itemLines = <String>[];
-  // Whether a blank line came since the last list content, so an indented
-  // line starts a later paragraph of the item rather than joining its text.
   var afterBlank = false;
 
   void flushParagraph() {
@@ -270,19 +212,14 @@ List<MessageBlock> parseMessageMarkdown(String text) {
     paragraph.clear();
   }
 
-  // Headings, quotes, tables and unindented paragraphs end any open list.
   void endLists() {
     flushParagraph();
     lists.reset();
   }
 
-  // A code or math block indented into the open list belongs to its item
-  // and keeps the list going; one at the margin ends the lists.
   void placeBlock(String opener) {
     flushParagraph();
     if (!lists.holds(opener)) lists.reset();
-    // An indented line right after a block inside an item continues that
-    // item, as if after a blank line; a margin block already ended the lists.
     afterBlank = lists.isOpen;
   }
 
@@ -291,12 +228,12 @@ List<MessageBlock> parseMessageMarkdown(String text) {
   while (index < lines.length) {
     final line = lines[index];
     final fence = _fencePattern.firstMatch(line);
-    if (fence != null) {
+    final language = fence == null ? '' : line.substring(fence.end).trim();
+    if (fence != null && _fenceLanguage.hasMatch(language)) {
       final fenceStart = index;
       placeBlock(line);
       final indent = fence.group(1)!.length;
       final fenceLength = fence.group(2)!.length;
-      final language = fence.group(3);
       final closingFence = RegExp(
         r'^[ \t]*`{'
         '$fenceLength'
@@ -306,7 +243,6 @@ List<MessageBlock> parseMessageMarkdown(String text) {
       index++;
       while (index < lines.length && !closingFence.hasMatch(lines[index])) {
         final codeLine = lines[index];
-        // Drop the fence's own indentation from each line, as CommonMark does.
         final strip = math.min(
           indent,
           codeLine.length - codeLine.trimLeft().length,
@@ -314,9 +250,9 @@ List<MessageBlock> parseMessageMarkdown(String text) {
         code.add(codeLine.substring(strip));
         index++;
       }
-      index++; // Skip the closing fence (or run past the end when unclosed).
+      index++;
       final body = code.join('\n');
-      final lowered = language?.toLowerCase();
+      final lowered = language.toLowerCase();
       if (messageMathFenceLanguages.contains(lowered) &&
           body.trim().isNotEmpty &&
           mathBudget.take()) {
@@ -330,10 +266,7 @@ List<MessageBlock> parseMessageMarkdown(String text) {
         );
       } else {
         blocks.add(
-          MessageCodeBlock(
-            body,
-            language: language != null && language.isNotEmpty ? language : null,
-          ),
+          MessageCodeBlock(body, language: language.isEmpty ? null : language),
         );
       }
       continue;
@@ -344,7 +277,6 @@ List<MessageBlock> parseMessageMarkdown(String text) {
       index++;
       continue;
     }
-    // Past the message's math budget the block stays text.
     if (parseMessageMathBlock(lines, index) case (final tex, final next)?
         when mathBudget.take()) {
       placeBlock(line);
@@ -371,8 +303,6 @@ List<MessageBlock> parseMessageMarkdown(String text) {
       index++;
       continue;
     }
-    // After text (a paragraph or an open item), a numbered line only starts
-    // a new list at 1; it can always continue an open list.
     if (messageListLinePattern.firstMatch(line) case final match?
         when (paragraph.isEmpty && item == null) ||
             messageListLineCanInterrupt(match) ||
@@ -385,9 +315,6 @@ List<MessageBlock> parseMessageMarkdown(String text) {
       index++;
       continue;
     }
-    // A table needs a header row AND a delimiter row with the same cell
-    // count; a lone pipe line (prose with `|`, or a streaming message cut
-    // after the header) stays a paragraph rather than becoming a half table.
     final headerCells = _splitTableCells(line);
     if (headerCells != null && index + 1 < lines.length) {
       final delimiter = _splitTableCells(lines[index + 1]);
@@ -428,7 +355,6 @@ List<MessageBlock> parseMessageMarkdown(String text) {
       }
     }
     if (item != null) {
-      // A wrapped or lazy line continues the open item's text.
       itemLines.add(line.trim());
       index++;
       continue;
@@ -452,10 +378,6 @@ List<MessageBlock> parseMessageMarkdown(String text) {
   return blocks;
 }
 
-/// Parses inline emphasis inside one block. Code wins over math, then images
-/// and links, then bold, then italic. Nesting renders flat for the transcript
-/// subset, except that math keeps its place inside bold, italic and links.
-/// [mathBudget] is shared by a whole message; a lone call gets its own.
 List<MessageSpan> parseMessageSpans(
   String text, {
   MessageMathBudget? mathBudget,
@@ -466,8 +388,6 @@ List<MessageSpan> parseMessageSpans(
     text,
     (match) => [MessageSpan(match.group(1) ?? '', code: true)],
     (plain) {
-      // Math is masked first, so `$a*b*c$` never turns into italics and a
-      // bold run or link that contains math still parses as one.
       final masked = maskMessageMath(plain, budget);
       if (masked.isEmpty) return _parseTextSpans(plain);
       return [
@@ -478,9 +398,6 @@ List<MessageSpan> parseMessageSpans(
   );
 }
 
-/// Puts masked math back into [span]: link targets and image sources get
-/// their source text, and each expression in the text becomes a
-/// [MessageMath] between runs that keep the span's emphasis and link.
 List<MessageSpan> _restoreMath(MessageSpan span, MaskedMessageMath masked) {
   if (span is MessageImage) {
     return [
@@ -511,7 +428,6 @@ List<MessageSpan> _restoreMath(MessageSpan span, MaskedMessageMath masked) {
   ];
 }
 
-/// Links, images and emphasis in text outside code.
 List<MessageSpan> _parseTextSpans(String plain) {
   return _splitBy(
     _linkOrImageSpan,
@@ -546,7 +462,6 @@ List<MessageSpan> _parseTextSpans(String plain) {
   );
 }
 
-/// [text] with its bare URLs as links that keep the run's emphasis.
 List<MessageSpan> _autolinked(
   String text, {
   bool bold = false,
@@ -566,22 +481,18 @@ List<MessageSpan> _autolinked(
   for (final match in _autolink.allMatches(text)) {
     final bracketed = match.group(1);
     final url = bracketed ?? _trimAutolink(match.group(2)!);
-    // Nothing after the scheme or `www.` once punctuation is trimmed.
     if (!_autolinkTarget.hasMatch(url)) {
       continue;
     }
     plain(match.start);
     final href = url.toLowerCase().startsWith('www.') ? 'https://$url' : url;
     spans.add(MessageSpan(url, bold: bold, italic: italic, linkHref: href));
-    // The bracket form hides its `<` and `>`, as the desktop renders it.
     cursor = bracketed == null ? match.start + url.length : match.end;
   }
   plain(text.length);
   return spans;
 }
 
-/// [url] without the sentence punctuation after it, or a closing bracket
-/// it never opened (`(see https://example.com)`).
 String _trimAutolink(String url) {
   var end = url.length;
   while (end > 0) {
@@ -624,9 +535,6 @@ List<MessageSpan> _splitBy(
   return spans;
 }
 
-/// True when [blocks] carry no markdown structure at all — the renderer then
-/// emits one plain [Text] identical to the raw message, keeping the common
-/// case cheap (and widget-test `find.text` compatible).
 bool messageIsPlainText(List<MessageBlock> blocks) =>
     blocks.length == 1 &&
     blocks.single is MessageParagraph &&
@@ -638,7 +546,6 @@ bool messageIsPlainText(List<MessageBlock> blocks) =>
     !(blocks.single as MessageParagraph).spans.single.code &&
     (blocks.single as MessageParagraph).spans.single.linkHref == null;
 
-/// Renders a chat message body with the transcript markdown subset.
 class MessageMarkdown extends StatefulWidget {
   const MessageMarkdown({
     super.key,
@@ -647,70 +554,58 @@ class MessageMarkdown extends StatefulWidget {
     this.selectable = false,
     this.imageResolver,
     this.onImageTap,
-  });
+    this.onLink,
+  }) : block = null;
+
+  const MessageMarkdown.block(
+    MessageBlock this.block, {
+    super.key,
+    this.style,
+    this.selectable = false,
+    this.imageResolver,
+    this.onImageTap,
+    this.onLink,
+  }) : text = '';
+
+  static double gapAbove(MessageBlock block) =>
+      block is MessageHeading ? _MessageMarkdownState._sectionGap : 8;
 
   final String text;
+  final MessageBlock? block;
 
-  /// Base style for prose; emphasis and code derive from it.
   final TextStyle? style;
 
-  /// Whether rendered message text can be selected and copied.
   final bool selectable;
 
-  /// Absent in chat: images render only their alt text, with no I/O.
   final MessageImageResolver? imageResolver;
   final MessageImageTap? onImageTap;
+  final ValueChanged<String>? onLink;
 
   @override
   State<MessageMarkdown> createState() => _MessageMarkdownState();
 }
 
 class _MessageMarkdownState extends State<MessageMarkdown> {
-  /// Space above a heading after other blocks.
   static const double _sectionGap = 16;
 
-  /// A list item's marker column and the gap before its text. Markers sit
-  /// right-aligned in the column, like desktop's outside list markers, so
-  /// `9.` and `10.` share one text edge and a wider marker grows leftward.
   static const double _listMarkerWidth = 22;
   static const double _listMarkerGap = 6;
 
-  /// A nested item indents by one marker column and gap, so its marker sits
-  /// under the parent item's text, as in desktop's lists.
   static const double _listIndent = _listMarkerWidth + _listMarkerGap;
 
-  /// Deeper items stop indenting, so a deep tree can't push text off a phone.
   static const int _maxListIndentDepth = 6;
 
-  /// Parse result and tap recognizers are memoized per [MessageMarkdown.text]
-  /// and rebuilt ONLY when it changes:
-  ///
-  ///  * the chat screen rebuilds on every streaming delta, so re-parsing per
-  ///    frame would make one pathological message a per-frame cost;
-  ///  * a recognizer disposed mid-gesture (pointer-down before a rebuild,
-  ///    pointer-up after) silently swallows the tap — recognizers must keep
-  ///    their identity across rebuilds and are disposed only in [dispose]
-  ///    or when the text they belong to is replaced.
   late List<MessageBlock> _blocks;
 
-  /// Keyed by span IDENTITY (spans are created once per parse and reused
-  /// across builds), so the allocation and consumption sites cannot drift
-  /// the way a positional cursor could.
   final Map<MessageSpan, TapGestureRecognizer> _recognizers = Map.identity();
 
-  /// Parsed inline math, keyed by TeX, kept across reparses so a streaming
-  /// message parses each expression once. A null entry didn't parse.
   Map<String, SyntaxTree?> _inlineMath = {};
 
-  /// Whether a [TranscriptFileLinks] scope makes path-like links open files.
   bool _fileLinks = false;
 
-  /// The scope's checker for inline-code paths, when links open files.
   TranscriptFileCheck? _codeFiles;
   bool _parsed = false;
 
-  /// Bumped by every parse, so a check answered after the text changed
-  /// links nothing.
   int _parse = 0;
 
   @override
@@ -734,9 +629,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     _reparse();
   }
 
-  /// The checker says unanswered paths are worth asking about again (the
-  /// computer came back, or its queue drained): asks about this message's
-  /// code that is not a link yet.
   void _recheckCode() {
     if (!mounted) return;
     final linked = _recognizers.length;
@@ -749,20 +641,24 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
         }
       }
     }
-    // A path already known to exist linked at once; checks still asking
-    // rebuild on their own when they answer.
     if (_recognizers.length != linked) setState(() {});
   }
 
   @override
   void didUpdateWidget(MessageMarkdown oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text) _reparse();
+    if (oldWidget.text != widget.text ||
+        !identical(oldWidget.block, widget.block)) {
+      _reparse();
+    }
   }
 
   void _reparse() {
     final parse = ++_parse;
-    _blocks = parseMessageMarkdown(widget.text);
+    _blocks = switch (widget.block) {
+      final block? => [block],
+      null => parseMessageMarkdown(widget.text),
+    };
     for (final recognizer in _recognizers.values) {
       recognizer.dispose();
     }
@@ -792,12 +688,9 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     }
   }
 
-  /// Makes inline code a file link once the computer confirms the file, so
-  /// code that only looks like a path never looks tappable.
   void _linkCodeOnceFound(MessageSpan span, int parse) {
     final files = _codeFiles;
     if (files == null) return;
-    // A reparse and a recheck may both see the file; link it once.
     void link() => _recognizers.putIfAbsent(
       span,
       () => TapGestureRecognizer()..onTap = () => _openFileLink(span.text),
@@ -842,8 +735,8 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     final theme = Theme.of(context);
     final colors = AppColors.of(context);
     final base = widget.style ?? theme.textTheme.bodyMedium;
-    if (widget.text.isEmpty || messageIsPlainText(_blocks)) {
-      // Fast path: the message had no markdown — render it verbatim.
+    if (widget.block == null &&
+        (widget.text.isEmpty || messageIsPlainText(_blocks))) {
       if (widget.selectable) {
         return SelectableText(
           widget.text,
@@ -857,10 +750,7 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     final children = <Widget>[];
     for (var i = 0; i < _blocks.length; i++) {
       if (i > 0) {
-        // A heading starts a new section, so it takes extra room above.
-        children.add(
-          SizedBox(height: _blocks[i] is MessageHeading ? _sectionGap : 8),
-        );
+        children.add(SizedBox(height: MessageMarkdown.gapAbove(_blocks[i])));
       }
       children.add(_blockWidget(theme, colors, base, _blocks[i]));
     }
@@ -881,8 +771,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
       case MessageParagraph(:final spans):
         return _richText(theme, colors, base, spans);
       case MessageHeading(:final level, :final spans):
-        // The expressive heavy and strong weights, so a reply's sections
-        // outrank its prose; deeper levels step down to the strong weight.
         final (scale, weight) = switch (level) {
           1 => (1.25, AppTypography.heavy),
           2 => (1.125, AppTypography.heavy),
@@ -920,8 +808,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
         return Container(
           width: double.infinity,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-          // Code sits on the raised surface with a hairline, so it reads as
-          // a separate object on the page in both appearances.
           decoration: BoxDecoration(
             color: colors.surfaceRaised,
             border: Border.all(color: colors.border),
@@ -982,8 +868,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     }
   }
 
-  /// Code text; a Mermaid fence also gets a label, because the phone shows
-  /// the diagram's text where desktop and web draw it.
   Widget _codeBlockBody(
     AppColors colors,
     String code,
@@ -1014,12 +898,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     );
   }
 
-  /// Desktop `prose` table look: emphasised header, one hairline under the
-  /// header and between body rows, no vertical rules, no fill. Layout ports
-  /// web's `prose-table:block w-full overflow-x-auto` decision for narrow
-  /// columns — cells wrap first and the table fills the column; only when
-  /// even the wrapped minimum is wider than the column does it scroll
-  /// horizontally in place instead of being clipped.
   Widget _table(
     ThemeData theme,
     AppColors colors,
@@ -1039,8 +917,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
             style,
             spans,
             textAlign: table.alignments[column],
-            // On Android/Fuchsia, selectable text eagerly wins horizontal
-            // drags and prevents the enclosing table scroller from panning.
             selectable: false,
             imageWrapper: (child) =>
                 MessageMarkdownImageThumbnail(child: child),
@@ -1089,8 +965,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
           _inline(theme, colors, base, span, imageWrapper: imageWrapper),
       ],
     );
-    // Images and math are widgets inside the text, which SelectableText
-    // can't hold, so those runs select through a SelectionArea instead.
     if (spans.any(
       (span) =>
           span is MessageMath ||
@@ -1122,11 +996,9 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     if (span is MessageMath) {
       final href = span.linkNavigable ? span.linkHref : null;
       final accent = colors['fg-accent'];
-      // Desktop `prose-a:fg-accent`, like the link text around it.
       final style = href == null ? base : base?.copyWith(color: accent);
       final tree = _inlineMath[span.tex];
       if (tree == null) {
-        // Shown as written; inside a link it is still the link.
         final recognizer = _recognizers[span];
         return TextSpan(
           text: span.text,
@@ -1162,7 +1034,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
       return WidgetSpan(child: _imageWidget(span, base, imageWrapper));
     }
     if (span.code) {
-      // Desktop `prose-code:fg-accent`: accent mono text, no tinted box.
       final recognizer = _recognizers[span];
       return TextSpan(
         text: span.text,
@@ -1171,7 +1042,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
           fontFamily: AppTypography.monoFamily,
           fontSize: (base.fontSize ?? 14) - 1,
           color: colors['fg-accent'],
-          // A confirmed file path: underlined like a link.
           decoration: recognizer == null ? null : TextDecoration.underline,
           decorationColor: colors['fg-accent'],
         ),
@@ -1183,7 +1053,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
         return TextSpan(
           text: span.text,
           recognizer: recognizer,
-          // Desktop `prose-a:fg-accent`.
           style: base?.copyWith(
             color: colors['fg-accent'],
             decoration: TextDecoration.underline,
@@ -1191,8 +1060,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
           ),
         );
       }
-      // Non-navigable target (filesystem path, unknown scheme): inert,
-      // subtly underlined so the author's link intent stays visible.
       return TextSpan(
         text: span.text,
         style: base?.copyWith(
@@ -1211,8 +1078,6 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     );
   }
 
-  /// Math inside a navigable link: underlined like the link text, and
-  /// tapping it opens the link.
   Widget _linkedMath(String? href, Color accent, Widget math) {
     if (href == null) return math;
     return Semantics(
@@ -1245,32 +1110,22 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     return imageWrapper?.call(child) ?? child;
   }
 
-  /// The scope's current opener, read at tap time.
   void _openFileLink(String href) => context
       .getInheritedWidgetOfExactType<TranscriptFileLinks>()
       ?.open
       ?.call(href);
 
   void _openLink(String href) {
-    // Fire-and-forget; a failed launch (no handler installed) is a no-op.
+    if (widget.onLink case final onLink?) return onLink(href);
+    final artifacts = ArtifactsScope.maybeRead(context);
+    final artifact = artifacts?.linkedArtifact(href);
+    if (artifacts != null && artifact != null) {
+      return artifacts.openArtifact(context, artifact);
+    }
     openExternalUrl(href).ignore();
   }
 }
 
-/// Lays out table cells (row-major, [columns] per row) with the CSS
-/// automatic table algorithm, which is what gives the desktop transcript its
-/// look: every column gets at least its longest unbreakable word, columns
-/// share the remaining width in proportion to how much their content wants,
-/// and a table that fits unwrapped fills the column like `w-full`. Only when
-/// even the fully wrapped minimum is wider than [availableWidth] does the grid
-/// grow past it, so the enclosing horizontal scroll view can pan it; cells
-/// then keep their natural width (capped at [availableWidth]) rather than
-/// wrapping inside a table that scrolls anyway.
-///
-/// Flutter's own [Table] cannot express this: its shrink pass takes equal
-/// pixel amounts from flexible columns (re-applying the remaining deficit in
-/// rounds), which pins a short column at one word per line while a long
-/// column keeps slack.
 class MessageTableGrid extends MultiChildRenderObjectWidget {
   const MessageTableGrid({
     super.key,
@@ -1282,10 +1137,8 @@ class MessageTableGrid extends MultiChildRenderObjectWidget {
 
   final int columns;
 
-  /// Width of the enclosing column, or infinity when it is unbounded.
   final double availableWidth;
 
-  /// Hairline drawn under every row except the last.
   final Color dividerColor;
 
   @override
@@ -1310,8 +1163,6 @@ class MessageTableGrid extends MultiChildRenderObjectWidget {
 
 class _TableCellParentData extends ContainerBoxParentData<RenderBox> {}
 
-/// Render object behind [MessageTableGrid]; public only so the widget's
-/// `updateRenderObject` signature can name it.
 class RenderMessageTableGrid extends RenderBox
     with
         ContainerRenderObjectMixin<RenderBox, _TableCellParentData>,
@@ -1349,7 +1200,6 @@ class RenderMessageTableGrid extends RenderBox
     markNeedsPaint();
   }
 
-  /// Bottom edge of each row after layout, for the divider hairlines.
   List<double> _rowBottoms = const [];
 
   @override
@@ -1359,8 +1209,6 @@ class RenderMessageTableGrid extends RenderBox
     }
   }
 
-  /// Per-column minimum (longest unbreakable word) and maximum (unwrapped)
-  /// content widths.
   (List<double>, List<double>) _measureColumns(List<RenderBox> cells) {
     final minWidths = List<double>.filled(_columns, 0);
     final maxWidths = List<double>.filled(_columns, 0);
@@ -1387,7 +1235,6 @@ class RenderMessageTableGrid extends RenderBox
     final maxTotal = _sum(maxWidths);
     final target = _availableWidth.isFinite ? _availableWidth : maxTotal;
     if (maxTotal <= target) {
-      // Fits unwrapped: fill the column, sharing the slack by content.
       final extra = target - maxTotal;
       return [
         for (var c = 0; c < _columns; c++)
@@ -1398,10 +1245,6 @@ class RenderMessageTableGrid extends RenderBox
       ];
     }
     if (minTotal >= target) {
-      // Cannot fit even fully wrapped, so it scrolls. Wrapping "0.4 ms"
-      // into two lines would help nothing then, so cells keep their natural
-      // width — capped at the column width so one prose cell cannot become
-      // a single endless line.
       return [
         for (var c = 0; c < _columns; c++)
           math.max(minWidths[c], math.min(maxWidths[c], target)),

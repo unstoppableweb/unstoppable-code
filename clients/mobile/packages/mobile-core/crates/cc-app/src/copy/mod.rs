@@ -1,7 +1,3 @@
-//! User-visible copy the core puts in view fields, one module per feature
-//! (architecture §5.1a). Nothing outside `copy/` builds user-visible text.
-//! Ported strings keep the Dart wording exactly; the copy checks scan this
-//! directory.
 pub(crate) mod activity;
 pub(crate) mod chats;
 pub(crate) mod composer;
@@ -15,8 +11,6 @@ pub(crate) mod usage;
 pub(crate) mod work;
 pub(crate) mod worktrees;
 
-/// Fills `{name}` placeholders in one pass, so an argument's own braces
-/// stay as they are. An unknown placeholder is kept.
 pub(crate) fn render(template: &str, args: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;

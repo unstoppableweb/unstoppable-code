@@ -1,13 +1,3 @@
-//! One computer's chat drafts (P5b, D9): the book (`cc-domain::drafts`),
-//! what subscribers were shown of it, and its sealed record in the
-//! encrypted store, written 500 ms after the last change
-//! (`FileChatDraftStore`'s debounce) and at close. Writes land in the order
-//! they were taken: one that finds a later write stored is dropped. A failed
-//! write keeps the drafts and is retried with the next change. Dart drafts
-//! are not imported.
-//!
-//! Record: `{"v": 1, "drafts": {"<project>/<worktree>/<chat>":
-//! {"text": "…", "updatedAtMs": <ms>}}}`.
 use cc_domain::drafts::{Draft, DraftBook};
 use serde_json::{Map, Value, json};
 use std::{
@@ -16,12 +6,9 @@ use std::{
     time::Duration,
 };
 
-/// `FileChatDraftStore`'s write debounce.
 pub(super) const DEBOUNCE: Duration = Duration::from_millis(500);
 const VERSION: u64 = 1;
 
-/// Each key's text as shown, with the revision of its last change; a
-/// removed draft stays as `""` so subscribers learn of it.
 pub(crate) type Shown = BTreeMap<String, (String, u64)>;
 
 #[derive(Default)]
@@ -29,18 +16,14 @@ pub(super) struct Drafts {
     book: DraftBook,
     pub(super) shown: Arc<Shown>,
     pub(super) rev: u64,
-    /// The host's last applied draft write.
     pub(super) seq: u64,
-    /// The account the record belongs to; none keeps drafts in memory.
     pub(super) account: Option<String>,
     pub(super) dirty: bool,
     pub(super) timer: Option<u64>,
-    /// The last write taken, and the latest one stored.
     taken: u64,
     stored: Arc<Mutex<u64>>,
 }
 
-/// One write of the record, numbered in the order it was taken.
 pub(super) struct Write {
     record: Value,
     number: u64,
@@ -48,9 +31,6 @@ pub(super) struct Write {
 }
 
 impl Write {
-    /// Stores the record with `put` unless a later write is stored; whether
-    /// the store now holds this write or a later one. Writes of one record
-    /// run one at a time.
     pub(super) fn run(self, put: impl FnOnce(&Value) -> bool) -> bool {
         let mut stored = self.stored.lock().unwrap_or_else(|p| p.into_inner());
         if *stored > self.number {
@@ -71,8 +51,6 @@ pub(super) fn now_ms() -> i64 {
 }
 
 impl Drafts {
-    /// The stored `record` of `account`, pruned (`FileChatDraftStore.open`).
-    /// An unreadable record starts empty.
     pub(super) fn load(account: Option<String>, record: Option<&Value>, now: i64) -> Self {
         let mut book = DraftBook::default();
         if let Some(record) = record
@@ -108,7 +86,6 @@ impl Drafts {
         self.book.get(key)
     }
 
-    /// `setDraft`; whether anything changed.
     pub(super) fn set(&mut self, key: &str, text: &str, now: i64) -> bool {
         if !self.book.set(key, text, now) {
             return false;
@@ -119,7 +96,6 @@ impl Drafts {
         true
     }
 
-    /// The next write of the record.
     pub(super) fn write(&mut self, now: i64) -> Write {
         self.taken += 1;
         Write {
@@ -129,14 +105,10 @@ impl Drafts {
         }
     }
 
-    /// Whether the last write taken is not known stored: still running
-    /// (this waits for it) or failed.
     pub(super) fn unconfirmed(&self) -> bool {
         *self.stored.lock().unwrap_or_else(|p| p.into_inner()) < self.taken
     }
 
-    /// Prunes and encodes the record to write; drafts the prune dropped
-    /// are shown removed.
     fn record(&mut self, now: i64) -> Value {
         self.book.prune(now);
         self.show_all();
@@ -153,7 +125,6 @@ impl Drafts {
         json!({"v": VERSION, "drafts": drafts})
     }
 
-    /// Brings `shown` in line with the book.
     fn show_all(&mut self) {
         let mut changed = Vec::new();
         for (key, (text, _)) in self.shown.iter() {

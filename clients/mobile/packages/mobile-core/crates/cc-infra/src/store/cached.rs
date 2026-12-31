@@ -1,9 +1,3 @@
-//! What the phone saved of each computer to show before it answers
-//! (CAN-10068): the overview and the recent chats' transcript tails, one
-//! sealed record each per (origin, account, computer) in table `cached`
-//! at `["cached", origin, account, kind, computer]`. The records' shapes
-//! are the app's (`cc-app::saved`); the store only seals them. Signing out
-//! clears the whole table.
 use super::{Store, Table};
 use crate::error::{Error, Result};
 use cc_app::ports::CachedRecord;
@@ -25,7 +19,6 @@ fn check(account: &str, computer: &str) -> Result<()> {
 }
 
 impl Store {
-    /// `computer`'s saved record of `kind`, if any.
     pub fn cached(
         &self,
         account: &str,
@@ -40,7 +33,6 @@ impl Store {
             &loc(&self.scope, account, computer, kind),
         )
     }
-    /// Replaces `computer`'s saved record of `kind`; JSON `null` deletes it.
     pub fn put_cached(
         &self,
         account: &str,
@@ -57,7 +49,6 @@ impl Store {
             self.put_in(&db, Table::Cached, &loc, record)
         }
     }
-    /// Deletes every saved record, of every account and computer.
     pub fn clear_cached(&self) -> Result<()> {
         let db = self.conn()?;
         db.execute("DELETE FROM cached", [])

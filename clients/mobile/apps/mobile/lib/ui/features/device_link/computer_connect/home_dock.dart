@@ -2,17 +2,12 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// Home's lists with its composer floating over their bottom edge on a
-/// fade, so content scrolls under the dock. The dock is measured each layout
-/// and [HomeDockInset] tells the lists how much room to leave below their
-/// last item. The dock is bounded by the space it has, as the keyboard grows.
 class HomeDockLayout extends StatefulWidget {
   const HomeDockLayout({super.key, required this.content, required this.dock});
 
   final Widget content;
   final Widget dock;
 
-  /// How far the fade reaches above the dock.
   static const double fadeExtent = 24;
 
   @override
@@ -83,13 +78,11 @@ class _HomeDockLayoutState extends State<HomeDockLayout> {
   }
 }
 
-/// The room Home's dock takes over the bottom of its lists.
 class HomeDockInset extends InheritedWidget {
   const HomeDockInset({super.key, required this.height, required super.child});
 
   final double height;
 
-  /// Zero outside a [HomeDockLayout].
   static double of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<HomeDockInset>()?.height ?? 0;
 

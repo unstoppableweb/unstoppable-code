@@ -1,15 +1,3 @@
-//! One computer's worktree activity and changed-file diffs (architecture
-//! §3.5, P6): changed files grouped for the Files tab, the summary,
-//! tracked plans, scripts and hook runs, configured hooks and their pause
-//! writes, chat todos, pull requests with their progress feeds and
-//! guarded actions, and each changed file's diff.
-//!
-//! [`ActivityService::watch`] streams one chat's worktree view;
-//! [`ActivityService::watch_diff`] one file's diff view. Intents are
-//! queued in call order ([`ActivityService::send`]);
-//! [`ActivityService::request`] also returns a ticket whose outcome
-//! [`ActivityService::settled`] waits for. Each [`ActivityIntent`] variant
-//! says when it settles.
 use super::{ChatRefView, CoreFailure, CoreInner};
 use crate::account::View;
 use crate::activity::{
@@ -34,7 +22,6 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-/// `RemotePrAction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrActionKind {
     Refresh,
@@ -42,8 +29,6 @@ pub enum PrActionKind {
     Merge,
 }
 
-/// `RemotePrActionIdentity`: the repository identity shown when an action
-/// was chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrIdentityView {
     pub base_branch: String,
@@ -51,7 +36,6 @@ pub struct PrIdentityView {
     pub pr_number: Option<i64>,
 }
 
-/// A changed file whose diff is read; the line counts are the list's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffTargetView {
     pub project_id: String,
@@ -63,41 +47,26 @@ pub struct DiffTargetView {
     pub deletions: Option<i64>,
 }
 
-/// What the host asks of the activity. Queued in call order.
 #[derive(Debug, Clone)]
 pub enum ActivityIntent {
-    /// The session became usable or ended; a connect re-reads every
-    /// watched worktree.
-    ///
-    /// Resolves when settled: the loads it started finished.
-    SetConnected { connected: bool },
-    /// Shows `chat`'s worktree (the drawer opened): reads its activity
-    /// and pull requests. `token` names the watch for [`Self::Release`].
-    ///
-    /// Resolves when applied.
-    Watch { chat: ChatRefView, token: u64 },
-    /// Ends the watch `token`.
-    ///
-    /// Resolves when applied.
-    Release { token: u64 },
-    /// Reads `chat`'s worktree activity and configured hooks again.
-    ///
-    /// Resolves when settled: both reads finished (at once offline).
-    Load { chat: ChatRefView },
-    /// Sets a configured hook's paused state; writes serialize per
-    /// worktree.
-    ///
-    /// Resolves when settled: the write and the hook read after it
-    /// finished, or failed into the view's hook error.
+    SetConnected {
+        connected: bool,
+    },
+    Watch {
+        chat: ChatRefView,
+        token: u64,
+    },
+    Release {
+        token: u64,
+    },
+    Load {
+        chat: ChatRefView,
+    },
     SetHookPaused {
         chat: ChatRefView,
         hook_key: String,
         paused: bool,
     },
-    /// Refreshes pull requests, or creates or merges one.
-    ///
-    /// Resolves when settled: the desktop answered (the settled outcome
-    /// carries its result), or the action failed or was discarded.
     RunPr {
         chat: ChatRefView,
         action: PrActionKind,
@@ -105,39 +74,29 @@ pub enum ActivityIntent {
         identity: Option<PrIdentityView>,
         confirm_unresolved_comments: bool,
     },
-    /// Shows `target`'s diff and reads it. `token` names the watch.
-    ///
-    /// Resolves when applied.
-    WatchDiff { target: DiffTargetView, token: u64 },
-    /// Ends the diff watch `token`.
-    ///
-    /// Resolves when applied.
-    ReleaseDiff { token: u64 },
-    /// Reads `target`'s diff again.
-    ///
-    /// Resolves when settled: the read finished (at once offline).
-    RefreshDiff { target: DiffTargetView },
-    /// Stops this activity.
-    ///
-    /// Resolves when applied.
+    WatchDiff {
+        target: DiffTargetView,
+        token: u64,
+    },
+    ReleaseDiff {
+        token: u64,
+    },
+    RefreshDiff {
+        target: DiffTargetView,
+    },
     Close,
 }
 
-/// A failure the host rethrows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityFailure {
     pub message: String,
-    /// A `DeviceLinkException` with `message`; otherwise the host words it.
     pub link: bool,
 }
 
-/// How a requested intent ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivitySettled {
     pub failure: Option<ActivityFailure>,
-    /// A PR action's result map, in bridge form.
     pub result_json: Option<String>,
-    /// A PR action finished after newer state; its result is not used.
     pub discarded: bool,
 }
 
@@ -152,25 +111,20 @@ pub struct ChangedFileView {
     pub deletions: Option<i64>,
 }
 
-/// A file under its directory header; `index` is its place in
-/// [`ActivityView::changed_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntryView {
     pub index: u32,
     pub name: String,
 }
 
-/// Files sharing a parent directory (and repository).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileGroupView {
     pub repo_id: Option<String>,
     pub repo_name: Option<String>,
-    /// Without a trailing slash; empty for the repository root.
     pub directory: String,
     pub files: Vec<FileEntryView>,
 }
 
-/// The Uncommitted or Committed section of the Files tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSectionView {
     pub committed: bool,
@@ -180,7 +134,6 @@ pub struct FileSectionView {
     pub groups: Vec<FileGroupView>,
 }
 
-/// Where the changed files stand while connected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilesStatus {
     Loading,
@@ -245,7 +198,6 @@ pub struct HookView {
     pub run_disabled_reason: Option<String>,
 }
 
-/// `PrCheckDisplayState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrCheckState {
     Queued,
@@ -267,9 +219,7 @@ pub struct PrCheckView {
     pub execution_state: Option<String>,
     pub details_url: Option<String>,
     pub state: PrCheckState,
-    /// The state's word.
     pub label: String,
-    /// The row's screen-reader label.
     pub semantics: String,
 }
 
@@ -283,17 +233,14 @@ pub enum PrQueuePhase {
     Unknown,
 }
 
-/// A PR's merge queue entry and its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrQueueView {
     pub in_queue: bool,
     pub position: Option<i64>,
     pub phase: Option<PrQueuePhase>,
     pub phase_label: Option<String>,
-    /// Appended to the `PR #N` badge.
     pub badge: String,
     pub semantics: String,
-    /// The card's detail line.
     pub detail: Option<String>,
 }
 
@@ -313,10 +260,8 @@ pub struct PrView {
     pub comment_count: Option<i64>,
     pub unresolved_review_thread_count: Option<i64>,
     pub merge_queue: Option<PrQueueView>,
-    /// `Checks (X/Y passed)`.
     pub checks_header: String,
     pub checks_expanded: bool,
-    /// The queue state an action's PR shows (`mergeQueueForActionPr`).
     pub action_queue: Option<PrQueueView>,
 }
 
@@ -387,39 +332,32 @@ pub struct PrMergeView {
     pub steps: Vec<PrMergeStepView>,
 }
 
-/// The creation and merge feeds; either may be absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrProgressView {
     pub creation: Option<PrCreationView>,
     pub merge: Option<PrMergeView>,
 }
 
-/// One chat's worktree activity as the drawer shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityView {
     pub revision: u64,
     pub loading: bool,
     pub files_error: Option<String>,
-    /// The activity reads' failures, in the order they failed.
     pub errors: Vec<String>,
-    /// Uncommitted first, then committed, as the desktop lists them.
     pub changed_files: Vec<ChangedFileView>,
     pub file_sections: Vec<FileSectionView>,
     pub files_status: FilesStatus,
-    /// The changed files' line totals.
     pub insertions: i64,
     pub deletions: i64,
     pub summary: Option<SummaryView>,
     pub plans: Vec<PlanView>,
     pub todo_lists: Vec<TodoListView>,
-    /// Why the chat's todos are not shown, when they are not.
     pub todo_unavailable: Option<String>,
     pub scripts: Vec<ScriptView>,
     pub script_runs: Vec<ScriptRunView>,
     pub hooks: Vec<HookView>,
     pub hook_runs: Vec<RunView>,
     pub hook_error: Option<String>,
-    /// `None` until pull requests were read.
     pub prs: Option<Vec<PrRepoView>>,
     pub pr_busy: bool,
     pub pr_progress: Option<PrProgressView>,
@@ -435,7 +373,6 @@ pub enum DiffLineKind {
     Context,
 }
 
-/// One classified patch line, with its marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffLineView {
     pub kind: DiffLineKind,
@@ -444,30 +381,20 @@ pub struct DiffLineView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffPhase {
-    /// Nothing to show yet; the first read runs.
     Loading,
-    /// The read failed before any diff was shown.
     Failed { message: String },
-    /// The lines below (perhaps none).
     Shown,
 }
 
-/// One changed file's diff as its screen shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiffView {
     pub phase: DiffPhase,
-    /// File headers stripped, at most 5,000 lines of at most 1,000
-    /// characters.
     pub lines: Vec<DiffLineView>,
-    /// Lines past 5,000 were left out.
     pub truncated: bool,
-    /// A line was cut.
     pub line_length_truncated: bool,
     pub notice: Option<String>,
 }
 
-/// One computer's activity. Built by [`super::ChatsService::activity`];
-/// the chat todos follow that read path's selection.
 #[derive(Clone)]
 pub struct ActivityService {
     inner: Arc<CoreInner>,
@@ -558,8 +485,6 @@ impl ActivityService {
             tickets: Arc::default(),
         }
     }
-    /// `chat`'s worktree view now, then on every change, until the
-    /// [`ActivityIntent::Watch`] `token` is released.
     pub fn watch(&self, chat: ChatRefView, token: u64) -> ActivityViews {
         ActivityViews {
             view: self.handle.view(),
@@ -568,8 +493,6 @@ impl ActivityService {
             last: None,
         }
     }
-    /// `file`'s diff view now, then on every change, until the
-    /// [`ActivityIntent::WatchDiff`] `token` is released.
     pub fn watch_diff(&self, file: DiffTargetView, token: u64) -> DiffViews {
         DiffViews {
             view: self.handle.view(),
@@ -578,11 +501,9 @@ impl ActivityService {
             last: None,
         }
     }
-    /// Queues `intent`; its outcome is not reported.
     pub fn send(&self, intent: ActivityIntent) {
         let _ = self.handle.send(self::intent(intent), None);
     }
-    /// Queues `intent` and returns the ticket [`Self::settled`] takes.
     pub fn request(&self, intent: ActivityIntent) -> u64 {
         let (tx, rx) = oneshot::channel();
         let mut tickets = self.tickets.lock().unwrap_or_else(|p| p.into_inner());
@@ -593,10 +514,6 @@ impl ActivityService {
         }
         ticket
     }
-    /// The outcome of a [`Self::request`]ed intent. Fails when the core
-    /// shut down (or the ticket is unknown), and `account_changed` once
-    /// the account the service was opened in was left, also while the
-    /// intent ran.
     pub async fn settled(&self, ticket: u64) -> Result<ActivitySettled, CoreFailure> {
         let rx = self
             .tickets
@@ -633,7 +550,6 @@ impl ActivityService {
     }
 }
 
-/// An [`ActivityService::watch`] stream.
 pub struct ActivityViews {
     view: View<Published>,
     end: End,
@@ -642,8 +558,6 @@ pub struct ActivityViews {
 }
 
 impl ActivityViews {
-    /// The next changed view; `None` once the watch was released or the
-    /// activity stopped.
     pub async fn next(&mut self) -> Option<ActivityView> {
         loop {
             if self.last.is_some() {
@@ -667,7 +581,6 @@ impl ActivityViews {
     }
 }
 
-/// An [`ActivityService::watch_diff`] stream.
 pub struct DiffViews {
     view: View<Published>,
     end: End,
@@ -676,8 +589,6 @@ pub struct DiffViews {
 }
 
 impl DiffViews {
-    /// The next changed view; `None` once the watch was released or the
-    /// activity stopped.
     pub async fn next(&mut self) -> Option<FileDiffView> {
         loop {
             if self.last.is_some() {
@@ -707,8 +618,6 @@ impl DiffViews {
     }
 }
 
-// ---- Views ----
-
 fn changed_view(f: &ChangedFile) -> ChangedFileView {
     ChangedFileView {
         path: f.path.clone(),
@@ -721,8 +630,6 @@ fn changed_view(f: &ChangedFile) -> ChangedFileView {
     }
 }
 
-/// The Files tab's sections: uncommitted then committed, each grouped by
-/// repository and directory.
 fn sections(changed: &[ChangedFile]) -> Vec<FileSectionView> {
     let mut out = Vec::new();
     for committed in [false, true] {
@@ -960,8 +867,6 @@ fn pr_part(state: &PrState) -> (Option<Vec<PrRepoView>>, Option<PrProgressView>)
     (repos, progress)
 }
 
-/// `chat`'s worktree as the drawer shows it (`snapshot(ref)`,
-/// `prs.state(ref)`, `hooks.state(ref).error`, `todoUnavailableReason`).
 fn activity_view(p: &Published, chat: &ChatRef) -> ActivityView {
     let key = worktree_key(&chat.project_id, &chat.worktree_id);
     let snapshot = p.snapshots.get(&key).map_or_else(
@@ -1087,7 +992,6 @@ fn activity_view(p: &Published, chat: &ChatRef) -> ActivityView {
     }
 }
 
-/// The diff screen (`file_diff_screen.dart` `build`).
 fn diff_view(state: &DiffState, target: &DiffTargetView) -> FileDiffView {
     let empty = |phase| FileDiffView {
         phase,
@@ -1116,7 +1020,6 @@ fn diff_view(state: &DiffState, target: &DiffTargetView) -> FileDiffView {
     if state.truncated {
         notices.push(copy::text(CopyKey::DiffPartial).into());
     }
-    // The list counted lines, but the file now matches.
     if !state.stale
         && patch.is_some_and(|p| p.is_empty())
         && target.insertions.unwrap_or(0) + target.deletions.unwrap_or(0) > 0

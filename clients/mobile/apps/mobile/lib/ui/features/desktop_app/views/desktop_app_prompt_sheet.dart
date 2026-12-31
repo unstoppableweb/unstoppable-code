@@ -16,16 +16,12 @@ Future<DesktopAppPromptChoice> showDesktopAppPromptSheet(
   final choice = await showModalBottomSheet<DesktopAppPromptChoice>(
     context: context,
     useSafeArea: true,
-    // Lets the sheet grow, and scroll, at large text sizes.
     isScrollControlled: true,
     builder: (_) => const DesktopAppPromptSheet(),
   );
   return choice ?? _dismissed;
 }
 
-/// Shares a link to the desktop app (CAN-4424).
-/// Actions are stacked in reading order so screen-reader focus follows
-/// heading → explanation → Share link → Copy link → Not now.
 class DesktopAppPromptSheet extends StatelessWidget {
   const DesktopAppPromptSheet({super.key});
 
@@ -85,7 +81,6 @@ class DesktopAppPromptSheet extends StatelessWidget {
             label: 'Copy link',
             expand: true,
             variant: CanopyButtonVariant.inline,
-            // The default accent label is under 4.5:1 on the sheet surface.
             foregroundColor: colors.foreground,
             onPressed: () => choose(DesktopAppPromptAction.copy),
           ),

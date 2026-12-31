@@ -3,13 +3,6 @@ import 'package:mobile/core/design-system/pressable/canopy_pressable.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/motion.dart';
 
-/// The phone's raised surface: `surfaceRaised` at [AppRadii.xxl] on the page
-/// `background`. Light mode lifts it with a soft two-layer shadow; dark mode
-/// draws a hairline instead, since shadows disappear on near-black.
-///
-/// [edge] replaces the resting edge with a role color for a card that needs
-/// the person (Needs you). With [onTap] the whole card is one
-/// [CanopyPressable].
 class CanopyCard extends StatelessWidget {
   const CanopyCard({
     super.key,
@@ -28,7 +21,6 @@ class CanopyCard extends StatelessWidget {
   final Color? edge;
   final double radius;
 
-  /// The resting elevation shared by cards and floating docks.
   static List<BoxShadow> shadow(BuildContext context, {bool raised = false}) {
     if (Theme.of(context).brightness == Brightness.dark) return const [];
     final ink = AppColors.of(context).foreground;

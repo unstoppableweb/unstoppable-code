@@ -1,17 +1,3 @@
-/// Wire model for turn-level thumbs up/down feedback (CAN-1957).
-///
-/// Mirrors `packages/protocol/src/turn-feedback/index.ts`. The wire strings
-/// here are the server's stored enum values and must match it exactly.
-///
-/// Unknown decoding is deliberately asymmetric between the two enums:
-/// - An unrecognized `reason` decodes to `null` rather than throwing, so a
-///   newer server taxonomy degrades to "no reason shown" instead of breaking
-///   the transcript. `reason` is optional and expected to grow over time.
-/// - An unrecognized `rating` makes [TurnFeedbackSummary.fromJson] throw a
-///   [FormatException] instead. `rating` is a mandatory, closed two-value
-///   axis (`up`/`down`) — the row cannot exist without one, so a value
-///   outside that set means the payload is corrupt, not "a newer kind of
-///   rating we don't render yet".
 library;
 
 enum TurnFeedbackRating { up, down }
@@ -27,8 +13,6 @@ enum TurnFeedbackReason {
   other,
 }
 
-/// Local sync status of a rating. A `failed` rating still renders as selected —
-/// a rejected upload must never silently revert the user's tap.
 enum TurnFeedbackSyncState { pending, synced, failed }
 
 String turnFeedbackRatingWire(TurnFeedbackRating rating) => switch (rating) {
@@ -61,8 +45,6 @@ TurnFeedbackReason? turnFeedbackReasonFromWire(Object? value) {
   return null;
 }
 
-/// Chip copy, matching the desktop dialog's `REASON_LABELS` word for word so
-/// the two products describe the same category identically.
 String turnFeedbackReasonLabel(TurnFeedbackReason reason) => switch (reason) {
   TurnFeedbackReason.incorrectOrDidntWork => "Incorrect or didn't work",
   TurnFeedbackReason.ignoredInstructions => 'Ignored my instructions',
@@ -74,11 +56,8 @@ String turnFeedbackReasonLabel(TurnFeedbackReason reason) => switch (reason) {
   TurnFeedbackReason.other => 'Something else',
 };
 
-/// Maximum accepted comment length, matching
-/// `MAX_TURN_FEEDBACK_COMMENT_LENGTH` in the protocol package.
 const int maxTurnFeedbackCommentLength = 4000;
 
-/// A rating as the server reports it. Never carries the comment body.
 final class TurnFeedbackSummary {
   const TurnFeedbackSummary({
     required this.feedbackId,
@@ -114,8 +93,6 @@ final class TurnFeedbackSummary {
   }
 }
 
-/// The renderer's per-turn state: what is selected and whether it reached the
-/// server yet.
 final class TurnFeedbackEntry {
   const TurnFeedbackEntry({
     required this.rating,

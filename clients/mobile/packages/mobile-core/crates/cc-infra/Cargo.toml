@@ -19,7 +19,8 @@ zeroize.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 reqwest.workspace = true
-tokio = { workspace = true, features = ["sync", "time", "rt", "net", "macros"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "net", "macros", "io-util"] }
+httparse.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 rusqlite.workspace = true

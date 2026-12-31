@@ -1,15 +1,3 @@
-// Linked authentication sources for the signed-in user, as returned by
-// `GET /api/account/auth-sources` (Contract B3).
-//
-// Hand-written (not code-generated) because the web contract types
-// (`AuthSource`, `AuthSourcesUser`, `AuthSourcesResponse` in
-// `apps/web/src/lib/account-api-contracts.ts`) type `providerId` as a branded
-// string-union (`AuthProviderId`) that the mobile codegen renders as broken
-// empty classes. Here `providerId` is a plain `String`, accepting any provider
-// id Better Auth reports. Dates are kept as ISO-8601 `String`s, matching the
-// hand-written `AuthUser` style.
-
-/// A single linked authentication source (Contract B3).
 final class AuthSource {
   const AuthSource({
     required this.providerId,
@@ -19,19 +7,14 @@ final class AuthSource {
     required this.canUnlink,
   });
 
-  /// `'google' | 'github' | 'credential'`, or any id Better Auth reports.
   final String providerId;
 
-  /// Better Auth account id for this source (disambiguates unlink — B4).
   final String accountId;
 
-  /// Display label, e.g. `'Google'`, `'GitHub'`, `'Email and password'`.
   final String label;
 
-  /// ISO-8601 timestamp of when the source was linked.
   final String linkedAt;
 
-  /// False when this is the only remaining auth source (cannot be removed).
   final bool canUnlink;
 
   factory AuthSource.fromJson(Map<String, dynamic> json) => AuthSource(
@@ -42,7 +25,6 @@ final class AuthSource {
     canUnlink: json['canUnlink'] as bool? ?? false,
   );
 
-  /// Returns a copy of this source with the given fields replaced.
   AuthSource copyWith({
     String? providerId,
     String? accountId,
@@ -58,7 +40,6 @@ final class AuthSource {
   );
 }
 
-/// Account summary embedded in the auth-sources response (Contract B3).
 final class AuthSourcesUser {
   const AuthSourcesUser({
     required this.name,
@@ -78,7 +59,6 @@ final class AuthSourcesUser {
       );
 }
 
-/// `200` body for `GET /api/account/auth-sources` (Contract B3).
 final class AuthSourcesResponse {
   const AuthSourcesResponse({required this.user, required this.sources});
 

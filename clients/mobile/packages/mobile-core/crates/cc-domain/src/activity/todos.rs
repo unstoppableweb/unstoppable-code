@@ -1,22 +1,13 @@
-//! `todos.dart` `deviceTodos`: each chat's todos from the scope's tab
-//! metadata (complete host-derived metadata, never the phone's paginated
-//! transcript tail).
 use super::{TodoItem, TodoList};
 use crate::dart::{Dv, DvMap};
 
-/// The worktree's chat todos (`DeviceTodos`); two compare equal when
-/// Dart's signatures would.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Todos {
     pub lists: Vec<TodoList>,
-    /// Chats whose todos this desktop cannot send, in first-seen order.
     pub unavailable: Vec<String>,
 }
 
 impl Todos {
-    /// `todoUnavailableReason`: `None` when the chat's todos are known,
-    /// `Some(false)` while they are loading, `Some(true)` when the desktop
-    /// is too old to send them.
     pub fn unavailable_for(this: Option<&Self>, chat: &str) -> Option<bool> {
         let Some(todos) = this else {
             return Some(false);
@@ -29,7 +20,6 @@ impl Todos {
     }
 }
 
-/// `deviceTodos(tabs)`.
 pub fn device_todos(tabs: &[DvMap]) -> Todos {
     fn unavailable(id: &str, todos: &mut Todos) {
         if !todos.unavailable.iter().any(|u| u == id) {

@@ -11,8 +11,6 @@ import 'package:mobile/ui/features/stats/stats_aggregation.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_share_list.dart';
 
-/// Pipelines by run count, largest first: each with its type, its runs as
-/// a share of the busiest pipeline, and its agent time, cost and tokens.
 class PipelinesTab extends StatelessWidget {
   const PipelinesTab({super.key, required this.usage});
 
@@ -172,8 +170,6 @@ class _PipelineRow extends StatelessWidget {
     );
   }
 
-  /// A pipeline type's label and ink. Project takes the active role so it
-  /// stays distinct from Private's neutral grey.
   static (String, Color) _typeOf(BuildContext context, PipelineUsageType type) {
     final status = StatusColors.of(context);
     return switch (type) {

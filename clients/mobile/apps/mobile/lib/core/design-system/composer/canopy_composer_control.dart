@@ -6,9 +6,6 @@ import 'package:mobile/ui/core/typography.dart';
 
 enum CanopyComposerControlTone { neutral, statusActive }
 
-/// Composer chip: 40px high with the muted fill, in a 48px touch target, so
-/// it shares a center line with the composer's buttons. Labels can be used
-/// alone, or hidden for tint-only toggles.
 class CanopyComposerControl extends StatelessWidget {
   const CanopyComposerControl({
     super.key,
@@ -25,7 +22,6 @@ class CanopyComposerControl extends StatelessWidget {
     this.tone = CanopyComposerControlTone.neutral,
   });
 
-  /// The chip's visible height; its touch target is 48px.
   static const double height = 40;
 
   final String label;
@@ -39,8 +35,6 @@ class CanopyComposerControl extends StatelessWidget {
   final Widget? leading;
   final CanopyComposerControlTone tone;
 
-  /// Hover and long-press text, and the spoken name, when [label] alone does
-  /// not say what the control does, such as a bare count.
   final String? tooltip;
 
   @override

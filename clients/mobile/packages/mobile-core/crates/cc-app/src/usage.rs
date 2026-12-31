@@ -1,18 +1,3 @@
-//! The selected computer's provider usage: which computer to read, the
-//! serialized usage reads and their generation checks, pushes, the retry
-//! backoff, refreshes and their failures. Ported from
-//! `computer_connect/provider_usage_source.dart` and
-//! `lib/device_link/provider_usage/repository.dart`; comments cite the Dart
-//! rule they keep. The projection itself is `cc_domain::usage`.
-//!
-//! One actor task owns the state by value. The account's view (selection,
-//! each computer's phase and session count), the usage pushes of every
-//! computer (from the push fan-out, `crate::push`), the replies to the reads
-//! it sends, timer fires and intents arrive on one inbox. Replies and pushes of one session
-//! are sent from that session's task in wire order, so they apply in the
-//! order Dart sees them. A read that was superseded or belongs to an
-//! earlier generation still runs to its end on the desktop, as Dart's does,
-//! and is then ignored.
 use crate::{
     account::Scope,
     api::{
@@ -44,7 +29,6 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-/// The pushes the usage reads depend on.
 const PUSHES: [&str; 3] = [
     "observability:event",
     "account-proxy:changed",
@@ -53,9 +37,7 @@ const PUSHES: [&str; 3] = [
 
 pub(crate) enum Msg {
     Account(Arc<AccountView>),
-    /// A usage push of some computer's session.
     Push(push::Push),
-    /// Pushes were dropped (the fan-out's bound): read again.
     Lagged(Delivery),
     Reply {
         request: u64,
@@ -70,12 +52,10 @@ pub(crate) enum Msg {
     },
 }
 
-/// The service's handle: its inbox and published view.
 #[derive(Clone)]
 pub(crate) struct Handle {
     inbox: mpsc::UnboundedSender<Msg>,
     view: watch::Receiver<Arc<UsageView>>,
-    /// The usage pushes; the service lives as long as the core.
     _pushes: Arc<push::Subscription>,
 }
 
@@ -89,9 +69,6 @@ impl Handle {
         let actor = Actor::new(Arc::downgrade(inner), inbox.clone());
         let (publish, view) = watch::channel(Arc::new(actor.view(0)));
         let pushes = inbox.clone();
-        // Every computer: the actor keeps the selected one's. A push whose
-        // channel is not a string passes, so the actor applies Dart's
-        // checks to it.
         let subscription = inner.pushes.subscribe(
             Filter {
                 computer: None,
@@ -108,7 +85,6 @@ impl Handle {
                     .is_ok()
             }),
         );
-        // The account's selection and phases, latest wins.
         let selection = inbox.clone();
         runtime.spawn(async move {
             loop {
@@ -128,7 +104,6 @@ impl Handle {
     pub(crate) fn view(&self) -> watch::Receiver<Arc<UsageView>> {
         self.view.clone()
     }
-    /// Resolves with the view once the refresh settled.
     pub(crate) async fn refresh(&self, provider: Provider) -> Result<Arc<UsageView>> {
         let (reply, rx) = oneshot::channel();
         self.inbox
@@ -138,7 +113,6 @@ impl Handle {
     }
 }
 
-/// `usageObject(value)`: the value when it is a map, else `{}`.
 fn object(value: Dv) -> Dv {
     if value.is_map() {
         value
@@ -147,9 +121,6 @@ fn object(value: Dv) -> Dv {
     }
 }
 
-/// `DeviceProviderUsageRepository`: one session's observations. Replaced
-/// whenever the generation changes, so a late reply never crosses a
-/// session boundary.
 struct Repo {
     overview: Option<Dv>,
     proxy: Dv,
@@ -172,7 +143,6 @@ impl Repo {
             proxy_revision: 0,
         }
     }
-    /// `projection`: `None` until a read completed; `Err` when it throws.
     fn projection(&self) -> std::result::Result<Option<Projection>, rules::Malformed> {
         match (&self.overview, self.ready) {
             (Some(overview), true) => {
@@ -181,7 +151,6 @@ impl Repo {
             _ => Ok(None),
         }
     }
-    /// `applyPush`: pushes carry the same cached observations as a read.
     fn apply_push(&mut self, push: &DvMap) -> bool {
         let Some(args) = push.get("args").elements() else {
             return false;
@@ -215,7 +184,6 @@ enum Read {
     Snapshot,
 }
 
-/// One `_load`: its three serialized reads (`repository.dart` `load`).
 struct Load {
     computer: String,
     generation: u64,
@@ -225,11 +193,9 @@ struct Load {
     proxy_revision: u64,
     proxy: Dv,
     preferences: Dv,
-    /// The refresh that awaits this read.
     then: Option<Refresh>,
 }
 
-/// One `refresh(provider)` call.
 struct Refresh {
     provider: Provider,
     generation: u64,
@@ -242,7 +208,6 @@ enum Pending {
     Refresh(Refresh),
 }
 
-/// Why a read failed.
 enum Failure {
     Rpc(Error),
     Malformed,
@@ -254,19 +219,14 @@ struct Actor {
     computer: Option<String>,
     phase: Option<LinkPhase>,
     online: bool,
-    /// The selected computer's session count while it is online.
     session: Option<u64>,
     scope: u64,
-    /// The account scope current when the generation began: its reads
-    /// reach only a session of that scope, never one another account
-    /// opened on the computer before the selection follows it.
     account_scope: Option<Scope>,
     generation: u64,
     read_revision: u64,
     attempt: u32,
     loaded_generation: Option<u64>,
     pending_reads: i64,
-    /// The active retry timer and the generation it reads for.
     retry: Option<(u64, u64)>,
     tokens: u64,
     requests: u64,
@@ -276,7 +236,6 @@ struct Actor {
     shown: Option<UsageProjection>,
     refreshing: BTreeSet<Provider>,
     failures: BTreeMap<Provider, CopyKey>,
-    /// Refresh callers to answer after this message's view is published.
     done: Vec<oneshot::Sender<Arc<UsageView>>>,
 }
 
@@ -377,12 +336,10 @@ impl Actor {
         }
     }
 
-    /// `isAvailable`.
     fn available(&self) -> bool {
         self.online && self.loaded_generation == Some(self.generation) && self.projection.is_some()
     }
 
-    /// `_current(generation)`.
     fn current(&self, generation: u64) -> bool {
         self.online && generation == self.generation
     }
@@ -392,8 +349,6 @@ impl Actor {
         self.projection = projection.map(Arc::new);
     }
 
-    // ---- Following the selected computer (`_changed`) ----
-
     fn follow(&mut self, view: &AccountView) {
         let selected = view.selected.clone();
         let connection = selected
@@ -401,8 +356,6 @@ impl Actor {
             .and_then(|id| view.connections.iter().find(|c| c.computer_id == *id));
         self.phase = connection.map(|c| c.phase);
         let online = self.phase == Some(LinkPhase::Connected);
-        // Views coalesce: a connected view with another session count is a
-        // new session even when no other phase was seen between them.
         let session = connection.filter(|_| online).map(|c| c.session);
         let changed = selected != self.computer;
         if !changed && online == self.online && session == self.session {
@@ -421,8 +374,6 @@ impl Actor {
             self.scope += 1;
             self.set_projection(None);
         }
-        // A reconnect can finish while an old read is still settling; its
-        // observations must not replace this session's.
         self.repo = (online && self.computer.is_some()).then(Repo::new);
         self.online = online;
         if online {
@@ -430,9 +381,6 @@ impl Actor {
         }
     }
 
-    // ---- Reads ----
-
-    /// Sends one usage read to `computer`; its reply arrives as `Msg::Reply`.
     fn request(
         &mut self,
         computer: &str,
@@ -459,7 +407,6 @@ impl Actor {
             _ => Err(crate::bridge::shutdown_failure()),
         };
         if let Err(error) = sent {
-            // Answered after this message, as the Dart call fails async.
             let _ = self.inbox.send(Msg::Reply {
                 request,
                 result: Err(error),
@@ -467,7 +414,6 @@ impl Actor {
         }
     }
 
-    /// `_load(generation)`. A refresh in `then` learns whether it delivered.
     fn load(&mut self, generation: u64, then: Option<Refresh>) {
         let (Some(repo), Some(computer)) = (self.repo.as_mut(), self.computer.clone()) else {
             if let Some(refresh) = then {
@@ -495,7 +441,6 @@ impl Actor {
             preferences: Dv::Null,
             then,
         };
-        // Serialized, to leave room for chat hydration on the same link.
         self.request(
             &computer,
             "account-proxy:status",
@@ -506,8 +451,6 @@ impl Actor {
     }
 
     fn read(&mut self, mut load: Load, read: Read, result: Result<Value>) {
-        // Another session's read sends nothing more: the next read would
-        // reach the session now open, as Dart's ended repository could not.
         if !self.current(load.generation) {
             return self.load_done(load, false);
         }
@@ -541,15 +484,12 @@ impl Actor {
         }
     }
 
-    /// The end of `repository.load`, then of `_load`.
     fn snapshot(&mut self, load: Load, snapshot: &Dv) {
         let current = self.current(load.generation);
         let repo = match self.repo.as_mut() {
             Some(repo) if current => repo,
-            // Another session's read: Dart's `_load` returns false.
             _ => return self.load_done(load, false),
         };
-        // A push during the reads is newer than the snapshot.
         let overview = if load.usage_revision == repo.usage_revision {
             object(snapshot.get("usage").clone())
         } else {
@@ -570,8 +510,6 @@ impl Actor {
             repo.preferences = load.preferences.clone();
             repo.ready = true;
         }
-        // Another provider's newer read owns publication. Superseding this
-        // read does not mean its provider refresh failed.
         if load.read_revision == self.read_revision {
             self.clear_recovered(&projection);
             self.set_projection(Some(projection));
@@ -615,8 +553,6 @@ impl Actor {
         }
     }
 
-    // ---- Pushes (`_event`) ----
-
     fn message(&mut self, computer: &str, message: &Value) {
         if !self.online || self.computer.as_deref() != Some(computer) {
             return;
@@ -626,7 +562,6 @@ impl Actor {
             return;
         }
         let payload = event.get("payload");
-        // The main surface's pushes only.
         let surface = payload.get("surface");
         if payload.is_map() && !surface.is_null() && !surface.is_str("main") {
             return;
@@ -636,8 +571,6 @@ impl Actor {
         let Some(repo) = self.repo.as_mut() else {
             return;
         };
-        // Preferences pushes are payloadless invalidations: the native or
-        // proxy route may have changed.
         if push.get("channel").is_str("preferences:changed") {
             repo.ready = false;
             self.loaded_generation = None;
@@ -652,20 +585,15 @@ impl Actor {
                 self.set_projection(Some(projection));
                 self.loaded_generation = Some(generation);
             }
-            // A later observation can recover a session whose initial reads
-            // exhausted their retries. Bursts join an active read or backoff.
             Ok(None) => {
                 if self.pending_reads == 0 && self.retry.is_none() {
                     self.load(generation, None);
                 }
             }
-            // A newer host's unsupported data must not end the connection.
             Err(rules::Malformed) => self.load(generation, None),
         }
     }
 
-    /// Usage pushes of `computer` were dropped: read again, as after a
-    /// preferences invalidation.
     fn lagged(&mut self, computer: &str) {
         if !self.online || self.computer.as_deref() != Some(computer) {
             return;
@@ -677,8 +605,6 @@ impl Actor {
             self.load(generation, None);
         }
     }
-
-    // ---- Refresh ----
 
     fn refresh(&mut self, provider: Provider, reply: oneshot::Sender<Arc<UsageView>>) {
         if !self.available() || self.repo.is_none() || self.refreshing.contains(&provider) {
@@ -724,10 +650,7 @@ impl Actor {
         }
     }
 
-    /// A refresh's read settled; `delivered` is `_load`'s result.
     fn loaded(&mut self, refresh: Refresh, delivered: bool) {
-        // A delivered usage observation is authoritative even when its RPC
-        // acknowledgement is late or lost. Never expose raw transport errors.
         if !delivered
             && self.current(refresh.generation)
             && !has_newer_usage(
@@ -749,15 +672,12 @@ impl Actor {
         self.done.push(refresh.reply);
     }
 
-    /// `_clearRecoveredFailures(next)`.
     fn clear_recovered(&mut self, next: &Projection) {
         let current = self.projection.clone();
         self.failures
             .retain(|provider, _| !has_newer_usage(current.as_deref(), Some(next), *provider));
     }
 }
-
-// ---- Rendering ----
 
 fn iso(at: Option<dart::Micros>) -> Option<String> {
     at.map(dart::iso8601)
@@ -836,7 +756,6 @@ fn open_code(accounts: &rules::OpenCodeAccounts) -> OpenCodeAccounts {
     }
 }
 
-/// The projection with its labels and messages worded.
 fn render(projection: &Projection) -> UsageProjection {
     UsageProjection {
         updated_at: projection.updated_at.clone(),

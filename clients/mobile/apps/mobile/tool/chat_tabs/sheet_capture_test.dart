@@ -1,17 +1,3 @@
-// Computer connect chat tabs: the conversations FAB and its bottom sheet.
-//
-// A small FAB in the transcript's bottom-right corner carries a dot when any
-// conversation in the worktree is unread, and opens a bottom sheet listing
-// every tab (title, unread dot or working spinner, per-row close) with a
-// pinned "New chat" action. Replaces the Portal-era
-// tool/remote_tabs/sheet_capture_test.dart and keeps its output slug.
-//
-// Run from apps/mobile; both color modes run together:
-//   REMOTE_TAB_SHEET_STAGE=after flutter test \
-//     tool/chat_tabs/sheet_capture_test.dart --update-goldens
-//
-// Deterministic: fixed tabs from the fake computer, bundled fonts, a pinned
-// viewport, and no network or live agents.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -29,7 +15,6 @@ const _longTitle = 'Rewrite the onboarding copy for non-technical users';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  // The running tab's spinner would otherwise keep animating.
   useReducedMotion();
   final stage = Platform.environment['REMOTE_TAB_SHEET_STAGE'] ?? 'after';
 
@@ -85,8 +70,6 @@ void main() {
         ),
       );
 
-      // The app, not just the screen: the sheet is a route in the
-      // navigator's overlay.
       Future<void> capture(String name) async {
         expect(tester.takeException(), isNull);
         await expectLater(

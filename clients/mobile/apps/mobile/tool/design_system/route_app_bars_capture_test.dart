@@ -1,7 +1,3 @@
-// Remaining route app bars: deterministic mock data, bundled fonts, no network.
-// From apps/mobile: ROUTE_BARS_STAGE=before (or after) flutter test
-// tool/design_system/route_app_bars_capture_test.dart --update-goldens
-// Run each stage against its corresponding implementation; both themes run.
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';

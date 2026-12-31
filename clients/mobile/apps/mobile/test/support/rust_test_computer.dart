@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:mobile/ui/core/proxied_page/proxied_page_storage.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -13,33 +14,24 @@ import 'fake_desktop_computer.dart';
 const _account = 'test-account';
 const _session = 'test-session';
 
-/// A [FakeDesktopComputer] as the Rust core's scripted computer
-/// (`ComputerConnectCore.openWithTestDesktop`), connected and selected
-/// through the production [RustComputerAccount]: the core's relay lists
-/// the computer, its session carries every request envelope to the fake,
-/// and the fake's answers and pushes go back in the order it made them.
-/// Everything above the session's envelopes is real: the core, its chat
-/// services, and the Rust-backed view models the app composes.
 final class RustTestComputer {
   RustTestComputer._(this.computer, this._directory, this.protocolVersion);
 
   final FakeDesktopComputer computer;
 
-  /// The remote protocol the desktop's hello announces.
   final int protocolVersion;
   final Directory _directory;
   late final ComputerConnectCore core;
   late final RustComputerAccount account;
 
-  /// What setup acquired, released in reverse by [dispose].
   final _releases = <Future<void> Function()>[];
 
-  /// Requests the fake has not answered yet.
+  bool reachable = true;
+  bool appOwnsAccount = false;
+
   int get inFlight => _inFlight;
   int _inFlight = 0;
 
-  /// Opens a core over [computer] and connects it. A setup that fails
-  /// releases what it acquired before it rethrows.
   static Future<RustTestComputer> connect(
     FakeDesktopComputer computer, {
     int protocolVersion = 7,
@@ -58,7 +50,6 @@ final class RustTestComputer {
 
   Future<void> _connect() async {
     core = await ComputerConnectCore.openWithTestDesktop(
-      // Loopback, so a stray hosted request fails at once.
       origin: 'http://127.0.0.1:1',
       databasePath: '${_directory.path}/core.sqlite',
       wrappingKey: base64Url.encode(List.filled(32, 3)).replaceAll('=', ''),
@@ -79,8 +70,11 @@ final class RustTestComputer {
         accountId: () => _account,
       ),
       accountId: _account,
+      pages: SharedProxiedPageStorage(const _NoPageView(), _NoRouteMarker()),
     );
-    _releases.add(() async => account.dispose());
+    _releases.add(() async {
+      if (!appOwnsAccount) account.dispose();
+    });
     await account.restore();
     await account.findComputers();
     final discoveryDeadline = DateTime.now().add(const Duration(seconds: 5));
@@ -103,6 +97,8 @@ final class RustTestComputer {
     }
   }
 
+  String get computerId => core.testDesktop.computerId();
+
   void _request(String json) {
     final request = jsonDecode(json) as Map<String, dynamic>;
     final id = request['id'];
@@ -123,9 +119,13 @@ final class RustTestComputer {
 
   Future<Object?> _answer(Object? method, Object? params) async =>
       switch ((method, params)) {
+        ('session.hello', _) when !reachable => throw DesktopIpcRefusal(
+          'The computer is not reachable.',
+        ),
         ('session.hello', _) => {
           'version': {'protocolVersion': protocolVersion, 'appVersion': 'test'},
           'name': 'Test computer',
+          'features': computer.features,
         },
         (
           'ipc.invoke',
@@ -146,9 +146,19 @@ final class RustTestComputer {
         messageJson: jsonEncode(encodeRustValue(message)),
       );
     } on CoreFailure catch (failure) {
-      // The session ended (teardown): the desktop's message is lost.
       if (failure.code != 'not_connected') rethrow;
     }
+  }
+
+  void goOffline() {
+    reachable = false;
+    core.testDesktop.deliver(
+      messageJson: jsonEncode({
+        'kind': 'event',
+        'name': 'session.ended',
+        'payload': <String, Object?>{},
+      }),
+    );
   }
 
   Future<void> dispose() async {
@@ -156,4 +166,26 @@ final class RustTestComputer {
       await _releases.removeLast()();
     }
   }
+}
+
+final class _NoPageView implements ProxiedPageWebData {
+  const _NoPageView();
+
+  @override
+  Future<bool> supported() async => false;
+  @override
+  Future<void> setRoute(LiveShareProxyView proxy) async {}
+  @override
+  Future<void> removeRoute() async {}
+  @override
+  Future<void> clearData() async {}
+}
+
+final class _NoRouteMarker implements ProxiedPageRouteMarker {
+  bool _value = false;
+
+  @override
+  Future<bool> isSet() async => _value;
+  @override
+  Future<void> set(bool value) async => _value = value;
 }

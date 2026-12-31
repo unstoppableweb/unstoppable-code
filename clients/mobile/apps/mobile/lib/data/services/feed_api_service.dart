@@ -3,26 +3,11 @@ import 'package:mobile/data/models/feed_sharing_status.dart';
 import 'package:mobile/data/protocol/generated/feed.dart';
 import 'package:mobile/data/services/api_client.dart';
 
-/// Wraps the Canopy feed REST endpoints.
-///
-/// Endpoints:
-///   GET /api/account/organizations/{orgId}/feed?limit={n}&cursor={cursor}
-///   Response: `{ "items": [...], "nextCursor": string | null }`
-///   GET /api/account/organizations/{orgId}/data-sharing
-///   Response: `{ "viewerUserId": string, "scopes": {...} }`
 final class FeedApiService {
   const FeedApiService({required this.apiClient});
 
   final ApiClient apiClient;
 
-  /// Fetches a single page of feed items for [orgId].
-  ///
-  /// [cursor] is an opaque keyset cursor returned as `nextCursor` from the
-  /// previous page.  Omit (or pass `null`) to fetch the first page.
-  /// [limit] caps the number of items per page; defaults to server default
-  /// when omitted.
-  /// [actorId] filters to activity performed by a single member, identified by
-  /// their user externalId (the backend resolves it via the `actorId` param).
   Future<FeedPageResponse> fetchFeed({
     required String orgId,
     String? cursor,
@@ -49,8 +34,6 @@ final class FeedApiService {
     );
 
     final page = FeedPageResponse.fromJson(json);
-    // The generated parser skips rows this build cannot decode. Report only
-    // the counts: row contents and ids can identify private work.
     final received = (json['items'] as List<dynamic>?)?.length ?? 0;
     final skipped = received - page.items.length;
     if (skipped > 0) {
@@ -61,7 +44,6 @@ final class FeedApiService {
     return page;
   }
 
-  /// Reads the viewer's data-sharing evidence for team organization [orgId].
   Future<FeedSharingStatus> fetchSharingStatus({required String orgId}) async {
     final json = await apiClient.getJson(
       '/api/account/organizations/$orgId/data-sharing',

@@ -37,8 +37,6 @@ class _ComputerOrchestratorScreenState extends State<ComputerOrchestratorScreen>
     with WidgetsBindingObserver {
   ComputerOrchestrator? _controller;
   bool _opening = false, _routeVisible = true;
-  // The observer reports only later changes: a screen opened while the app
-  // is not resumed starts hidden from the desktop.
   bool _foreground = switch (WidgetsBinding.instance.lifecycleState) {
     null || AppLifecycleState.resumed => true,
     _ => false,

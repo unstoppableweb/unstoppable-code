@@ -15,28 +15,12 @@ import 'voice_mode_state.dart';
 import 'voice_mode_thinking.dart';
 import 'voice_mode_turn_line.dart';
 
-/// A random call ID: 16 bytes, URL-safe base64.
 String newVoiceCallId([Random? random]) {
   final source = random ?? Random.secure();
   final bytes = List<int>.generate(16, (_) => source.nextInt(256));
   return base64Url.encode(bytes).replaceAll('=', '');
 }
 
-/// Voice mode in one chat on a computer: the phone is the microphone and
-/// speaker, the computer's voice agent runs the conversation and saves its
-/// turns in [target]'s chat, and hands work to that chat's agent itself.
-///
-/// A call is placed like a phone call: it rings (with a ringback) while the
-/// computer connects media and makes the greeting's audio, and is answered
-/// only once both the phone's media and the greeting are ready, when the
-/// ring stops, the timer starts and the greeting plays. A computer that
-/// predates that answers on its first live state instead.
-///
-/// The computer's [VoiceService] carries signaling and events; a
-/// [VoicePeer] from [VoiceCallPlatform] carries the audio, and the platform
-/// keeps the call alive in the background, shows it on the lock screen and
-/// plays the cues. Ending voice mode, muting or stopping a reply never
-/// cancels work the voice agent handed off.
 final class VoiceModeController extends ChangeNotifier {
   VoiceModeController({
     required this._service,
@@ -61,9 +45,6 @@ final class VoiceModeController extends ChangeNotifier {
       thinking: _followThinking,
       timer: _timer,
     );
-    // Only the call that holds the platform answers the notification or
-    // lock screen; another chat's idle controller ignores it, and so does
-    // this one once its call ended.
     _platformRequests
       ..add(
         _platform.hangUpRequests.listen((owner) {
@@ -98,96 +79,63 @@ final class VoiceModeController extends ChangeNotifier {
   final Future<void> Function() _connectedHaptic;
   late final VoiceModeThinking _thinkingPolicy;
 
-  /// The computer's name, for the turn line while reconnecting; null when
-  /// unknown. It never goes on the lock screen.
   final String? computerName;
 
-  /// How long a call may ring before it gives up.
   static const answerTimeout = Duration(seconds: 45);
 
   final _platformRequests = <StreamSubscription<Object?>>[];
   final _shows = StreamController<void>.broadcast();
 
-  /// The person opened the app from this call's notification.
   Stream<void> get showRequests => _shows.stream;
 
   VoiceModeState _state = const VoiceModeState();
   VoiceModeState get state => _state;
 
-  /// Each start gets a new session; a late reply to an older one is
-  /// dropped.
   int _session = 0;
   String? _callId;
   VoicePeer? _peer;
 
-  /// This call's hold on [VoiceCallPlatform], fresh for each call, so an
-  /// earlier call's late teardown never releases a newer call's hold.
   Object? _hold;
 
-  /// The lock screen payload last sent for [_hold], so an unchanged one
-  /// isn't sent again.
   ({String label, bool muted, int? startedAt})? _shownOnPlatform;
   bool _screenKeptOn = false;
 
-  /// The call's audio levels, polled while it is live and the app is in the
-  /// foreground.
   VoiceLevelMeter? _meter;
   bool _foreground = true;
 
-  /// The proposal a tap answered, or is answering. Cleared when the computer
-  /// refuses the answer, and when the call ends.
   String? _answering;
   StreamSubscription<VoiceEventView>? _events;
   final _subscriptions = <StreamSubscription<Object?>>[];
   final _pendingCandidates = <IceCandidateView>[];
 
-  /// The computer's candidates that arrive before its answer is applied;
-  /// a peer refuses candidates until it has the remote description.
   final _pendingRemoteCandidates = <IceCandidateView>[];
   bool _started = false;
   bool _cuePlayed = false;
   bool _disposed = false;
 
-  /// The ringback's sound, rendered once.
   late final Uint8List _ringback = _ringbackSound();
 
-  /// This attempt's greeting, chosen once before it rings; null for a
-  /// computer that greets on its own.
   String? _greeting;
 
-  /// The phone's half of the answer: its media is up and its route set.
   bool _mediaReady = false;
 
-  /// The computer's half: it sent `greeting-ready` for this call.
   bool _greetingReady = false;
 
-  /// The call was answered, so its end counts for the next greeting.
   bool _answered = false;
 
-  /// Ends a call that rings for [answerTimeout].
   Timer? _answerDeadline;
 
-  /// When this attempt was tapped and started ringing, for its timing.
   int? _tappedAt;
   int? _ringingAt;
 
-  /// The next thinking pulse while the voice agent works on a reply.
   Timer? _thinkingPulse;
 
-  /// The thinking pulse's sound, rendered once: it repeats every
-  /// [thinkingPulsePeriod] for as long as a reply takes.
   late final Uint8List _thinkingSound = _cueSound(VoiceCue.thinking);
 
-  /// Resolves the speech model wait once the download is `installed` or
-  /// `failed`.
   Completer<SpeechModelsView>? _download;
 
-  /// The download's last `installed` or `failed` event, which can arrive
-  /// before [_ready] starts waiting for it.
   SpeechModelsView? _settledModels;
 
-  /// How long the speech model wait goes without an event before it asks
-  /// the computer again, in case an event was lost.
   static const _downloadRecheck = Duration(seconds: 30);
 
   void _set(VoiceModeState next) {
@@ -195,27 +143,20 @@ final class VoiceModeController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  /// Clears why voice mode last stopped; nothing while a call runs.
   void dismissIssue() {
     if (_state.active || _state.issue == null) return;
     _set(_state.copyWith(issue: () => null));
   }
 
-  /// When this call's ringback started (epoch milliseconds), while it
-  /// rings; null otherwise.
   int? get ringingSince => _ringOwner == null ? null : _ringingAt;
 
-  /// The microphone's level, from 0 to 1; 0 while not polled.
   double get inputLevel => _meter?.inputLevel ?? 0;
 
-  /// The computer's voice level, from 0 to 1; 0 while not polled.
   double get outputLevel => _meter?.outputLevel ?? 0;
 
-  /// A tap's answer to the current proposal is on its way.
   bool get answeringProposal =>
       _answering != null && _answering == _state.proposal?.id;
 
-  /// Whether the app is in the foreground. Levels are only polled there.
   void setForeground(bool foreground) {
     if (_foreground == foreground) return;
     _foreground = foreground;
@@ -232,8 +173,6 @@ final class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// Shows the call's state on the lock screen when it changed, and keeps
-  /// the screen on once it is live.
   void _syncPlatform() {
     final hold = _hold;
     if (hold == null) return;
@@ -259,15 +198,12 @@ final class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// Starts voice mode: checks the computer can take it, waits while it
-  /// downloads its speech models, then connects.
   Future<void> start() async {
     if (_state.active || _disposed) return;
     final session = ++_session;
     _tappedAt = _now();
     _settledModels = null;
     _set(const VoiceModeState(phase: VoiceModePhase.preparing));
-    // Listen first: download progress goes to the session that asked.
     _events = _service.events().listen(_onEvent);
     final VoiceCapabilitiesView capabilities;
     try {
@@ -276,7 +212,6 @@ final class VoiceModeController extends ChangeNotifier {
       if (session == _session) await _stop(unavailable.issue);
       return;
     } on CoreFailure catch (failure) {
-      // A computer that predates calls refuses the channel.
       if (session == _session) await _stop(_refusal(failure));
       return;
     } on Object catch (error) {
@@ -288,8 +223,6 @@ final class VoiceModeController extends ChangeNotifier {
     await _connect(session, capabilities);
   }
 
-  /// Capabilities once the computer can take the call, after any speech
-  /// model download it runs for this phone.
   Future<VoiceCapabilitiesView> _ready(int session) async {
     while (true) {
       final capabilities = await _service.capabilities();
@@ -309,12 +242,9 @@ final class VoiceModeController extends ChangeNotifier {
           VoiceModeIssue('speech_models_unavailable', detail: settled?.failure),
         );
       }
-      // Installed, or no word for a while: ask again.
     }
   }
 
-  /// The download's settled event, or null once [_downloadRecheck] passes
-  /// without one.
   Future<SpeechModelsView?> _awaitDownload() {
     final download = _download = Completer();
     return download.future
@@ -334,11 +264,9 @@ final class VoiceModeController extends ChangeNotifier {
   Future<void> _connect(int session, VoiceCapabilitiesView capabilities) async {
     final callId = _newId();
     _callId = callId;
-    // Chosen once for this attempt, before anything can answer it.
     _greeting = capabilities.answerOnReady
         ? _greetings.choose(chatKey: _chatKey, nowMs: _now())
         : null;
-    // A fresh state: a finished download's progress goes with it.
     _set(const VoiceModeState(phase: VoiceModePhase.calling));
     final peer = _platform.createPeer();
     _peer = peer;
@@ -363,12 +291,8 @@ final class VoiceModeController extends ChangeNotifier {
         relayOnly: capabilities.relayOnly,
       );
       if (session != _session) return;
-      // Nothing the person says while it rings reaches the computer.
       if (_state.outgoing) peer.setMicrophoneEnabled(false);
-      // Only once the microphone is open: Android refuses a microphone
-      // foreground service before the permission is granted.
       final hold = _hold = Object();
-      // Neither the chat nor the computer is named on the lock screen.
       final label = voiceModeStateLabel(_state);
       _shownOnPlatform = (
         label: label,
@@ -376,11 +300,7 @@ final class VoiceModeController extends ChangeNotifier {
         startedAt: _state.startedAt,
       );
       unawaited(_platform.begin(owner: hold, title: 'Voice mode', text: label));
-      // Events can arrive before the hold: show where the call is now.
       _syncPlatform();
-      // It rings once the microphone is open (after any permission prompt)
-      // and the call's audio session and route are set, so the ring
-      // neither plays under the prompt nor jumps routes.
       await peer.useDefaultRoute().catchError((Object _) {});
       if (session != _session) return;
       _startRinging(hold);
@@ -401,7 +321,6 @@ final class VoiceModeController extends ChangeNotifier {
       await _addRemoteCandidates(List.of(_pendingRemoteCandidates));
       _pendingRemoteCandidates.clear();
       await _flushCandidates();
-      // A route the platform won't set leaves the call on its current one.
       await peer.useDefaultRoute().catchError((Object _) {});
       _routeIds = await _routeIdsOf(peer);
       if (session != _session) return;
@@ -421,8 +340,6 @@ final class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// The outputs last seen, so a route change the person made (which also
-  /// fires a device change) isn't mistaken for a headset connecting.
   Set<String>? _routeIds;
 
   Future<Set<String>> _routeIdsOf(VoicePeer peer) async {
@@ -434,11 +351,6 @@ final class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// A headset or Bluetooth device that connects mid-call takes the audio,
-  /// as a phone call does. Only a newly appearing output counts: choosing
-  /// the loudspeaker can shrink the list (iOS lists the current route), and
-  /// the platform already moves audio off a device that disconnects, so the
-  /// person's own choice stays.
   Future<void> _followRoutes(int session, VoicePeer peer) async {
     final ids = await _routeIdsOf(peer);
     if (session != _session) return;
@@ -487,10 +399,6 @@ final class VoiceModeController extends ChangeNotifier {
     _followEvent(event, callId);
     switch (reduceVoiceEvent(_state, event, callId, nowMs: _now())) {
       case VoiceModeShow(:final state):
-        // A computer that predates answering on ready answers with its
-        // first live state, its greeting already on the way. A call that
-        // sent a greeting answers only on greeting-ready: until then a live
-        // state changes nothing.
         if (_state.outgoing && state.live) {
           if (_greeting != null) break;
           _answer(callId, begin: false);
@@ -505,7 +413,6 @@ final class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// Feeds this call's events to the thinking pulse.
   void _followEvent(VoiceEventView event, String callId) {
     switch (event) {
       case VoiceEventView_State(callId: final id, :final state)
@@ -535,7 +442,6 @@ final class VoiceModeController extends ChangeNotifier {
     unawaited(_platform.playCue(_cueSound(cue)));
   }
 
-  /// The hold the ringback plays under, while it rings.
   Object? _ringOwner;
 
   void _startRinging(Object hold) {
@@ -554,8 +460,6 @@ final class VoiceModeController extends ChangeNotifier {
     unawaited(_platform.stopRingback(owner: owner));
   }
 
-  /// Answers once the phone's media is up and the computer sent
-  /// `greeting-ready` for this call, while it still rings.
   void _answerIfReady() {
     final callId = _callId;
     if (callId == null ||
@@ -571,10 +475,6 @@ final class VoiceModeController extends ChangeNotifier {
     _syncPlatform();
   }
 
-  /// The answer boundary: the ring stops first, so it never sounds under the
-  /// greeting; the microphone opens; and, with [begin], the computer is told
-  /// to play the greeting it holds. A refused `begin` ends the call rather
-  /// than leaving it silent.
   void _answer(String callId, {required bool begin}) {
     _stopRinging();
     _answerDeadline?.cancel();
@@ -582,7 +482,6 @@ final class VoiceModeController extends ChangeNotifier {
     _peer?.setMicrophoneEnabled(true);
     unawaited(_connectedHaptic().catchError((Object _) {}));
     final now = _now();
-    // Durations only: never the greeting or the person's name.
     debugPrint(
       'Voice call answered: tap ${now - (_tappedAt ?? now)} ms, '
       'ringing ${now - (_ringingAt ?? now)} ms',
@@ -604,16 +503,11 @@ final class VoiceModeController extends ChangeNotifier {
     );
   }
 
-  /// The person heard this call: the next greeting moves on, and its end
-  /// counts as a call to pick up.
   void _answeredOnce() {
     _answered = true;
     _greetings.answered();
   }
 
-  /// A soft pulse repeats while [VoiceModeThinking] says the call is
-  /// thinking, as on desktop and web: none for a quick reply, and one
-  /// already sounding fades out on its own.
   void _followThinking(bool thinking) {
     if (!thinking) {
       _thinkingPulse?.cancel();
@@ -634,8 +528,6 @@ final class VoiceModeController extends ChangeNotifier {
     try {
       await _peer?.addRemoteCandidates(candidates);
     } on Object catch (error) {
-      // One bad candidate leaves the others; the call fails on its own if
-      // no path works.
       debugPrint('Voice mode candidates were not added: ${error.runtimeType}');
     }
   }
@@ -668,19 +560,15 @@ final class VoiceModeController extends ChangeNotifier {
       callId,
       muted ? VoiceControl.mute : VoiceControl.unmute,
     );
-    // The view follows the computer's phase: one that didn't change keeps
-    // the microphone as it was, so it never goes silent behind "Listening".
     if (!applied && identical(peer, _peer)) peer?.setMicrophoneEnabled(muted);
   }
 
-  /// Stops the reply being spoken. Handed-off work keeps running.
   Future<void> stopSpeaking() async {
     final callId = _callId;
     if (callId == null || _state.phase != VoiceModePhase.speaking) return;
     await _control(callId, VoiceControl.stopSpeaking);
   }
 
-  /// Whether the computer took [control].
   Future<bool> _control(String callId, VoiceControl control) async {
     try {
       await _service.control(callId: callId, control: control);
@@ -691,10 +579,6 @@ final class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// Answers the proposed handoff with a tap instead of a spoken yes or no.
-  /// The computer's voice agent sends it, or says it won't.
-  /// A second tap, or a tap while the answer is on its way, does nothing;
-  /// the card goes when the computer reports the handoff's next status.
   Future<void> answerProposal({required bool send}) async {
     final callId = _callId;
     final proposal = _state.proposal;
@@ -709,8 +593,6 @@ final class VoiceModeController extends ChangeNotifier {
         answer: send ? VoiceHandoffAnswer.confirm : VoiceHandoffAnswer.decline,
       );
     } on CoreFailure catch (failure) {
-      // Answered by voice already, or refused: the call goes on, and the
-      // card can be answered again.
       debugPrint('Voice handoff answer failed: ${failure.code}');
       if (_answering == proposal.id) {
         _answering = null;
@@ -719,7 +601,6 @@ final class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// The outputs the call can switch to now; empty when not connected.
   Future<List<VoiceAudioRoute>> audioRoutes() async {
     final peer = _peer;
     if (peer == null) return const [];
@@ -739,10 +620,8 @@ final class VoiceModeController extends ChangeNotifier {
     }
   }
 
-  /// Ends voice mode on both sides.
   Future<void> end() => _teardown(null, true);
 
-  /// Stops before a call started: nothing to tell the computer.
   Future<void> _stop(VoiceModeIssue? issue) => _teardown(issue, false);
 
   Future<void> _teardown(VoiceModeIssue? issue, bool notifyComputer) async {
@@ -772,8 +651,6 @@ final class VoiceModeController extends ChangeNotifier {
     _greetingReady = false;
     if (_answered) _greetings.ended(chatKey: _chatKey, nowMs: _now());
     _answered = false;
-    // Every end releases the same things: the pulse and its work timers,
-    // the level polling, the screen and the lock screen.
     _thinkingPolicy.reset();
     _followThinking(false);
     _meter?.stop();
@@ -798,8 +675,6 @@ final class VoiceModeController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
     if (cue) _cue(VoiceCue.ended);
     _cuePlayed = false;
-    // Tell the computer first, so it ends the call as a hang up rather than
-    // lost media, without waiting on it to release the microphone.
     final hangup = notifyComputer && callId != null
         ? _service
               .hangup(callId: callId)
@@ -818,13 +693,10 @@ final class VoiceModeController extends ChangeNotifier {
     } on Object catch (error) {
       debugPrint('Voice mode media did not close: ${error.runtimeType}');
     } finally {
-      // Whatever closing the media did, the hold and the listeners go, so
-      // nothing keeps the computer's session or the notification up.
       if (hold != null) await _platform.end(owner: hold);
       for (final subscription in subscriptions) {
         unawaited(subscription.cancel());
       }
-      // A Rust event stream's cancel can settle late; nothing waits on it.
       unawaited(events?.cancel());
       await hangup;
     }
@@ -842,8 +714,6 @@ final class VoiceModeController extends ChangeNotifier {
   }
 }
 
-/// A desktop refusal's reason. The desktop sends its `voice_call_*` reason
-/// as the message (development and internal builds) under a generic code.
 VoiceModeIssue _refusal(CoreFailure failure) {
   final message = failure.message?.trim() ?? '';
   return VoiceModeIssue(

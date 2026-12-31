@@ -1,8 +1,3 @@
-/// Pure policy for the composer's `/` and `$` suggestions: trigger
-/// detection, ranking, the capped first view, and grouping.
-///
-/// Ports `findTrigger` from the desktop `useComposerMenu` hook; ranking and
-/// the cap live in `composer_command_search.dart`.
 library;
 
 import 'package:flutter/services.dart';
@@ -12,8 +7,6 @@ import 'package:mobile/ui/core/chat/view_models/composer_command_search.dart';
 export 'package:mobile/ui/core/chat/view_models/composer_command_search.dart'
     show ComposerSearchFields, searchComposerItems;
 
-/// A built-in composer action. It runs on the device and is never sent as
-/// text.
 final class ComposerAction {
   const ComposerAction({
     required this.name,
@@ -26,12 +19,9 @@ final class ComposerAction {
   final String description;
   final VoidCallback onRun;
 
-  /// Why the action is shown but cannot run. Such rows are disabled.
   final String? disabledReason;
 }
 
-/// The trigger token that ends at a collapsed caret: `[start, end)` holds
-/// the trigger character followed by [query].
 final class ComposerTrigger {
   const ComposerTrigger({
     required this.start,
@@ -43,7 +33,6 @@ final class ComposerTrigger {
   final int start;
   final int end;
 
-  /// `/` or `$`.
   final String character;
   final String query;
 
@@ -59,17 +48,11 @@ final class ComposerTrigger {
   int get hashCode => Object.hash(start, end, character, query);
 }
 
-/// The desktop's backward scan bound for a trigger token.
 const int kComposerTriggerScanLimit = 200;
 
 final RegExp _whitespace = RegExp(r'\s');
 final RegExp _triggerBoundary = RegExp(r'[\s([{]');
 
-/// Finds the `/` (and, when [dollar], `$`) token that ends at the caret.
-///
-/// The trigger must start the draft or follow whitespace, `(`, `[` or `{`.
-/// Whitespace inside the token, a non-collapsed or invalid selection, or a
-/// token longer than [kComposerTriggerScanLimit] yields null.
 ComposerTrigger? findComposerTrigger(
   TextEditingValue value, {
   required bool dollar,
@@ -103,7 +86,6 @@ ComposerTrigger? findComposerTrigger(
   return null;
 }
 
-/// The fixed menu groups, in display order.
 enum ComposerMenuGroup {
   commands('Commands'),
   skills('Skills and commands'),
@@ -114,7 +96,6 @@ enum ComposerMenuGroup {
   final String label;
 }
 
-/// One selectable suggestion row.
 sealed class ComposerMenuEntry {
   const ComposerMenuEntry();
 }
@@ -131,17 +112,12 @@ final class ComposerCommandEntry extends ComposerMenuEntry {
   final ComposerCommand command;
 }
 
-/// Expands a capped typed search to all [count] ranked rows. Selecting it
-/// never edits the draft or resolves anything.
 final class ComposerShowAllEntry extends ComposerMenuEntry {
   const ComposerShowAllEntry(this.count);
 
   final int count;
 }
 
-/// A non-empty run of ranked rows in one group. A typed search can show a
-/// group more than once, so it never regroups rows; a capped list ends with a
-/// [ComposerShowAllEntry] in its last section.
 typedef ComposerMenuSection = ({
   ComposerMenuGroup group,
   List<ComposerMenuEntry> entries,
@@ -154,8 +130,6 @@ String _commandKey(String name) {
       : lower;
 }
 
-/// What a host row inserts and enables. Rows that share a name but differ
-/// here (two plugins' commands, say) are distinct suggestions.
 (String, String) _capabilityIdentity(ComposerCommand command) {
   final insertText = command.insertText;
   final ref = command.enableRef;
@@ -171,12 +145,6 @@ String _commandKey(String name) {
   );
 }
 
-/// Ranks [actions] and host [commands] together for [query]. An empty query
-/// lists actions, enabled rows, then rows available to enable, in order. A
-/// typed query keeps one global ranking in contiguous group runs, capped to
-/// a first view with Show all unless [expanded].
-/// A host row named like a built-in action is hidden (desktop rule), and a
-/// host row repeating another's insertion and enable reference shows once.
 List<ComposerMenuSection> buildComposerMenu({
   required List<ComposerAction> actions,
   required List<ComposerCommand> commands,
@@ -248,8 +216,6 @@ ComposerMenuGroup _group(ComposerMenuEntry entry) => switch (entry) {
   _ => ComposerMenuGroup.commands,
 };
 
-/// Replaces [trigger]'s token in [value] with [replacement] and puts the
-/// caret after it. The rest of the draft is kept.
 TextEditingValue replaceComposerTrigger(
   TextEditingValue value,
   ComposerTrigger trigger,

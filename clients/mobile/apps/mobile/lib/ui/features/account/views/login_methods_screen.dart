@@ -17,15 +17,11 @@ import 'package:mobile/ui/features/account/view_models/auth_sources_view_model.d
 import 'package:mobile/ui/features/account/view_models/two_factor_view_model.dart';
 import 'package:provider/provider.dart';
 
-/// The connected login methods, each with Unlink when the server allows it.
 class LoginMethodsScreen extends StatelessWidget {
   const LoginMethodsScreen({super.key});
 
-  /// Pushes the screen. The root navigator does not see the shell-local
-  /// view models, so the route re-provides the borrowed instances.
   static void open(BuildContext context) {
     final sources = context.read<AuthSourcesViewModel>();
-    // Unlinking the credential source refreshes two-factor status.
     final twoFactor = context.read<TwoFactorViewModel>();
     unawaited(
       Navigator.of(context).push(
@@ -102,11 +98,8 @@ class _LoginMethodRow extends StatelessWidget {
     return CanopySettingsRow(
       title: source.label,
       subtitle: linked.isEmpty ? 'Connected' : 'Connected $linked',
-      // The last remaining method cannot be removed, so the unlink action is
-      // hidden entirely when the server marks it non-removable.
       trailing: source.canUnlink
           ? CanopyIconButton.custom(
-              // The tooltip names the action; the glyph is not an image.
               iconBuilder: (tint, size) => ExcludeSemantics(
                 child: CanopyIcon(
                   glyph: CanopyGlyph.crossMedium,
@@ -129,17 +122,9 @@ class _LoginMethodRow extends StatelessWidget {
           'Unlink ${source.label}? You will no longer be able to sign in with it.',
       confirmLabel: 'Unlink',
     );
-    // A sign-out while the dialog was open disposed this account's scope.
     if (!confirmed || vm.isDisposed || !context.mounted) return;
-    // Read before the await: unlinking the credential (email/password) source
-    // changes whether the account still has a password, which the two-factor
-    // flow reads via hasCredentialAuthSource. Refresh it after a successful
-    // unlink so the 2FA enable/disable flow stops prompting for a password on a
-    // now-OAuth-only account.
     final twoFactorVm = context.read<TwoFactorViewModel>();
     final unlinked = await vm.unlink(source);
-    // The refresh needs no context, so it runs even if this route has closed,
-    // but not after a sign-out disposed the account's view model.
     if (unlinked &&
         source.providerId == 'credential' &&
         !twoFactorVm.isDisposed) {

@@ -4,9 +4,6 @@ import 'package:mobile/ui/core/file_viewer/file_viewer_source.dart';
 import '../chats_view_model.dart';
 import 'file_screen.dart';
 
-/// Opens the files an agent links in a computer chat's transcript, like web
-/// Remote Control: the computer resolves the link to one file in the
-/// worktree, and the phone's viewer shows it. One link opens at a time.
 class DeviceTranscriptFileOpener {
   DeviceTranscriptFileOpener(this.model);
 

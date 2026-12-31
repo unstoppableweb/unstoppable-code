@@ -1,31 +1,22 @@
-//! The public facade of the Computer Connect core: service handles, their
-//! DTOs and errors. Bindings (`cc-ffi-dart`, a future UniFFI crate) wrap only
-//! this module. Every type is owned and plain: no lifetimes, generics in
-//! signatures or trait objects.
-//!
-//! Surface: [`AuthService`] (hosted sign-in and the adopted app session),
-//! [`AccountService`] and [`ConnectionService`] (the account's computers
-//! and their connections, P2), [`ProviderUsageService`] (the selected
-//! computer's provider usage, P3), [`OverviewService`] (a computer's
-//! overview read models and its desktop interest, P4), the migration-only
-//! [`TransportBridge`] (the
-//! session operations the Dart features not yet ported still drive), and
-//! [`Diagnostics`] for the developer console (feature `diagnostics`).
 mod activity;
 mod auth;
 mod bridge;
 mod chats;
 mod composer;
 mod computers;
+mod decisions;
 mod diagnostics;
 mod errors;
 mod files;
 mod home;
+pub(crate) mod live_share;
 mod orchestrator;
 mod overview;
 mod pipelines;
+mod preview;
 mod projects;
 mod usage;
+mod visuals;
 mod voice;
 mod worktrees;
 
@@ -62,11 +53,17 @@ pub use composer::{
     SettingsFailureView, SettingsPick, SourceScopeView, SpeedView, command_runs, limit_commands,
     search_commands, search_models,
 };
-/// The catalog row view of a model, shared with Home's options (P8).
 pub(crate) use composer::{model_row, question_item};
 pub use computers::{
     AccountService, AccountView, AppLifecycle, ConnectionService, ConnectionView, CustomBotView,
     LinkPhase, Notice, NoticeCode, SavedComputerView, SetupRow, StatusTone, SwitcherRow,
+};
+pub use decisions::{
+    DecisionAnswerEntryView, DecisionAnswerOutcome, DecisionAnswerRequest, DecisionAnswerView,
+    DecisionArtifactView, DecisionDelivery, DecisionFileFormat, DecisionFileOutcome,
+    DecisionFileProblem, DecisionOptionView, DecisionPickView, DecisionQuestionView,
+    DecisionRefusal, DecisionState, DecisionTicketView, DecisionView, DecisionsOutcome,
+    DecisionsProblem, DecisionsService, DecisionsSupport,
 };
 pub use diagnostics::{CacheScope, Diagnostics, HttpHeader, HttpRequest, HttpResponse};
 pub use errors::{CoreFailure, FailureKind};
@@ -81,6 +78,10 @@ pub use home::{
     HomeProjectView, HomeService, HomeSettled, HomeView, HomeViews, HomeWorktreeView, LauncherView,
     NewTaskRequest, NewTaskView, NewTaskViews, ProviderAvailabilityView, SentAttachmentView,
     TaskFailure, TaskFailureKind, TaskModelView, TaskStep, TaskStepResult,
+};
+pub use live_share::{
+    LiveShareFileView, LiveSharePageKind, LiveSharePageView, LiveShareProxyView, LiveShareService,
+    LiveShareStatus, LiveShareViewState, LiveShareViewer,
 };
 pub use orchestrator::{
     OrchestratorEntryView, OrchestratorIntent, OrchestratorOutcome, OrchestratorPrimaryView,
@@ -107,6 +108,9 @@ pub use pipelines::{
     PipelinesSettled, WorkAction, WorkActionLabelView, WorkDetailView, WorkDrawerView,
     WorkDrawerViews, WorkGroup, WorkGroupCountView, WorkItemView, WorkKind, WorkTone,
 };
+pub use preview::{
+    PreviewPatternView, PreviewScriptView, PreviewService, PreviewStatus, PreviewViewer,
+};
 pub use projects::{
     ClonePhaseView, CloneRowView, ClonesView, ClonesViews, ProjectsIntent, ProjectsOutcome,
     ProjectsService, ProjectsSettled,
@@ -117,6 +121,10 @@ pub use usage::{
     UsageAccount, UsageAccountSource, UsageAccountStatus, UsageAuthState, UsageCredits,
     UsageDelivery, UsageError, UsageErrorKind, UsageProjection, UsageProvider, UsageSpend,
     UsageView, UsageWindow,
+};
+pub use visuals::{
+    VisualHeightView, VisualOutcome, VisualOwnerView, VisualProblem, VisualRead, VisualRefView,
+    VisualsService,
 };
 pub use voice::{
     IceCandidateView, IceServerView, SpeechModelsView, VoiceCapabilitiesView, VoiceChatTarget,
@@ -137,39 +145,28 @@ use tokio::{
     sync::oneshot,
 };
 
-/// What the host supplies at open.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The hosted API origin (`https://...`, or loopback `http`).
     pub origin: String,
-    /// An app-private SQLite path.
     pub database_path: String,
-    /// The OS-keystore wrapping key, unpadded base64url of 32 bytes.
     pub wrapping_key: String,
     pub device_name: String,
-    /// The relay platform: `darwin` or `linux`.
     pub platform: String,
-    /// The app version, sent as `x-canopy-client-version`.
     pub client_version: Option<String>,
-    /// Sent as `user-agent`.
     pub user_agent: Option<String>,
 }
 
-/// One open core: its own runtime, store, auth and relay.
 #[derive(Clone)]
 pub struct Core {
     inner: Arc<CoreInner>,
 }
 
-/// A [`Core`] that does not keep it open: the process-wide registry of
-/// open cores holds these.
 #[derive(Clone)]
 pub struct WeakCore {
     inner: Weak<CoreInner>,
 }
 
 impl WeakCore {
-    /// The core, unless every handle to it was dropped.
     pub fn upgrade(&self) -> Option<Core> {
         self.inner.upgrade().map(|inner| Core { inner })
     }
@@ -181,6 +178,7 @@ pub(crate) struct CoreInner {
     pub(crate) app: Arc<Inner>,
     account: OnceLock<crate::computers::Handle>,
     usage: OnceLock<crate::usage::Handle>,
+    live_share: OnceLock<Arc<dyn crate::ports::LiveShareConnector>>,
 }
 
 impl Drop for CoreInner {
@@ -197,9 +195,9 @@ impl CoreInner {
             app,
             account: OnceLock::new(),
             usage: OnceLock::new(),
+            live_share: OnceLock::new(),
         }
     }
-    /// The account service's actor, started on first use.
     pub(crate) fn account(&self) -> &crate::computers::Handle {
         self.account
             .get_or_init(|| crate::computers::Handle::start(&self.app, &self.handle))
@@ -207,8 +205,6 @@ impl CoreInner {
     pub(crate) fn handle(&self) -> &Handle {
         &self.handle
     }
-    /// The provider usage actor, started on first use; it follows the
-    /// account service's selection.
     pub(crate) fn usage(&self) -> &crate::usage::Handle {
         self.usage.get_or_init(|| {
             crate::usage::Handle::start(&self.app, self.account().view(), &self.handle)
@@ -225,8 +221,6 @@ impl CoreInner {
             runtime.shutdown_background();
         }
     }
-    /// Runs `work` on the core runtime, stopped by [`Core::close`]. A panic
-    /// fails only this call (`native_panic`).
     pub(crate) async fn run<T, F>(&self, work: F) -> Result<T, CoreFailure>
     where
         T: Send + 'static,
@@ -245,11 +239,6 @@ impl CoreInner {
             }
         }
     }
-    /// The outcome of a ticket an actor started in `scope` answers:
-    /// `account_changed` once the scope ended, also when it ended before
-    /// the outcome came, so no outcome of a left account reaches the
-    /// caller; `shutdown` when the actor stopped without answering or the
-    /// ticket is unknown.
     pub(crate) async fn ticket<T: Send + 'static>(
         &self,
         scope: &Scope,
@@ -263,10 +252,6 @@ impl CoreInner {
         }))
         .await
     }
-    /// [`CoreInner::call`] for the account scope current now, which `work`
-    /// gets: refused (`account_changed`) once that scope ended, and its
-    /// result dropped when the scope ended before it completed, so a call
-    /// made for one account never answers with, or acts on, the next one's.
     pub(crate) async fn scoped<T, F>(
         &self,
         work: impl FnOnce(Arc<Inner>, Scope) -> F,
@@ -279,8 +264,6 @@ impl CoreInner {
         let work = scope.within(work(self.app.clone(), scope.clone()));
         self.call(work).await
     }
-    /// [`CoreInner::run`], then waits until the events the operation caused
-    /// reached the bridge subscriber, so they precede its result.
     pub(crate) async fn call<T, F>(&self, work: F) -> Result<T, CoreFailure>
     where
         T: Send + 'static,
@@ -318,16 +301,15 @@ impl Core {
     pub fn diagnostics(&self) -> Diagnostics {
         Diagnostics::new(self.inner.clone())
     }
-    /// Closes every account service and waits until the records they still
-    /// held (chat and Home drafts and choices) are stored, at most 3 s, so a
-    /// core opened next on the same store reads them. Then stops all work
-    /// without waiting for network I/O: waiting calls fail with `shutdown`
-    /// and the bridge subscription ends. Suspend first to close sessions
-    /// politely.
+    pub fn live_share(&self) -> LiveShareService {
+        LiveShareService::new(self.inner.clone())
+    }
+    pub fn with_live_share(self, connector: Arc<dyn crate::ports::LiveShareConnector>) -> Self {
+        let _ = self.inner.live_share.set(connector);
+        self
+    }
     pub async fn close(&self) {
         let app = self.inner.app.clone();
-        // On the core runtime, where those services run; one already
-        // stopped has nothing left to store.
         let _ = self
             .inner
             .handle

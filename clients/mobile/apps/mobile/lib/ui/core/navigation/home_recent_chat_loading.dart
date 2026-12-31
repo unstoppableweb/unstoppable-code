@@ -9,8 +9,6 @@ import '../chat/widgets/chat_provisioning.dart';
 import 'home_navigation_scope.dart';
 import 'home_recent_chats.dart';
 
-/// The selected chat owns the pane from the tap, before old routes finish
-/// disposing or the connection releases its previous selection.
 class HomeRecentChatLoading extends StatefulWidget {
   const HomeRecentChatLoading({required this.chat, super.key});
   final HomeRecentChat chat;

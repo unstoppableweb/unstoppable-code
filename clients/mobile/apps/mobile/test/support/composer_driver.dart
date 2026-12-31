@@ -2,8 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/core/design-system/composer/canopy_effort_control.dart';
 
-/// Changes an independent control from the main composer. `effort` moves one
-/// level up on the Effort sheet, and `fast` toggles Fast mode there.
 Future<void> chooseComposerOption(WidgetTester tester, String option) async {
   if (option == 'plan') return toggleComposerPlan(tester);
   if (option == 'fast') return toggleComposerFast(tester);
@@ -22,7 +20,6 @@ Future<void> chooseComposerOption(WidgetTester tester, String option) async {
   await tester.pumpAndSettle();
 }
 
-/// Opens the Effort sheet from the composer's effort control.
 Future<void> openEffortSheet(WidgetTester tester) async {
   final trigger = find.byKey(const ValueKey('composer-thinking'));
   await tester.ensureVisible(trigger);
@@ -30,7 +27,6 @@ Future<void> openEffortSheet(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
-/// Ends a slider drag on [level] in the open Effort sheet.
 Future<void> landEffortSlider(WidgetTester tester, String level) async {
   final panel = tester.widget<CanopyEffortPanel>(
     find.byType(CanopyEffortPanel),
@@ -46,7 +42,6 @@ Future<void> landEffortSlider(WidgetTester tester, String level) async {
   await tester.pumpAndSettle();
 }
 
-/// Closes the open Effort sheet.
 Future<void> closeEffortSheet(WidgetTester tester) async {
   final sheet = find.byType(BottomSheet);
   if (!tester.any(sheet)) return;
@@ -54,7 +49,6 @@ Future<void> closeEffortSheet(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
-/// The open Effort sheet's heading, such as `Effort  High`.
 String effortHeadingText(WidgetTester tester) => tester
     .widget<Text>(
       find.descendant(
@@ -65,8 +59,6 @@ String effortHeadingText(WidgetTester tester) => tester
     .textSpan!
     .toPlainText();
 
-/// Starts a real drag at the open Effort sheet's weakest level and holds it
-/// on [level]. Release it with [TestGesture.up].
 Future<TestGesture> holdEffortDrag(WidgetTester tester, String level) async {
   final rect = tester.getRect(find.byKey(const ValueKey('effort-slider')));
   final label = 'Effort  ${canopyEffortLabel(level)}';
@@ -83,14 +75,12 @@ Future<TestGesture> holdEffortDrag(WidgetTester tester, String level) async {
   fail('the drag never reached $level');
 }
 
-/// Picks [level] on the Effort sheet, then closes it.
 Future<void> chooseComposerEffort(WidgetTester tester, String level) async {
   await openEffortSheet(tester);
   await landEffortSlider(tester, level);
   await closeEffortSheet(tester);
 }
 
-/// Toggles Fast mode on the Effort sheet, then closes it.
 Future<void> toggleComposerFast(WidgetTester tester) async {
   await openEffortSheet(tester);
   await tester.tap(find.byKey(const ValueKey('effort-fast-mode')));
@@ -98,18 +88,14 @@ Future<void> toggleComposerFast(WidgetTester tester) async {
   await closeEffortSheet(tester);
 }
 
-// The `+` helpers pump fixed frames rather than settling, so they also work
-// while a send spinner animates.
 const _sheetTransition = Duration(milliseconds: 400);
 
-/// Opens the composer's `+` sheet.
 Future<void> openComposerActions(WidgetTester tester) async {
   await tester.tap(find.byKey(const ValueKey('composer-actions')));
   await tester.pump();
   await tester.pump(_sheetTransition);
 }
 
-/// Closes an open `+` sheet.
 Future<void> closeComposerActions(WidgetTester tester) async {
   final sheet = find.byType(BottomSheet);
   if (!tester.any(sheet)) return;
@@ -118,17 +104,12 @@ Future<void> closeComposerActions(WidgetTester tester) async {
   await tester.pump(_sheetTransition);
 }
 
-/// The `+` sheet's attachment source rows, in their fixed order.
 const composerAttachRowKeys = [
   'composer-action-attach-camera',
   'composer-action-attach-library',
   'composer-action-attach-files',
 ];
 
-/// Whether the `+` sheet offers its attachment source rows, and whether they
-/// are enabled; null when the rows are absent, including when the composer
-/// shows no `+` because it has nothing to offer. The rows share one state.
-/// Leaves the sheet closed.
 Future<bool?> composerAttachRowEnabled(WidgetTester tester) async {
   if (!tester.any(find.byKey(const ValueKey('composer-actions')))) return null;
   await openComposerActions(tester);
@@ -143,7 +124,6 @@ Future<bool?> composerAttachRowEnabled(WidgetTester tester) async {
   return states.singleOrNull;
 }
 
-/// Toggles Plan mode through its + menu row.
 Future<void> toggleComposerPlan(WidgetTester tester) async {
   await openComposerActions(tester);
   await tester.tap(find.byKey(const ValueKey('composer-action-plan')));

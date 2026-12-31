@@ -2,13 +2,6 @@
 // GENERATED FILE. Do not edit by hand.
 // Maintainer-generated API bindings; verify with the adjacent public digest manifest.
 
-/// Provenance of a user API key as exposed across the API boundary.
-///
-/// - `MANUAL`: created by a user through the API-keys UI.
-/// - `OAUTH_DESKTOP`: minted by the desktop OAuth-style authorization-code flow.
-/// - `GUEST`: minted for a guest (anonymous) desktop session by the guest-mint   flow. Kept distinct from `OAUTH_DESKTOP` so guest keys are auditable and   revocable separately.
-/// - `SERVICE_ACCOUNT`: minted by a human admin for an API-only service   account.
-/// - `COWORK_SESSION`: short-lived, scoped credential minted for one   agentic-core cowork session (LLM proxy, MCP proxy, and agent actions).
 enum UserApiKeySource {
   manual('MANUAL'),
   oauthDesktop('OAUTH_DESKTOP'),

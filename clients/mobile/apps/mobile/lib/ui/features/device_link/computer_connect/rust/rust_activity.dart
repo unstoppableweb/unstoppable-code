@@ -33,7 +33,6 @@ core.ChatRefView _ref(DeviceChatRef ref) => core.ChatRefView(
   title: ref.title,
 );
 
-/// [intent]'s outcome; a core failure as the Dart transport throws it.
 Future<core.ActivitySettled> _settle(
   core.ActivityService service,
   core.ActivityIntent intent,
@@ -45,7 +44,6 @@ Future<core.ActivitySettled> _settle(
   }
 }
 
-/// The core's PR rows in the shared activity types the drawer draws.
 RemotePrRepo _repo(core.PrRepoView r) => RemotePrRepo(
   repoId: r.repoId,
   repoName: r.repoName,
@@ -146,9 +144,6 @@ RemoteScriptDescriptor _script(core.ScriptView s) => RemoteScriptDescriptor(
   target: s.target,
 );
 
-/// The core's activity view in the shared types the drawer draws, mapped
-/// once per view. [previous] keeps the PR rows' identity while they are
-/// unchanged (the PR card resets its own copy when they change).
 DeviceActivityView _view(
   core.ActivityView v,
   ({core.ActivityView core, DeviceActivityView view})? previous,
@@ -262,11 +257,6 @@ DeviceActivityView _view(
   );
 }
 
-/// One computer's worktree activity on the core's [core.ActivityService]
-/// (P6). The core owns the reads, hooks, todos (it follows the chat read
-/// path's selection), pull requests and diffs; this model maps each view
-/// it streams into the shared activity types once. Pipelines are
-/// [pipelines].
 final class RustComputerActivity implements ComputerActivity {
   RustComputerActivity(this.service, {required this.pipelines});
 
@@ -287,7 +277,6 @@ final class RustComputerActivity implements ComputerActivity {
   @override
   Stream<void> get updates => _updates.stream;
 
-  /// The core's last view of [ref]'s worktree (the comparison reads it).
   core.ActivityView? coreView(DeviceChatRef ref) => _views[ref.key]?.core;
 
   @override
@@ -310,8 +299,6 @@ final class RustComputerActivity implements ComputerActivity {
   @override
   void Function() watch(DeviceChatRef ref) {
     final token = ++_tokens;
-    // Dart watched the pipelines before its load started, so a load the
-    // caller asks for right after joins this one (as `_reads` did).
     final releasePipelines = pipelines.watch(ref);
     service.send(
       intent: core.ActivityIntent.watch(chat: _ref(ref), token: token),
@@ -326,7 +313,6 @@ final class RustComputerActivity implements ComputerActivity {
       released = true;
       releasePipelines();
       unawaited(_watches.remove(token)?.cancel());
-      // A later watch gets the core's view of the worktree at once.
       final count = _counts[ref.key] ?? 0;
       if (count > 1) {
         _counts[ref.key] = count - 1;
@@ -391,8 +377,6 @@ final class RustComputerActivity implements ComputerActivity {
     return deviceLinkObject(result);
   }
 
-  /// The core follows the chat read path's selection itself.
-
   @override
   void setWorkspaceKind(String id, String kind) => _kinds[id] = kind;
   @override
@@ -412,8 +396,6 @@ final class RustComputerActivity implements ComputerActivity {
   }
 }
 
-/// Changed-file diffs on the core: it reads, caches and classifies each
-/// diff; the screen draws the lines it sends.
 final class RustComputerFileDiffs implements ComputerFileDiffs {
   RustComputerFileDiffs(this.service);
   final core.ActivityService service;
@@ -481,7 +463,6 @@ final class RustComputerFileDiffs implements ComputerFileDiffs {
       if (released) return;
       released = true;
       unawaited(_watches.remove(token)?.cancel());
-      // A later watch gets the core's view of the diff at once.
       final count = _counts[target] ?? 0;
       if (count > 1) {
         _counts[target] = count - 1;
@@ -512,9 +493,6 @@ final class RustComputerFileDiffs implements ComputerFileDiffs {
   }
 }
 
-/// A worktree root's reads for the file viewer, on the core's
-/// [core.FileReader] (at most two at a time; the core maps failures to the
-/// viewer's problems).
 final class RustFileViewerSource implements FileViewerSource {
   const RustFileViewerSource(this.reader);
   final core.FileReader reader;
@@ -568,8 +546,6 @@ final class RustFileViewerSource implements FileViewerSource {
   };
 }
 
-/// The worktree's file tabs (from the chat header) and viewer reads on the
-/// core's [core.FilesService].
 final class RustComputerFiles implements ComputerFiles {
   RustComputerFiles(this.service, this.reader);
   final core.FilesService service;
@@ -595,7 +571,6 @@ final class RustComputerFiles implements ComputerFiles {
       case core.LocateOutcome_Outside():
         throw const ComputerFileOutsideWorktree();
       case core.LocateOutcome_Failed():
-        // The chat screen words it; this text is not shown.
         throw const DeviceLinkException('file roots unreadable');
     }
   }

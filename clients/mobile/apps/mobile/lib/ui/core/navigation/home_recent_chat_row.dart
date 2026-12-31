@@ -8,7 +8,6 @@ import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'home_recent_chats.dart';
 
-/// The icon for a chat of [kind].
 CanopyGlyph recentChatGlyph(RecentChatKind? kind) => switch (kind) {
   RecentChatKind.worktree => CanopyGlyph.branch,
   RecentChatKind.cowork => CanopyGlyph.folder1,
@@ -16,7 +15,6 @@ CanopyGlyph recentChatGlyph(RecentChatKind? kind) => switch (kind) {
   null => CanopyGlyph.macbook,
 };
 
-/// A chat's leading icon: its [avatar] when it has one, else its [kind]'s.
 class RecentChatIcon extends StatelessWidget {
   const RecentChatIcon({required this.kind, this.avatar, super.key});
 
@@ -34,8 +32,6 @@ class RecentChatIcon extends StatelessWidget {
   };
 }
 
-/// One recent chat: an icon for its kind, its title and an attention dot,
-/// then its project or agent on a second line when the entry names one.
 class HomeRecentChatRow extends StatelessWidget {
   const HomeRecentChatRow({
     required this.entry,
@@ -50,8 +46,6 @@ class HomeRecentChatRow extends StatelessWidget {
   final bool selected;
   final int maxLines;
 
-  /// A row with its second line; Home reserves this much for each row so
-  /// rows arriving never move what follows.
   static const double height = 56;
 
   static String _kindLabel(RecentChatKind? kind) => switch (kind) {

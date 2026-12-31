@@ -3,31 +3,22 @@ import 'package:flutter/foundation.dart';
 
 import '../../computer_link_model.dart';
 
-/// One computer's connection as the core's [ConnectionService] reports it.
-/// The core owns the phase, pairing, recovery and errors; this model maps
-/// the latest [ConnectionView] to [ComputerLinkModel] and forwards intents.
 final class RustComputerLink extends ChangeNotifier
     implements ComputerLinkModel {
   RustComputerLink({required this.service, required this.apply});
 
   final ConnectionService service;
 
-  /// Applies the view an intent resolved with.
   final void Function(AccountView view) apply;
   ConnectionView? _view;
   bool _disposed = false;
 
-  /// Set while listeners hear that the session they read ended, before
-  /// the view that already shows the next one.
   bool _replaced = false;
 
   void update(ConnectionView? view) {
     if (_disposed || view == _view) return;
     final previous = _view;
     _view = view;
-    // Views coalesce: a session can replace another with no other phase
-    // seen between them. The account's state is what tells a computer's
-    // features that their session ended, so they hear it here.
     if (previous?.phase == LinkPhase.connected &&
         view?.phase == LinkPhase.connected &&
         previous?.session != view?.session) {
@@ -66,6 +57,11 @@ final class RustComputerLink extends ChangeNotifier
   @override
   List<CustomBotView> get customBots => _view?.customBots ?? const [];
   @override
+  DecisionsSupport get decisions =>
+      _view?.decisions ?? DecisionsSupport.unknown;
+  @override
+  int get botsChanges => _view?.botsChanges ?? 0;
+  @override
   bool get voiceCall =>
       phase == LinkPhase.connected && _view?.voiceCall == true;
   @override
@@ -86,9 +82,6 @@ final class RustComputerLink extends ChangeNotifier
   }
 }
 
-/// The core decides when a reconnect is worth mentioning: after its delay,
-/// while the app is in the foreground (it gets the app lifecycle from the
-/// account service), so [setForeground] has nothing to do.
 final class RustReconnectNotice extends ChangeNotifier
     implements ReconnectNotice {
   RustReconnectNotice(this.link) {

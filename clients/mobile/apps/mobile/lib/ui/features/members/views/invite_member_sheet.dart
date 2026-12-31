@@ -9,11 +9,6 @@ import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/data/services/api_client.dart';
 import 'package:mobile/ui/features/members/view_models/members_view_model.dart';
 
-/// Bottom-sheet invite flow: an email + role form that, on success, shows the
-/// invite link (new users) or a dashboard note (existing users).
-///
-/// Takes [viewModel] directly rather than reading it from the tree because the
-/// sheet is hosted on the root navigator, above the feature providers.
 class InviteMemberSheet extends StatefulWidget {
   const InviteMemberSheet({
     super.key,

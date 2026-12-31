@@ -1,5 +1,3 @@
-//! Worktree rows and chat-state rules (`worktrees/repository.dart` `load`,
-//! `row_projection.dart`, `chats/scope_state.dart`).
 use super::model::{
     ChatRef, ChatStatus, Execution, ScopeSnapshot, Worktree, WorktreeChats, WorktreeRow,
 };
@@ -14,9 +12,6 @@ const LIVE: [&str; 5] = [
 ];
 const STREAMING: [&str; 4] = ["queued", "starting", "streaming", "completing"];
 
-/// The desktop sidebar's pipeline status per `projectId/worktreeId`
-/// (`devicePipelineStatuses`): running, then an unseen failure, then
-/// paused, then an unseen result.
 pub fn pipeline_statuses(
     executions: &[Execution],
     seen: &HashMap<String, HashSet<String>>,
@@ -59,8 +54,6 @@ pub fn pipeline_statuses(
     statuses
 }
 
-/// The shared row: the projected row with the live chat state on top once
-/// it was read (`deviceWorktreeRow`).
 pub fn worktree_row(worktree: &Worktree) -> WorktreeRow {
     let mut row = worktree.base_row.clone();
     if worktree.chats.status.known() {
@@ -71,8 +64,6 @@ pub fn worktree_row(worktree: &Worktree) -> WorktreeRow {
     row
 }
 
-/// A worktree's chats and status from its scope state (`load`). Open tabs
-/// are the non-file, non-archived ones; every open tab needs an id.
 pub fn worktree_chats(
     project_id: &str,
     worktree_id: &str,
@@ -131,8 +122,6 @@ pub fn worktree_chats(
     })
 }
 
-/// A Cowork chat's unread and working flags in its scope state
-/// (`DeviceChatOverviewRepository.unread` / `working`).
 pub fn chat_scope_status(snapshot: &ScopeSnapshot, chat_id: &str) -> (bool, bool) {
     let Some(tab) = snapshot
         .tabs

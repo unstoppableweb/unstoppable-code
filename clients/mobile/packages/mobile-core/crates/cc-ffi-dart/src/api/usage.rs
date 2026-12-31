@@ -1,5 +1,3 @@
-//! The selected computer's provider usage. The service follows the
-//! account's selection; `refresh` resolves once the refresh settled.
 use super::{core::CoreFailure, handler};
 use crate::frb_generated::StreamSink;
 use flutter_rust_bridge::frb;
@@ -180,7 +178,6 @@ pub struct RefreshFailure {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageView {
     pub revision: u64,
-    /// Changes whenever the selected computer does.
     pub scope: u64,
     pub computer_id: Option<String>,
     pub available: bool,
@@ -189,8 +186,6 @@ pub struct UsageView {
     pub refreshing: Vec<UsageProvider>,
     pub failures: Vec<RefreshFailure>,
 }
-
-// ---- Conversions from the facade ----
 
 fn provider(p: cc_core::UsageProvider) -> UsageProvider {
     match p {
@@ -374,7 +369,6 @@ impl ProviderUsageService {
         Self { inner }
     }
 
-    /// The current view, then every change (latest wins).
     pub fn watch(&self, sink: StreamSink<UsageView>) {
         let mut views = self.inner.watch();
         handler::runtime().spawn(async move {
@@ -385,13 +379,6 @@ impl ProviderUsageService {
             }
         });
     }
-    /// Asks the selected computer to re-read `provider`'s usage. Does
-    /// nothing while usage is unavailable or the provider is already
-    /// refreshing.
-    ///
-    /// Resolves when settled: with the view once the refresh delivered
-    /// newer values or recorded a refresh failure for `provider`
-    /// (`ProviderUsageSource.refresh` awaited that).
     pub async fn refresh(&self, provider: UsageProvider) -> Result<UsageView, CoreFailure> {
         let provider = match provider {
             UsageProvider::Claude => cc_core::UsageProvider::Claude,

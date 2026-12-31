@@ -7,8 +7,6 @@ use cc_domain::{
     feed::{self, Presented, Role},
 };
 
-/// A completion counts only if this client watched the turn run. Keep recent
-/// completions in the frame so coalescing a stream update does not lose them.
 #[derive(Default)]
 pub(super) struct Completions {
     pub(super) tracking: bool,
@@ -92,8 +90,6 @@ pub(super) fn latest_timer(state: &ChatState) -> Option<LatestTimer> {
     })
 }
 
-/// The last segment with renderable output gets the rating control. Its
-/// rating still uses the opening user message's id.
 pub(super) fn feedback_footers(
     messages: &[Arc<Presented>],
     running: bool,

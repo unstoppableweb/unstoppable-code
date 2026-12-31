@@ -1,24 +1,3 @@
-//! What the phone saves of each computer to show before it answers
-//! (CAN-10068): the last overview (projects, worktrees, Recents) and the
-//! transcript tails of the recent chats, one sealed record each per
-//! account and computer ([`CachedRecord`]). A saved copy is shown only
-//! until its live counterpart arrives, and never sent anywhere.
-//!
-//! Records are read once, synchronously, when a computer's service starts,
-//! so its first view already shows them. They are written from the live
-//! data, in the order the writes were taken, and only while the account
-//! scope that read the live data lasts: signing out ends the scope under
-//! the writers lock and then clears every record (`Inner::leave_account`),
-//! so a write never lands after the clear.
-//!
-//! Overview record: `{"v": 1, "projects": [...], "worktrees": [...],
-//! "codeProjectIds": [...], "recents": {...} | null}`.
-//!
-//! Transcripts record: `{"v": 1, "chats": [{"chat": {"projectId",
-//! "worktreeId", "id", "title"}, "transcriptRevision", "tab", "before",
-//! "totalMessages", "messages": [...]}]}`, newest first, at most
-//! [`MAX_CHATS`] chats of at most [`MAX_MESSAGES`] messages each and
-//! [`MAX_TAIL_BYTES`] encoded; the desktop's maps in the bridge form.
 use crate::{account::Scope, bridge::Inner, error::Error, ports::CachedRecord};
 use cc_domain::{
     chat::{ChatRef, ChatState, Thrown, Uids},
@@ -37,23 +16,12 @@ use std::{
     },
 };
 
-/// The records' version. The overview record is the serde form of the
-/// `cc-domain` overview values: a change to their shape needs a bump, or every
-/// saved overview stops decoding (and is silently not shown).
 const VERSION: u64 = 1;
-/// Recent chats whose tails are kept per computer.
 pub(crate) const MAX_CHATS: usize = 10;
-/// Newest messages kept of each chat.
 pub(crate) const MAX_MESSAGES: usize = 30;
-/// One chat's encoded tail; older messages go first to fit.
 pub(crate) const MAX_TAIL_BYTES: usize = 128 * 1024;
-/// The encoded overview. A larger one is saved without Recents; one still
-/// larger is not saved (and the saved one is deleted, so it never shows an
-/// older roster).
 pub(crate) const MAX_OVERVIEW_BYTES: usize = 1024 * 1024;
 
-/// `computer`'s saved record of `kind`, read in `scope`'s account while
-/// auth still reports it; `None` otherwise or when there is none.
 pub(crate) fn read(
     inner: &Inner,
     scope: &Scope,
@@ -67,14 +35,11 @@ pub(crate) fn read(
     inner.store.cached(&account, computer, kind).ok().flatten()
 }
 
-/// Deletes every saved copy (sign-out). A failed delete stays pending:
-/// until a retry succeeds, nothing saved is read or written.
 pub(crate) fn clear(inner: &Inner) {
     let failed = inner.store.clear_cached().is_err();
     inner.clear_pending.store(failed, Ordering::SeqCst);
 }
 
-/// Whether no sign-out clear is pending, retrying a pending one first.
 fn cleared(inner: &Inner) -> bool {
     !inner.clear_pending.load(Ordering::SeqCst) || {
         clear(inner);
@@ -82,10 +47,6 @@ fn cleared(inner: &Inner) -> bool {
     }
 }
 
-/// Deletes what the phone saved of a computer it forgets, under the writers
-/// lock with the pin's removal ([`Writes::write`] writes only for a paired
-/// computer). A failure fails the forget, so the pin stays and a later
-/// forget deletes them.
 pub(crate) fn forget(inner: &Inner, account: &str, computer: &str) -> crate::error::Result<()> {
     for kind in [CachedRecord::Overview, CachedRecord::Transcripts] {
         inner
@@ -95,8 +56,6 @@ pub(crate) fn forget(inner: &Inner, account: &str, computer: &str) -> crate::err
     Ok(())
 }
 
-/// Writes of one record, stored in the order they were taken: a write that
-/// finds a later one stored is dropped.
 #[derive(Clone, Default)]
 pub(crate) struct Writes {
     taken: Arc<AtomicU64>,
@@ -104,11 +63,6 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
-    /// Stores `record` (JSON `null` deletes it) as `computer`'s `kind` in
-    /// `scope`'s account, off the caller's task, then calls `done` with
-    /// whether the store holds it (false after a store failure). Nothing is
-    /// written once the scope ended, auth reports another account or the
-    /// computer was forgotten; those count as done.
     pub(crate) fn write(
         &self,
         inner: &Arc<Inner>,
@@ -130,9 +84,6 @@ impl Writes {
             if *stored > number {
                 return done(true);
             }
-            // Under the writers lock, as forgetting a computer is: a write
-            // taken before the forget lands first and is deleted with it, and
-            // one after it finds the computer unpaired and writes nothing.
             let written = inner.in_scope(&scope, || {
                 let account = inner.account_in(&scope)?;
                 if !cleared(&inner) {
@@ -148,7 +99,6 @@ impl Writes {
                     *stored = number;
                     done(true);
                 }
-                // The scope ended: nothing of it is stored any more.
                 Err(error) if error.code == "account_changed" => done(true),
                 Err(_) => done(false),
             }
@@ -156,7 +106,6 @@ impl Writes {
     }
 }
 
-/// The overview as saved.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Overview {
@@ -167,11 +116,6 @@ pub(crate) struct Overview {
 }
 
 impl Overview {
-    /// The record to store. A saved worktree names no roster read and
-    /// keeps nothing of what was running ([`at_rest`]), and Recents keep
-    /// only the Cowork chats Home can show ([`keep_shown_cowork`]). Over
-    /// [`MAX_OVERVIEW_BYTES`] it is saved without Recents, so the roster
-    /// still shows; `null` (delete) when even that is over.
     pub(crate) fn encode(&self) -> Value {
         let mut saved = self.clone();
         for worktree in &mut saved.worktrees {
@@ -186,8 +130,6 @@ impl Overview {
         saved.recents = None;
         record(&saved).unwrap_or(Value::Null)
     }
-    /// The saved overview; `None` for another version or an unreadable
-    /// record.
     pub(crate) fn decode(record: &Value) -> Option<Self> {
         if record.get("v").and_then(Value::as_u64) != Some(VERSION) {
             return None;
@@ -196,8 +138,6 @@ impl Overview {
     }
 }
 
-/// `overview` as a versioned record, unless it is over
-/// [`MAX_OVERVIEW_BYTES`].
 fn record(overview: &Overview) -> Option<Value> {
     let Ok(Value::Object(mut record)) = serde_json::to_value(overview) else {
         return None;
@@ -207,20 +147,10 @@ fn record(overview: &Overview) -> Option<Value> {
     (record.to_string().len() <= MAX_OVERVIEW_BYTES).then_some(record)
 }
 
-/// Newest Cowork chats kept per project: Home lists at most this many
-/// recent chats per context (`recentChatsLimit` in the app), and a
-/// context's are its projects', so its newest are among them.
 const KEPT_COWORK_CHATS_PER_PROJECT: usize = 30;
 
-/// A chat id keyed newest first, with unknown dates last.
 type Newest<'a> = (Reverse<Option<i64>>, &'a str);
 
-/// `recents` with only the Cowork chats Home's Recent can show: none
-/// archived, each project's newest [`KEPT_COWORK_CHATS_PER_PROJECT`] (by the
-/// later of the chat's and its summary's last message, as Recents orders
-/// them), and every chat waiting for an answer or approval, which Recents
-/// lists first. Summaries of the chats left out go with them. An account
-/// with thousands of Cowork chats otherwise saved none of its overview.
 fn keep_shown_cowork(recents: &mut RecentSnapshot) {
     let summaries: HashMap<&str, &ChatSummary> = recents
         .chat_summaries
@@ -231,7 +161,6 @@ fn keep_shown_cowork(recents: &mut RecentSnapshot) {
     let mut by_project: HashMap<&str, Vec<Newest<'_>>> = HashMap::new();
     let mut kept = HashSet::new();
     for chat in &recents.standalone_chats {
-        // Recent never lists an archived chat, even one waiting on the person.
         if chat.archived == Some(true) {
             continue;
         }
@@ -252,7 +181,6 @@ fn keep_shown_cowork(recents: &mut RecentSnapshot) {
             .push((Reverse(activity), chat.local_id.as_str()));
     }
     for chats in by_project.values_mut() {
-        // Stable, so equal dates keep the snapshot's order, as in Recent.
         chats.sort_by_key(|(activity, _)| *activity);
         kept.extend(
             chats
@@ -270,10 +198,6 @@ fn keep_shown_cowork(recents: &mut RecentSnapshot) {
     });
 }
 
-/// `worktree` without its live activity: nothing working, streaming, waiting
-/// for an answer or approval, or running a pipeline or merge. A saved copy
-/// shows while the computer may be unreachable, so it never claims activity
-/// that nobody can confirm or clear.
 fn at_rest(worktree: &mut Worktree) {
     worktree.instance = 0;
     if worktree.pipeline_status.as_deref() == Some("running") {
@@ -299,16 +223,12 @@ fn at_rest(worktree: &mut Worktree) {
     }
 }
 
-/// The transcript tails as saved: each chat's encoded entry by key, newest
-/// first.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Tails {
     entries: Vec<(String, Value)>,
 }
 
 impl Tails {
-    /// The saved tails; unreadable entries and those past the bounds are
-    /// left out.
     pub(crate) fn decode(record: Option<&Value>) -> Self {
         let mut tails = Self::default();
         let Some(record) = record.filter(|r| r.get("v").and_then(Value::as_u64) == Some(VERSION))
@@ -340,9 +260,6 @@ impl Tails {
         })
     }
 
-    /// Keeps `state`'s newest messages as the newest tail; whether the
-    /// record changed. A chat with nothing to show, or whose newest
-    /// message alone is over [`MAX_TAIL_BYTES`], is dropped instead.
     pub(crate) fn capture(&mut self, state: &ChatState) -> bool {
         let key = state.chat.key();
         let entry = tail(state);
@@ -363,8 +280,6 @@ impl Tails {
         true
     }
 
-    /// The saved state of chat `key`, its messages numbered from `uids`;
-    /// `None` when none is saved or the chat state cannot read it.
     pub(crate) fn state(&self, key: &str, uids: &mut Uids) -> Option<ChatState> {
         let (_, entry) = self.entries.iter().find(|(k, _)| k == key)?;
         restore(entry, uids).ok().flatten()
@@ -381,7 +296,6 @@ fn chat_ref(value: Option<&Value>) -> Option<ChatRef> {
     })
 }
 
-/// `state`'s entry: its newest messages that fit [`MAX_TAIL_BYTES`].
 fn tail(state: &ChatState) -> Option<Value> {
     let chat = &state.chat;
     let messages: Vec<Value> = state
@@ -418,7 +332,6 @@ fn tail(state: &ChatState) -> Option<Value> {
     let dropped = state.messages.len() > kept.len();
     kept.reverse();
     entry["messages"] = Value::Array(kept);
-    // Older messages are on the computer; the tail never reads them.
     entry["before"] = if dropped || state.before.is_some() {
         json!(0)
     } else {
@@ -427,8 +340,6 @@ fn tail(state: &ChatState) -> Option<Value> {
     Some(entry)
 }
 
-/// A saved message never shows as still streaming: one captured mid-reply
-/// shows as it stood.
 fn at_rest_message(mut message: Value) -> Value {
     if let Some(map) = message.as_object_mut() {
         if map.get("isStreaming") == Some(&Value::Bool(true)) {
@@ -441,8 +352,6 @@ fn at_rest_message(mut message: Value) -> Value {
     message
 }
 
-/// The chat state of `entry`, through the desktop reply shapes
-/// [`ChatState::hydrate`] reads: no runtime, so nothing shows as running.
 fn restore(entry: &Value, uids: &mut Uids) -> Result<Option<ChatState>, Thrown> {
     let Some(chat) = chat_ref(entry.get("chat")) else {
         return Ok(None);

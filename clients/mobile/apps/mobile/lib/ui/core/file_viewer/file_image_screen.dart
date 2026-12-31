@@ -7,9 +7,6 @@ import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// Full-screen zoom for an image that is already loaded, so opening it
-/// never reads the file again (CAN-5130). Close and system back return to
-/// the document underneath.
 class FileImageScreen extends StatelessWidget {
   const FileImageScreen({super.key, required this.bytes, required this.label});
 

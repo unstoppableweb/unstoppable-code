@@ -11,9 +11,6 @@ import '../space_notifications/space_notifications_sheet.dart';
 import '../space_notifications/space_notifications_view_model.dart';
 import 'controller.dart';
 
-/// A Computer connect worktree row whose long press offers Archive, and the
-/// worktree's notification choices once the computer has registered its
-/// notification space.
 class DeviceWorktreeArchiveRow extends StatefulWidget {
   const DeviceWorktreeArchiveRow({
     super.key,
@@ -26,7 +23,6 @@ class DeviceWorktreeArchiveRow extends StatefulWidget {
   final DeviceWorktree worktree;
   final VoidCallback onTap;
 
-  /// The worktree's latest chat title, its row's title when it has no label.
   final String? chatTitle;
 
   @override
@@ -106,7 +102,6 @@ class _DeviceWorktreeArchiveRowState extends State<DeviceWorktreeArchiveRow> {
       if (selected == spaceNotificationsMenuValue &&
           notifications != null &&
           spaceId != null) {
-        // The row outlives the dismissed menu, so its context opens the sheet.
         await showSpaceNotificationsSheet(
           context,
           viewModel: notifications,

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:mobile/app/artifacts_binding.dart';
 import 'package:mobile/app/computer_connect_scope.dart';
 import 'package:mobile/app/computer_connect_transport.dart';
 import 'package:mobile/app/computer_connect_runtime.dart';
@@ -12,6 +13,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:provider/single_child_widget.dart';
 import 'package:mobile/app/desktop_app_prompt_binding.dart';
+import 'package:mobile/app/hosted_analytics_binding.dart';
 import 'package:mobile/ui/core/desktop_app_link.dart';
 import 'package:mobile/ui/features/desktop_app/views/desktop_app_prompt_sheet.dart';
 import 'package:mobile/brand/brand.g.dart';
@@ -65,6 +67,7 @@ import 'package:mobile/ui/core/external_links.dart';
 import 'package:mobile/ui/features/desktop_app/view_models/desktop_app_prompt_controller.dart';
 import 'package:mobile/data/services/satisfaction_prompt_store.dart';
 import 'package:mobile/data/services/rust_auth_http_client.dart';
+import 'package:mobile/data/services/session_failure_classifier.dart';
 import 'package:mobile/data/services/session_store.dart';
 import 'package:mobile/data/services/stats_api_service.dart';
 import 'package:mobile/data/services/sub_teams_api_service.dart';
@@ -74,10 +77,13 @@ import 'package:mobile/data/services/legacy_home_target_cleanup.dart';
 import 'package:mobile/data/services/usage_data_preference_store.dart';
 import 'package:mobile/data/services/workspace_context_store.dart';
 import 'package:mobile/services/analytics/app_open_reporter.dart';
+import 'package:mobile/hosted/hosted_analytics.dart';
+import 'package:mobile/services/analytics/hosted_analytics.dart';
 import 'package:mobile/services/analytics/posthog_product_analytics.dart';
 import 'package:mobile/services/analytics/product_analytics.dart';
 import 'package:mobile/services/app_build_info.dart';
 import 'package:mobile/services/crash_reporting.dart';
+import 'package:mobile/services/handled_error_reporter.dart';
 import 'package:mobile/services/push_message_coordinator.dart';
 import 'package:mobile/services/push_service.dart';
 import 'package:mobile/services/remote_transcript_cache_directory.dart';
@@ -111,20 +117,18 @@ import 'package:mobile/ui/features/organizations/view_models/org_settings_view_m
 import 'package:mobile/ui/features/organizations/view_models/org_view_model.dart';
 import 'package:mobile/app/push_tap_binding.dart';
 import 'package:mobile/app/turn_feedback_scope.dart';
+import 'package:mobile/app/secure_storage_reload.dart';
+import 'package:mobile/app/session_failure_reports.dart';
 import 'package:mobile/app/sign_out_cleanup.dart';
 import 'package:mobile/ui/features/satisfaction/view_models/satisfaction_prompt_controller.dart';
 import 'package:mobile/ui/features/settings/view_models/notifications_view_model.dart';
 import 'package:mobile/ui/features/stats/view_models/stats_view_model.dart';
 import 'package:mobile/ui/features/sub_teams/view_models/sub_teams_view_model.dart';
 
-/// Shared across the auth repository and the authenticated data repositories so
-/// they all send the same bearer token.  Harmless in mock mode (empty base URL,
-/// never used).
-final SessionStore _sessionStore = SecureSessionStore();
+final SessionStore _sessionStore = SecureSessionStore(
+  reloadStorage: reloadSecureStorage,
+);
 
-/// `version+build` from the platform package info, read once in [main]. Null
-/// until that read resolves, and for good if it fails: requests then omit the
-/// client version header instead of waiting on it.
 String? _clientVersion;
 final ApiClient _apiClient = ApiClient.withBaseUrlProvider(
   baseUrlProvider: () => AppConfig.apiBaseUrl,
@@ -134,24 +138,23 @@ final ApiClient _apiClient = ApiClient.withBaseUrlProvider(
   clientVersionProvider: () => _clientVersion,
 );
 
-HttpAuthRepository _buildHttpAuthRepository(RustAuthHttpClient transport) {
+HttpAuthRepository _buildHttpAuthRepository(
+  RustAuthHttpClient transport,
+  SessionFailureReporter onSessionFailure,
+) {
   return HttpAuthRepository(
     service: AuthApiService(apiClient: _apiClient.withHttpClient(transport)),
     sessionStore: _sessionStore,
     oauthAuthenticator: const WebAuthOAuthenticator(),
+    onSessionFailure: onSessionFailure,
   );
 }
 
-/// Loads the signed-in user's organizations and Personal id (real mode only).
-/// Empty in mock mode, where the org id is ignored and the data screens render
-/// mock data. [AuthViewModel] chooses the active context from the result.
 Future<AccountOrganizations> _loadOrganizations() async {
   if (!AppConfig.hasAuthApiConfig) return const AccountOrganizations();
   return AccountApiService(apiClient: _apiClient).listOrganizations();
 }
 
-/// Builds the active team [FeedRepository]: live when signed in with an org
-/// id, else the mock (keeping `flutter test` and CI green without config).
 FeedRepository _buildFeedRepository(String? orgId) {
   if (AppConfig.hasAuthApiConfig && orgId != null) {
     final service = FeedApiService(apiClient: _apiClient);
@@ -164,8 +167,6 @@ FeedRepository _buildFeedRepository(String? orgId) {
   return MockFeedRepository();
 }
 
-/// Builds the Personal [FeedRepository], live or mock as above. Personal
-/// Activity has no organization sharing evidence to read.
 FeedRepository _buildPersonalFeedRepository(String orgId) {
   if (AppConfig.hasAuthApiConfig) {
     return HttpFeedRepository(
@@ -207,12 +208,6 @@ OrgSettingsRepository _buildOrgSettingsRepository(String? orgId) {
   return MockOrgSettingsRepository();
 }
 
-/// Builds a [MemberDetailRepository] for one member's profile drill-down.
-///
-/// Org- and member-scoped, so it is constructed on demand at the navigation
-/// call site (the members-list row tap) and handed to the pushed
-/// `MemberDetailScreen`, rather than living as a global provider. Falls back to
-/// the mock in mock mode (no API config) so `flutter test` and CI stay green.
 MemberDetailRepository buildMemberDetailRepository({
   required String orgId,
   required String memberId,
@@ -238,8 +233,6 @@ SubTeamsRepository _buildSubTeamsRepository(String? orgId) {
   return MockSubTeamsRepository();
 }
 
-/// Builds the [ApiKeysRepository]. API keys are account-scoped (not org-scoped),
-/// so no org id is required.
 ApiKeysRepository _buildApiKeysRepository() {
   if (AppConfig.hasAuthApiConfig) {
     return HttpApiKeysRepository(
@@ -249,8 +242,6 @@ ApiKeysRepository _buildApiKeysRepository() {
   return MockApiKeysRepository();
 }
 
-/// Builds the [AuthSourcesRepository]. Linked login methods are account-scoped
-/// (not org-scoped), so no org id is required.
 AuthSourcesRepository _buildAuthSourcesRepository() {
   if (AppConfig.hasAuthApiConfig) {
     return HttpAuthSourcesRepository(
@@ -260,7 +251,6 @@ AuthSourcesRepository _buildAuthSourcesRepository() {
   return MockAuthSourcesRepository();
 }
 
-/// Builds the [ProfileRepository] (account-scoped, no org id required).
 ProfileRepository _buildProfileRepository() {
   if (AppConfig.hasAuthApiConfig) {
     return HttpProfileRepository(
@@ -270,8 +260,6 @@ ProfileRepository _buildProfileRepository() {
   return MockProfileRepository();
 }
 
-/// Builds the [TwoFactorRepository]. 2FA is account-scoped (not org-scoped),
-/// so no org id is required.
 TwoFactorRepository _buildTwoFactorRepository() {
   if (AppConfig.hasAuthApiConfig) {
     return HttpTwoFactorRepository(
@@ -281,9 +269,6 @@ TwoFactorRepository _buildTwoFactorRepository() {
   return MockTwoFactorRepository();
 }
 
-/// Builds the [OrgRepository] for the organization lifecycle actions. These
-/// endpoints are account-scoped (they create/leave/delete orgs by id), so no
-/// active org id is required.
 OrgRepository _buildOrgRepository() {
   if (AppConfig.hasAuthApiConfig) {
     return HttpOrgRepository(service: OrgApiService(apiClient: _apiClient));
@@ -291,18 +276,6 @@ OrgRepository _buildOrgRepository() {
   return MockOrgRepository();
 }
 
-/// Builds the [FeedbackReportRepository] backing the app-wide "Send feedback"
-/// sheet (Account tab + Settings). Feedback reports are device/user-scoped
-/// (not org-scoped), so this gates on config alone.
-///
-/// [FeedbackReportRepository] is provided in [buildRootProviders] rather than
-/// [buildSharedShellProviders] — see that provider's registration and
-/// `showFeedbackReportSheet`'s doc comment for why — which means this is
-/// built only once at module load, above the demo-mode/API-environment
-/// reactive boundary in [App.build]. A plain [HttpFeedbackReportRepository] or
-/// [MockFeedbackReportRepository] chosen here would freeze that choice for
-/// the app's lifetime; [LiveConfigFeedbackReportRepository] defers it to
-/// every individual submit instead.
 FeedbackReportRepository _buildFeedbackReportRepository() =>
     LiveConfigFeedbackReportRepository(
       isConfigured: () => AppConfig.hasAuthApiConfig,
@@ -312,15 +285,9 @@ FeedbackReportRepository _buildFeedbackReportRepository() =>
       mock: MockFeedbackReportRepository(),
     );
 
-/// Single [FeedbackReportRepository] instance for the app's lifetime — see
-/// [_buildFeedbackReportRepository]'s doc comment for why this is built once
-/// at module load rather than per-shell like most other repositories in this
-/// file.
 final FeedbackReportRepository _feedbackReportRepository =
     _buildFeedbackReportRepository();
 
-/// Builds the [IncomingInvitationsRepository] for the no-organization screen.
-/// The incoming-invitation endpoints are user-scoped, so no org id is needed.
 IncomingInvitationsRepository _buildIncomingInvitationsRepository() {
   if (AppConfig.hasAuthApiConfig) {
     return HttpIncomingInvitationsRepository(
@@ -330,8 +297,6 @@ IncomingInvitationsRepository _buildIncomingInvitationsRepository() {
   return MockIncomingInvitationsRepository();
 }
 
-/// Builds the [DeviceRepository] used to register/unregister this device's
-/// push token (account-scoped, no org id required).
 DeviceRepository _buildDeviceRepository() {
   if (AppConfig.hasAuthApiConfig) {
     return HttpDeviceRepository(
@@ -341,8 +306,6 @@ DeviceRepository _buildDeviceRepository() {
   return MockDeviceRepository();
 }
 
-/// Builds the [NotificationPreferencesRepository] for the account-wide
-/// push-notifications toggle (account-scoped, no org id required).
 NotificationPreferencesRepository _buildNotificationPreferencesRepository() {
   if (AppConfig.hasAuthApiConfig) {
     return HttpNotificationPreferencesRepository(
@@ -352,19 +315,10 @@ NotificationPreferencesRepository _buildNotificationPreferencesRepository() {
   return MockNotificationPreferencesRepository();
 }
 
-/// Single messaging backend shared by token registration ([PushService]) and
-/// message handling ([PushMessageCoordinator]). Static choice, matching the
-/// existing PushService pattern: demo mode gets the inert fake.
 final PushMessaging _pushMessaging = AppConfig.hasAuthApiConfig
     ? const FirebasePushMessaging()
     : FakePushMessaging();
 
-/// Single [PushService] instance for the app's lifetime. Provided above the
-/// auth gate (see [App.build]) so it survives sign-out, environment changes,
-/// and organization switches; [_PushLifecycleBinding] drives it from
-/// [AuthViewModel] transitions. Its repository uses [_apiClient], whose fixed
-/// origin is resolved immediately before each request, while [isPushConfigured]
-/// stays a live closure so demo mode still makes every call a safe no-op.
 final PushService _pushService = PushService(
   messaging: _pushMessaging,
   deviceRepository: _buildDeviceRepository(),
@@ -372,48 +326,24 @@ final PushService _pushService = PushService(
   isPushConfigured: () => AppConfig.hasAuthApiConfig,
 );
 
-/// Module-level singleton for push message handling: [_pushMessageCoordinator]
-/// turns [_pushMessaging] notification taps into pending navigation.
-/// Foreground messages render nothing in the app. Provided above the auth gate
-/// (see [App.build]) alongside [_pushService] so it survives sign-out and
-/// organization switches; [_PushLifecycleBindingState._handleAuthChange]
-/// starts the coordinator once authenticated.
 final PushMessageCoordinator _pushMessageCoordinator = PushMessageCoordinator(
   messaging: _pushMessaging,
 );
 
-/// Single [NotificationsViewModel] instance for the app's lifetime, provided
-/// above the auth gate alongside [_pushService] so the Settings toggle keeps
-/// its state across sign-out and organization switches. Its repository shares
-/// the dynamically resolved [_apiClient], while `isConfigured` stays a live
-/// closure so demo mode still makes [NotificationsViewModel.load] and
-/// [NotificationsViewModel.setPushEnabled] safe no-ops. [_PushLifecycleBinding]
-/// triggers the initial [NotificationsViewModel.load] once authenticated.
 final NotificationsViewModel _notificationsViewModel = NotificationsViewModel(
   repository: _buildNotificationPreferencesRepository(),
   isConfigured: () => AppConfig.hasAuthApiConfig,
 );
 
-/// The member's Crash reports and Usage analytics choices. `main()` loads
-/// them before Firebase and PostHog start; provided above [MaterialApp]
-/// beside [ThemeController].
 final UsageDataController _usageDataController = UsageDataController(
   store: SharedPrefsUsageDataPreferenceStore(),
 );
 
-/// App-lifetime product analytics. A no-op until `main()` starts PostHog;
-/// every capture is re-gated on [AppConfig.hasAuthApiConfig] so reviewer
-/// demo mode (entered after launch) captures nothing, and on the member's
-/// Usage analytics choice.
 final AppProductAnalytics _productAnalytics = AppProductAnalytics(
   isAllowed: () =>
       AppConfig.hasAuthApiConfig && _usageDataController.analyticsEnabled,
 );
 
-/// Single [SatisfactionPromptController] for the app's lifetime. Root-provided
-/// so routes pushed on the ROOT navigator can read it. Staging (internal
-/// testers only) uses the verification thresholds so the native review flow
-/// can be checked on real TestFlight / Play internal builds.
 final SatisfactionPromptController _satisfactionPromptController =
     SatisfactionPromptController(
       store: SharedPrefsSatisfactionPromptStore(),
@@ -428,35 +358,14 @@ final SatisfactionPromptController _satisfactionPromptController =
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   registerBundledFontLicenses();
-  // Decoded alongside the rest of startup so the first frame can paint it.
   final launchMarkReady = LaunchView.precacheMark();
   await AppConfig.initialize();
-  // Before Firebase and PostHog start. Crashlytics collection is off natively
-  // until the choice is applied below, so it uploads nothing first. PostHog
-  // captures check the choice from the start; its SDK is set up first and
-  // then disabled while the choice is off.
   await _usageDataController.load();
 
-  // Guarded: a missing native config file (google-services.json /
-  // GoogleService-Info.plist) makes this throw. Push notifications and crash
-  // reporting simply won't be available until Firebase is configured for this
-  // platform/build — that must never block the rest of the app from booting.
+  CrashReporter? crashReporter;
   try {
     await Firebase.initializeApp();
-    // Inside the try, and only after initializeApp resolves: touching
-    // Crashlytics without an initialized app throws, which would turn a
-    // missing config file into a boot failure. Native crashes need no wiring
-    // here — the SDK captures them once the platform config is present.
-    //
-    // Collection is off natively (`firebase_crashlytics_collection_enabled`
-    // in the manifest and Info.plist) so reports from the previous session
-    // upload only once the member's choice is applied here. Crashlytics
-    // persists the value, so later launches start from the last choice.
     final crashlytics = FirebaseCrashlytics.instance;
-    // Applied one at a time, so a quick on/off can't land out of order.
-    // Reports stored while the member has it off are deleted, so turning it
-    // back on never uploads crashes from that period; a fail-closed
-    // placeholder keeps them.
     var crashReportsApplied = Future<void>.value();
     Future<void> applyCrashReports(bool enabled) {
       final choiceKnown = _usageDataController.crashReportsChoiceKnown;
@@ -470,7 +379,6 @@ Future<void> main() async {
       return applied;
     }
 
-    // Its own try, so a failure here still installs the Dart handlers below.
     try {
       await applyCrashReports(_usageDataController.crashReportsEnabled);
     } catch (error) {
@@ -482,17 +390,15 @@ Future<void> main() async {
             debugPrint('Crashlytics collection setting failed: $error'),
       ),
     );
-    installCrashHandlers(
-      reporter: GatedCrashReporter(
-        FirebaseCrashReporter(crashlytics: crashlytics),
-        isEnabled: () => _usageDataController.crashReportsEnabled,
-      ),
+    final reporter = GatedCrashReporter(
+      FirebaseCrashReporter(crashlytics: crashlytics),
+      isEnabled: () => _usageDataController.crashReportsEnabled,
     );
+    installCrashHandlers(reporter: reporter);
+    crashReporter = reporter;
   } catch (error) {
     debugPrint('Firebase.initializeApp failed, continuing without it: $error');
   }
-  // App version for the client-surface header. Deliberately NOT awaited: it is
-  // optional metadata, and requests sent before it resolves simply omit it.
   unawaited(
     AppBuildInfo.load().then<void>(
       (info) {
@@ -503,19 +409,14 @@ Future<void> main() async {
       },
     ),
   );
-  // First-launch install beacon. Deliberately NOT awaited: it is best-effort
-  // telemetry and startup must never wait on the network for it.
   final installBeacon = InstallBeaconService(
     baseUrlProvider: () => AppConfig.apiBaseUrl,
   );
-  // Read before the beacon starts: it flips the marker once accepted.
   final appOpenReporter = AppOpenReporter(
     analytics: _productAnalytics,
     isFirstLaunch: installBeacon.isFirstLaunch(),
   );
   unawaited(installBeacon.reportFirstLaunchIfNeeded());
-  // Anonymous product analytics. Deliberately NOT awaited, like the install
-  // beacon: startup never waits on the SDK. Off unless the build enables it.
   const analyticsConfig = ProductAnalyticsConfig(
     enabled: Brand.posthogEnabled,
     projectKey: Brand.posthogProjectKey,
@@ -531,10 +432,6 @@ Future<void> main() async {
           _productAnalytics.delegate = analytics;
           _usageDataController.onAnalyticsChanged = (enabled) =>
               unawaited(analytics.setEnabled(enabled));
-          // Captures are already gated on the choice; also stop the SDK
-          // itself while it is off. Apply the current choice either way:
-          // the SDK persists an opt-out natively, so a choice turned back on
-          // before setup finished must re-enable it.
           await analytics.setEnabled(_usageDataController.analyticsEnabled);
           await appOpenReporter.reportOnce();
         },
@@ -550,41 +447,23 @@ Future<void> main() async {
   } catch (_) {
     initialThemeMode = ThemeMode.system;
   }
-  // Best-effort and not awaited: Home no longer remembers a send target.
   unawaited(deleteLegacyHomeTargets());
   await launchMarkReady;
   final app = App(
+    hostedAnalytics: createHostedAnalytics(),
+    onSessionFailure: SessionFailureReports(
+      crashReporter,
+      isEnabled: () => _usageDataController.crashReportsEnabled,
+    ).record,
     themeController: ThemeController(
       store: themeStore,
       initialMode: initialThemeMode,
     ),
   );
   runApp(ComputerConnectRuntimeScope(analytics: _productAnalytics, child: app));
-  // Best-effort and not awaited: removes chat tails an earlier build cached
-  // for the retired Remote tab, so they do not outlive it on disk.
   unawaited(deleteRetiredRemoteTranscripts());
 }
 
-/// Providers held above [MaterialApp] for the app's lifetime (see
-/// [App.build]), so a route pushed on the ROOT navigator can still read
-/// them.
-///
-/// This matters because [buildSharedShellProviders] mounts INSIDE
-/// `MaterialApp(home:)` (see `_shell` in `authenticated_shell.dart`), and
-/// Flutter's `Navigator` inserts a route pushed via
-/// `Navigator.of(context).push(...)` as a SIBLING overlay entry of the route
-/// that pushed it, not as a descendant of that route's local providers. A
-/// provider registered only inside [buildSharedShellProviders] is therefore
-/// invisible to any screen reached by a push. [AuthViewModel] solves this by
-/// living up here; [SatisfactionPromptController] follows the same fix rather
-/// than requiring every push site to re-provide it. [FeedbackReportRepository]
-/// and [NotificationsViewModel] follow it because Settings' feedback and push
-/// rows must keep working wherever the page is shown, including from a pushed
-/// route.
-///
-/// Public — like [buildSharedShellProviders] — so production and widget
-/// tests compose the identical list instead of a hand-copied duplicate that
-/// can silently drift out of sync with what a pushed route can actually see.
 List<SingleChildWidget> buildRootProviders() => [
   Provider<PushService>.value(value: _pushService),
   Provider<PushMessageCoordinator>.value(value: _pushMessageCoordinator),
@@ -594,6 +473,12 @@ List<SingleChildWidget> buildRootProviders() => [
   ),
   ChangeNotifierProvider<NotificationsViewModel>.value(
     value: _notificationsViewModel,
+  ),
+  ChangeNotifierProvider<DecisionAlertsViewModel>(
+    create: (_) => DecisionAlertsViewModel(
+      repository: _notificationsViewModel.repository,
+      isConfigured: () => AppConfig.hasAuthApiConfig,
+    ),
   ),
   ChangeNotifierProvider<SatisfactionPromptController>.value(
     value: _satisfactionPromptController,
@@ -606,32 +491,28 @@ List<SingleChildWidget> buildRootProviders() => [
       showPrompt: showDesktopAppPromptSheet,
     ),
   ),
-  // Setup sends the download link without depending on the prompt feature.
   Provider<DesktopAppLink>(
     create: (context) =>
         DesktopAppPromptLink(context.read<DesktopAppPromptController>()),
   ),
 ];
 
-/// Root widget.  Provides [AuthViewModel] and applies the application theme;
-/// the [AuthGate] chooses which screen to show based on auth state.  Brand
-/// name and colours are resolved from injected brand configuration in a later
-/// slice; the title here is a neutral placeholder.
 class App extends StatelessWidget {
-  const App({super.key, required this.themeController});
+  const App({
+    super.key,
+    required this.themeController,
+    required this.hostedAnalytics,
+    required this.onSessionFailure,
+  });
 
   final ThemeController themeController;
 
+  final HostedAnalytics hostedAnalytics;
+
+  final SessionFailureReporter onSessionFailure;
+
   @override
   Widget build(BuildContext context) {
-    // Rebuild the auth provider whenever reviewer demo mode or the fixed API
-    // environment changes. The providers read the current config at
-    // creation time, so a fresh AuthViewModel is needed to swap repositories
-    // and restore only against the selected origin. The provider stays above
-    // MaterialApp so pushed routes can still read it.
-    //
-    // [buildRootProviders] supplies the rest of the app-lifetime singletons
-    // that must be visible to pushed routes too — see its doc comment.
     return MultiProvider(
       providers: [
         ChangeNotifierProvider<ThemeController>.value(value: themeController),
@@ -658,7 +539,8 @@ class App extends StatelessWidget {
                   return AuthViewModel(
                     repository: transport == null
                         ? MockAuthRepository()
-                        : _buildHttpAuthRepository(transport),
+                        : _buildHttpAuthRepository(transport, onSessionFailure),
+                    onSessionFailure: onSessionFailure,
                     loadOrganizations: _loadOrganizations,
                     workspaceContextStore: SharedPrefsWorkspaceContextStore(
                       namespace: apiEnvironment.name,
@@ -668,12 +550,30 @@ class App extends StatelessWidget {
                       transport: context.read<ComputerConnectTransport?>(),
                       unregisterPush: () => _pushService.onSignedOut(null),
                     ),
+                    beforeSignInAgain: () => cleanUpBeforeSignInAgain(
+                      token: _sessionStore.currentToken,
+                      transport: context.read<ComputerConnectTransport?>(),
+                      unregisterPush: () => _pushService.onSignedOut(null),
+                    ),
+                    beforeStorageReset: () async => context
+                        .read<ComputerConnectTransport?>()
+                        ?.forgetStore(),
                   )..restore();
                 },
               ),
             ],
             child: MultiProvider(
-              providers: [workspaceContextProvider()],
+              providers: [
+                workspaceContextProvider(),
+                HostedAnalyticsBinding(analytics: hostedAnalytics),
+                ArtifactsBinding(
+                  apiClient: _apiClient,
+                  appOrigin: AppConfig.apiBaseUrl,
+                  report: handledErrorReporter(
+                    isEnabled: () => _usageDataController.crashReportsEnabled,
+                  ),
+                ),
+              ],
               child: PushLifecycleBinding(
                 child: Consumer<ThemeController>(
                   builder: (context, theme, _) => MaterialApp(
@@ -715,15 +615,6 @@ class App extends StatelessWidget {
   }
 }
 
-/// Wires [AuthViewModel] status transitions to [PushService] and
-/// [NotificationsViewModel] (both read via `context.read` from providers above
-/// this widget — see [buildRootProviders] — so a test can substitute its own
-/// instances): the transition to [AuthStatus.authenticated] registers the push
-/// token and loads the notification preference; the transition to
-/// [AuthStatus.unauthenticated] unregisters the token. A transparent wrapper —
-/// it renders [child] unchanged. Recreated whenever the keyed [AuthViewModel]
-/// provider above it is recreated (reviewer demo-mode toggle), so it always
-/// binds to the current [AuthViewModel] instance.
 class PushLifecycleBinding extends StatefulWidget {
   const PushLifecycleBinding({super.key, required this.child});
 
@@ -739,6 +630,8 @@ class _PushLifecycleBindingState extends State<PushLifecycleBinding>
   late final PushService _service = context.read<PushService>();
   late final NotificationsViewModel _notifications = context
       .read<NotificationsViewModel>();
+  late final DecisionAlertsViewModel _decisionAlerts = context
+      .read<DecisionAlertsViewModel>();
   late AuthStatus _previousStatus;
   late bool _previousHasAccount;
 
@@ -761,11 +654,6 @@ class _PushLifecycleBindingState extends State<PushLifecycleBinding>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) return;
-    // Re-attempt push registration on every foreground return: enabling
-    // notifications in OS settings necessarily backgrounds the app, so this
-    // is the moment a previously-denied permission becomes usable. The
-    // service itself no-ops when signed out, already registered, or still
-    // denied (see PushService.onAppResumed).
     unawaited(_service.onAppResumed());
   }
 
@@ -775,12 +663,10 @@ class _PushLifecycleBindingState extends State<PushLifecycleBinding>
     if (status == _previousStatus && hasAccount == _previousHasAccount) return;
     _previousStatus = status;
     _previousHasAccount = hasAccount;
-    // Push and notification preferences are account-only (CAN-2872): a guest
-    // is not registered, so "Continue as guest" asks the OS for nothing.
     if (hasAccount) {
       unawaited(_service.onAuthenticated());
       unawaited(_notifications.load());
-      // Idempotent and restartable after the sign-out stop below.
+      unawaited(_decisionAlerts.load());
       unawaited(_pushMessageCoordinator.start());
     } else if (status == AuthStatus.unauthenticated) {
       unawaited(_pushMessageCoordinator.stop());
@@ -792,9 +678,6 @@ class _PushLifecycleBindingState extends State<PushLifecycleBinding>
   Widget build(BuildContext context) => widget.child;
 }
 
-/// Routes between the startup splash, the sign-in screen, and the app shell.
-/// The data view models are created only once authenticated, wired to the
-/// resolved organization id.
 class AuthGate extends StatelessWidget {
   const AuthGate({super.key});
 
@@ -821,21 +704,11 @@ class AuthGate extends StatelessWidget {
       hasPersonalOrganization: auth.personalOrganizationId != null,
       organizationsLoadFailed: auth.organizationsLoadFailed,
     );
-    // Tabs and Members-tab content come from `homeTabsForShellMode` /
-    // `membersTabForShellMode` rather than being written out per branch here:
-    // which of the two org-less screens a mode gets decides whether a
-    // create-organization CTA is offered, and that mapping is worth a test.
     final hasTeams = auth.organizations.isNotEmpty;
-    final tabs = homeTabsForShellMode(mode);
+    final tabs = homeTabsOf(context, mode);
     final landingTab = landingTabForShellMode(mode);
     final membersTab = membersTabForShellMode(mode, hasTeams: hasTeams);
     final shell = switch (mode) {
-      // Membership is unknown, not empty. Offering "create an organization"
-      // here could hand a user a duplicate of an org they already own, so this
-      // shell only retries. It is otherwise the no-organization shell: the
-      // teams API can be flag-gated off for an account, where retrying never
-      // succeeds, and walling the app off would lock that user out of
-      // Computer connect and Account for good.
       AuthenticatedShellMode.organizationsUnavailable => _shell(
         auth: auth,
         tabs: tabs,
@@ -846,19 +719,10 @@ class AuthGate extends StatelessWidget {
           membersTab: membersTab,
         ),
       ),
-      // An individual or Pro account with no organization is a legitimate
-      // user. Computer connect and Account are user/account-scoped, so they
-      // work untouched; the org-scoped tabs are dropped rather than faked
-      // (CAN-2576).
       AuthenticatedShellMode.noOrganization => _shell(
         auth: auth,
         tabs: tabs,
         landingTab: landingTab,
-        // The org-scoped view models are deliberately left unmounted here:
-        // `_buildFeedRepository` and friends fall back to MOCK repositories
-        // when the org id is null, and showing a real signed-in user sample
-        // data would be worse than showing them nothing. No tab in this shell
-        // reads them.
         child: MultiProvider(
           providers: buildNoOrganizationShellProviders(),
           child: HomeShell(
@@ -868,14 +732,6 @@ class AuthGate extends StatelessWidget {
           ),
         ),
       ),
-      // Personal (CAN-4429): the full shell, without the org-scoped view
-      // models for the same reason as above. Activity shows the viewer's own
-      // work from the Personal organization (CAN-3715); Statistics is left
-      // out, and Members asks an account with teams to choose an
-      // organization.
-      // The key differs from every organization's, so a switch rebuilds the
-      // shell and closes a chat from the previous context. It includes the
-      // Personal organization, so a promoted one rebuilds its providers.
       AuthenticatedShellMode.personal => _shell(
         auth: auth,
         tabs: tabs,
@@ -892,10 +748,6 @@ class AuthGate extends StatelessWidget {
           ),
         ),
       ),
-      // Existing guest sessions get sign-in and a guest Settings page. No
-      // org-scoped provider is mounted, and Settings swaps the
-      // account-security sections, which a guest's session cannot read, for
-      // sign-in. A guest has no Computer connect, so it pairs no computer.
       AuthenticatedShellMode.guest => _shell(
         auth: auth,
         tabs: tabs,
@@ -914,9 +766,6 @@ class AuthGate extends StatelessWidget {
         auth: auth,
         tabs: tabs,
         landingTab: landingTab,
-        // Key the org-scoped subtree by the active org id: switching orgs
-        // changes the key, which rebuilds the feed/stats/members providers so
-        // they re-fetch against the newly selected org.
         child: KeyedSubtree(
           key: ValueKey(orgId),
           child: MultiProvider(
@@ -933,23 +782,6 @@ class AuthGate extends StatelessWidget {
     return shell;
   }
 
-  /// Wraps [child] in the providers every authenticated shell needs, whatever
-  /// its organization state.
-  ///
-  /// Everything here is user-, device- or account-scoped, so none of it sits
-  /// under the org-keyed subtree: the org lifecycle view model manages the org
-  /// list itself (switching orgs must not tear it down mid-action), Computer
-  /// connect is device/user-scoped so its pairings must survive org switches,
-  /// the selected tab must survive org switches too (a notification tap
-  /// shouldn't be undone by a concurrent org change), and the account view
-  /// models describe the person rather than the org — an org switch has no
-  /// business re-fetching their API keys or 2FA state.
-  ///
-  /// The notification-tap binding sits here too, above the org-keyed subtree,
-  /// so a tap is not lost when that subtree rebuilds. It sits inside Computer
-  /// connect's scope so it can open a chat on the computer the push names;
-  /// the scope remounts on an account change, which is safe because the
-  /// pending tap lives in the coordinator and is re-read after the first frame.
   Widget _shell({
     required AuthViewModel auth,
     required List<HomeTab> tabs,
@@ -958,11 +790,8 @@ class AuthGate extends StatelessWidget {
   }) {
     return MultiProvider(
       providers: buildSharedShellProviders(),
-      // Turn feedback is account-scoped, not organization-scoped.
       child: TurnFeedbackScope(
         apiClient: _apiClient,
-        // Not a plain provider: the visible tab set changes when the user gains
-        // or loses an organization, and the controller has to change with it.
         child: HomeTabControllerProvider(
           tabs: tabs,
           initialTab: landingTab,
@@ -987,11 +816,6 @@ class AuthGate extends StatelessWidget {
   }
 }
 
-/// Providers every authenticated shell needs, whatever its organization state.
-///
-/// Public so the shell, the capture harness and the widget tests all compose
-/// the same list — a hand-copied duplicate would drift, and provider lookup is
-/// resolved at runtime, so `flutter analyze` would not notice.
 List<SingleChildWidget> buildSharedShellProviders() => [
   ChangeNotifierProvider<OrgViewModel>(
     create: (_) => OrgViewModel(repository: _buildOrgRepository()),
@@ -1015,8 +839,6 @@ List<SingleChildWidget> buildSharedShellProviders() => [
   ),
 ];
 
-/// The extra provider the no-organization shell needs. Pending invitations are
-/// user-scoped, so they resolve without an organization.
 List<SingleChildWidget> buildNoOrganizationShellProviders() => [
   ChangeNotifierProvider<IncomingInvitationsViewModel>(
     create: (_) => IncomingInvitationsViewModel(
@@ -1025,14 +847,9 @@ List<SingleChildWidget> buildNoOrganizationShellProviders() => [
   ),
 ];
 
-/// Reloads Activity from the nearest [FeedViewModel]. [HomeShell] calls it
-/// from inside the account-keyed providers below, so it reaches the feed of
-/// the current account context.
 void refreshActivityFeed(BuildContext context) =>
     context.read<FeedViewModel>().loadFeed();
 
-/// Activity's account facts from the nearest [AuthViewModel]. [HomeShell]
-/// calls it while Activity builds, so Activity follows the current account.
 ActivityAccount watchActivityAccount(BuildContext context) {
   final auth = context.watch<AuthViewModel>();
   return (
@@ -1046,10 +863,6 @@ ActivityAccount watchActivityAccount(BuildContext context) {
   );
 }
 
-/// The Personal shell's providers: the Personal organization's Activity feed
-/// when the account has one, plus the invitations the Members tab offers when
-/// the account has no team. No team-only provider is mounted, so Personal
-/// never calls a team-only endpoint.
 List<SingleChildWidget> buildPersonalShellProviders(
   String? personalOrganizationId,
 ) => [
@@ -1062,10 +875,6 @@ List<SingleChildWidget> buildPersonalShellProviders(
   ...buildNoOrganizationShellProviders(),
 ];
 
-/// The org-scoped providers. Only ever built with a resolved [orgId] in the
-/// real app: the repository builders below fall back to `Mock*` when it is
-/// null, and showing a real signed-in user sample data would be worse than
-/// showing them nothing.
 List<SingleChildWidget> buildOrganizationShellProviders(String? orgId) => [
   ChangeNotifierProvider<FeedViewModel>(
     create: (_) =>
@@ -1079,16 +888,10 @@ List<SingleChildWidget> buildOrganizationShellProviders(String? orgId) => [
     create: (_) =>
         MembersViewModel(repository: _buildMembersRepository(orgId))..load(),
   ),
-  // Lazy (no eager ..load): only the pushed Organization-settings screen reads
-  // this, and it kicks off its own load on mount. No HomeShell tab touches it
-  // at build, so it stays free until opened.
   ChangeNotifierProvider<OrgSettingsViewModel>(
     create: (_) =>
         OrgSettingsViewModel(repository: _buildOrgSettingsRepository(orgId)),
   ),
-  // Lazy (no eager ..load): only the pushed Sub-teams screen reads this, and it
-  // kicks off its own load on mount. No HomeShell tab touches it at build, so
-  // it stays free until opened.
   ChangeNotifierProvider<SubTeamsViewModel>(
     create: (_) =>
         SubTeamsViewModel(repository: _buildSubTeamsRepository(orgId)),

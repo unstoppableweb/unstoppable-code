@@ -1,16 +1,7 @@
-//! One computer's pipelines and composer work drawers (P7): each
-//! worktree's runs with their display facts, dispatchable pipelines,
-//! errors and controls in flight; a chat feed's run panels; and each
-//! mounted chat's work drawer. [`PipelinesService::watch`] streams one
-//! worktree, [`PipelinesService::watch_chat_activity`] one follower and
-//! [`PipelinesService::watch_drawer`] one drawer; intents are queued in
-//! call order and each variant of [`PipelinesIntent`] says when it
-//! settles.
 use super::{core::CoreFailure, handler, overview::ChatRefView};
 use crate::frb_generated::StreamSink;
 use flutter_rust_bridge::frb;
 
-/// `RemotePipelineOrigin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineOrigin {
     Bundled,
@@ -20,7 +11,6 @@ pub enum PipelineOrigin {
     Curated,
 }
 
-/// `RemotePipelineRunAction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineAction {
     Cancel,
@@ -28,24 +18,18 @@ pub enum PipelineAction {
     Resume,
 }
 
-/// What a content read reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineContentSource {
-    /// One step's output; `job_id` is the physical job (a matrix
-    /// variant's own id).
     StepOutput { job_id: String, step_id: String },
-    /// The run's saved report.
     Report,
 }
 
-/// A form value or payload entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineInputValue {
     pub name: String,
     pub value: String,
 }
 
-/// `WorkAction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkAction {
     StopTask,
@@ -57,157 +41,104 @@ pub enum WorkAction {
     SteerQueued,
 }
 
-/// What the host asks of the pipelines. Queued in call order.
 #[derive(Debug, Clone)]
 pub enum PipelinesIntent {
-    /// The session became usable or ended: reads and controls in flight
-    /// are forgotten; a connect reloads every watched worktree.
-    ///
-    /// Resolves when applied.
-    SetConnected { connected: bool },
-    /// Shows `chat`'s worktree and loads it; `token` names the watch for
-    /// [`Self::Release`].
-    ///
-    /// Resolves when applied.
-    Watch { chat: ChatRefView, token: u64 },
-    /// Ends the watch `token`.
-    ///
-    /// Resolves when applied.
-    Release { token: u64 },
-    /// Reads the worktree's runs and pipelines (one load at a time).
-    ///
-    /// Resolves when settled: the load finished (its failure is the view's
-    /// error).
-    Load { chat: ChatRefView },
-    /// Reads one run.
-    ///
-    /// Resolves when settled: the read finished; the outcome carries the
-    /// run, or none when it failed (the failure is the run's error).
-    Get { chat: ChatRefView, id: String },
-    /// Selects a step and reads its output tail onto the run.
-    ///
-    /// Resolves when settled: the read finished or failed.
+    SetConnected {
+        connected: bool,
+    },
+    Watch {
+        chat: ChatRefView,
+        token: u64,
+    },
+    Release {
+        token: u64,
+    },
+    Load {
+        chat: ChatRefView,
+    },
+    Get {
+        chat: ChatRefView,
+        id: String,
+    },
     Log {
         chat: ChatRefView,
         id: String,
         job_id: String,
         step_id: String,
     },
-    /// Forgets the run's selected step.
-    ///
-    /// Resolves when applied.
-    ClearLogSelection { chat: ChatRefView, id: String },
-    /// Cancels, retries or resumes a run, sent at most once while one is in
-    /// flight for it.
-    ///
-    /// Resolves when settled: the desktop answered (or the control
-    /// failed into the view's action error).
+    ClearLogSelection {
+        chat: ChatRefView,
+        id: String,
+    },
     Control {
         chat: ChatRefView,
         id: String,
         action: PipelineAction,
     },
-    /// Clears a run's action error.
-    ///
-    /// Resolves when applied.
-    ClearActionError { chat: ChatRefView, id: String },
-    /// Reads a pipeline's dispatch form.
-    ///
-    /// Resolves when settled: the outcome carries the form, or the
-    /// failure.
+    ClearActionError {
+        chat: ChatRefView,
+        id: String,
+    },
     Form {
         chat: ChatRefView,
         pipeline_id: String,
         origin: PipelineOrigin,
     },
-    /// Starts a pipeline: `pipelines:execute` at most once. An unconfirmed
-    /// start blocks the next start of that pipeline.
-    ///
-    /// Resolves when settled: the run was started and read (the outcome
-    /// carries its id), or the start failed.
     Start {
         chat: ChatRefView,
         pipeline_id: String,
         origin: PipelineOrigin,
         inputs: Vec<PipelineInputValue>,
     },
-    /// Reads a step's output or the run's report.
-    ///
-    /// Resolves when settled: the outcome carries the document, or the
-    /// failure.
     Content {
         chat: ChatRefView,
         id: String,
         source: PipelineContentSource,
     },
-    /// A feed's run panels follow `chat` (none for a chat without a
-    /// worktree): they watch its worktree and read the runs its turns
-    /// link. `token` names the follower.
-    ///
-    /// Resolves when applied.
     Follow {
         token: u64,
         chat: Option<ChatRefView>,
         online: bool,
     },
-    /// Ends the follower `token`.
-    ///
-    /// Resolves when applied.
-    Unfollow { token: u64 },
-    /// The work drawer `token` shows `chat` (`update`).
-    ///
-    /// Resolves when applied.
+    Unfollow {
+        token: u64,
+    },
     DrawerUpdate {
         token: u64,
         chat: ChatRefView,
         online: bool,
         ready: bool,
     },
-    /// Clears the drawer's action errors and reads again.
-    ///
-    /// Resolves when settled: the read it started or joined finished.
-    DrawerRetry { token: u64 },
-    /// Runs an item's action.
-    ///
-    /// Resolves when settled: the action and the read after it finished
-    /// (a failure is the drawer's error).
+    DrawerRetry {
+        token: u64,
+    },
     DrawerAct {
         token: u64,
         item_id: String,
         action: WorkAction,
         notify_subscriber: bool,
     },
-    /// Ends the drawer `token`.
-    ///
-    /// Resolves when applied.
-    DrawerClose { token: u64 },
-    /// Stops the pipelines.
-    ///
-    /// Resolves when applied.
+    DrawerClose {
+        token: u64,
+    },
     Close,
 }
 
-/// Which exception a failure was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineFailureKind {
-    /// `RemoteControlException`.
     Remote,
-    /// `DeviceLinkException`.
     Link,
-    /// Anything else; the message is the generic wording.
     Other,
 }
 
-/// A failure the host rethrows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineFailure {
     pub message: String,
     pub kind: PipelineFailureKind,
 }
 
-/// What a settled intent produced.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(clippy::large_enum_variant)] // Crosses the binding by value.
+#[allow(clippy::large_enum_variant)]
 pub enum PipelinesOutcome {
     Run {
         run: Option<PipelineRunView>,
@@ -223,7 +154,6 @@ pub enum PipelinesOutcome {
     },
 }
 
-/// How a requested intent ended.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelinesSettled {
     pub failure: Option<PipelineFailure>,
@@ -247,7 +177,6 @@ pub struct PipelineStepView {
     pub output_tail: Option<String>,
 }
 
-/// A matrix variant (its matrix values are not drawn).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineVariantView {
     pub job_id: String,
@@ -261,7 +190,6 @@ pub struct PipelineJobView {
     pub job_id: String,
     pub name: String,
     pub status: String,
-    /// `None`: the desktop sent no `needs`.
     pub needs: Option<Vec<String>>,
     pub steps: Vec<PipelineStepView>,
     pub variants: Vec<PipelineVariantView>,
@@ -278,7 +206,6 @@ pub struct PipelineStatusReasonView {
     pub resets_at: Option<String>,
 }
 
-/// A checkpoint the desktop waits on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelinePauseView {
     pub id: String,
@@ -303,7 +230,6 @@ pub struct PipelineFollowUpView {
     pub report_available: bool,
 }
 
-/// A step row of a group, with its physical job id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineGroupStepView {
     pub job_id: String,
@@ -311,7 +237,6 @@ pub struct PipelineGroupStepView {
     pub status_label: String,
 }
 
-/// An expandable group: a job, or a matrix variant one level under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineGroupView {
     pub job_id: String,
@@ -323,7 +248,6 @@ pub struct PipelineGroupView {
     pub steps: Vec<PipelineGroupStepView>,
 }
 
-/// `PipelineRunDotStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineDotStatus {
     Pending,
@@ -342,13 +266,11 @@ pub struct PipelineDotView {
     pub status: PipelineDotStatus,
 }
 
-/// Jobs that can run in parallel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineTierView {
     pub dots: Vec<PipelineDotView>,
 }
 
-/// What the run surfaces show for a run, computed here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineRunDisplayView {
     pub status_label: String,
@@ -360,7 +282,6 @@ pub struct PipelineRunDisplayView {
     pub tiers: Vec<PipelineTierView>,
 }
 
-/// One pipeline execution (`RemotePipelineRun`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineRunView {
     pub local_id: String,
@@ -379,15 +300,12 @@ pub struct PipelineRunView {
     pub progress: Option<PipelineProgressView>,
     pub status_reasons: Vec<PipelineStatusReasonView>,
     pub pending_pauses: Vec<PipelinePauseView>,
-    /// `None`: this desktop sent no detail.
     pub jobs: Option<Vec<PipelineJobView>>,
-    /// `None`: no update said.
     pub chat_turns: Option<Vec<PipelineChatTurnView>>,
     pub chat_follow_up: Option<PipelineFollowUpView>,
     pub display: PipelineRunDisplayView,
 }
 
-/// A pipeline the worktree can start (`RemotePipelineDescriptor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineDescriptorView {
     pub pipeline_id: String,
@@ -398,7 +316,6 @@ pub struct PipelineDescriptorView {
     pub scopes: Vec<String>,
 }
 
-/// `RemotePipelineInputType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineInputType {
     String,
@@ -407,14 +324,12 @@ pub enum PipelineInputType {
     Choice,
 }
 
-/// A wire number with its `int`/`double` kind.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PipelineNumberView {
     pub value: f64,
     pub integer: bool,
 }
 
-/// One declared dispatch input.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineInputView {
     pub name: String,
@@ -428,7 +343,6 @@ pub struct PipelineInputView {
     pub hide_in_ui: bool,
 }
 
-/// A pipeline's dispatch form (`RemotePipelineDispatchForm`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DispatchFormView {
     pub inputs: Vec<PipelineInputView>,
@@ -437,79 +351,64 @@ pub struct DispatchFormView {
     pub can_dispatch: bool,
 }
 
-/// A form field's error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineInputErrorView {
     pub name: String,
     pub message: String,
 }
 
-/// The form rules over a form and its values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormRulesView {
-    /// Indexes of the inputs the form shows.
     pub visible: Vec<u32>,
     pub initial: Vec<PipelineInputValue>,
     pub errors: Vec<PipelineInputErrorView>,
     pub payload: Vec<PipelineInputValue>,
 }
 
-/// A piece of a document as laid out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineContentChunkView {
     pub markdown: bool,
     pub text: String,
 }
 
-/// A run's note (its read error or action error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineRunNoteView {
     pub id: String,
     pub message: String,
 }
 
-/// A control in flight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineControlView {
     pub id: String,
     pub action: PipelineAction,
 }
 
-/// One worktree's pipelines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineScopeView {
     pub revision: u64,
-    /// Listed runs, newest first.
     pub runs: Vec<PipelineRunView>,
-    /// Runs the list hides (child runs).
     pub hidden_runs: Vec<PipelineRunView>,
     pub pipelines: Vec<PipelineDescriptorView>,
-    /// The worktree's load error.
     pub error: Option<String>,
     pub run_errors: Vec<PipelineRunNoteView>,
     pub action_errors: Vec<PipelineRunNoteView>,
-    /// Runs with a read in flight.
     pub pending: Vec<String>,
     pub controls: Vec<PipelineControlView>,
 }
 
-/// One turn's runs, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineTurnView {
     pub turn: String,
     pub runs: Vec<PipelineRunView>,
 }
 
-/// A feed's run panels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatActivityView {
     pub revision: u64,
     pub turns: Vec<PipelineTurnView>,
-    /// The turn expanded by default.
     pub latest: Option<String>,
 }
 
-/// `WorkGroup`, in the drawer's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkGroup {
     NeedsYou,
@@ -519,7 +418,6 @@ pub enum WorkGroup {
     Watching,
 }
 
-/// `WorkKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkKind {
     Agent,
@@ -533,7 +431,6 @@ pub enum WorkKind {
     Message,
 }
 
-/// `WorkTone`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkTone {
     Neutral,
@@ -557,7 +454,6 @@ pub struct WorkActionLabelView {
     pub label: String,
 }
 
-/// One row of the work drawer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItemView {
     pub id: String,
@@ -585,22 +481,15 @@ pub struct WorkGroupCountView {
     pub count: i64,
 }
 
-/// One chat's work drawer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkDrawerView {
     pub revision: u64,
-    /// The key of the chat it shows, so a host that changed the chat shows
-    /// none of the previous chat's work before this view comes.
     pub chat_key: Option<String>,
     pub items: Vec<WorkItemView>,
     pub errors: Vec<String>,
-    /// Items with an action running.
     pub busy: Vec<String>,
-    /// Unfinished work exists (errors alone never show the drawer).
     pub visible: bool,
-    /// `Queued 2 | Running 1`.
     pub summary: String,
-    /// Unfinished items per group, in the drawer's order.
     pub counts: Vec<WorkGroupCountView>,
 }
 
@@ -1894,8 +1783,6 @@ impl From<WorkDrawerView> for cc_core::WorkDrawerView {
     }
 }
 
-/// One computer's pipelines. Built by `ChatsService.pipelines`; the feed
-/// panels and drawers follow that read path's chat.
 #[frb(opaque)]
 #[derive(Clone)]
 pub struct PipelinesService {
@@ -1906,7 +1793,6 @@ impl PipelinesService {
     pub(crate) fn new(inner: cc_core::PipelinesService) -> Self {
         Self { inner }
     }
-    /// The worktree's view now, then on every change.
     pub fn watch(
         &self,
         project_id: String,
@@ -1922,8 +1808,6 @@ impl PipelinesService {
             }
         });
     }
-    /// The follower `token`'s turn panels now, then on every change,
-    /// until it is unfollowed.
     pub fn watch_chat_activity(&self, token: u64, sink: StreamSink<ChatActivityView>) {
         let mut views = self.inner.watch_chat_activity(token);
         handler::runtime().spawn(async move {
@@ -1934,7 +1818,6 @@ impl PipelinesService {
             }
         });
     }
-    /// The drawer `token` now, then on every change, until it is closed.
     pub fn watch_drawer(&self, token: u64, sink: StreamSink<WorkDrawerView>) {
         let mut views = self.inner.watch_drawer(token);
         handler::runtime().spawn(async move {
@@ -1945,19 +1828,14 @@ impl PipelinesService {
             }
         });
     }
-    /// Queues `intent`; its outcome is not reported.
     #[frb(sync)]
     pub fn send(&self, intent: PipelinesIntent) {
         self.inner.send(intent.into());
     }
-    /// Queues `intent` and returns the ticket `settled` takes.
     #[frb(sync)]
     pub fn request(&self, intent: PipelinesIntent) -> u64 {
         self.inner.request(intent.into())
     }
-    /// The outcome of a requested intent. Fails when the core shut down,
-    /// and `account_changed` once the account the service was opened in
-    /// was left, also while the intent ran.
     pub async fn settled(&self, ticket: u64) -> Result<PipelinesSettled, CoreFailure> {
         self.inner
             .settled(ticket)
@@ -1965,8 +1843,6 @@ impl PipelinesService {
             .map(Into::into)
             .map_err(Into::into)
     }
-    /// The dispatch form's rules over `values`: the inputs shown, the
-    /// initial values, the errors and the payload a start sends.
     #[frb(sync)]
     pub fn form_rules(
         &self,

@@ -4,8 +4,6 @@ import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// Application-wide Material 3 theme, sourced from the active [Brand] palette
-/// (generated from `brands/<id>/brand.json`).
 final class AppTheme {
   AppTheme._();
 
@@ -47,11 +45,6 @@ final class AppTheme {
     );
   }
 
-  /// A complete Material 3 scheme seeded from the brand primary, with the
-  /// brand-accurate slots the app uses pinned on top of the generated tones.
-  /// `tertiary` is pinned to the brand special purple — `fromSeed` would
-  /// otherwise generate a magenta/pink tertiary from the accent-blue seed,
-  /// which is why merged states used to read pink instead of purple.
   static ColorScheme _scheme(Brightness brightness, BrandColors c) {
     final semantic = brightness == Brightness.dark
         ? Brand.darkSemanticColors
@@ -64,13 +57,7 @@ final class AppTheme {
       onPrimary: c.onPrimary,
       secondary: c.secondary,
       onSecondary: c.onSecondary,
-      // Pin the full M3 tertiary pairing, not just tertiary itself —
-      // otherwise `tertiaryContainer` consumers (e.g. the staging badge)
-      // would keep seed-generated colors unrelated to the brand purple.
       tertiary: semantic['fg-special'],
-      // fg-emphasis is white in both modes; against the DARK tertiary
-      // (#AC82FF) that is only ~2.8:1, so dark mode pairs a dark on-color
-      // instead to keep the M3 pairing WCAG-viable.
       onTertiary: brightness == Brightness.dark
           ? semantic['bg-base']
           : semantic['fg-emphasis'],

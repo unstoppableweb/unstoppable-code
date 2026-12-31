@@ -4,9 +4,6 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/workspaces/workspace_section_header.dart';
 
-/// Mobile rendering of the shared `WorkspaceKindBadge`: a 16px rounded square
-/// in the project's categorical color holding its kind glyph, as on desktop
-/// pickers. A temporary multi-repo project draws a neutral outline instead.
 class WorkspaceKindBadge extends StatelessWidget {
   const WorkspaceKindBadge({
     super.key,
@@ -15,17 +12,13 @@ class WorkspaceKindBadge extends StatelessWidget {
     this.temporary = false,
   });
 
-  /// The project's `type`: `single-repo`, `multi-repo` or `cowork`.
   final String type;
 
-  /// The project's stored hex color.
   final String? color;
   final bool temporary;
 
   static const double size = 16;
 
-  /// Mirrors `resolveWorkspaceBadgeBackgroundColor`: the stored hue picks a
-  /// theme categorical color, so the badge follows the active palette.
   static String categoricalToken(String? hex) {
     final parsed = workspaceColor(hex);
     if (parsed == null) return 'categorical-1';
@@ -48,7 +41,6 @@ class WorkspaceKindBadge extends StatelessWidget {
       decoration: BoxDecoration(
         color: outlined ? null : colors[categoricalToken(color)],
         border: outlined ? Border.all(color: colors['fg-quaternary']) : null,
-        // `WORKSPACE_GLYPH_RADIUS_CLASS`: the medium radius less 3px.
         borderRadius: BorderRadius.circular(AppRadii.md - 3),
       ),
       alignment: Alignment.center,
@@ -57,7 +49,6 @@ class WorkspaceKindBadge extends StatelessWidget {
             ? CanopyGlyph.folders
             : CanopyGlyph.folderFilled,
         size: type == 'multi-repo' ? 12 : 10,
-        // The shared badge keeps white artwork on its solid fill.
         tint: outlined ? colors.foreground : colors.onAccent,
       ),
     );

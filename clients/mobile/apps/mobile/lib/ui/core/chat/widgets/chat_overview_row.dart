@@ -5,9 +5,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/dimens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Chat title and desktop-owned activity shared by both computer connections:
-/// working dots while its agent works, and a strong title with the unread
-/// dot until it is read.
 class ChatOverviewRow extends StatelessWidget {
   const ChatOverviewRow({
     super.key,
@@ -22,8 +19,6 @@ class ChatOverviewRow extends StatelessWidget {
   final bool unread, working, archived;
   final VoidCallback? onTap, onLongPress;
 
-  /// A read row's title; unread rows use [AppTypography.strongTitle], which
-  /// has the same metrics, so a row never moves when it is read.
   static final titleStyle = AppTypography.emphasis.copyWith(
     fontSize: 15,
     height: 20 / 15,

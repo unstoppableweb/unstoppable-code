@@ -3,7 +3,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 
-/// A small pill badge showing an [OrganizationRole] (Owner / Admin / Member).
 class RoleBadge extends StatelessWidget {
   const RoleBadge({super.key, required this.role});
 

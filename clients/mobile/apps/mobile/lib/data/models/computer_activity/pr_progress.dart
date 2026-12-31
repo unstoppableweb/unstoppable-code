@@ -1,10 +1,3 @@
-/// Mobile mirrors of the portal PR progress feeds carried on the `pr_status`
-/// entity: `RemoteControlPrCreationProgress` and `RemoteControlMergePrProgress` in
-/// `packages/protocol/src/remote-control/shell/index.ts`.
-///
-/// Parsing is deliberately lenient. A desktop host newer than this client can
-/// emit phases we do not know; an unknown step phase is dropped and an unknown
-/// overall phase makes the whole feed unrenderable (null) rather than throwing.
 library;
 
 int? _intOrNull(Object? value) => value is int ? value : null;
@@ -12,7 +5,6 @@ int? _intOrNull(Object? value) => value is int ? value : null;
 String? _stringOrNull(Object? value) =>
     value is String && value.isNotEmpty ? value : null;
 
-/// One step of either feed, as consumed by the phase-status derivation.
 abstract interface class RemoteProgressStep {
   String get wirePhase;
   String? get error;
@@ -146,13 +138,6 @@ class RemoteMergePrProgress {
   final RemoteMergePrPhase currentPhase;
   final int? generation;
 
-  /// Whether this feed is an earlier read than [live].
-  ///
-  /// The desktop only appends steps during one merge, but a worktree snapshot
-  /// reads the feed before its slower sections finish and can arrive after a
-  /// newer delta. A lower generation belongs to an older merge. Within one
-  /// generation, a strict step prefix or a pre-terminal phase after settlement
-  /// is a stale read. The prefix rule also supports older hosts.
   bool isEarlierReadOf(RemoteMergePrProgress live) {
     if (generation != null && live.generation != null) {
       if (generation! < live.generation!) return true;
@@ -162,8 +147,6 @@ class RemoteMergePrProgress {
         live.currentPhase == RemoteMergePrPhase.error) {
       if (currentPhase != RemoteMergePrPhase.done &&
           currentPhase != RemoteMergePrPhase.error) {
-        // Older hosts omit the marker. Their empty initial feed is the only
-        // unambiguous sign of a new attempt after a settled merge.
         if (generation == null && live.generation == null && steps.isEmpty) {
           return false;
         }
@@ -208,8 +191,6 @@ class RemoteMergePrProgress {
   }
 }
 
-/// Both feeds for one worktree. Either may be absent: a host emits creation
-/// progress, merge progress, or neither.
 class RemotePrProgressState {
   const RemotePrProgressState({
     this.creation,

@@ -6,9 +6,6 @@ import 'package:mobile/core/design-system/model-picker/canopy_model_details.dart
 import 'package:mobile/core/design-system/model-picker/canopy_model_row.dart';
 import 'package:mobile/core/design-system/model-picker/canopy_model_tabs.dart';
 
-/// Reference for the design-system parts of the model picker sheet: its tab
-/// row, row states and details card. The sheet itself belongs to the Chat
-/// feature, which Developer Options does not import.
 class ModelPickerScreen extends StatefulWidget {
   const ModelPickerScreen({super.key});
 

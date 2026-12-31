@@ -1,7 +1,3 @@
-//! Account, computers and connection copy, from
-//! `lib/ui/features/device_link/computer_connect/{account,connection_view,computer_switcher}.dart`,
-//! `lib/ui/features/device_link/desktop_link_model.dart` and the failure
-//! messages of `lib/device_link/rust_core/failures.dart`.
 use cc_domain::computers::{SetupStatus, SwitcherStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,13 +55,9 @@ pub(crate) fn switcher_status(status: SwitcherStatus) -> &'static str {
     }
 }
 
-/// The wording of a connection or discovery failure. Which failure maps to
-/// which text is decided in `crate::failures`, outside `copy/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureText {
-    /// `DesktopRelayAccessException.message`.
     Access,
-    /// `desktop_link_model.dart` `describe` for a failure without a message.
     ConnectionFailed,
     RelayAuthentication,
     Ended,
@@ -92,7 +84,6 @@ pub(crate) enum FailureText {
     IdentityUnreadable,
 }
 
-/// The Dart transport's wording (`failures.dart`, `desktop_link_model.dart`).
 pub(crate) fn failure_text(text: FailureText) -> &'static str {
     match text {
         FailureText::Access => "Connection access is unavailable. Try again or check your account.",
@@ -121,9 +112,6 @@ pub(crate) fn failure_text(text: FailureText) -> &'static str {
         FailureText::RelayOutdated => "The connection service is out of date. Try again later.",
         FailureText::InvalidRelay => "Invalid relay URL.",
         FailureText::RelayClosed => "The relay disconnected.",
-        // Automatic reconnects stop once replaced; the person's own step
-        // reconnects (`Actor::rearm`). The words name no control: the
-        // Computers screen offers Try again, a chat offers Reconnect.
         FailureText::RelayReplaced => {
             "Another connection from this device took over. Connect again to continue."
         }

@@ -1,11 +1,5 @@
 import 'package:mobile/data/protocol/generated/organization.dart';
 
-/// A pending team invitation shown to the invitee, mirroring the web
-/// `IncomingTeamInvitation` (`apps/web/src/lib/teams/types.ts`).  Hand-written
-/// because the incoming-invite type is web-local, not in `@canopy/protocol`.
-///
-/// The inviter is read from the `invitedByName` wire key.  `organizationTeamName`
-/// and `inviterName` are nullable for defensive parsing.
 class IncomingInvitation {
   const IncomingInvitation({
     required this.id,
@@ -23,27 +17,12 @@ class IncomingInvitation {
   final String? organizationTeamName;
   final OrganizationRole role;
 
-  /// Scopes the org REQUIRES the member to share, unioned across every
-  /// enforcing org on the invite.
-  ///
-  /// A scope is `true` when required and `null` otherwise. It is deliberately
-  /// never `false` here: under the three-state model `false` means PROHIBITED,
-  /// which is a different disposition and lives in [prohibitedSettings].
   final EnforcedSyncScopes? enforcedSettings;
 
-  /// Scopes the org PROHIBITS the member from sharing anywhere — not for this
-  /// org, not for any other org they belong to, and not for their own private
-  /// account.
-  ///
-  /// `true` means prohibited, `null` means no prohibition. Disclosed alongside
-  /// [enforcedSettings] because joining can just as easily turn sharing OFF as
-  /// on, and a consent screen that only lists what gets switched on is
-  /// materially incomplete.
   final EnforcedSyncScopes? prohibitedSettings;
 
   final String? inviterName;
 
-  /// ISO timestamp of when the invite expires.
   final String? expiresAt;
 
   factory IncomingInvitation.fromJson(Map<String, dynamic> json) {
@@ -61,24 +40,11 @@ class IncomingInvitation {
   }
 }
 
-/// The requirement/prohibition split parsed off an invite's
-/// `enforcedSettings`.
 typedef _ParsedEnforcedSettings = ({
   EnforcedSyncScopes? requiredScopes,
   EnforcedSyncScopes? prohibitedScopes,
 });
 
-/// Reads the invite's `enforcedSettings` array into the two dispositions the
-/// consent disclosure renders, mirroring `describeEnforcedPolicies` in
-/// `packages/ui-shared/src/lib/org-enforced-consent.ts`.
-///
-/// Every flag is read with `== true`: an absent or null scope means "unset"
-/// (the member's own choice), which is neither required nor prohibited, so a
-/// negated test would invent a policy the org never set. Scopes are unioned
-/// across every org and policy on the invite, and a prohibition beats a
-/// requirement — the same precedence the server applies when it resolves the
-/// member's effective policy — so the two maps stay disjoint and the
-/// disclosure never lists one scope under both headings.
 _ParsedEnforcedSettings _parseEnforcedSettings(Object? raw) {
   if (raw is! List<dynamic>) {
     return (requiredScopes: null, prohibitedScopes: null);
@@ -110,8 +76,6 @@ _ParsedEnforcedSettings _parseEnforcedSettings(Object? raw) {
             requiredTranscripts || scopes['transcripts'] == true;
       }
 
-      // Absent on policies minted before prohibitions existed, and on orgs that
-      // do not enforce their full configuration. Absent means no prohibition.
       final prohibited = policy['prohibitedScopes'];
       if (prohibited is Map<String, dynamic>) {
         blockedMetadata = blockedMetadata || prohibited['metadata'] == true;
@@ -123,8 +87,6 @@ _ParsedEnforcedSettings _parseEnforcedSettings(Object? raw) {
     }
   }
 
-  // Prohibition wins during resolution, so mirror that here rather than
-  // claiming the same scope is both required and blocked.
   if (blockedMetadata) requiredMetadata = false;
   if (blockedPlans) requiredPlans = false;
   if (blockedSummaries) requiredSummaries = false;
@@ -158,9 +120,4 @@ _ParsedEnforcedSettings _parseEnforcedSettings(Object? raw) {
   );
 }
 
-/// `true` when the scope carries this disposition, `null` when it does not.
-///
-/// Never `false`: these maps say which scopes hold one disposition, and a
-/// literal `false` in a scope map already means PROHIBITED elsewhere in the
-/// protocol.
 bool? _flag(bool on) => on ? true : null;

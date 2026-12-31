@@ -1,7 +1,3 @@
-//! The pipelines' desktop calls, as `DevicePipelineIpc` (`device_link/
-//! pipelines/existing_ipc.dart`) ran them: each runs in its own task,
-//! checks the connection where Dart's `isCurrent` did and returns what the
-//! actor applies. Paths stay opaque: they only go back to the computer.
 use crate::chats::Peer;
 use crate::{bridge::Inner, copy::pipelines as copy, copy::pipelines::CopyKey, failures};
 use cc_domain::{
@@ -19,7 +15,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-/// What the spawned calls check between their awaits.
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) generation: AtomicU64,
@@ -28,7 +23,6 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// `!_disposed && _connected && generation == _generation`.
     pub(crate) fn current(&self, generation: u64) -> bool {
         !self.disposed.load(Ordering::SeqCst)
             && self.connected.load(Ordering::SeqCst)
@@ -36,18 +30,12 @@ impl Shared {
     }
 }
 
-/// What a Dart pipeline call threw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Thrown {
-    /// `RemoteControlException(message)`.
     Remote(String),
-    /// `DesktopIpcRefusal`: the desktop answered with a refusal.
     Refusal { message: String, unavailable: bool },
-    /// `DesktopIpcNotSent`.
     NotSent(String),
-    /// Another `DeviceLinkException`.
     Link(String),
-    /// Anything else (a cast, a `FormatException`, a `StateError`).
     Other,
 }
 
@@ -61,7 +49,6 @@ impl Thrown {
     fn invalid() -> Self {
         Self::link(CopyKey::InvalidMessage)
     }
-    /// What a transport failure throws in Dart.
     pub(crate) fn rpc(error: &RpcFailure) -> Self {
         let message = failures::read_failure(error);
         match (error.kind, message) {
@@ -74,8 +61,6 @@ impl Thrown {
             (_, None) => Self::Other,
         }
     }
-    /// `DevicePipelineRepository._request`'s refusal mapping
-    /// (`_PipelineRefusal`).
     #[must_use]
     pub(crate) fn requested(self) -> Self {
         match self {
@@ -93,7 +78,6 @@ impl Thrown {
             other => other,
         }
     }
-    /// `errorMessage(error)`.
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Remote(m) | Self::NotSent(m) | Self::Link(m) => m.clone(),
@@ -114,7 +98,6 @@ async fn call(inner: &Inner, computer: &Peer, channel: &str, args: Vec<Value>) -
         .map_err(|e| Thrown::rpc(&e))
 }
 
-/// `_read(channel, args)`: `{success: true, data}` or a refusal.
 async fn read(inner: &Inner, computer: &Peer, channel: &str, args: Vec<Value>) -> Thrown2<Dv> {
     let reply = dto::desktop_value(&call(inner, computer, channel, args).await?);
     let result = object(&reply).map_err(|_| Thrown::invalid())?;
@@ -128,7 +111,6 @@ async fn read(inner: &Inner, computer: &Peer, channel: &str, args: Vec<Value>) -
                 message: message.clone(),
                 unavailable: false,
             },
-            // `result['error'] as String?`.
             _ => Thrown::Other,
         }),
         Dv::Bool(true) => Ok(result.get("data").clone()),
@@ -144,7 +126,6 @@ fn string<'a>(map: &'a DvMap, key: &str) -> Thrown2<&'a str> {
     link_string(map, key).map_err(|_| Thrown::invalid())
 }
 
-/// `ref.scope`.
 fn scope(chat: &ChatRef) -> Map<String, Value> {
     let mut scope = Map::new();
     scope.insert("projectId".into(), json!(chat.project_id));
@@ -152,7 +133,6 @@ fn scope(chat: &ChatRef) -> Map<String, Value> {
     scope
 }
 
-/// `rows as List? ?? const []`.
 fn list(value: &Dv) -> Thrown2<Vec<&Dv>> {
     match value {
         Dv::Null => Ok(Vec::new()),
@@ -160,12 +140,10 @@ fn list(value: &Dv) -> Thrown2<Vec<&Dv>> {
     }
 }
 
-/// `pipelineDisplay(row)`; a cast failure is a `TypeError`.
 fn display_of(row: &DvMap) -> Thrown2<DvMap> {
     display::display(row).map_err(|_| Thrown::Other)
 }
 
-/// The `executions` request: this worktree's rows, displayed.
 pub(crate) async fn executions(
     inner: &Inner,
     computer: &Peer,
@@ -184,7 +162,6 @@ pub(crate) async fn executions(
     Ok(out)
 }
 
-/// `_key(ref, id, source)`.
 pub(crate) fn lookup_key(chat: &ChatRef, pipeline_id: &str, source: &str) -> String {
     format!(
         "{}/{}/{source}/{pipeline_id}",
@@ -192,15 +169,11 @@ pub(crate) fn lookup_key(chat: &ChatRef, pipeline_id: &str, source: &str) -> Str
     )
 }
 
-/// What the `list` request read: the rows, and the lookups it wrote
-/// (Dart wrote each before the next row could throw).
 pub(crate) struct Listed {
     pub(crate) lookups: Vec<(String, Value)>,
     pub(crate) rows: Thrown2<Vec<Dv>>,
 }
 
-/// The `list` request: the stored and project pipelines with their
-/// lookups.
 pub(crate) async fn list_pipelines(inner: &Inner, computer: &Peer, chat: &ChatRef) -> Listed {
     let mut lookups = Vec::new();
     let rows = async {
@@ -211,7 +184,6 @@ pub(crate) async fn list_pipelines(inner: &Inner, computer: &Peer, chat: &ChatRe
             vec![Value::Object(scope(chat))],
         )
         .await?;
-        // `Future.wait`: both run; the first failure in time is thrown.
         let first: Mutex<Option<Thrown>> = Mutex::new(None);
         let record = |result: Thrown2<Dv>| match result {
             Ok(value) => Some(value),
@@ -267,7 +239,6 @@ pub(crate) async fn list_pipelines(inner: &Inner, computer: &Peer, chat: &ChatRe
     Listed { lookups, rows }
 }
 
-/// Dispatchable descriptors of the `list` rows.
 pub(crate) fn dispatchable(rows: &[Dv]) -> Vec<Descriptor> {
     rows.iter()
         .filter_map(Descriptor::from_json)
@@ -275,7 +246,6 @@ pub(crate) fn dispatchable(rows: &[Dv]) -> Vec<Descriptor> {
         .collect()
 }
 
-/// `pipelines:get` with the row's lookup.
 async fn definition(
     inner: &Inner,
     computer: &Peer,
@@ -288,7 +258,6 @@ async fn definition(
     Ok(map(&value)?.clone())
 }
 
-/// The `definition` request: the dispatch form.
 pub(crate) async fn form(
     inner: &Inner,
     computer: &Peer,
@@ -320,14 +289,11 @@ pub(crate) async fn form(
     Ok(DispatchForm::from_get_result(&result))
 }
 
-/// The `run` request's end: whether the mutation was sent, and the new
-/// execution id.
 pub(crate) struct Started {
     pub(crate) mutation_sent: bool,
     pub(crate) result: Thrown2<String>,
 }
 
-/// The `run` request: `pipelines:execute` at most once.
 pub(crate) async fn run(
     inner: &Inner,
     computer: &Peer,
@@ -394,7 +360,6 @@ pub(crate) async fn run(
     }
 }
 
-/// `state(ref, id)`: the execution row, checked against the worktree.
 async fn state(inner: &Inner, computer: &Peer, chat: &ChatRef, id: &str) -> Thrown2<DvMap> {
     let value = read(inner, computer, "pipelines:get-execution", vec![json!(id)]).await?;
     let row = map(&value)?;
@@ -407,7 +372,6 @@ async fn state(inner: &Inner, computer: &Peer, chat: &ChatRef, id: &str) -> Thro
     Ok(row.clone())
 }
 
-/// The `get` request: the execution, displayed.
 pub(crate) async fn get(
     inner: &Inner,
     computer: &Peer,
@@ -417,7 +381,6 @@ pub(crate) async fn get(
     display_of(&state(inner, computer, chat, id).await?)
 }
 
-/// `RemotePipelineRunAction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Control {
     Cancel,
@@ -425,7 +388,6 @@ pub(crate) enum Control {
     Resume,
 }
 
-/// A cancel, retry or resume: at most one mutation, after a fresh read.
 pub(crate) async fn control(
     inner: &Inner,
     computer: &Peer,
@@ -466,21 +428,18 @@ pub(crate) async fn control(
     display_of(result)
 }
 
-/// A content read's source (`RemotePipelineContentSource`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Source {
     StepOutput { job_id: String, step_id: String },
     Report,
 }
 
-/// A read document (`RemotePipelineContentDocument`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Document {
     pub(crate) markdown: bool,
     pub(crate) text: String,
 }
 
-/// `_content(id, source, current)`.
 async fn content_of(
     inner: &Inner,
     computer: &Peer,
@@ -581,8 +540,6 @@ async fn content_of(
     }
 }
 
-/// `JsonEncoder.withIndent('  ').convert(jsonDecode(text))`; `None` when it
-/// is not JSON.
 fn pretty_json(text: &str) -> Option<String> {
     let value: Value = serde_json::from_str(text).ok()?;
     let mut out = Vec::new();
@@ -592,7 +549,6 @@ fn pretty_json(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// `content(ref, id, source)`: the execution read fresh, then the content.
 pub(crate) async fn content(
     inner: &Inner,
     computer: &Peer,
@@ -604,7 +560,6 @@ pub(crate) async fn content(
     content_of(inner, computer, id, source, &current).await
 }
 
-/// The `log` request: the step's output tail on the displayed run.
 pub(crate) async fn log(
     inner: &Inner,
     computer: &Peer,
@@ -621,7 +576,6 @@ pub(crate) async fn log(
     let output = content_of(inner, computer, id, &source, &current).await?;
     let mut shown = display_of(&current)?;
     let tail = output_tail(&output.text);
-    // `display['jobs'] as List`, each job and its variants.
     let Dv::List(mut jobs) = shown.get("jobs").clone() else {
         return Err(Thrown::Other);
     };

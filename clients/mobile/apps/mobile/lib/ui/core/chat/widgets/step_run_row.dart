@@ -13,9 +13,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/chat_glyph.dart';
 
-/// The row of one agent step: a tool call, a thought or a helper agent.
-/// Keys stay stable per message and part, so a row's expansion survives
-/// the lists around it changing shape.
 Widget stepPartRow(
   ChatMessage message,
   int index,
@@ -56,12 +53,6 @@ Widget stepPartRow(
   }
 }
 
-/// A run of agent steps between two replies, as desktop's clean
-/// `ChatToolStepGroup`: one line in words ("Ran 2 commands, read a file")
-/// leading with the run's kind icon, its errors said after the words, and a
-/// chevron that opens the steps. Steps from [shownFrom] on (a running turn's
-/// newest) stay in view under the line. A run of fewer than two calls draws
-/// its steps as their own rows, with no line.
 class StepRunRow extends StatelessWidget {
   const StepRunRow({
     super.key,
@@ -182,7 +173,6 @@ class _RunLine extends StatelessWidget {
   }
 }
 
-/// Desktop `stepKindIcon`: the glyph a run's line leads with.
 class _StepKindIcon extends StatelessWidget {
   const _StepKindIcon({required this.kind, required this.color});
 

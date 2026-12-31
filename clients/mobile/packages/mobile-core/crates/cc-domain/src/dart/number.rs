@@ -1,7 +1,3 @@
-//! Dart's number printing: `double.toString()` and `'$n'` for a `num`.
-
-/// Dart's `double.toString()` (the JavaScript number format, with `.0` on
-/// integral values).
 pub fn double_to_string(value: f64) -> String {
     if value.is_nan() {
         return "NaN".into();
@@ -17,7 +13,6 @@ pub fn double_to_string(value: f64) -> String {
         }
         .into();
     }
-    // Shortest round-trip digits and the decimal exponent.
     let formatted = format!("{:e}", value.abs());
     let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
@@ -48,10 +43,8 @@ pub fn double_to_string(value: f64) -> String {
     format!("{sign}{body}")
 }
 
-/// A num as `'$n'` prints it: an `int` plainly, a `double` per Dart.
 pub fn num_to_string(value: f64, integer: bool) -> String {
     if integer && value.fract() == 0.0 && value.abs() < 9.007_199_254_740_992e15 {
-        // Exact: an integer below 2^53.
         #[allow(clippy::cast_possible_truncation)]
         return (value as i64).to_string();
     }

@@ -8,9 +8,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'account_model.dart';
 
-/// Approval stays attached to the computer whose identity is being checked:
-/// the code in large tiles, a sketch of the prompt the computer shows with
-/// the same code, and what to compare. [SetupPairingStatus] goes below it.
 class SetupPairing extends StatelessWidget {
   const SetupPairing({super.key, required this.row});
   final SetupRow row;
@@ -38,7 +35,6 @@ class SetupPairing extends StatelessWidget {
   }
 }
 
-/// The computer's own status while it waits for approval, and the way out.
 class SetupPairingStatus extends StatelessWidget {
   const SetupPairingStatus({
     super.key,
@@ -87,8 +83,6 @@ class SetupPairingStatus extends StatelessWidget {
   }
 }
 
-/// The pairing code as one large tile per character, split into its groups
-/// (the core spaces the six-character code as `ABC DEF`).
 class PairingCodeTiles extends StatelessWidget {
   const PairingCodeTiles({super.key, required this.code});
   final String code;
@@ -150,9 +144,6 @@ class PairingCodeTiles extends StatelessWidget {
   }
 }
 
-/// A small sketch of the approval prompt on the computer: its name, the same
-/// code, and the prompt's own Deny and Allow (`IncomingPairingRequest.tsx`)
-/// with Allow highlighted. Decoration only.
 class _ApprovalSketch extends StatelessWidget {
   const _ApprovalSketch({required this.name, required this.code});
   final String name;
@@ -190,7 +181,6 @@ class _ApprovalSketch extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // The window's title bar, with the computer's name.
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,

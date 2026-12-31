@@ -1,14 +1,5 @@
-// Client-side path rules for the worktree file viewer (CAN-5130). The
-// computer still owns containment, including symlinks and excluded roots;
-// these rules only keep unsafe input from becoming a request at all.
-
-/// `scheme:` at the start, which also covers Windows drive letters.
 final RegExp _scheme = RegExp(r'^[A-Za-z][A-Za-z0-9+.-]*:');
 
-/// Returns [path] as normalized root-relative segments joined by `/`, or
-/// null when it is empty, absolute, uses a scheme or backslashes, contains
-/// control characters, or leaves the root through `..`. The scheme check
-/// also applies to the result, which `..` may have shortened to `C:/...`.
 String? normalizeFileViewerPath(String path) {
   if (path.startsWith('/') ||
       path.contains(r'\') ||
@@ -30,13 +21,6 @@ String? normalizeFileViewerPath(String path) {
   return normalized.isEmpty || _scheme.hasMatch(normalized) ? null : normalized;
 }
 
-/// Resolves a Markdown image [source] against the folder of [documentPath],
-/// both relative to the same file root. Returns null for remote URLs, any
-/// other scheme, absolute or protocol-relative paths, malformed escapes and
-/// results outside the root, so the caller never reads them.
-///
-/// The source is percent-decoded exactly once, as a URL reference; a
-/// trailing query or fragment is ignored.
 String? resolveFileViewerLinkPath({
   required String documentPath,
   required String source,
@@ -54,8 +38,6 @@ String? resolveFileViewerLinkPath({
   } on FormatException {
     return null;
   }
-  // `//host` and `/abs` are not relative. A source must also name a file,
-  // not the report's folder or one of its parents.
   final name = decoded.split('/').last;
   if (decoded.startsWith('/') ||
       _scheme.hasMatch(decoded) ||

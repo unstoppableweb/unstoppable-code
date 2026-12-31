@@ -4,25 +4,6 @@ import 'dart:typed_data';
 
 import '../desktop/message_codec.dart';
 
-/// Converts desktop values between the Dart transport's representation and
-/// the Rust core's JSON bridge (`codec.rs`). A tag is an object with exactly
-/// one of these shapes; every other object is a plain object:
-///
-/// - `{"$bytes": base64}`, `{"$date": ms}`, `{"$undefined": true}`,
-///   `{"$number": "NaN"|"Infinity"|"-Infinity"}`;
-/// - `{"$utf16": [code units]}`: a string with an unpaired surrogate;
-/// - `{"$sparse": [...]}`: a V8 holey array (a fixed-length list);
-/// - `{"$object": [[key, value], ...]}`: a map that has no plain JSON form
-///   (it would read as a tag, a key has an unpaired surrogate, or keys
-///   repeat);
-/// - `{"$id": n, "$value": ...}` defines object `n`, and `{"$ref": n}` is the
-///   same object again, so shared and cyclic values keep their identity.
-///
-/// [encodeRustValue] accepts exactly what the Dart V8 writer accepts
-/// (`message_codec.dart` `_Writer.value`), with the same depth limit, and
-/// throws [FormatException] for the rest. [decodeRustValue] returns the
-/// object graph the V8 reader (`_Reader.value`) returns.
-
 const _bytesKey = r'$bytes';
 const _dateKey = r'$date';
 const _undefinedKey = r'$undefined';
@@ -44,23 +25,16 @@ const _singleKeyTags = {
   _refKey,
 };
 
-/// `codec.rs` `is_tag`: the object shapes the bridge reserves.
 bool _isTag(Map<String, dynamic> map) => switch (map.length) {
   1 => _singleKeyTags.contains(map.keys.first),
   2 => map.containsKey(_idKey) && map.containsKey(_valueKey),
   _ => false,
 };
 
-/// The V8 writer's nesting limit (`message_codec.dart:123`).
 const _maxDepth = 128;
 
-/// Dart's `_Writer.value` message for both depth and size (`message_codec.dart:124`).
 const _tooLarge = 'Desktop value is too large or nested.';
 
-/// A Dart value as the Rust bridge expects it. [depth] is the V8 depth of
-/// [value] in its message: `ipc.invoke` arguments are a list at depth 2
-/// (`{kind, id, method, params: {channel, args}}`), as Dart's writer counts.
-/// Throws [FormatException] for values the Dart V8 writer rejects.
 Object? encodeRustValue(Object? value, {int depth = 0}) {
   final shared = _sharedObjects(value);
   return _Encoder(shared).value(value, depth);
@@ -69,7 +43,6 @@ Object? encodeRustValue(Object? value, {int depth = 0}) {
 bool _referenceable(Object? v) =>
     v is Uint8List || v is DateTime || v is List || v is Map<String, dynamic>;
 
-/// Objects reached more than once (shared or cyclic): only they need ids.
 Set<Object> _sharedObjects(Object? root) {
   final seen = HashSet<Object>.identity();
   final shared = HashSet<Object>.identity();
@@ -100,7 +73,6 @@ final class _Encoder {
     if (v is bool) return v;
     if (v is int && v >= -2147483648 && v <= 2147483647) return v;
     if (v is num) {
-      // The writer sends every other number as a float64 (`N`).
       final number = v.toDouble();
       if (number.isNaN) return const {_numberKey: 'NaN'};
       if (number == double.infinity) return const {_numberKey: 'Infinity'};
@@ -114,7 +86,6 @@ final class _Encoder {
     if (!_referenceable(v)) {
       throw const FormatException('Unsupported desktop value type.');
     }
-    // An id is taken before the children, so a cycle refers back to it.
     final id = _shared.contains(v) ? (_ids[v] = _ids.length) : null;
     final Object encoded;
     if (v is Uint8List) {
@@ -134,11 +105,8 @@ final class _Encoder {
     final keys = <String>{};
     var plain = true;
     for (final entry in v.entries) {
-      // The writer checks the key's depth too.
       if (depth + 1 > _maxDepth) throw const FormatException(_tooLarge);
       final key = _wellFormed(entry.key);
-      // Two keys can become equal once unpaired surrogates are replaced; the
-      // writer still sends both.
       if (!keys.add(key)) plain = false;
       entries.add((key, value(entry.value, depth + 1)));
     }
@@ -152,9 +120,6 @@ final class _Encoder {
   }
 }
 
-/// The writer sends strings as UTF-8 (`utf8.encode`), which turns an unpaired
-/// surrogate into U+FFFD. JSON escapes would keep the surrogate and the
-/// bridge would refuse it, so replace it here with the same result.
 String _wellFormed(String value) {
   for (var i = 0; i < value.length; i++) {
     final unit = value.codeUnitAt(i);
@@ -165,11 +130,6 @@ String _wellFormed(String value) {
   return value;
 }
 
-/// A bridge value as the Dart V8 reader would have returned it: maps are
-/// `Map<String, dynamic>` in wire order, lists are `List<Object?>` (holey
-/// arrays fixed-length), bytes are [Uint8List], dates UTC [DateTime],
-/// undefined is [desktopUndefined], and shared or cyclic objects are the same
-/// object. Throws [FormatException] for a malformed bridge value.
 Object? decodeRustValue(Object? value) => _Decoder().value(value);
 
 final class _Decoder {
@@ -217,8 +177,6 @@ final class _Decoder {
     throw const FormatException('Malformed desktop value.');
   }
 
-  /// `{"$id": id, "$value": value}`: the object is registered before its
-  /// children are read, as the V8 reader does, so cycles resolve to it.
   Object _define(Object? id, Object? v) {
     if (id is! int || _refs.containsKey(id)) {
       throw const FormatException('Malformed desktop value.');

@@ -1,11 +1,5 @@
-//! `repositoryNameFromCloneUrl` (`data/models/git_remote_url.dart`, a port
-//! of the protocol's rule), with the part of Dart's `Uri.tryParse` it reads:
-//! the path of a `scheme://` URL.
 use crate::dart::is_space;
 
-/// The name a clone of `url` gets, for display only. Credentials, query
-/// and fragment never reach it. `None` takes the generic name, which the
-/// app words.
 pub fn repository_name(url: &str) -> Option<String> {
     let trimmed = url.trim_matches(is_space);
     let mut path = trimmed.to_owned();
@@ -20,7 +14,6 @@ pub fn repository_name(url: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// `^[a-z][a-z\d+.-]*://` (case-insensitive).
 fn any_scheme(text: &str) -> bool {
     let Some(end) = text.find("://") else {
         return false;
@@ -30,11 +23,7 @@ fn any_scheme(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
 }
 
-/// `^[^/\\]+@[^/\\]+:`: the index of the first `:` in `text` when it
-/// matches (Dart then takes everything after `indexOf(':')`).
 fn scp_prefix(text: &str) -> Option<usize> {
-    // Before the first separator: an `@` after at least one character, and
-    // a `:` at least one character after that `@`.
     let head = &text[..text.find(['/', '\\']).unwrap_or(text.len())];
     let matches = head.char_indices().any(|(at, c)| {
         c == '@'
@@ -46,9 +35,6 @@ fn scp_prefix(text: &str) -> Option<usize> {
     if matches { text.find(':') } else { None }
 }
 
-/// `Uri.tryParse(text)?.path` for a `scheme://` URL: `None` when Dart
-/// cannot parse it (a port that is not a number, a bracket outside an
-/// IPv6 host).
 fn uri_path(text: &str) -> Option<String> {
     let rest = &text[text.find("://")? + 3..];
     let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
@@ -70,9 +56,6 @@ fn uri_path(text: &str) -> Option<String> {
     Some(normalize_path(&after[..path_end].replace('\\', "/")))
 }
 
-/// Dart's path normalization: a valid percent escape of an unreserved
-/// character is decoded and others are upper-cased, a `%` without one is
-/// `%25`, and characters a path cannot hold are percent-encoded (UTF-8).
 fn normalize_path(path: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let unreserved = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');

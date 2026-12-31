@@ -14,10 +14,7 @@ import '../chats_view_model.dart';
 import 'file_browser_model.dart';
 import 'file_screen.dart';
 
-/// Browses a chat's worktree on the computer one folder at a time, like
-/// the web's file explorer, and opens files in the viewer. Read-only.
 class DeviceFileBrowserScreen extends StatefulWidget {
-  /// The worktree's roots, or the only root's top folder.
   DeviceFileBrowserScreen.worktree({
     super.key,
     required this.model,
@@ -109,7 +106,6 @@ class _DeviceFileBrowserScreenState extends State<DeviceFileBrowserScreen> {
   );
 }
 
-/// A browser screen's rows, failure, or loading spinner.
 class FileBrowserBody extends StatelessWidget {
   const FileBrowserBody({
     super.key,
@@ -183,8 +179,6 @@ class _FolderRows extends StatelessWidget {
   }
 }
 
-/// A root, folder or file: its glyph and name, dimmed when Git ignores
-/// it, with a chevron on anything that opens a folder.
 class _FolderRow extends StatelessWidget {
   const _FolderRow({required this.row, required this.onTap});
 
@@ -217,7 +211,6 @@ class _FolderRow extends StatelessWidget {
       child: InkWell(
         key: ValueKey(key),
         onTap: onTap,
-        // DESIGN.md: touch targets at least 44 x 44.
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 44),
           child: Padding(

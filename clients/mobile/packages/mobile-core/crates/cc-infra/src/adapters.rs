@@ -1,4 +1,3 @@
-//! The `cc-app` ports over this crate's auth, store, relay and sessions.
 use crate::{
     auth::Auth,
     error::Result,
@@ -21,7 +20,6 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// Hosted auth bound to the store that holds its session.
 pub(crate) struct HostedAuth {
     pub(crate) auth: Auth,
     pub(crate) store: Arc<Store>,
@@ -110,6 +108,16 @@ impl AuthPort for HostedAuth {
     }
     fn relay_token<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, Result<Value>> {
         Box::pin(self.auth.relay_token(&self.store, device_id))
+    }
+    fn live_share_relay_token<'a>(
+        &'a self,
+        device_id: &'a str,
+        grant_id: &'a str,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(
+            self.auth
+                .live_share_relay_token(&self.store, device_id, grant_id),
+        )
     }
     fn http_request<'a>(&'a self, request: &'a Value) -> BoxFuture<'a, Result<Value>> {
         Box::pin(self.auth.http_request(&self.store, request))
@@ -220,15 +228,9 @@ impl StorePort for Store {
     }
 }
 
-/// Opens relay v2 WebSockets, until one is replaced by another connection
-/// of this device: then every open fails `relay_replaced` until
-/// [`RelayConnector::rearm`], so this core and the other connection don't
-/// take the relay from each other in turn.
 #[derive(Default)]
 pub(crate) struct WebSocketRelays {
     replaced: Arc<AtomicBool>,
-    /// Sockets opened, numbering each: only the latest may record a
-    /// replacement ([`Replacement`]).
     opened: Arc<AtomicU64>,
 }
 

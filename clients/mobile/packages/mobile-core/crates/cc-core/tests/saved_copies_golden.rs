@@ -1,38 +1,22 @@
-//! Golden: Computer Connect saved copies (Rust), CAN-10068.
-//!
-//! The real core, store and hosted auth, with a scripted relay listing two
-//! paired computers whose sessions answer the desktop reads in process.
-//! The two computers name the same project, worktree and chat ids.
-//!
-//! - After the live overview and a chat were read, a core opened again on
-//!   the same store with both computers offline shows each computer's own
-//!   projects and Recents from the first view (marked saved), and each
-//!   computer's saved chat with its own newest messages, at most 30. Nothing
-//!   saved shows as still working or streaming, though both were when saved.
-//! - The saved overview keeps its record shape; changing it needs a version
-//!   bump (`cc-app::saved`).
-//! - A later live session whose Recents read fails saves its new roster
-//!   and keeps the saved Recents.
-//! - Signing out deletes them: the next sign-in of the same account shows
-//!   nothing saved.
-//! - A computer with thousands of Cowork chats, over the saved overview's
-//!   size cap, still has a saved copy: it keeps the Cowork chats Recent can
-//!   show, so the saved Recent lists the live one's top rows. When even those
-//!   are over the cap, the roster is saved without Recents.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use cc_app::api::{
-    AccountView, ChatIntent, ChatRefView, ChatsService, Core, FeedFrame, LinkPhase, MessageStatus,
-    OverviewService, OverviewView, RecentAttention, RecentOrderKey, WorktreeStatus,
+    AccountView, ChatFailureKind, ChatFrame, ChatIntent, ChatOutcome, ChatRefView, ChatSettled,
+    ChatsService, Core, FeedFrame, LinkPhase, MessageStatus, OverviewService, OverviewView,
+    RecentAttention, RecentOrderKey, VisualHeightView, VisualOutcome, VisualOwnerView,
+    VisualProblem, VisualRefView, WorktreeStatus,
 };
 use cc_app::ports::{
     AuthPort, AuthSession, BoxFuture, CachedRecord, Command, Emit, Notice, Notify, PeerSession,
-    RelayConnector, RelayPort, SessionEnd, SignInStep,
+    RelayConnector, RelayPort, Responder, SessionEnd, SignInStep,
 };
-use cc_protocol::{Result, RpcFailure, rpc, secure};
+use cc_protocol::{FailureKind, Result, RpcFailure, rpc, secure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -41,43 +25,37 @@ use tokio::sync::mpsc;
 
 const ORIGIN: &str = "https://app.canopy.invalid";
 const ACCOUNT: &str = "acct-saved";
-/// Both computers use these ids.
 const PROJECT: &str = "proj-1";
 const WORKTREE: &str = "wt-1";
 const CHAT: &str = "chat-1";
-/// More than the 30 newest messages a saved chat keeps.
 const MESSAGES: usize = 40;
-/// A busy computer's Cowork project.
 const COWORK: &str = "cowork-1";
-/// Enough Cowork chats that all of them are over the saved overview's
-/// 1 MiB cap.
 const COWORK_CHATS: usize = 5000;
-/// The rows Home's Recent shows per computer (`recentChatsLimit`).
 const RECENT_LIMIT: usize = 30;
-
-/// Which Cowork chats a computer's snapshot lists.
 #[derive(Clone, Copy, PartialEq)]
 enum Cowork {
     None,
-    /// [`COWORK_CHATS`] chats, most archived, a few waiting on the person.
     Many,
-    /// [`COWORK_CHATS`] chats, none archived, every one waiting on the
-    /// person.
     AllWaiting,
 }
+#[derive(Default)]
+struct Sends {
+    ids: Mutex<Vec<String>>,
+    answers: Mutex<VecDeque<Result<Value>>>,
+}
 
-/// One scripted computer: its relay key and what its desktop answers.
+type Ranges = Box<dyn Fn(&Value) -> Result<Value> + Send>;
 #[derive(Clone)]
 struct Desk {
     public: String,
     id: String,
-    /// Distinguishes everything this computer shows.
     tag: &'static str,
-    /// Names its one project.
     project: String,
-    /// Its desktop refuses `desktop:session-snapshot`, so no Recents load.
     snapshot_fails: bool,
     cowork: Cowork,
+    sends: Arc<Sends>,
+    visual: Arc<Mutex<Option<Ranges>>>,
+    unanswered: Arc<Mutex<Option<Vec<Responder>>>>,
 }
 
 impl Desk {
@@ -91,13 +69,24 @@ impl Desk {
             project: format!("{tag} project"),
             snapshot_fails: false,
             cowork: Cowork::None,
+            sends: Arc::default(),
+            visual: Arc::default(),
+            unanswered: Arc::default(),
         }
+    }
+    fn answers_next(&self, answer: Result<Value>) {
+        self.sends
+            .answers
+            .lock()
+            .expect("answers")
+            .push_back(answer);
+    }
+    fn sent_ids(&self) -> Vec<String> {
+        self.sends.ids.lock().expect("ids").clone()
     }
     fn with_cowork(self, cowork: Cowork) -> Self {
         Self { cowork, ..self }
     }
-    /// The snapshot's Cowork chats: ids as long as the desktop's, and newer
-    /// with each index.
     fn cowork_chats(&self) -> Vec<Value> {
         let count = match self.cowork {
             Cowork::None => 0,
@@ -119,8 +108,6 @@ impl Desk {
             })
             .collect()
     }
-    /// The same computer after its project was renamed, unable to read its
-    /// Recents.
     fn renamed_without_recents(&self) -> Self {
         Self {
             project: format!("{} project, renamed", self.tag),
@@ -143,6 +130,16 @@ impl Desk {
         if self.snapshot_fails && channel == "desktop:session-snapshot" {
             return Err(RpcFailure::new("snapshot_unavailable"));
         }
+        if channel == "chat:send-message" {
+            let id = params["args"][0]["userMessageId"].as_str().expect("an id");
+            self.sends.ids.lock().expect("ids").push(id.to_owned());
+            let next = self.sends.answers.lock().expect("answers").pop_front();
+            return next.unwrap_or_else(|| Ok(json!({"disposition": "dispatched"})));
+        }
+        if channel == "chat:read-visual" {
+            let answer = self.visual.lock().expect("visual");
+            return answer.as_ref().expect("an answer")(&params["args"]);
+        }
         Ok(match channel {
             "projects:load" => json!({"items": [{"id": PROJECT, "name": self.project,
                 "type": "single-repo",
@@ -164,7 +161,6 @@ impl Desk {
                 "totalMessages": MESSAGES,
                 "messages": (0..MESSAGES).map(|i| json!({"id": format!("m{i}"),
                     "role": if i % 2 == 0 { "user" } else { "assistant" },
-                    // The newest reply is still streaming.
                     "isStreaming": i + 1 == MESSAGES,
                     "blocks": [{"type": "text", "text": format!("{tag} message {i}")}]}))
                     .collect::<Vec<_>>()}),
@@ -257,8 +253,6 @@ impl RelayPort for Relay {
         Box::pin(async { true })
     }
 }
-
-/// A session whose desktop answers every request at once.
 struct Session {
     desk: Desk,
     emit: Emit,
@@ -296,13 +290,20 @@ impl PeerSession for Session {
                         reply,
                         ..
                     }) => {
+                        if params["channel"] == "chat:read-visual"
+                            && let Some(unanswered) =
+                                self.desk.unanswered.lock().expect("unanswered").as_mut()
+                        {
+                            unanswered.push(reply);
+                            continue;
+                        }
                         reply.send(self.desk.answer(&method, &params));
                     }
                     Some(Command::HostInfo { reply }) => {
                         let hello = rpc::hello_params(version);
                         reply.send(self.desk.answer("session.hello", &hello));
                     }
-                    Some(Command::Visible(_)) => {}
+                    Some(Command::Visible(_) | Command::Preview { .. }) => {}
                     Some(Command::Close { code, .. }) => break code,
                 }
             };
@@ -315,8 +316,6 @@ impl PeerSession for Session {
         })
     }
 }
-
-/// Hosted auth whose relay tokens reach no service.
 struct Auth {
     hosted: Arc<dyn AuthPort>,
 }
@@ -418,7 +417,6 @@ impl TempDir {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        // Tests run in parallel, and the clock may not tell them apart.
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -443,8 +441,6 @@ struct Phone {
 }
 
 impl Phone {
-    /// A core on the store in `dir`, with both computers paired and, when
-    /// `online`, listed by the relay.
     fn open(dir: &Path, desks: &[Desk], online: bool) -> Self {
         let connectors = cc_infra::open(
             ORIGIN,
@@ -491,8 +487,6 @@ impl Phone {
             store: dir.join("core.sqlite"),
         }
     }
-
-    /// What the store holds of `desk` now, read beside the open core.
     fn record(&self, desk: &Desk, kind: CachedRecord) -> Option<Value> {
         let store = cc_infra::Store::open(
             self.store.to_str().expect("path"),
@@ -502,8 +496,6 @@ impl Phone {
         .expect("store");
         store.cached(ACCOUNT, &desk.id, kind).expect("read")
     }
-
-    /// Signs the account in and restores it with both computers saved.
     fn sign_in(&self) -> AccountView {
         self.driver
             .block_on(
@@ -535,11 +527,6 @@ impl Phone {
             .block_on(self.core.account().restore(ACCOUNT.into()))
             .expect("restore")
     }
-
-    /// Waits until both computers connect. The sign-in's restore
-    /// reconnects each saved computer on its own; a connect of one it
-    /// already connected would start a second session, which the core
-    /// refuses (`session_exists`) and marks failed, so none is sent here.
     fn await_connected(&self) {
         until("both computers connect", || {
             let view = self.view();
@@ -550,8 +537,6 @@ impl Phone {
             })
         });
     }
-
-    /// The overview's first view.
     fn first_overview(&self, desk: &Desk) -> OverviewView {
         let overview = self
             .core
@@ -565,9 +550,6 @@ impl Phone {
         self.driver.block_on(overview.close()).expect("close");
         view
     }
-
-    /// Reads the live overview, then waits until the saved copy names its
-    /// project. Returns the live view.
     fn read_overview(&self, desk: &Desk) -> OverviewView {
         let overview = self
             .core
@@ -577,16 +559,12 @@ impl Phone {
         self.driver
             .block_on(overview.watch_overview())
             .expect("watch");
-        // An overview of a connected computer refreshes on its own as it
-        // opens; `watch_overview` settles at once when that refresh already
-        // runs, before its reads answer. The live view is the one after it.
         let mut view = None;
         until("the live overview settles", || {
             let current = self
                 .driver
                 .block_on(async { overview.watch().next().await })
                 .expect("view");
-            // Recents are read after the roster.
             let settled = !current.loading && (desk.snapshot_fails || current.has_recents);
             view = Some(current);
             settled
@@ -594,23 +572,54 @@ impl Phone {
         let view = view.expect("a view");
         assert!(view.error.is_none(), "{:?}", view.error);
         assert!(view.has_inventory, "live roster");
-        // Without live Recents the saved ones stay on show.
         assert_eq!(view.saved, desk.snapshot_fails);
         until("the overview is saved", || {
             self.record(desk, CachedRecord::Overview)
                 .is_some_and(|record| {
                     let recents = !record["recents"].is_null();
                     record["projects"][0]["name"] == desk.project.as_str()
-                        && (desk.snapshot_fails
-                            // Recents too large to save are left out.
-                            || recents == (desk.cowork != Cowork::AllWaiting))
+                        && (desk.snapshot_fails || recents == (desk.cowork != Cowork::AllWaiting))
                 })
         });
         self.driver.block_on(overview.close()).expect("close");
         view
     }
-
-    /// Opens the chat live, then leaves it, which saves its tail.
+    fn open_chat(&self, desk: &Desk) -> ChatsService {
+        let chats = self.core.account().chats(desk.id.clone()).expect("chats");
+        self.settle(
+            &chats,
+            ChatIntent::SetConnected {
+                connected: true,
+                generation: 1,
+            },
+        );
+        let opened = self.settle(
+            &chats,
+            ChatIntent::Open {
+                chat: chat_ref(desk),
+                generation: 2,
+            },
+        );
+        assert!(opened.failure.is_none(), "{:?}", opened.failure);
+        chats
+    }
+    fn send(&self, chats: &ChatsService, text: &str, retry: bool) -> (ChatSettled, ChatFrame) {
+        let settled = self.settle(
+            chats,
+            ChatIntent::Send {
+                chat: None,
+                text: text.into(),
+                retry,
+                dictated: false,
+                attachment_paths: Vec::new(),
+            },
+        );
+        let frame = self
+            .driver
+            .block_on(async { chats.watch().next().await })
+            .expect("frame");
+        (settled, frame)
+    }
     fn read_chat(&self, desk: &Desk) {
         let chats = self.core.account().chats(desk.id.clone()).expect("chats");
         self.settle(
@@ -651,7 +660,7 @@ impl Phone {
     fn saved_chat(&self, desk: &Desk) -> Option<(ChatRefView, FeedFrame)> {
         let chats = self.core.account().chats(desk.id.clone()).expect("chats");
         let key = format!("{PROJECT}/{WORKTREE}/{CHAT}");
-        let saved = chats.saved_transcript(key).map(|s| (s.chat, s.feed));
+        let saved = chats.saved_transcript(key, true).map(|s| (s.chat, s.feed));
         chats.send(ChatIntent::Close);
         saved
     }
@@ -689,8 +698,6 @@ fn until(what: &str, mut ready: impl FnMut() -> bool) {
     }
     panic!("{what}: never happened");
 }
-
-/// An object's keys, sorted.
 fn keys(value: &Value) -> Vec<String> {
     let mut keys: Vec<String> = value
         .as_object()
@@ -703,9 +710,6 @@ fn keys(value: &Value) -> Vec<String> {
 fn project_names(view: &OverviewView) -> Vec<String> {
     view.projects.iter().map(|p| p.name.clone()).collect()
 }
-
-/// The titles Home's Recent shows: those that need the person first, then
-/// the newest, [`RECENT_LIMIT`] of them.
 fn shown_recents(view: &OverviewView) -> Vec<String> {
     let chats: Vec<_> = view.recents.iter().flat_map(|r| &r.chats).collect();
     let keys = chats
@@ -734,7 +738,6 @@ fn a_restart_shows_each_computers_saved_copy_until_sign_out() {
     let dir = TempDir::new();
     let desks = [Desk::new(7, "Studio"), Desk::new(9, "Laptop")];
 
-    // Live: both computers answer; their overviews and chat are read.
     let phone = Phone::open(&dir.0, &desks, true);
     phone.sign_in();
     phone.await_connected();
@@ -744,7 +747,6 @@ fn a_restart_shows_each_computers_saved_copy_until_sign_out() {
     }
     phone.close();
 
-    // Offline restart: each computer shows its own saved copy at once.
     let phone = Phone::open(&dir.0, &desks, false);
     phone.sign_in();
     for desk in &desks {
@@ -789,7 +791,6 @@ fn a_restart_shows_each_computers_saved_copy_until_sign_out() {
             desk.tag
         );
 
-        // The record's shape, which the version pins.
         let record = phone.record(desk, CachedRecord::Overview).expect("saved");
         assert_eq!(
             keys(&record),
@@ -828,8 +829,6 @@ fn a_restart_shows_each_computers_saved_copy_until_sign_out() {
 
     phone.close();
 
-    // A live session that reads no Recents saves the renamed roster and
-    // keeps the saved Recents.
     let renamed: Vec<Desk> = desks.iter().map(Desk::renamed_without_recents).collect();
     let phone = Phone::open(&dir.0, &renamed, true);
     phone.sign_in();
@@ -851,7 +850,6 @@ fn a_restart_shows_each_computers_saved_copy_until_sign_out() {
         );
     }
 
-    // Signing out deletes them; the same account signs in to nothing saved.
     phone.sign_out();
     phone.sign_in();
     for desk in &desks {
@@ -878,7 +876,6 @@ fn a_computer_with_thousands_of_cowork_chats_keeps_its_saved_copy() {
     let phone = Phone::open(&dir.0, &desks, false);
     phone.sign_in();
 
-    // Over the cap with every Cowork chat, it keeps the ones Recent shows.
     let (busy, live_busy) = (&desks[0], &live[0]);
     let view = phone.first_overview(busy);
     assert!(
@@ -899,11 +896,410 @@ fn a_computer_with_thousands_of_cowork_chats_keeps_its_saved_copy() {
     );
     assert!(kept.len() < COWORK_CHATS / 10, "{} kept", kept.len());
 
-    // When the chats Recent shows are over the cap too, the roster is saved
-    // without Recents.
     let waiting = &desks[1];
     let view = phone.first_overview(waiting);
     assert!(view.saved && !view.has_recents);
     assert_eq!(project_names(&view), std::slice::from_ref(&waiting.project));
+    phone.close();
+}
+fn refusal(code: &str, message: &str) -> Result<Value> {
+    Err(rpc::refusal(&json!({"code": code, "message": message})))
+}
+
+const NOT_SENT: &str = "external.chat_message_not_sent";
+const NOT_SENT_COPY: &str =
+    "Your message was not sent. It is not in this chat. Send it as a new message.";
+const ACCEPTED: Option<ChatOutcome> = Some(ChatOutcome::Sent { accepted: true });
+const UNCERTAIN: Option<ChatOutcome> = Some(ChatOutcome::Sent { accepted: false });
+fn assert_let_go(settled: &ChatSettled, frame: &ChatFrame, desk: &Desk, draft: &str) {
+    let failure = settled.failure.as_ref().expect("a refusal");
+    assert_eq!(failure.kind, ChatFailureKind::Refused);
+    assert_eq!(failure.code.as_deref(), Some(NOT_SENT));
+    assert_eq!(settled.outcome, None);
+    assert_eq!(failure.message, NOT_SENT_COPY);
+    assert_eq!(frame.error.as_deref(), Some(NOT_SENT_COPY));
+    assert_eq!(frame.pending_send, None);
+    assert!(!frame.sending);
+    let key = format!("{PROJECT}/{WORKTREE}/{CHAT}");
+    assert!(
+        frame.drafts.iter().any(|d| d.key == key && d.text == draft),
+        "{}: the draft is kept",
+        desk.tag
+    );
+}
+
+#[test]
+fn a_message_the_computer_did_not_send_goes_again_as_a_new_one() {
+    let dir = TempDir::new();
+    let desks = [Desk::new(7, "Studio")];
+    let desk = &desks[0];
+    let phone = Phone::open(&dir.0, &desks, true);
+    phone.sign_in();
+    phone.await_connected();
+    let chats = phone.open_chat(desk);
+    let draft = |text: &str, seq| {
+        phone.settle(
+            &chats,
+            ChatIntent::SetDraft {
+                chat: chat_ref(desk),
+                text: text.into(),
+                seq,
+            },
+        );
+    };
+
+    draft("Do it", 1);
+    desk.answers_next(refusal(NOT_SENT, NOT_SENT_COPY));
+    let (settled, frame) = phone.send(&chats, "Do it", false);
+    assert_let_go(&settled, &frame, desk, "Do it");
+    let (settled, frame) = phone.send(&chats, "Do it", false);
+    assert_eq!(settled.failure, None);
+    assert_eq!(settled.outcome, ACCEPTED);
+    assert_eq!(frame.pending_send, None);
+    let ids = desk.sent_ids();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "a new message has its own id");
+
+    draft("And this", 2);
+    desk.answers_next(Err(rpc::ended("session_ended")));
+    let (settled, frame) = phone.send(&chats, "And this", false);
+    assert_eq!(settled.outcome, UNCERTAIN);
+    assert!(frame.pending_send.is_some());
+    desk.answers_next(refusal(NOT_SENT, NOT_SENT_COPY));
+    let (settled, frame) = phone.send(&chats, "And this", true);
+    assert_let_go(&settled, &frame, desk, "And this");
+    assert_eq!(phone.send(&chats, "And this", false).0.outcome, ACCEPTED);
+    let ids = desk.sent_ids();
+    assert_eq!(ids.len(), 5);
+    assert_eq!(ids[2], ids[3], "the retry is the same message");
+    assert_ne!(ids[3], ids[4]);
+
+    phone.settle(&chats, ChatIntent::Close);
+    phone.close();
+}
+
+#[test]
+fn a_message_that_may_have_been_sent_keeps_its_id() {
+    let dir = TempDir::new();
+    let desks = [Desk::new(7, "Studio")];
+    let desk = &desks[0];
+    let phone = Phone::open(&dir.0, &desks, true);
+    phone.sign_in();
+    phone.await_connected();
+    let chats = phone.open_chat(desk);
+
+    let unknown = "The outcome is unknown.";
+    for (what, answer) in [
+        ("an unknown outcome", refusal("app.unexpected", unknown)),
+        (
+            "nobody can say",
+            refusal("external.chat_message_delivery_unknown", unknown),
+        ),
+        (
+            "saved and not sent",
+            refusal("external.chat_message_saved_not_sent", "Saved."),
+        ),
+        ("refused input", refusal("input.not_accepted", "No.")),
+        (
+            "a refusal with no code",
+            Err(rpc::refusal(&json!({"message": "No."}))),
+        ),
+        ("a lost link", Err(rpc::ended("session_ended"))),
+        ("a request that never left", Err(rpc::not_sent())),
+        (
+            "no answer in time",
+            Err(RpcFailure::of(
+                FailureKind::Timeout,
+                "timeout",
+                rpc::NO_ANSWER,
+            )),
+        ),
+    ] {
+        let before = desk.sent_ids().len();
+        desk.answers_next(answer);
+        let (settled, frame) = phone.send(&chats, "Do it", false);
+        assert_eq!(settled.failure, None, "{what}");
+        assert_eq!(settled.outcome, UNCERTAIN, "{what}");
+        let ids = desk.sent_ids();
+        assert_eq!(ids.len(), before + 1, "{what}");
+        let pending = frame.pending_send.expect(what);
+        assert_eq!(pending.id, ids[before], "{what}");
+
+        let (settled, _) = phone.send(&chats, "Do it", false);
+        assert_eq!(settled.outcome, None, "{what}");
+        assert!(settled.failure.is_some(), "{what}");
+        assert_eq!(desk.sent_ids().len(), before + 1, "{what}");
+
+        let (settled, frame) = phone.send(&chats, "Do it", true);
+        assert_eq!(settled.outcome, ACCEPTED, "{what}");
+        assert_eq!(frame.pending_send, None, "{what}");
+        assert_eq!(desk.sent_ids()[before + 1], ids[before], "{what}");
+    }
+
+    phone.settle(&chats, ChatIntent::Close);
+    phone.close();
+}
+
+const MIB: usize = 1024 * 1024;
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn visual_of(bytes: &[u8]) -> VisualRefView {
+    VisualRefView {
+        visual_id: "vis_0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b".into(),
+        byte_length: u32::try_from(bytes.len()).expect("length"),
+        sha256: sha256(bytes),
+        title: "Latency by region".into(),
+        max_height: 480,
+        heights: Some(vec![VisualHeightView {
+            width: 340.0,
+            height: 212.5,
+        }]),
+    }
+}
+
+fn ranges(bytes: Vec<u8>, change: impl Fn(&mut Value) + Send + 'static) -> Ranges {
+    Box::new(move |args| {
+        let at = |key: &str| usize::try_from(args[0][key].as_u64().expect(key)).expect(key);
+        let (offset, end) = (at("offset"), bytes.len().min(at("offset") + at("limit")));
+        let mut page = json!({"offset": offset, "length": end - offset,
+            "byteLength": bytes.len(), "sha256": sha256(&bytes),
+            "data": STANDARD.encode(&bytes[offset..end])});
+        change(&mut page);
+        Ok(page)
+    })
+}
+
+fn visual_owner() -> VisualOwnerView {
+    VisualOwnerView {
+        project_id: PROJECT.into(),
+        worktree_id: WORKTREE.into(),
+        chat_id: CHAT.into(),
+        message_id: "m1".into(),
+        tool_use_id: "toolu_1".into(),
+    }
+}
+
+fn read_visual(
+    phone: &Phone,
+    chats: &ChatsService,
+    desk: &Desk,
+    visual: VisualRefView,
+    answer: Ranges,
+) -> VisualOutcome {
+    *desk.visual.lock().expect("visual") = Some(answer);
+    phone
+        .driver
+        .block_on(chats.visuals().open(visual_owner(), visual).document())
+        .expect("an outcome")
+}
+
+fn problem(problem: VisualProblem) -> VisualOutcome {
+    VisualOutcome::Problem { problem }
+}
+
+#[test]
+fn a_visual_is_handed_over_only_whole_and_as_its_reference_says() {
+    let dir = TempDir::new();
+    let desks = [Desk::new(7, "Studio")];
+    let desk = &desks[0];
+    let phone = Phone::open(&dir.0, &desks, true);
+    phone.sign_in();
+    phone.await_connected();
+    let chats = phone.open_chat(desk);
+    let read = |visual, answer| read_visual(&phone, &chats, desk, visual, answer);
+
+    let html = format!("<p>é</p>{}", "x".repeat(2 * MIB + 9));
+    let bytes = html.clone().into_bytes();
+    let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let (log, answer) = (asked.clone(), ranges(bytes.clone(), |_| {}));
+    let whole = read(
+        visual_of(&bytes),
+        Box::new(move |args| {
+            log.lock().expect("asked").push(args.clone());
+            answer(args)
+        }),
+    );
+    assert!(whole == VisualOutcome::Document { html }, "the whole page");
+    let mut asked = asked.lock().expect("asked").clone();
+    asked.sort_by_key(|args| args[0]["offset"].as_u64());
+    let sha = sha256(&bytes);
+    let expected: Vec<Value> = [(0, MIB), (MIB, MIB), (2 * MIB, bytes.len() - 2 * MIB)]
+        .iter()
+        .map(|&(offset, limit)| {
+            json!([{"projectId": PROJECT, "worktreeId": WORKTREE, "chatId": CHAT,
+                "messageId": "m1", "toolUseId": "toolu_1", "offset": offset, "limit": limit,
+                "reference": {"version": 1, "artifactId": format!("sha256-v1-{sha}"),
+                    "visualId": "vis_0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b",
+                    "byteLength": bytes.len(), "sha256": sha, "mediaType": "text/html",
+                    "title": "Latency by region", "maxHeight": 480, "heights": [[340.0, 212.5]]}}])
+        })
+        .collect();
+    assert_eq!(asked, expected);
+
+    let page = b"<p>Hello</p>".to_vec();
+    let mut other = page.clone();
+    other[4] = b'J';
+    let of_other_bytes = {
+        let sha = sha256(&page);
+        ranges(other, move |reply| reply["sha256"] = json!(sha))
+    };
+    let not_text = vec![0xff, 0xfe, 0x00];
+    for (what, visual, answer) in [
+        ("other bytes", visual_of(&page), of_other_bytes),
+        (
+            "a short range",
+            visual_of(&page),
+            ranges(page.clone(), |r| r["data"] = json!("PHA+")),
+        ),
+        (
+            "another length",
+            visual_of(&page),
+            ranges(page.clone(), |r| r["byteLength"] = json!(11)),
+        ),
+        (
+            "another hash",
+            visual_of(&page),
+            ranges(page.clone(), |r| r["sha256"] = json!("0".repeat(64))),
+        ),
+        (
+            "another offset",
+            visual_of(&page),
+            ranges(page.clone(), |r| r["offset"] = json!(1)),
+        ),
+        (
+            "no base64",
+            visual_of(&page),
+            ranges(page.clone(), |r| r["data"] = json!("<p>Hello</p>")),
+        ),
+        (
+            "no text",
+            visual_of(&not_text),
+            ranges(not_text.clone(), |_| {}),
+        ),
+    ] {
+        assert_eq!(
+            read(visual, answer),
+            problem(VisualProblem::Damaged),
+            "{what}"
+        );
+    }
+
+    let refused = |code: &'static str| -> Ranges { Box::new(move |_| refusal(code, "No.")) };
+    assert_eq!(
+        read(visual_of(&page), refused("remote_channel_unavailable")),
+        problem(VisualProblem::OutdatedHost)
+    );
+    assert_eq!(
+        read(visual_of(&page), refused("app.unexpected")),
+        problem(VisualProblem::Unavailable)
+    );
+    assert_eq!(
+        read(
+            visual_of(&page),
+            Box::new(|_| Err(rpc::ended("session_ended")))
+        ),
+        problem(VisualProblem::Offline)
+    );
+    phone.settle(&chats, ChatIntent::Close);
+    phone.close();
+
+    let phone = Phone::open(&dir.0, &desks, false);
+    phone.sign_in();
+    let chats = phone.core.account().chats(desk.id.clone()).expect("chats");
+    assert_eq!(
+        read_visual(&phone, &chats, desk, visual_of(&page), ranges(page, |_| {})),
+        problem(VisualProblem::Offline)
+    );
+    phone.close();
+}
+
+#[test]
+fn a_computer_is_asked_for_two_visuals_at_once_whichever_chat_shows_them() {
+    let dir = TempDir::new();
+    let desks = [Desk::new(7, "Studio")];
+    let desk = &desks[0];
+    let phone = Phone::open(&dir.0, &desks, true);
+    phone.sign_in();
+    phone.await_connected();
+    let task = phone.open_chat(desk);
+    let orchestrator = phone
+        .core
+        .account()
+        .orchestrator(desk.id.clone())
+        .expect("orchestrator");
+    *desk.unanswered.lock().expect("unanswered") = Some(Vec::new());
+    let asked = || {
+        let unanswered = desk.unanswered.lock().expect("unanswered");
+        unanswered.as_ref().expect("held").len()
+    };
+    let page = b"<p>Hello</p>".to_vec();
+    let open = |chats: &ChatsService| {
+        let read = chats.visuals().open(visual_owner(), visual_of(&page));
+        let reading = read.clone();
+        (
+            read,
+            phone
+                .driver
+                .spawn(async move { reading.document().await.expect("an outcome") }),
+        )
+    };
+    let pause = || {
+        phone
+            .driver
+            .block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+    };
+
+    let left = [open(&task), open(&task)];
+    pause();
+    until("the task chat asks for two", || asked() == 2);
+    for (read, outcome) in left {
+        read.stop();
+        assert_eq!(
+            phone.driver.block_on(outcome).expect("joined"),
+            VisualOutcome::Stopped
+        );
+    }
+
+    let shown = [
+        open(&orchestrator.chats()),
+        open(&orchestrator.chats()),
+        open(&task),
+    ];
+    pause();
+    assert_eq!(asked(), 2, "both places are still with the computer");
+
+    let answer = ranges(page.clone(), |_| {});
+    let args = json!([{"offset": 0, "limit": page.len()}]);
+    let held = desk
+        .unanswered
+        .lock()
+        .expect("unanswered")
+        .replace(Vec::new());
+    for reply in held.expect("held") {
+        reply.send(answer(&args));
+    }
+    pause();
+    until("two more are asked for", || asked() == 2);
+    *desk.visual.lock().expect("visual") = Some(answer);
+    let held = desk.unanswered.lock().expect("unanswered").take();
+    for reply in held.expect("held") {
+        reply.send(ranges(page.clone(), |_| {})(&args));
+    }
+    for (_, outcome) in shown {
+        assert_eq!(
+            phone.driver.block_on(outcome).expect("joined"),
+            VisualOutcome::Document {
+                html: "<p>Hello</p>".into()
+            }
+        );
+    }
+
+    phone.settle(&task, ChatIntent::Close);
     phone.close();
 }

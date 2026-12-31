@@ -28,16 +28,9 @@ import 'package:mobile/ui/features/settings/views/help_settings_section.dart';
 import 'package:mobile/ui/features/settings/views/widgets/app_version_footer.dart';
 import 'package:provider/provider.dart';
 
-/// Settings (CAN-4449): the signed-in user's profile and name editing, plan
-/// usage, the organization pages moved out of the drawer (CAN-3558), account
-/// security summaries that open their own screens, app settings, help, and
-/// sign out, in grouped sections.
 class AccountScreen extends StatelessWidget {
   const AccountScreen({super.key, this.showDeveloperOptions = !kReleaseMode});
 
-  /// Override used by widget tests and deterministic visual captures.
-  ///
-  /// Production builds use the default and never expose internal tools.
   final bool showDeveloperOptions;
 
   static const _sectionGap = SizedBox(height: AppDimens.padding32);
@@ -65,7 +58,6 @@ class AccountScreen extends StatelessWidget {
               ),
               _sectionGap,
             ],
-            // Both render nothing, gap included, when they have no content.
             const UsageLimitsRow(),
             const _OrganizationSection(),
             _AccountSection(email: user?.email),
@@ -136,11 +128,6 @@ class AccountScreen extends StatelessWidget {
   }
 }
 
-/// Rows for the [settingsHomeTabs] this shell shows, so an account without an
-/// organization still sees Members. Each row selects its shell destination,
-/// which shows a back button to Settings.
-///
-/// Renders nothing outside the shell, where there is no [HomeTabController].
 class _OrganizationSection extends StatelessWidget {
   const _OrganizationSection();
 
@@ -154,8 +141,6 @@ class _OrganizationSection extends StatelessWidget {
         if (shellTabs.contains(tab)) tab,
     ];
     if (tabs.isEmpty) return const SizedBox.shrink();
-    // In Personal, Members is not the selected organization's roster: it
-    // offers team creation, or asks to choose an organization.
     final personal = context.select<AuthViewModel?, bool>(
       (auth) => auth?.isPersonalActive ?? false,
     );
@@ -178,9 +163,6 @@ class _OrganizationSection extends StatelessWidget {
   }
 }
 
-/// Email, then summaries that open the login methods, two-factor and API key
-/// screens. A value that is still loading shows a placeholder; one that
-/// failed to load shows nothing until its screen retries.
 class _AccountSection extends StatelessWidget {
   const _AccountSection({required this.email});
 

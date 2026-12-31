@@ -1,6 +1,3 @@
-// CAN-2859: deterministic offline startup, real auth gate, fake HTTP and storage.
-// AUTH_STAGE=before/after flutter test tool/auth/recovery_capture_test.dart --update-goldens
-// Captures both themes with bundled fonts; no network or live accounts.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -23,7 +20,6 @@ void main() {
   setUpAll(() async {
     for (final (family, folder) in [
       ('Inter', 'inter'),
-      // Button styles without a family use the test harness fallback.
       ('Roboto', 'inter'),
       ('JetBrainsMono', 'jetbrains-mono'),
     ]) {

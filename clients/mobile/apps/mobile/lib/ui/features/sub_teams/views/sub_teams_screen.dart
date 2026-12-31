@@ -15,14 +15,6 @@ import 'package:mobile/ui/features/sub_teams/view_models/sub_teams_view_model.da
 import 'package:mobile/ui/features/sub_teams/views/sub_team_members_sheet.dart';
 import 'package:mobile/ui/features/sub_teams/views/sub_team_name_dialog.dart';
 
-/// The organization sub-teams screen: lists the org's sub-teams and, for
-/// ADMIN+/OWNER viewers, exposes create / rename / delete and membership
-/// management. Lower-ranked viewers get a read-only list as defense in depth
-/// even though the entry point is already role-gated.
-///
-/// The [SubTeamsViewModel] is provided lazily (it is not needed until this
-/// screen is pushed from the Members overflow menu), so this screen kicks off
-/// its initial [SubTeamsViewModel.load] on mount.
 class SubTeamsScreen extends StatefulWidget {
   const SubTeamsScreen({super.key});
 
@@ -34,10 +26,6 @@ class _SubTeamsScreenState extends State<SubTeamsScreen> {
   @override
   void initState() {
     super.initState();
-    // Defer the load to after the first frame: load() synchronously flips
-    // isLoading and notifies, which would otherwise mark the provider dirty
-    // during the initial build. A completed load (re-entering the screen)
-    // re-fetches so the reused view model does not show stale org data.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final viewModel = context.read<SubTeamsViewModel>();

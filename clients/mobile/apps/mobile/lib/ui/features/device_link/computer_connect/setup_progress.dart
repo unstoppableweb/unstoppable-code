@@ -4,8 +4,6 @@ import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'setup_policy.dart';
 
-/// First setup's three steps as one segmented bar: done steps in the
-/// foreground, the current one in the accent, the rest as a track.
 class SetupProgress extends StatelessWidget {
   const SetupProgress({super.key, required this.step});
   final SetupStep step;

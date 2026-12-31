@@ -13,8 +13,6 @@ class FakeAttachmentPicker
   int filesCalls = 0;
   int recoverLostMediaCalls = 0;
 
-  /// When set, the next pick or recovery waits for it instead of returning
-  /// [next] or [lost], as the platform picker does while it reads files.
   Completer<AttachmentPickResult>? held;
 
   Future<AttachmentPickResult> _result(AttachmentPickResult value) {
@@ -23,10 +21,6 @@ class FakeAttachmentPicker
     return pick?.future ?? Future.value(value);
   }
 
-  /// A picked file whose bytes are zero-filled — decodable by nothing, which
-  /// is what most of this suite wants. Pass [bytes] (for example
-  /// `tinyPngBytes`) when the test needs the genuine decode path, such as the
-  /// transcript's image preview.
   static PickedAttachment file(
     String name, {
     String mediaType = 'image/png',

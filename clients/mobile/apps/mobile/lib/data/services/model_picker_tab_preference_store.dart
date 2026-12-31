@@ -1,8 +1,6 @@
 import 'package:mobile/data/models/model_picker_tab_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// [ModelPickerTabStore] backed by `shared_preferences`. The tab is a
-/// non-sensitive local preference.
 final class SharedPrefsModelPickerTabStore implements ModelPickerTabStore {
   static const String _key = 'canopy.model_picker_tab';
 
@@ -16,7 +14,6 @@ final class SharedPrefsModelPickerTabStore implements ModelPickerTabStore {
   }
 }
 
-/// In-memory [ModelPickerTabStore] for tests and previews.
 final class InMemoryModelPickerTabStore implements ModelPickerTabStore {
   InMemoryModelPickerTabStore([this._tab]);
 

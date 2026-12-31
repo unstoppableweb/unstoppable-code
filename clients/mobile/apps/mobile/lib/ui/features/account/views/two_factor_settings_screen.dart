@@ -14,13 +14,9 @@ import 'package:mobile/ui/features/account/views/two_factor_dialogs.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:provider/provider.dart';
 
-/// Two-factor authentication status, with the enable (enroll, verify) and
-/// disable flows against [TwoFactorViewModel].
 class TwoFactorSettingsScreen extends StatelessWidget {
   const TwoFactorSettingsScreen({super.key});
 
-  /// Pushes the screen, re-providing the borrowed shell-local view model.
-  /// [AuthViewModel] lives above the root navigator already.
   static void open(BuildContext context) {
     final vm = context.read<TwoFactorViewModel>();
     unawaited(
@@ -121,7 +117,6 @@ class TwoFactorSettingsScreen extends StatelessWidget {
     }
     final started = await vm.beginEnrollment(password: password);
     if (vm.isDisposed) {
-      // The account scope ended: discard the secret without showing it.
       vm.cancelEnrollment();
       return;
     }
@@ -134,15 +129,11 @@ class TwoFactorSettingsScreen extends StatelessWidget {
     }
     final enrollment = vm.enrollment;
     if (enrollment == null) return;
-    // Collect and verify the first code. The dialog owns retries against the vm
-    // and pops with `true` once the code is accepted.
     final verified = await showEnrollDialog(context, vm, enrollment);
     if (verified != true) {
-      // Dialog dismissed without a successful verify: discard the secret.
       vm.cancelEnrollment();
       return;
     }
-    // An ended account scope discards its backup codes without showing them.
     final codes = vm.lastBackupCodes;
     if (!vm.isDisposed &&
         context.mounted &&
@@ -195,19 +186,9 @@ class TwoFactorSettingsScreen extends StatelessWidget {
     );
   }
 
-  /// The root navigator's context, for a flow started on this screen. The
-  /// user can leave this route while a request runs, but a started
-  /// enrollment must still show or discard its secret, and a disable must
-  /// still lead to sign-out. Dialogs already open on the root navigator.
-  /// The root navigator outlives the account, so a flow also stops after each
-  /// dialog or request when a sign-out or another account's sign-in disposed
-  /// its view model: it must not change or sign out the current account.
   static BuildContext _flowContext(BuildContext routeContext) =>
       Navigator.of(routeContext).context;
 
-  /// Signs out after a two-factor change. This screen is a pushed route, so
-  /// it returns to the first route first: the auth gate swaps that route's
-  /// content, and a route left above it would outlive the signed-in shell.
   Future<void> _signOut(BuildContext context) async {
     final auth = context.read<AuthViewModel>();
     Navigator.of(context).popUntil((route) => route.isFirst);

@@ -1,15 +1,3 @@
-// Composer voice dictation (mobile): before/after captures of the remote chat
-// composer with the new microphone control, in both color modes.
-//
-//   VOICE_STAGE=before flutter test tool/design_system/voice_dictation_capture_test.dart --update-goldens
-//   VOICE_STAGE=after  flutter test tool/design_system/voice_dictation_capture_test.dart --update-goldens
-//
-// "before" renders ChatInput without a dictation controller, which is
-// exactly the pre-change composer (the mic renders only when one is supplied).
-// "after" walks every mic state through a scripted FakeSpeechRecognizer:
-// idle, connecting, listening with interim words, error, and the permission
-// guidance dialog. Deterministic: bundled fonts, no platform channels, no
-// network. Output lands in .playwright/mobile-voice-dictation/.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -131,7 +119,6 @@ void main() {
         await capture('composer-idle');
         if (stage == 'before') return;
 
-        // Hold the recognizer in "connecting" by not answering initialize.
         recognizer.initializeGate = () async {};
         final starting = voice.start();
         await tester.pump();
@@ -148,7 +135,6 @@ void main() {
         await tester.pump();
         await capture('composer-error');
 
-        // Guidance dialog for a declined permission, captured full-screen.
         final dialog = showVoiceDictationIssueDialog(
           navigatorKey.currentContext!,
           VoiceDictationIssue.permissionDenied,

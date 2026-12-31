@@ -15,16 +15,6 @@ import 'package:mobile/ui/features/members/view_models/incoming_invitations_view
 import 'package:mobile/ui/features/members/views/widgets/incoming_invitation_card.dart';
 import 'package:mobile/ui/features/organizations/views/create_organization_flow.dart';
 
-/// The Members tab for a signed-in user who belongs to no organization.
-///
-/// Individual and Pro accounts are legitimate users, so this is a tab in a
-/// working app rather than a wall in front of it (CAN-2576) — Remote Control
-/// and Account sit alongside it and need no organization at all. It offers the
-/// two ways into an organization: accept a pending invitation, or create one.
-/// Either outcome re-resolves the active org, which swaps the whole shell over
-/// to the full five-tab app.
-///
-/// Sign-out deliberately lives on the Account tab instead of here.
 class NoOrganizationScreen extends StatefulWidget {
   const NoOrganizationScreen({super.key});
 
@@ -49,10 +39,6 @@ class _NoOrganizationScreenState extends State<NoOrganizationScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) return;
-    // Nothing pushes invitation updates, and this list loads once — so an
-    // invitation sent while the app was open would never appear. Returning to
-    // the foreground is the moment a user who just accepted an emailed invite
-    // expects to see it.
     unawaited(context.read<IncomingInvitationsViewModel>().load());
   }
 
@@ -64,17 +50,9 @@ class _NoOrganizationScreenState extends State<NoOrganizationScreen>
     if (viewModel.hasInvitations) {
       body = _InvitationsView(viewModel: viewModel);
     } else if (viewModel.isLoading && !viewModel.hasLoaded) {
-      // Only the FIRST load gets a full-screen spinner. A refresh must keep the
-      // rendered body: replacing it would take the create CTA, the Retry and —
-      // because the spinner is not scrollable — the pull gesture with it,
-      // leaving a stalled fetch with no way out.
       body = const Center(child: CircularProgressIndicator());
     } else {
       body = _NoOrganizationExplainer(
-        // A failed fetch is not the same as "you have none". Membership itself
-        // is known here — that came from the organizations endpoint, which
-        // succeeded, or this shell would be the unavailable one — so the
-        // create CTA stays and only the invitations claim is qualified.
         invitationsUnavailable: viewModel.error != null,
         onRetryInvitations: viewModel.load,
       );
@@ -96,16 +74,9 @@ class _NoOrganizationScreenState extends State<NoOrganizationScreen>
   }
 }
 
-/// Re-resolves the active organization so the shell can advance out of the
-/// no-organization state once the user has one.
 Future<void> _refreshActiveOrg(BuildContext context) =>
     context.read<AuthViewModel>().refreshActiveOrg();
 
-/// Creates an organization. [promptCreateOrganization] already reloads and
-/// switches on success, so there is deliberately no refresh here: adding one
-/// would fire a second org load on success and — worse — a pointless one on
-/// cancel, where a failed load would silently flip this tab into the
-/// "couldn't load your organizations" shell.
 Future<void> _createOrganization(BuildContext context) =>
     promptCreateOrganization(context);
 
@@ -167,8 +138,6 @@ class _NoOrganizationExplainer extends StatelessWidget {
     required this.onRetryInvitations,
   });
 
-  /// True when the invitations check failed, so this screen cannot honestly
-  /// claim the user has none.
   final bool invitationsUnavailable;
 
   final Future<void> Function() onRetryInvitations;
@@ -176,8 +145,6 @@ class _NoOrganizationExplainer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    // Scrollable and full-height even though the content is short, so the
-    // RefreshIndicator above has something to pull.
     return LayoutBuilder(
       builder: (context, viewport) => SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(),

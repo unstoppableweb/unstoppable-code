@@ -1,6 +1,3 @@
-/// PostHog event names for the satisfaction-prompt funnel. Fixed constants:
-/// renaming one splits historical analytics (see the
-/// `posthog-event-naming` skill).
 abstract final class AppRatingEvents {
   static const String promptView = 'app_rating:prompt_view';
   static const String promptCancel = 'app_rating:prompt_cancel';
@@ -23,7 +20,6 @@ abstract final class AppRatingEvents {
   ];
 }
 
-/// Fixed property keys; runtime variation lives only in values.
 abstract final class AppRatingProperties {
   static const String triggerSurface = 'trigger_surface';
   static const String dismissMethod = 'dismiss_method';
@@ -32,12 +28,8 @@ abstract final class AppRatingProperties {
   static const String appVersion = 'app_version';
   static const String appBuildNumber = 'app_build_number';
 
-  /// Whether the event came from an app pointed at the staging API. Internal
-  /// testers use staging, so production funnels filter it out.
   static const String isStaging = 'is_staging';
 
-  /// PostHog's reserved per-event switch: no GeoIP lookup, so no location is
-  /// ever derived from the sender's IP address.
   static const String geoipDisable = r'$geoip_disable';
 
   static const String dismissNotNowButton = 'not_now_button';

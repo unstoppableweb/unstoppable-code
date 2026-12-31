@@ -1,9 +1,3 @@
-//! Computer Connect Home records (P8, D9; architecture §5.5): the composer
-//! drafts at `["drafts", origin, account, "home", computer]` and the
-//! launcher choices at `["home", origin, account, "choices", computer]`,
-//! one sealed record each per (origin, account, computer). The records'
-//! shapes are the app's (`cc-app::home`); the store only seals them. Dart's
-//! Home drafts and choices are never imported.
 use super::Store;
 use crate::error::{Error, Result};
 use cc_app::ports::HomeRecord;
@@ -25,13 +19,11 @@ fn check(account: &str, computer: &str) -> Result<()> {
 }
 
 impl Store {
-    /// `computer`'s Home record of `kind`, if any.
     pub fn home(&self, account: &str, computer: &str, kind: HomeRecord) -> Result<Option<Value>> {
         check(account, computer)?;
         let db = self.conn()?;
         self.raw_get(&db, &loc(&self.scope, account, computer, kind))
     }
-    /// Replaces `computer`'s Home record of `kind`; JSON `null` deletes it.
     pub fn put_home(
         &self,
         account: &str,

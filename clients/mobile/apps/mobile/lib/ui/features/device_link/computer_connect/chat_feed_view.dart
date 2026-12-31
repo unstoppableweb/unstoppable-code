@@ -5,7 +5,6 @@ import 'package:mobile/ui/core/chat/widgets/chat_transcript_landing.dart';
 
 import 'chat_feed_model.dart';
 
-/// Renders the Rust core's transcript rows.
 class ComputerChatFeedView extends StatefulWidget {
   const ComputerChatFeedView({
     super.key,

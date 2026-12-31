@@ -1,10 +1,5 @@
-//! Dart `DateTime` behavior (UTC only): `DateTime.tryParse`,
-//! `fromMillisecondsSinceEpoch`, `toIso8601String` and `toString`.
-
-/// Microseconds since the epoch, the precision of a Dart `DateTime`.
 pub type Micros = i64;
 
-/// `DateTime` accepts at most 8.64e15 ms either side of the epoch.
 const MAX_MS: i64 = 8_640_000_000_000_000;
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -78,7 +73,6 @@ fn clock(p: &Parts) -> String {
     )
 }
 
-/// `DateTime.toUtc().toIso8601String()`.
 pub fn iso8601(us: Micros) -> String {
     let p = parts(us);
     let year = if (-9999..=9999).contains(&p.year) {
@@ -89,7 +83,6 @@ pub fn iso8601(us: Micros) -> String {
     format!("{year}-{:02}-{:02}T{}", p.month, p.day, clock(&p))
 }
 
-/// `'$date'` for a UTC `DateTime` from milliseconds.
 pub fn date_to_string(ms: i64) -> String {
     let p = parts(ms.saturating_mul(1000));
     format!(
@@ -101,11 +94,8 @@ pub fn date_to_string(ms: i64) -> String {
     )
 }
 
-/// `DateTime.fromMillisecondsSinceEpoch(ms.toInt(), isUtc: true)`; `None`
-/// where Dart throws a `RangeError`.
 pub fn from_millis(ms: f64) -> Option<Micros> {
     let ms = ms.trunc();
-    // Exact: the bound is below 2^53.
     #[allow(clippy::cast_precision_loss)]
     let max = MAX_MS as f64;
     if !ms.is_finite() || ms.abs() > max {
@@ -126,10 +116,6 @@ fn take_digits(s: &[u8], at: &mut usize, min: usize, max: usize) -> Option<i64> 
     std::str::from_utf8(&s[start..*at]).ok()?.parse().ok()
 }
 
-/// `DateTime.tryParse(text)` as microseconds since the epoch, UTC.
-///
-/// Dart reads a string without a zone as local time; this reads it as UTC
-/// (the core has no time zone database). Desktop timestamps carry `Z`.
 pub fn parse_datetime(text: &str) -> Option<Micros> {
     let s = text.as_bytes();
     let (sign, start) = match s.first() {
@@ -137,7 +123,6 @@ pub fn parse_datetime(text: &str) -> Option<Micros> {
         Some(b'-') => (-1, 1),
         _ => (1, 0),
     };
-    // `[+-]?\d{4,6}` backtracks: try the longest year first.
     (4..=6)
         .rev()
         .filter(|len| {
@@ -158,7 +143,6 @@ fn parse_after_year(s: &[u8], mut at: usize, year: i64) -> Option<Micros> {
             *at += 1;
         }
     };
-    // An optional separator, kept only when digits follow it.
     let separated_digits = |at: &mut usize, separator: u8| {
         let mut after = *at;
         skip(&mut after, separator);
@@ -194,7 +178,6 @@ fn parse_after_year(s: &[u8], mut at: usize, year: i64) -> Option<Micros> {
                     if at == start {
                         return None;
                     }
-                    // The first six digits: milliseconds and microseconds.
                     for i in 0..6 {
                         fraction *= 10;
                         if start + i < at {
@@ -227,7 +210,6 @@ fn parse_after_year(s: &[u8], mut at: usize, year: i64) -> Option<Micros> {
         }
     }
     minute -= offset_minutes;
-    // DateTime normalizes out-of-range fields.
     let months = year * 12 + (month - 1);
     let days = days_from_civil(months.div_euclid(12), months.rem_euclid(12) + 1, 1) + day - 1;
     let seconds = ((days * 24 + hour) * 60 + minute) * 60 + second;
@@ -235,8 +217,6 @@ fn parse_after_year(s: &[u8], mut at: usize, year: i64) -> Option<Micros> {
     (us.abs() <= MAX_MS * 1000).then_some(us)
 }
 
-/// `DateTime.tryParse(text)?.millisecondsSinceEpoch`, UTC as
-/// [`parse_datetime`].
 pub fn parse_millis(text: &str) -> Option<i64> {
     parse_datetime(text).map(|us| us.div_euclid(1000))
 }

@@ -2,23 +2,20 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
-/// The caller owns source policy and I/O. The Markdown renderer only uses bytes.
 typedef MessageImageResolver = Future<Uint8List> Function(String source);
 
-/// Loaded bytes are supplied so opening a viewer does not require a second read.
 typedef MessageImageTap = void Function(String source, Uint8List bytes);
 
-/// Safe, short reasons that callers can return without exposing transport errors.
 enum MessageImageFailure implements Exception {
   notFound('Image not found'),
   unsupported('Unsupported image'),
+  tooLarge('Too large to show here'),
   unavailable("Couldn't load image");
 
   const MessageImageFailure(this.label);
   final String label;
 }
 
-/// Resolves once per source/resolver pair, including across parent rebuilds.
 class MessageMarkdownImage extends StatefulWidget {
   const MessageMarkdownImage({
     super.key,
@@ -72,7 +69,6 @@ class _MessageMarkdownImageState extends State<MessageMarkdownImage>
 
   void _resolve() {
     _loadingDelay.forward(from: 0);
-    // Future.sync also turns a synchronous resolver throw into a failed state.
     _bytes = Future.sync(() => widget.resolver(widget.source));
   }
 
@@ -101,7 +97,6 @@ class _MessageMarkdownImageState extends State<MessageMarkdownImage>
     return FutureBuilder<Uint8List>(
       future: _bytes,
       builder: (context, snapshot) {
-        // A replacement future can retain old data. Never show or tap that data.
         if (snapshot.connectionState != ConnectionState.done) {
           return _loading();
         }
@@ -127,8 +122,6 @@ class _MessageMarkdownImageState extends State<MessageMarkdownImage>
             final onTap = widget.onTap;
             if (onTap == null) return child;
             void open() => onTap(widget.source, bytes);
-            // Excluded child semantics drop the detector's tap, so the
-            // button exposes the same action to screen readers.
             return Semantics(
               button: true,
               label: 'Open $_label',
@@ -153,7 +146,6 @@ class _MessageMarkdownImageState extends State<MessageMarkdownImage>
   }
 }
 
-/// Keeps table image content within a compact cell without changing resolution.
 class MessageMarkdownImageThumbnail extends StatelessWidget {
   const MessageMarkdownImageThumbnail({super.key, required this.child});
 
@@ -171,7 +163,6 @@ class MessageMarkdownImageThumbnail extends StatelessWidget {
   );
 }
 
-/// Only mounted while loading, so its ticker stops with success or failure.
 class _ImageSkeleton extends StatefulWidget {
   const _ImageSkeleton();
 

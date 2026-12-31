@@ -18,7 +18,6 @@ final class DeviceProject {
   final bool temporary, alwaysShow;
   final num? order;
 
-  /// Transport-neutral overview input shared with Remote Control.
   RemoteWorkspace get workspace => RemoteWorkspace(
     localId: id,
     name: name,
@@ -30,8 +29,6 @@ final class DeviceProject {
     ownerContext: ownerContext,
   );
 
-  /// From the desktop session's workspace projection. Null means ownership
-  /// could not be established, including when the snapshot is unavailable.
   final WorkspaceContext? ownerContext;
 }
 
@@ -52,11 +49,8 @@ final class DeviceWorktree {
   final num? order;
   final bool hidden;
 
-  /// This worktree's `desktop:session-snapshot` row. Absent on hosts that
-  /// cannot project it.
   final Map<String, dynamic>? projection;
 
-  /// Sidebar pipeline status wire value from `devicePipelineStatuses`.
   final String? pipelineStatus;
   List<DeviceChatRef> chats = [];
   int? inventoryInstance;

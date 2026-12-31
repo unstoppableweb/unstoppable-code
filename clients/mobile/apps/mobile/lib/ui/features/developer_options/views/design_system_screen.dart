@@ -20,7 +20,6 @@ import 'package:mobile/ui/features/developer_options/views/mini_buttons_screen.d
 import 'package:mobile/ui/features/developer_options/views/model_picker_screen.dart';
 import 'package:mobile/ui/features/developer_options/views/text_fields_screen.dart';
 
-/// Index of the mobile design-system reference screens.
 class DesignSystemScreen extends StatelessWidget {
   const DesignSystemScreen({super.key});
 

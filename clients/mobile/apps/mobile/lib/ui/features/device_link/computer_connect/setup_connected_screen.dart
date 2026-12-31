@@ -11,8 +11,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/workspaces/project_tint.dart';
 import 'account_model.dart';
 
-/// Opens [SetupConnectedScreen] over the whole app once first setup has
-/// paired [computerName]. Home is already behind it; Go to Home closes it.
 void showSetupConnected(
   NavigatorState navigator, {
   required ComputerAccountModel account,
@@ -28,8 +26,6 @@ void showSetupConnected(
   ),
 );
 
-/// The end of first setup: the computer is connected, and what the phone
-/// can now do with it.
 class SetupConnectedScreen extends StatefulWidget {
   const SetupConnectedScreen({
     super.key,
@@ -68,8 +64,6 @@ class _SetupConnectedScreenState extends State<SetupConnectedScreen> {
                   sliver: SliverFillRemaining(
                     hasScrollBody: false,
                     child: ListenableBuilder(
-                      // The Orchestrator's name arrives with the computer's
-                      // hello, after the connection opens.
                       listenable: Listenable.merge([widget.account, sessions]),
                       builder: (context, _) => _content(
                         context,
@@ -169,8 +163,6 @@ class _Feature extends StatelessWidget {
   );
 }
 
-/// A check in the positive role that springs in, with two rings spreading
-/// out behind it once. Under Reduce Motion it is simply there.
 class _SuccessMark extends StatelessWidget {
   const _SuccessMark();
 
@@ -187,7 +179,6 @@ class _SuccessMark extends StatelessWidget {
         tween: Tween(begin: reduced ? 1 : 0, end: 1),
         duration: reduced ? Duration.zero : const Duration(milliseconds: 900),
         builder: (context, t, _) {
-          // The check lands in the first half; the rings spread after it.
           final scale = AppMotion.spring.transform((t * 1.8).clamp(0, 1));
           final spread = Curves.easeOut.transform(t);
           return SizedBox.square(

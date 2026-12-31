@@ -1,106 +1,74 @@
-//! The files the computer has open in a worktree (P6): `FilesService`
-//! locates a file tab under its worktree's roots, and a `FileReader`
-//! reads it and the files it links to for the viewer. `roots` and
-//! `directory` browse a worktree's roots one folder at a time.
 use super::core::CoreFailure;
 use flutter_rust_bridge::frb;
 
-/// A file tab the computer opened in a worktree, usually from an agent's
-/// ShowFiles call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTabView {
     pub project_id: String,
     pub worktree_id: String,
     pub id: String,
-    /// The computer's absolute path.
     pub path: String,
     pub title: String,
-    /// The folder holding the file, to tell same-named files apart.
     pub folder: Option<String>,
 }
 
-/// A file under one of its worktree's roots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileLocationView {
     pub project_id: String,
     pub worktree_id: String,
     pub root: String,
-    /// `/`-separated, under `root`; the viewer's path.
     pub relative_path: String,
-    /// `\` for Windows paths, `/` otherwise.
     pub separator: String,
 }
 
-/// Where a file tab is, or why it cannot open here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocateOutcome {
-    Located {
-        location: FileLocationView,
-    },
-    /// No root of the worktree holds the file.
+    Located { location: FileLocationView },
     Outside,
-    /// The worktree's roots could not be read.
     Failed,
 }
 
-/// Why a file cannot be shown (`FileViewerProblem`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileProblem {
     NotFound,
     Unsupported,
     Unavailable,
     OutdatedHost,
-    /// The file holds secrets an agent was given, so the computer withholds it.
     Hidden,
 }
 
-/// A read as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileTextOutcome {
     Text { contents: String, truncated: bool },
     Problem { problem: FileProblem },
 }
 
-/// A read as bytes (images and the assets a page links to).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileBytesOutcome {
     Bytes { bytes: Vec<u8> },
     Problem { problem: FileProblem },
 }
 
-/// One piece of a download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileChunkOutcome {
-    /// Bytes from the asked-for offset; `size_bytes` is the whole file's
-    /// size and `version` pins it for the next chunk.
     Chunk {
         bytes: Vec<u8>,
         size_bytes: u64,
         version: String,
     },
-    /// The file is bigger than the computer sends.
     TooLarge {
         max_bytes: u64,
     },
-    /// The file changed since the download started.
     Changed,
     Problem {
         problem: FileProblem,
     },
 }
 
-/// Where a transcript link's file is, or why it cannot open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkOutcome {
-    Located {
-        location: FileLocationView,
-    },
-    /// The link names no file in the worktree: it is outside it, deleted,
-    /// a folder, or not a file path at all.
+    Located { location: FileLocationView },
     NotFound,
-    Problem {
-        problem: FileProblem,
-    },
+    Problem { problem: FileProblem },
 }
 
 impl From<cc_core::LinkOutcome> for LinkOutcome {
@@ -117,40 +85,30 @@ impl From<cc_core::LinkOutcome> for LinkOutcome {
     }
 }
 
-/// One of a worktree's roots, to browse: a repository, its attachments or
-/// the workspace folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRootView {
     pub project_id: String,
     pub worktree_id: String,
     pub id: String,
     pub name: String,
-    /// The computer's absolute path, for `FileLocationView.root`.
     pub path: String,
-    /// `\` for Windows paths, `/` otherwise.
     pub separator: String,
 }
 
-/// A worktree's roots, or why they could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootsOutcome {
     Roots { roots: Vec<FileRootView> },
     Problem { problem: FileProblem },
 }
 
-/// One entry of a listed folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryEntryView {
     pub name: String,
-    /// `/`-separated, under the root; a file's viewer path.
     pub relative_path: String,
     pub is_directory: bool,
-    /// Git ignores it; the browser dims it.
     pub is_ignored: bool,
 }
 
-/// A folder's entries, in the computer's order, or why it could not be
-/// listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectoryOutcome {
     Entries { entries: Vec<DirectoryEntryView> },
@@ -395,7 +353,6 @@ impl From<cc_core::FileChunkOutcome> for FileChunkOutcome {
     }
 }
 
-/// One computer's files. Built by `AccountService.files`.
 #[frb(opaque)]
 #[derive(Clone)]
 pub struct FilesService {
@@ -406,10 +363,6 @@ impl FilesService {
     pub(crate) fn new(inner: cc_core::FilesService) -> Self {
         Self { inner }
     }
-    /// Finds which of its worktree's roots holds `tab` (roots are read
-    /// once per worktree until `clear`). Fails when the core shut down,
-    /// and `account_changed` once the account it was built in was left,
-    /// also while it ran.
     pub async fn locate(&self, tab: FileTabView) -> Result<LocateOutcome, CoreFailure> {
         self.inner
             .locate(tab.into())
@@ -417,9 +370,6 @@ impl FilesService {
             .map(Into::into)
             .map_err(Into::into)
     }
-    /// A worktree's roots, read again each call. Fails when the core shut
-    /// down, and `account_changed` once the account it was built in was
-    /// left.
     pub async fn roots(
         &self,
         project_id: String,
@@ -431,8 +381,6 @@ impl FilesService {
             .map(Into::into)
             .map_err(Into::into)
     }
-    /// The entries of `relative_dir` under `root` (empty for the root), in
-    /// the computer's order.
     pub async fn directory(
         &self,
         root: FileRootView,
@@ -444,10 +392,6 @@ impl FilesService {
             .map(Into::into)
             .map_err(Into::into)
     }
-    /// Finds the file `href`, an agent's transcript link, names in a
-    /// worktree (a line suffix such as `:12` is dropped). Fails when the
-    /// core shut down, and `account_changed` once the account it was built
-    /// in was left.
     pub async fn resolve_link(
         &self,
         project_id: String,
@@ -460,12 +404,10 @@ impl FilesService {
             .map(Into::into)
             .map_err(Into::into)
     }
-    /// Forgets the roots read so far (a reconnect).
     #[frb(sync)]
     pub fn clear(&self) {
         self.inner.clear();
     }
-    /// A reader of `location`'s root for one viewer.
     #[frb(sync)]
     pub fn reader(&self, location: FileLocationView) -> FileReader {
         FileReader {
@@ -474,7 +416,6 @@ impl FilesService {
     }
 }
 
-/// Reads under one file's root for a viewer, at most two at a time.
 #[frb(opaque)]
 #[derive(Clone)]
 pub struct FileReader {
@@ -482,7 +423,6 @@ pub struct FileReader {
 }
 
 impl FileReader {
-    /// `path` (under the root) as text; an image is unsupported.
     pub async fn read_text(&self, path: String) -> Result<FileTextOutcome, CoreFailure> {
         self.inner
             .read_text(path)
@@ -490,7 +430,6 @@ impl FileReader {
             .map(Into::into)
             .map_err(Into::into)
     }
-    /// `path`'s bytes: an image's, or a whole text's UTF-8.
     pub async fn read_bytes(&self, path: String) -> Result<FileBytesOutcome, CoreFailure> {
         self.inner
             .read_bytes(path)
@@ -498,8 +437,6 @@ impl FileReader {
             .map(Into::into)
             .map_err(Into::into)
     }
-    /// Up to `length` bytes of `path` from `offset`, for a download.
-    /// `version` is the first chunk's, so a change mid-way is noticed.
     pub async fn read_chunk(
         &self,
         path: String,
@@ -513,7 +450,6 @@ impl FileReader {
             .map(Into::into)
             .map_err(Into::into)
     }
-    /// The viewer closed: queued reads fail, reads already sent finish.
     #[frb(sync)]
     pub fn close(&self) {
         self.inner.close();

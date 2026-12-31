@@ -10,10 +10,6 @@ import '../chats_screen.dart';
 import 'controller.dart';
 import 'home_launcher.dart';
 
-/// Home's notice for a send whose delivery is unconfirmed, with Check
-/// delivery opening the chat it went to. Whatever that send's destination
-/// was, including one an earlier build offered, it stays checkable. Renders
-/// nothing while no send is unconfirmed.
 class HomeDeliveryNotice extends StatelessWidget {
   const HomeDeliveryNotice({
     super.key,

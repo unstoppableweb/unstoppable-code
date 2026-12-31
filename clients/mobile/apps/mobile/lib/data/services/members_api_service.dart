@@ -3,20 +3,16 @@ import 'package:mobile/data/models/org_invite.dart';
 import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/data/services/api_client.dart';
 
-/// Wraps the organization members + invites endpoints.
 final class MembersApiService {
   const MembersApiService({required this.apiClient});
 
   final ApiClient apiClient;
 
-  /// Loads the organization detail (members + the viewer's role).
   Future<OrganizationDetail> fetchOrganization(String orgId) async {
     final json = await apiClient.getJson('/api/account/organizations/$orgId');
     return OrganizationDetail.fromJson(json);
   }
 
-  /// Lists the current user's outgoing invites (all orgs/statuses; the caller
-  /// filters to the active ones for the current org).
   Future<List<OutgoingInvite>> listInvites() async {
     final json = await apiClient.getJson('/api/account/invites');
     final list = json['invites'] as List<dynamic>? ?? const [];
@@ -25,7 +21,6 @@ final class MembersApiService {
         .toList(growable: false);
   }
 
-  /// Creates an invite for [email] with [role] in [orgId].
   Future<OutgoingInvite> createInvite({
     required String orgId,
     required String email,
@@ -38,7 +33,6 @@ final class MembersApiService {
     return OutgoingInvite.fromJson(json);
   }
 
-  /// Changes [memberId]'s role in [orgId].  Returns the updated org detail.
   Future<OrganizationDetail> updateMemberRole({
     required String orgId,
     required String memberId,
@@ -51,9 +45,6 @@ final class MembersApiService {
     return OrganizationDetail.fromJson(json);
   }
 
-  /// Removes [memberId] from [orgId].  Returns the updated org detail.
-  /// The route returns `OrganizationDetail` in the body, so this uses
-  /// `deleteJson` (not the void `delete`).
   Future<OrganizationDetail> removeMember({
     required String orgId,
     required String memberId,
@@ -64,11 +55,9 @@ final class MembersApiService {
     return OrganizationDetail.fromJson(json);
   }
 
-  /// Revokes an outgoing invite the viewer created (a `204` flow).
   Future<void> revokeInvite(String inviteId) =>
       apiClient.delete('/api/account/invites/$inviteId');
 
-  /// Lists the pending team invitations addressed to the current user.
   Future<List<IncomingInvitation>> listIncomingInvitations() async {
     final json = await apiClient.getJson(
       '/api/account/organizations/invitations',
@@ -79,7 +68,6 @@ final class MembersApiService {
         .toList(growable: false);
   }
 
-  /// Accepts (`accept: true`) or declines (`accept: false`) an incoming invite.
   Future<void> respondToIncomingInvitation({
     required String inviteId,
     required bool accept,
@@ -90,8 +78,6 @@ final class MembersApiService {
     );
   }
 
-  /// Sets the minimum role that can view the usage dashboard for [orgId].
-  /// Returns the new minimum role parsed from the org config detail.
   Future<OrganizationRole> updateUsageStatsMinRole({
     required String orgId,
     required OrganizationRole role,

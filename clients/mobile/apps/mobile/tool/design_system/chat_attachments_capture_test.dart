@@ -1,16 +1,3 @@
-// Chat attachments on a Computer connect chat: captures the attach control,
-// the staged strip's uploading and failed states, and the transcript's
-// filename chips.
-//
-// Run: (cd apps/mobile && flutter test
-// tool/design_system/chat_attachments_capture_test.dart --update-goldens)
-//
-// Deterministic: every computer call goes through the fake computer (no
-// network) and every file pick goes through `FakeAttachmentPicker` (no
-// platform channel). Files reach the computer through the real
-// `DeviceChatAttachmentUploader`. The "uploading" chip is held open with a
-// `Completer` this test controls, and the "failed" chip comes from the
-// computer refusing the import. Bundled fonts.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -95,13 +82,10 @@ void main() {
       );
       final composer = find.byKey(const ValueKey('chat-composer'));
 
-      // The attach control is offered and nothing is staged yet.
       expect(await composerAttachRowEnabled(tester), isTrue);
       expect(find.byType(AttachmentStrip), findsNothing);
       await capture(tester, composer, 'composer-idle-after');
 
-      // One file the computer refuses (Retry shown), then one still
-      // uploading. Uploads run one at a time, so the refusal comes first.
       Future<void> attach(PickedAttachment file) async {
         picker.next = AttachmentPickResult(AttachmentPickerOutcome.picked, [
           file,
@@ -122,7 +106,6 @@ void main() {
         ),
       );
       await harness.settle(tester);
-      // The refusal's snack bar would cover the composer's + control.
       ScaffoldMessenger.of(tester.element(composer)).removeCurrentSnackBar();
       await tester.pump();
       await attach(
@@ -135,7 +118,6 @@ void main() {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 40)),
       );
-      // A fixed spinner frame so the uploading ring reads clearly.
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.byType(AttachmentStrip), findsOneWidget);
       expect(find.byTooltip('Retry upload'), findsOneWidget);

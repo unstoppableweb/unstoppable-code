@@ -16,11 +16,6 @@ import 'package:mobile/ui/core/chat/widgets/feed_items_cache.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_transcript_row.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_transcript_landing.dart';
 
-/// Transport-neutral chat transcript presentation: the turn-structured
-/// message feed, collapsed steps rows, the live working indicator, and the
-/// floating scroll-to-bottom affordance. The owning
-/// route supplies messages and resolved callbacks; this widget has no
-/// repository access (same contract as `ChatInput`).
 class ChatFeed extends StatefulWidget {
   const ChatFeed({
     super.key,
@@ -42,62 +37,34 @@ class ChatFeed extends StatefulWidget {
     this.forkEnabled = true,
   });
 
-  /// The resolved chat this transcript belongs to — always non-null here,
-  /// since this widget is only built once a chat has messages to show.
   final String chatId;
   final List<ChatMessage> messages;
   final ValueChanged<String> onToggleTurn;
 
-  /// Fired once on entering the oldest-content threshold. The feed rearms on
-  /// leaving that threshold and on any new drag, so a request that failed
-  /// without ever rendering a loading frame stays retryable. Repeat calls are
-  /// expected: the caller single-flights in flight requests and stops once the
-  /// transcript start is reached.
   final VoidCallback? onLoadOlder;
 
-  /// True while an older-history page is in flight (renders a top spinner).
   final bool loadingOlder;
 
-  /// Rows appended below the newest turn, inside the transcript's scrollable.
-  /// Today this carries the awaiting AskUserQuestion cards. Each entry should
-  /// carry a stable `ValueKey<String>` so it keeps its element (and any typed
-  /// freeform text) as streaming rows land above it.
   final List<Widget> trailing;
 
-  /// Rows closing a turn, keyed by turn key (the opening user message id):
-  /// placed after the turn's footer, or under the working row while the turn
-  /// runs. Turns not in the transcript get nothing. The feed rebuilds these
-  /// on every build, so the owner keeps them cheap and few.
   final Map<String, Widget> turnFooters;
 
-  /// Vertical space claimed in the bottom-right corner by another floating
-  /// action, such as the conversation-list button.
   final double bottomActionInset;
 
-  /// Scrollable clearance for overlaid chrome above the oldest message.
   final double topContentInset;
 
-  /// Overrides the feed's own controller so a test can observe the position
-  /// writes it makes. The feed keeps ownership of a controller it created and
-  /// never disposes one passed in here.
   @visibleForTesting
   final ScrollController? controller;
 
-  /// Resends a not-sent or uncertain user row, by message id.
   final ValueChanged<String>? onResend;
 
-  /// Restricts Resend to rows the owning controller can retry. When omitted,
-  /// every delivery row can use [onResend].
   final bool Function(ChatMessage)? canResend;
 
-  /// Removes a not-sent or uncertain user row, by message id.
   final ValueChanged<String>? onDiscard;
 
   final ForkResponse? onForkResponse;
   final bool forkEnabled;
 
-  /// The transcript rows and the keys of turns with a footer.
-  /// of the feed's own. [messages] still drive scrolling and anchoring.
   final List<TranscriptRow> Function(Set<String> footerTurns) rows;
 
   @override
@@ -137,19 +104,10 @@ class _PrependAnchorKeeperState extends State<_PrependAnchorKeeper>
 }
 
 class _ChatFeedState extends State<ChatFeed> {
-  /// Distance from the newest content within which the reader still counts as
-  /// being on it, absorbing sub-pixel drift and small jitter. Shared by the
-  /// follow cutoff and the return affordance so the two cannot disagree.
   static const double _latestContentSlack = 24;
 
-  /// Distance within which the position counts as already on the newest
-  /// content, ending the landing. Sub-pixel, so it absorbs the drift of
-  /// summing row heights in doubles without ever masking a real gap.
   static const double _landedSlack = 0.5;
 
-  /// Re-clamp passes allowed for one landing. Each pass re-measures against
-  /// the rows the previous jump forced into existence; the transcripts
-  /// measured here converge in one. The cap bounds a pathological list.
   static const int _latestLandingPasses = 4;
 
   late final ScrollController _controller =
@@ -165,9 +123,6 @@ class _ChatFeedState extends State<ChatFeed> {
   bool _landingInProgress = false;
   int _landingGeneration = 0;
 
-  /// Hides the transcript until it has landed on the newest content. The
-  /// landing runs in a post-frame callback, so the frame before it is still
-  /// at the top of the history — the reader must not be shown that.
   bool _awaitingFirstLanding = true;
   bool _followJumpDeferred = false;
   bool _metricsRefreshScheduled = false;
@@ -182,9 +137,6 @@ class _ChatFeedState extends State<ChatFeed> {
   void initState() {
     super.initState();
     _controller.addListener(_handleScroll);
-    // The initial transcript has no reader-owned position to preserve. Its
-    // first landing is authoritative and must finish re-clamping any lazy-list
-    // estimate before the visibility gate opens.
     _scheduleScrollToBottom(force: true);
   }
 
@@ -194,13 +146,9 @@ class _ChatFeedState extends State<ChatFeed> {
     if (oldWidget.chatId != widget.chatId) {
       _loadOlderArmed = true;
       _followingLatest = true;
-      // The previous chat's latest animation must not keep owning the
-      // position, or the scheduled jump below is deferred while the tween
-      // chases an offset that means nothing in this transcript.
       _animatingToLatest = false;
       _followJumpDeferred = false;
       _clearPrependAnchor();
-      // A new transcript lands from scratch, so hide it again until it does.
       _awaitingFirstLanding = true;
       _scheduleScrollToBottom(force: true);
       return;
@@ -209,9 +157,6 @@ class _ChatFeedState extends State<ChatFeed> {
     final transcriptHydrated =
         oldWidget.messages.isEmpty && widget.messages.isNotEmpty;
     if (transcriptHydrated) {
-      // The same chat can mount before its transcript arrives. Treat that
-      // hydration like a fresh transcript so its stale top frame is never
-      // painted while the authoritative landing is still resolving.
       _followingLatest = true;
       _followJumpDeferred = false;
       _awaitingFirstLanding = true;
@@ -222,9 +167,6 @@ class _ChatFeedState extends State<ChatFeed> {
         _prependMessageCount != null &&
         widget.messages.length > _prependMessageCount! &&
         widget.messages.first.messageId != _prependFirstMessageId;
-    // Rows above a reader who left the latest content can also change without
-    // a prepend: a cached tail replaced by a fresher one, or by the desktop's
-    // snapshot (CAN-3373). Keep the row they are reading where it is.
     final headReplaced =
         !historyWasPrepended &&
         !transcriptHydrated &&
@@ -233,9 +175,6 @@ class _ChatFeedState extends State<ChatFeed> {
         widget.messages.isNotEmpty &&
         oldWidget.messages.first.messageId != widget.messages.first.messageId;
     if (historyWasPrepended) {
-      // Retire the detector now that the prepend has been observed. A rebuild
-      // inside the multi-frame restore window would otherwise re-enter here
-      // and repoint the anchor the in-flight restore is still resolving.
       _prependMessageCount = null;
       _prependFirstMessageId = null;
       _anchorAcrossHeadChange(oldWidget.messages);
@@ -248,9 +187,6 @@ class _ChatFeedState extends State<ChatFeed> {
       _clearPrependAnchor();
     }
 
-    // Keep following appended/streamed rows only when the reader was already
-    // on the latest content. `_followingLatest` tracks the resting scroll
-    // position, so it already covers "sitting at the bottom".
     if (!transcriptHydrated && !historyWasPrepended && _followingLatest) {
       _scheduleScrollToBottom();
     }
@@ -272,19 +208,12 @@ class _ChatFeedState extends State<ChatFeed> {
     if (position.pixels > loadOlderThreshold) {
       _loadOlderArmed = true;
     }
-    // Oldest content is at the top. A transcript shorter than the viewport has
-    // maxScrollExtent == 0 and satisfies the threshold at rest, so require a
-    // scrollable extent before treating this as intent to page.
     if (position.maxScrollExtent > 0 &&
         position.pixels <= loadOlderThreshold &&
         _loadOlderArmed &&
         widget.messages.isNotEmpty &&
         widget.onLoadOlder != null) {
       _loadOlderArmed = false;
-      // Only the prepend detector is recorded here. The scroll anchor is
-      // captured when the prepend actually lands, so a reader who keeps
-      // moving during an in-flight request is restored to where they are
-      // now rather than where they started the request.
       _prependMessageCount = widget.messages.length;
       _prependFirstMessageId = widget.messages.first.messageId;
       widget.onLoadOlder!();
@@ -293,9 +222,6 @@ class _ChatFeedState extends State<ChatFeed> {
 
   void _updateScrollAffordance() {
     if (!_controller.hasClients) return;
-    // The affordance is the only way back from an opt-out, so it appears on
-    // exactly the same threshold that ends following. Anything wider leaves a
-    // band where the feed has stopped following with nothing to tap.
     final shouldShow = !_isAtBottom;
     if (shouldShow != _showScrollToBottom) {
       setState(() => _showScrollToBottom = shouldShow);
@@ -305,12 +231,7 @@ class _ChatFeedState extends State<ChatFeed> {
   void _scrollToBottom() {
     if (!_controller.hasClients) return;
     _followingLatest = true;
-    // A second tap would supersede the first animation's activity, completing
-    // its future early so its finally clears the flag out from under the one
-    // still running. Let the animation already in flight finish instead.
     if (_animatingToLatest) return;
-    // An explicit tap outranks preserving the old reading position: cancel any
-    // pending history restore so it cannot re-pin a mid-flight offset.
     _clearPrependAnchor();
     unawaited(_animateToLatest());
   }
@@ -337,26 +258,14 @@ class _ChatFeedState extends State<ChatFeed> {
     return position.maxScrollExtent - position.pixels <= _latestContentSlack;
   }
 
-  /// Lands on the newest content after the current frame.
-  ///
-  /// [force] marks an authoritative landing — switching chats — that outranks
-  /// whatever activity owns the position. Ordinary follow jumps defer to a
-  /// reader gesture instead of cancelling it.
   void _scheduleScrollToBottom({bool force = false}) {
     if (force) {
-      // Lay the transcript out on its newest rows in the coming frame
-      // already; the post-frame landing below confirms that position.
       if (_controller case final LatestFirstScrollController controller) {
         controller.landOnLatestInNextLayout();
       }
-      // Authoritative landings supersede every callback from the previous
-      // transcript. Stale continuations observe the generation mismatch and
-      // cannot reveal or move the replacement transcript.
       _landingGeneration += 1;
       _landingInProgress = false;
     } else if (_landingInProgress) {
-      // Metrics changes caused by a jump are absorbed by the active chain.
-      // Starting a second chain here could mistake that jump for convergence.
       return;
     }
     if (_scrollToBottomScheduled) {
@@ -369,8 +278,6 @@ class _ChatFeedState extends State<ChatFeed> {
       _scrollToBottomScheduled = false;
       final landingForce = _scheduledLandingForce;
       _scheduledLandingForce = false;
-      // Every bail-out below leaves the position untouched, so each one has to
-      // reveal the transcript too — otherwise the gate hides it forever.
       if (!mounted) return;
       if (!_controller.hasClients) {
         _revealTranscript();
@@ -380,19 +287,10 @@ class _ChatFeedState extends State<ChatFeed> {
         _revealTranscript();
         return;
       }
-      // The latest animation owns the position while it runs. Jumping here
-      // would cut it short on its first frame; its finally re-schedules so
-      // anything that landed mid-flight is still absorbed.
       if (_animatingToLatest) {
         _revealTranscript();
         return;
       }
-      // A flick's ballistic phase is still the reader's gesture, and
-      // [ScrollPosition.jumpTo] opens with goIdle(), which cancels it
-      // outright. iOS ends the drag phase within a few dozen pixels of the
-      // bottom and lets momentum carry the rest, so the follow cutoff still
-      // reads as the latest content and this jump would erase the flick
-      // before it travels. Defer to the activity and re-arm on its end.
       if (!landingForce && _controller.position.isScrollingNotifier.value) {
         _followJumpDeferred = true;
         _revealTranscript();
@@ -408,17 +306,6 @@ class _ChatFeedState extends State<ChatFeed> {
     });
   }
 
-  /// Lands exactly on the newest content, re-measuring until the position and
-  /// the extent agree.
-  ///
-  /// A lazily built list only *estimates* [ScrollPosition.maxScrollExtent],
-  /// extrapolating from the average height of the rows it has actually built.
-  /// On an uneven transcript that estimate is wrong by thousands of pixels.
-  /// [ScrollController.jumpTo] force-sets the offset and then goes ballistic,
-  /// so once the real rows lay out and the extent collapses, the position is
-  /// stranded out of range and the physics *animate* it back — scrolling the
-  /// reader down the whole history. Re-clamping keeps that correction from
-  /// ever starting: `jumpTo` opens with `goIdle()`, which cancels it.
   void _landOnLatest(
     int remainingPasses, {
     required bool force,
@@ -430,15 +317,11 @@ class _ChatFeedState extends State<ChatFeed> {
       _finishLanding(generation);
       return;
     }
-    // A reader who took the transcript mid-landing owns it now.
     if (!_followingLatest) {
       _finishLanding(generation);
       return;
     }
     final position = _controller.position;
-    // Continuation passes run in their own post-frame callbacks, after the
-    // scheduling guard above. Re-check ownership before every non-forced
-    // write so a drag or ballistic that began between passes is not cancelled.
     if (!force && position.isScrollingNotifier.value) {
       _followJumpDeferred = true;
       _finishLanding(generation);
@@ -449,15 +332,10 @@ class _ChatFeedState extends State<ChatFeed> {
     final extentStable =
         previousExtent != null &&
         (previousExtent - extent).abs() <= _landedSlack;
-    // A forced landing must also end an activity still driving the position
-    // (the previous chat's latest animation, say), even when the layout has
-    // already put it on the newest rows. `jumpTo` opens with `goIdle()`.
     if (!landed || (force && position.isScrollingNotifier.value)) {
       _controller.jumpTo(extent);
     }
     _updateScrollAffordance();
-    // Equality immediately after another callback's jump is not convergence.
-    // Reveal only when a later layout pass confirms the same measured extent.
     if ((landed && extentStable) || remainingPasses <= 0) {
       _finishLanding(generation);
       return;
@@ -470,8 +348,6 @@ class _ChatFeedState extends State<ChatFeed> {
         previousExtent: extent,
       ),
     );
-    // A transcript laid out on its newest rows needs no jump here, and
-    // nothing else may ask for the frame that confirms it and opens the gate.
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
@@ -481,8 +357,6 @@ class _ChatFeedState extends State<ChatFeed> {
     _revealTranscript();
   }
 
-  /// Ends the first-paint gate. Every path that stops a landing calls this, so
-  /// the gate can never outlive the landing it was hiding.
   void _revealTranscript() {
     if (!_awaitingFirstLanding) return;
     setState(() => _awaitingFirstLanding = false);
@@ -576,8 +450,6 @@ class _ChatFeedState extends State<ChatFeed> {
     return false;
   }
 
-  /// Holds the reader's row in place while rows above it change: older
-  /// history prepended, or a cached head replaced.
   void _anchorAcrossHeadChange(List<ChatMessage> previousMessages) {
     final position = _controller.hasClients ? _controller.position : null;
     _prependAnchor.captureAcrossChange(
@@ -595,8 +467,6 @@ class _ChatFeedState extends State<ChatFeed> {
     _schedulePrependAnchorRestore();
   }
 
-  /// [messageId]'s row as currently laid out, its top relative to the
-  /// viewport; null when the row has no current layout.
   ({double top, double height})? _laidOutRow(String messageId) {
     final context = _messageAnchorKeys[messageId]?.currentContext;
     final renderObject = context?.findRenderObject();
@@ -623,29 +493,13 @@ class _ChatFeedState extends State<ChatFeed> {
     if (notification.depth != 0) return false;
     if (notification is ScrollStartNotification &&
         notification.dragDetails != null) {
-      // The reader has taken the transcript back from any animation of ours.
       _animatingToLatest = false;
-      // A new gesture is a fresh request to page older history, so re-arm the
-      // latch even when the previous request failed without ever rendering a
-      // loading frame. Short transcripts cannot clear the scroll threshold,
-      // and that is their only other way back.
       _loadOlderArmed = true;
       _followingLatest = _isAtBottom;
     } else if (notification is ScrollUpdateNotification ||
         notification is ScrollEndNotification) {
-      // The tap-to-latest animation passes through every not-at-bottom offset
-      // on its way down. Reading intent from its own ticks would cancel the
-      // follow the tap just asked for, and strand the reader on the extent
-      // captured when the animation started.
       if (_animatingToLatest) return false;
-      // Follow intent tracks the live position, not just the resting one: a
-      // scroll end only arrives after the drag *and* its ballistic settle, so
-      // waiting for it would let a row appended mid-gesture snap the reader
-      // back to the bottom while their finger is still down.
       _followingLatest = _isAtBottom;
-      // Content that grew while the gesture owned the position still has to
-      // be caught up, but only for a jump that was actually deferred —
-      // re-arming on every scroll end would reschedule off our own jump.
       if (notification is ScrollEndNotification && _followJumpDeferred) {
         _followJumpDeferred = false;
         if (_followingLatest) _scheduleScrollToBottom();
@@ -658,9 +512,6 @@ class _ChatFeedState extends State<ChatFeed> {
     if (!_controller.hasClients || _isAtBottom) return;
     _followingLatest = false;
     if (_animatingToLatest) {
-      // Touching the transcript hands it back to the reader. Clearing the
-      // intent flag alone would leave the tween driving to the bottom
-      // underneath their finger, so stop it where they caught it.
       _animatingToLatest = false;
       _controller.jumpTo(_controller.position.pixels);
     }
@@ -707,7 +558,6 @@ class _ChatFeedState extends State<ChatFeed> {
           actions: (canResend, widget.onDiscard != null),
         );
       case TranscriptRunRow(anchorMessageId: final anchorId?):
-        // A step-only message uses its run to anchor history prepends.
         return _anchoredRow(row, row.key, anchorId, () => _toggleRow(row));
       case TranscriptTurnFooterRow(:final turnKey):
         return KeyedSubtree(
@@ -787,13 +637,6 @@ class _ChatFeedState extends State<ChatFeed> {
                     8 + widget.bottomActionInset,
                   ),
                   itemCount: items.length,
-                  // Keys alone do NOT survive index shifts in a builder list — the
-                  // framework only remaps a keyed child to its new slot when the
-                  // delegate can find it. Without this, every appended message would
-                  // deactivate the keyed message elements and collapse any expanded
-                  // tool-call panel mid-stream. Indexed once per item build — a
-                  // linear scan with per-comparison string interpolation would run
-                  // per materialized child per streaming frame.
                   findChildIndexCallback: (key) => key is ValueKey<String>
                       ? builderIndexByKey[key.value]
                       : null,
@@ -820,8 +663,6 @@ class _ChatFeedState extends State<ChatFeed> {
         ),
         Positioned(
           right: CanopyOverlayAction.gutter,
-          // The composer's own top padding supplies this control's bottom
-          // gutter, so it sits on the same 8px grid as the composer's edges.
           bottom: widget.bottomActionInset,
           child: AnimatedSwitcher(
             duration: const Duration(milliseconds: 150),

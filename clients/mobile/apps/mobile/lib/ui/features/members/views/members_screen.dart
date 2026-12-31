@@ -28,8 +28,6 @@ import 'package:mobile/ui/features/organizations/views/create_organization_flow.
 import 'package:mobile/ui/features/sub_teams/view_models/sub_teams_view_model.dart';
 import 'package:mobile/ui/features/sub_teams/views/sub_teams_screen.dart';
 
-/// The organization members screen: the member list plus, for ADMIN+ viewers,
-/// the pending invitations and the "Add member" invite flow.
 class MembersScreen extends StatelessWidget {
   const MembersScreen({super.key});
 
@@ -77,9 +75,6 @@ class MembersScreen extends StatelessWidget {
                   ),
                   child: Text('New organization'),
                 ),
-                // Renaming an org is an ADMIN+ action on the backend
-                // (`canEditOrg`), and the web UI hides the control for members,
-                // so gate it here too rather than let a member tap into a 403.
                 if (viewModel.canManageMembers)
                   MenuItemButton(
                     onPressed: () => unawaited(
@@ -135,9 +130,6 @@ class MembersScreen extends StatelessWidget {
                     ),
                     child: Text('Organization settings'),
                   ),
-                // Sub-teams management is an ADMIN+ capability, matching the
-                // usage-stats gate above (canEditUsageStatsConfig == canManage-
-                // Members), so members do not see an entry point they cannot use.
                 if (viewModel.canManageMembers)
                   MenuItemButton(
                     onPressed: () => unawaited(
@@ -154,9 +146,6 @@ class MembersScreen extends StatelessWidget {
           ],
         ),
       ),
-      // No ListenableBuilder here: the AppBar gates on `canManageMembers`, so
-      // `context.watch` above is load-bearing and already rebuilds this whole
-      // subtree on every notify — a second listener would be redundant.
       body: Builder(
         builder: (context) {
           if (viewModel.isLoading) {
@@ -203,10 +192,6 @@ class MembersScreen extends StatelessWidget {
     );
   }
 
-  /// Pushes the Sub-teams screen, handing it the ambient [SubTeamsViewModel]
-  /// (provided lazily in `main.dart`) via `.value` so the pushed route keeps
-  /// the same instance rather than creating a new one. That instance belongs
-  /// to this organization, so the route closes when the context leaves it.
   void _openSubTeams(BuildContext context) {
     final viewModel = context.read<SubTeamsViewModel>();
     unawaited(
@@ -242,11 +227,6 @@ class MembersScreen extends StatelessWidget {
     );
   }
 
-  /// Pushes the Organization-settings screen, handing it the ambient
-  /// [OrgSettingsViewModel] (provided lazily in `main.dart`) via `.value` so the
-  /// pushed route keeps the same instance rather than creating a new one.
-  /// That instance belongs to this organization, so the route closes when the
-  /// context leaves it.
   void _openOrgSettings(BuildContext context) {
     final viewModel = context.read<OrgSettingsViewModel>();
     Navigator.of(context).push(
@@ -366,9 +346,6 @@ class MembersScreen extends StatelessWidget {
     final messenger = ScaffoldMessenger.of(context);
     final ok = await orgVm.delete(org.id);
     if (!ok) {
-      // Prefer the server's own reason. A delete can be refused deliberately
-      // (409 while a subscription is live), and the generic fallback hid the
-      // one thing the owner needs to act on.
       messenger.showSnackBar(
         SnackBar(
           content: Text(
@@ -383,7 +360,6 @@ class MembersScreen extends StatelessWidget {
   }
 }
 
-/// Overflow-menu actions in the Members screen app bar.
 enum _AppBarMenuAction {
   createOrg,
   renameOrg,
@@ -549,10 +525,6 @@ class _MemberRow extends StatelessWidget {
     );
   }
 
-  /// Pushes the read-only member-detail drill-down. The org id and the
-  /// `canViewUsageStats` gate come from the already-loaded org detail; the
-  /// per-member repository is built at this call site and scoped to the pushed
-  /// route.
   void _openDetail(BuildContext context) {
     final org = viewModel.organization;
     if (org == null) return;
@@ -668,8 +640,6 @@ String _initials(String name) {
       .toUpperCase();
 }
 
-/// A radio-list role picker returning the chosen [OrganizationRole], or null
-/// when dismissed.  [current] is pre-selected.
 class _RolePickerDialog extends StatefulWidget {
   const _RolePickerDialog({required this.title, required this.current});
 

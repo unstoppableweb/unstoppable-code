@@ -19,9 +19,6 @@ import 'package:mobile/ui/core/chat/view_models/model_picker_catalog.dart';
 import 'package:mobile/ui/core/chat/widgets/model_picker_sheet.dart';
 import 'package:provider/provider.dart';
 
-/// The plan-mode toggle, when the host supports it (Remote Control worktree
-/// chats persist it through `portal.chat.set_plan_mode`; standalone
-/// chats have no plan mode and pass null, which hides the chip).
 class PlanModeControl {
   const PlanModeControl({required this.enabled, required this.onToggle});
 
@@ -29,8 +26,6 @@ class PlanModeControl {
   final VoidCallback onToggle;
 }
 
-/// The effort levels the selected model offers. Hosts pass null when the
-/// model does not think, which hides the control and `/thinking`.
 class EffortControl {
   const EffortControl({
     required this.level,
@@ -39,22 +34,15 @@ class EffortControl {
     this.chatId,
   });
 
-  /// The shown level: the chat's level clamped to [levels].
   final String level;
 
-  /// The model's levels, weakest first; never empty.
   final List<String> levels;
 
-  /// Completes with whether the host kept the level.
   final Future<bool> Function(String level) onSelect;
 
-  /// The chat that [onSelect] changes, when the screen can show another chat
-  /// under an open sheet. Null when [onSelect] always changes the same chat.
   final String? chatId;
 }
 
-/// Auto model routing, offered when the host and its transport support it.
-/// Auto is a selection mode: the selected model stays the concrete fallback.
 class ModelAutoControl {
   const ModelAutoControl({required this.selected, required this.onSelect});
 
@@ -62,24 +50,8 @@ class ModelAutoControl {
   final VoidCallback onSelect;
 }
 
-/// What the host knows about its model catalog.
-enum ModelCatalogStatus {
-  /// The host has not projected a catalog (older or unhydrated host).
-  absent,
+enum ModelCatalogStatus { absent, loading, failed, loaded }
 
-  /// A hosted catalog is downloading.
-  loading,
-
-  /// A hosted catalog failed to download.
-  failed,
-
-  /// The host projected a catalog, which may be empty.
-  loaded,
-}
-
-/// Immutable snapshot of the composer's control state + callbacks for one
-/// resolved chat. Built by the owning screen (which owns any optimistic
-/// overrides) and rendered by [ComposerToolbar].
 class ComposerControlsData {
   const ComposerControlsData({
     required this.providerType,
@@ -103,48 +75,34 @@ class ComposerControlsData {
     this.auto,
   });
 
-  /// Icon hint for the model control when no catalog row matches.
   final String? providerType;
   final String? modelLabel;
 
-  /// The model the chat uses, including a default that the host resolves.
-  /// [effort] follows this model.
   final String? selectedModelId;
   final List<ModelOption> availableModels;
   final ProviderAvailability? providerAvailability;
   final PlanModeControl? planMode;
   final EffortControl? effort;
 
-  /// The chat's speed. Ultra fast is shown read-only: no mobile host can set
-  /// it, so Fast mode cannot be toggled from it.
   final CanopyEffortSpeed speed;
 
-  /// Whether Fast mode is offered at all. Hosts decide: Remote Control
-  /// passes `providerType == 'codex'`, mirroring the web composer.
   final bool supportsFastMode;
   final bool isRunning;
 
-  /// Null holds the selection: the model chip is disabled.
   final void Function(String model, {String? executionHarness})? onSelectModel;
 
   final VoidCallback onToggleFast;
   final VoidCallback onStop;
   final ModelCatalogStatus catalogStatus;
 
-  /// Retries a failed hosted catalog download; null when the host cannot.
   final VoidCallback? onRetryCatalog;
 
-  /// Optional subtitle for a projected catalog with no selectable model.
   final String? emptyCatalogHint;
 
-  /// Captured harness for current-selection metadata, even when unlocked.
   final String? executionHarness;
 
-  /// The harness a started chat runs on; rows of other harnesses explain the
-  /// lock instead of switching. Null when the chat can still change harness.
   final String? lockedHarness;
 
-  /// Null hides Auto: the host or its transport cannot route.
   final ModelAutoControl? auto;
 
   String? get pickerSelectionId => modelPickerSelectionId(selectedModelId);
@@ -171,7 +129,6 @@ class ComposerControlsData {
     );
   }).toList();
 
-  // Preserve the captured runtime only when the next Agent can also use it.
   String? _selectionHarness(String? selection) {
     if (lockedHarness != null) return lockedHarness;
     final next = resolveModelSelectionMetadata(
@@ -201,7 +158,6 @@ class ComposerControlsData {
 
   bool get autoSelected => auto?.selected ?? false;
 
-  /// Whether Fast mode can be toggled now.
   bool get canToggleFast =>
       supportsFastMode && speed != CanopyEffortSpeed.ultraFast;
 
@@ -211,8 +167,6 @@ class ComposerControlsData {
     executionHarness: executionHarness ?? lockedHarness,
   ).metadataRow;
 
-  /// `$` commands follow the execution harness, including gateway models
-  /// whose provider differs from the harness that runs them.
   bool get supportsDollarCommands =>
       (executionHarness ??
           lockedHarness ??
@@ -220,15 +174,10 @@ class ComposerControlsData {
           providerType) ==
       'codex';
 
-  /// The model control's label, or null while the catalog is loading and only
-  /// a raw model id is known: the control then shows a placeholder. A raw id
-  /// is never a label, and a catalog that is not coming reads "Model".
   String? get modelControlLabel {
     if (autoSelected) return 'Auto';
     if (selectionRetired) return 'Model no longer available';
     if (pickerSelection?.label case final label?) return label;
-    // Hosts without a catalog row name the model themselves, like Home's
-    // Desktop default. A label that is the id itself is the raw id.
     if (selectedAgentId(selectedModelId) == null) {
       if (modelLabel case final label? when label != selectedModelId) {
         return label;
@@ -237,7 +186,6 @@ class ComposerControlsData {
     return catalogStatus == ModelCatalogStatus.loading ? null : 'Model';
   }
 
-  /// The selected model left a loaded catalog.
   bool get selectionRetired =>
       !autoSelected &&
       catalogStatus == ModelCatalogStatus.loaded &&
@@ -245,9 +193,6 @@ class ComposerControlsData {
       pickerSelection == null;
 }
 
-/// Opens the model picker over [data], as the model chip and `/model` do.
-/// The sheet observes [data], so a catalog that arrives while it is open
-/// updates it.
 Future<void> showComposerModelPicker(
   BuildContext context,
   ValueListenable<ComposerControlsData> data,
@@ -268,9 +213,6 @@ Future<void> showComposerModelPicker(
   );
 }
 
-/// Opens the Effort sheet over [data], as the effort control and `/thinking`
-/// do. The sheet observes [data], so it shows the host's latest level and
-/// speed, and it closes if the model stops offering effort.
 Future<void> showComposerEffortSheet(
   BuildContext context,
   ValueListenable<ComposerControlsData?> data,
@@ -293,9 +235,6 @@ Future<void> showComposerEffortSheet(
       return SafeArea(
         child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(16, 0, 8, 16),
-          // A drag belongs to the chat and model it started on. Another chat
-          // or model gets a new panel, so the old drag's release sends
-          // nothing.
           child: KeyedSubtree(
             key: ValueKey((effort.chatId, data.selectedModelId)),
             child: CanopyEffortPanel(
@@ -313,9 +252,6 @@ Future<void> showComposerEffortSheet(
   ),
 );
 
-/// Mirrors [value] into a listenable for routes such as sheets, which then
-/// show the host's latest data. Updates land after the frame that builds
-/// them, because those routes are built separately.
 class ComposerLiveData<T> extends StatefulWidget {
   const ComposerLiveData({
     super.key,
@@ -351,21 +287,16 @@ class _ComposerLiveDataState<T> extends State<ComposerLiveData<T>> {
   Widget build(BuildContext context) => widget.builder(context, _live);
 }
 
-/// Compact, independent model and effort controls.
 class ComposerToolbar extends StatelessWidget {
   const ComposerToolbar({super.key, required this.data});
 
   final ComposerControlsData data;
 
-  /// What the model control keeps when the row is short of room: its glyph
-  /// and padding.
   static const double _modelMinWidth = 48;
 
-  /// A chip's horizontal padding, its glyph, and the gap after the glyph.
   static const double _chipPadding = 24;
   static const double _glyphAndGap = 22;
 
-  /// The model chip's widest.
   static const double _modelMaxWidth = 160;
 
   @override
@@ -388,8 +319,6 @@ class ComposerToolbar extends StatelessWidget {
     final speed = data.supportsFastMode
         ? data.speed
         : CanopyEffortSpeed.regular;
-    // Effort drops its name first, keeping a glyph in the level's tint. Then
-    // the model label shrinks.
     final scaler = MediaQuery.textScalerOf(context);
     final modelWidth = label == null
         ? _modelMinWidth
@@ -410,8 +339,6 @@ class ComposerToolbar extends StatelessWidget {
                 ? CanopyEffortTrigger.touchTarget
                 : effortLabelWidth);
     final effortMaxWidth = constraints.maxWidth - _modelMinWidth;
-    // Effort's touch target sets the row's height, held while effort is
-    // hidden so the composer never changes height as the catalog loads.
     return ConstrainedBox(
       constraints: const BoxConstraints(
         minHeight: CanopyEffortTrigger.touchTarget,
@@ -450,7 +377,6 @@ class ComposerToolbar extends StatelessWidget {
                     ),
             ),
           ),
-          // Its level is a default until the catalog names the model.
           if (effort != null && label != null)
             ConstrainedBox(
               constraints: BoxConstraints(maxWidth: effortMaxWidth),
@@ -468,8 +394,6 @@ class ComposerToolbar extends StatelessWidget {
   }
 }
 
-/// The model control while the catalog names the model: the control's glyph
-/// and a measured bar in the label's place, at the control's own size.
 class _ModelLabelPlaceholder extends StatelessWidget {
   const _ModelLabelPlaceholder();
 
@@ -503,7 +427,6 @@ class _ModelLabelPlaceholder extends StatelessWidget {
   );
 }
 
-/// [text]'s width on one line in a composer chip's label style.
 double _textWidth(String text, TextScaler scaler) {
   final painter = TextPainter(
     text: TextSpan(text: text, style: AppTypography.bodySmall),

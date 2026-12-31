@@ -1,17 +1,3 @@
-//! Golden: Computer Connect core lifecycle (Rust), a replaced relay
-//! connection.
-//!
-//! The production relay connector against a local relay that registers
-//! each connection and ends it as the test scripts:
-//!
-//! - Replaced by another connection of this device (the `replaced` error
-//!   then close 4409, or 4409 alone), while connected or while
-//!   registering, the connector refuses every later open with
-//!   `relay_replaced` and opens no socket for it, so the two connections
-//!   don't take the relay from each other in turn.
-//! - Once rearmed (a step the person took), it opens again.
-//! - A normal close still reconnects, and an older socket that this
-//!   connector's own newer socket replaced does not stop it.
 use cc_app::ports::{Notice, Notify, RelayConnector};
 use cc_protocol::secure;
 use futures_util::{SinkExt, StreamExt};
@@ -33,7 +19,6 @@ use tokio_tungstenite::tungstenite::{
 const WAIT: Duration = Duration::from_secs(5);
 const SEED: [u8; 32] = [7; 32];
 
-/// Accepts the relay v2 subprotocol, as the relay does.
 struct RelayProtocol;
 impl Callback for RelayProtocol {
     fn on_request(self, _: &Request, mut response: Response) -> Result<Response, ErrorResponse> {
@@ -45,19 +30,13 @@ impl Callback for RelayProtocol {
     }
 }
 
-/// How the relay ends a connection.
 #[derive(Clone, Copy)]
 enum End {
-    /// As the relay replaces one: the `replaced` error, then close 4409.
     Replaced,
-    /// Close 4409 alone.
     Close4409,
-    /// A normal close (1000).
     Normal,
 }
 
-/// The local relay: connections numbered from 1, each registered and then
-/// ended when the test says, except those it replaces while registering.
 struct LocalRelay {
     token: Value,
     accepted: Arc<AtomicUsize>,
@@ -65,8 +44,6 @@ struct LocalRelay {
 }
 
 impl LocalRelay {
-    /// `while_registering(n)`: how connection `n` ends before its `ready`,
-    /// or `None` to register it.
     async fn start(while_registering: fn(usize) -> Option<End>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -92,8 +69,6 @@ impl LocalRelay {
                         Some(end) => end,
                         None => {
                             let (tx, mut rx) = mpsc::unbounded_channel();
-                            // Listed before `ready`: an open that returned
-                            // can always be ended.
                             ends.lock().expect("ends").push(tx);
                             let ready = json!({"type": "ready",
                                 "deviceId": hello["device"]["deviceId"],
@@ -135,7 +110,6 @@ impl LocalRelay {
             registered,
         }
     }
-    /// Ends the `n`th registered connection (from 1).
     fn end(&self, n: usize, end: End) {
         let ends = self.registered.lock().expect("ends");
         ends[n - 1].send(end).expect("connection open");
@@ -149,8 +123,6 @@ fn registered(_: usize) -> Option<End> {
     None
 }
 
-/// The production connector over a store that is removed again once the
-/// store is open (the connector reads nothing from it afterwards).
 fn connector(name: &str) -> Arc<dyn RelayConnector> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -171,7 +143,6 @@ fn connector(name: &str) -> Arc<dyn RelayConnector> {
     relays
 }
 
-/// A notify that reports the socket's `Closed` reason.
 fn closed() -> (Notify, mpsc::UnboundedReceiver<String>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let notify: Notify = Arc::new(move |notice| {
@@ -194,7 +165,6 @@ async fn open(relays: &Arc<dyn RelayConnector>, relay: &LocalRelay) -> Result<()
         .map_err(|e| e.code)
 }
 
-/// Connects, has the relay end the socket with `end`, and waits for it.
 async fn connected_then(end: End, name: &str) -> (Arc<dyn RelayConnector>, LocalRelay) {
     let relay = LocalRelay::start(registered).await;
     let relays = connector(name);
@@ -216,7 +186,6 @@ async fn connected_then(end: End, name: &str) -> (Arc<dyn RelayConnector>, Local
 async fn replaced_while_connected_is_terminal_until_rearmed() {
     for (end, name) in [(End::Replaced, "error"), (End::Close4409, "close")] {
         let (relays, relay) = connected_then(end, name).await;
-        // The check made before a relay token is fetched.
         assert_eq!(
             relays.usable().err().map(|e| e.code),
             Some("relay_replaced".into())
@@ -273,7 +242,6 @@ async fn an_older_socket_this_connector_replaced_does_not_stop_it() {
         .open(&relay.token, SEED, "Golden Phone", "linux", quiet())
         .await
         .expect("new");
-    // The relay replaces the older socket with this connector's newer one.
     relay.end(1, End::Replaced);
     timeout(WAIT, closed.recv())
         .await

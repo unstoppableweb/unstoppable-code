@@ -41,16 +41,13 @@ class PipelineRunBody extends StatelessWidget {
   final void Function(String jobId, String stepId) onSelectStep;
   final void Function(String jobId, String stepId) onLoadLog;
 
-  /// A step's complete readable output; null when the desktop can't serve it.
   final PipelineStepOutputFor? stepOutput;
   final VoidCallback onOpenReport;
   final VoidCallback onRetry;
 
-  /// Why the desktop rejected the last run control, until dismissed.
   final String? actionError;
   final VoidCallback onDismissActionError;
 
-  /// The Chat follow-up action, placed under the run summary.
   final Widget chatFollowUp;
 
   bool _hasSelectionIn(List<PipelineRunGroup> groups) => groups.any(
@@ -120,8 +117,6 @@ class PipelineRunBody extends StatelessWidget {
               onLoadLog: onLoadLog,
               stepOutput: stepOutput,
             ),
-          // The log opens under the step it belongs to; until one is open,
-          // say that the steps can be tapped.
           if (!_hasSelectionIn(groups)) ...[
             const SizedBox(height: 12),
             Text(
@@ -149,16 +144,6 @@ class _Header extends StatelessWidget {
     final progress = run.progress;
     final started = DateTime.tryParse(run.startedAt ?? '');
     final finished = DateTime.tryParse(run.finishedAt ?? '');
-    // A running pipeline has no finish time yet, and this screen never
-    // re-renders on a ticking timer (no Timer.periodic — deliberate, see the
-    // class doc), so an elapsed duration computed against the wall clock
-    // would be non-deterministic and effectively frozen the instant it was
-    // read. A finished run shows its (deterministic) elapsed duration; a
-    // still-running run with a known start shows a relative "started Nm ago"
-    // read instead — a bare time-of-day (e.g. "12:00 PM") is ambiguous for a
-    // run that started days ago, so this uses the same
-    // formatRelativeTime/formatRelativeDate helpers the feed/members/account
-    // screens already use, not `DateTime.now()` directly in a duration.
     final String? timeText;
     if (finished != null) {
       final duration = formatPipelineRunDuration(started, finished);
@@ -198,8 +183,6 @@ class _Header extends StatelessWidget {
         Wrap(
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            // Older hosts and projections may omit the trigger. Show time
-            // without claiming a manual start when the trigger is unknown.
             if (run.triggerSource != null) ...[
               Text(
                 pipelineTriggerLabel(run.triggerSource),
@@ -256,11 +239,6 @@ class _Header extends StatelessWidget {
   }
 }
 
-/// The app bar's options: the run controls this run can take, then Refresh.
-///
-/// One control runs at a time. While the desktop works on one, every control
-/// is disabled and the sent one reads as in progress, so a second tap cannot
-/// queue a contradicting command behind it.
 class PipelineRunOptionsMenu extends StatelessWidget {
   const PipelineRunOptionsMenu({
     super.key,
@@ -342,8 +320,6 @@ class PipelineRunOptionsMenu extends StatelessWidget {
       };
 }
 
-/// A run control the desktop rejected. Dismissed rather than retried in
-/// place: the run may have moved on, so the menu re-reads what is possible.
 class _ActionError extends StatelessWidget {
   const _ActionError({required this.message, required this.onDismiss});
 
@@ -498,7 +474,6 @@ class _GroupTile extends StatelessWidget {
             ),
             if (_isSelected(entry))
               Padding(
-                // A different step, retry or iteration needs a fresh content load.
                 key: ValueKey(
                   'pipeline-run-pane:${entry.jobId}:${entry.step.stepId}:'
                   '${entry.step.attempt}:${entry.step.iteration}:${entry.step.recovery}',
@@ -565,7 +540,6 @@ class _StepRow extends StatelessWidget {
   }
 }
 
-/// Reads and opens one step's complete readable output (CAN-3717).
 typedef PipelineStepOutput = ({
   Future<List<PipelineContentChunk>> Function() load,
   VoidCallback open,
@@ -574,10 +548,6 @@ typedef PipelineStepOutput = ({
 typedef PipelineStepOutputFor =
     PipelineStepOutput Function(String jobId, RemotePipelineRunStep step);
 
-/// A selected step's output. A settled step shows its complete readable
-/// output when the desktop serves it: an agent's own text rather than its
-/// provider events, or the whole command log. A running step, or one on an
-/// older desktop, shows the streamed tail.
 class _LogPane extends StatelessWidget {
   const _LogPane({
     required this.step,
@@ -636,18 +606,6 @@ class _LogPane extends StatelessWidget {
                     )
                   : const SizedBox.shrink(),
             ),
-            // The key is a contract with later tasks (Tasks 6-7): it must
-            // stay findable across the pending transition, so it lives on
-            // the one TextButton whose enabled state and child swap rather
-            // than on an unkeyed replacement widget.
-            //
-            // Labeled "Refresh output", not "Load full output": the desktop
-            // answers `log_request` with up to 500 lines re-trimmed to the
-            // same STEP_TAIL_MAX_BYTES (2 KB) ceiling as the streamed tail
-            // (`pipelines-service.ts`), so this can never return more than
-            // what is already on screen. It still helps — it hydrates a tail
-            // for matrix steps the desktop skipped, and for projections that
-            // omitted one — but the label must not promise a bigger read.
             TextButton(
               key: const ValueKey('pipeline-run-load-log'),
               onPressed: pending ? null : onLoadLog,

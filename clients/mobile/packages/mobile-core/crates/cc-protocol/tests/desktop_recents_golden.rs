@@ -1,26 +1,3 @@
-//! Golden: Computer Connect Recents (Rust).
-//!
-//! The phone's Recent list from the desktop's replies: a
-//! `desktop:session-snapshot` with chat summaries, and `chat-search:catalog`.
-//! The snapshot carries worktree and Cowork chats; the Orchestrator's chats
-//! come only from the catalog, one row per Work Entry with its latest chat.
-//! Every row says which kind it is. A chat with an unanswered question or a
-//! tool call waiting for approval needs the person, and those rows sort
-//! first, then the rest by activity, newest first, with unknown dates last
-//! and a cap per computer. Unread and running chats are not pinned (the
-//! overview's attention rule pins decisions only). A break hides a kind of
-//! chat from Recent or buries a chat that is waiting on the person.
-//!
-//! Home's composer opens the Orchestrator's Primary chat: the ID a phone's
-//! `bots:list` names, while `chat:get-state` in `(app-advisor, home)` still
-//! holds that tab open. A break sends every Home message to a new chat.
-//!
-//! The same reply names how the phone draws the Orchestrator in its rows
-//! (CAN-10020), and a chat's `bot` how it draws that chat's Bot: an image
-//! avatar as the https URL the cloud stores it at, never one with user info
-//! or another scheme, and a reply from an older computer without it keeps
-//! the hello's. A break leaves an image avatar as the default mark, or has
-//! the phone fetch a URL it must not.
 use cc_domain::chat::bot::{BotGlyph, bot_identity, is_bot_project};
 use cc_domain::computers::{OrchestratorIdentity, orchestrator_identity};
 use cc_domain::overview::{
@@ -42,7 +19,6 @@ fn fallbacks() -> Fallbacks {
     }
 }
 
-/// A Personal code project with one worktree and a Cowork project.
 fn snapshot() -> Value {
     json!({
         "workspaces": [
@@ -80,8 +56,6 @@ fn snapshot() -> Value {
     })
 }
 
-/// The search catalog: two Orchestrator Work Entries (one with two chats),
-/// an archived Orchestrator chat, and a worktree chat.
 fn catalog() -> Value {
     json!({"entries": [
         {"projectId": ORCHESTRATOR, "worktreeId": "w1", "chatId": "a", "source": "live",
@@ -209,8 +183,6 @@ fn rows_that_need_you_come_first() {
 
 #[test]
 fn ordering_across_computers_keeps_the_cap() {
-    // Computer A: an old chat that needs you, then two newer ones; B: one
-    // newest chat and one with no date.
     let a = vec![
         key(Some(1), true),
         key(Some(30), false),
@@ -221,13 +193,11 @@ fn ordering_across_computers_keeps_the_cap() {
         interleave_recents(vec![a.clone(), b.clone()], 30),
         [0, 3, 1, 2, 4]
     );
-    // A cap of two per computer keeps the row that needs you and A's newest.
     assert_eq!(interleave_recents(vec![a, b], 2), [0, 3, 1, 4]);
 }
 
 #[test]
 fn home_opens_the_orchestrator_primary() {
-    // A phone's `bots:list`: the Orchestrator alone, null while Bots is off.
     let named = json!({"bots": [{"botId": "app_advisor", "primaryChatId": "p1"}]});
     assert_eq!(
         desktop::orchestrator_primary_chat_id(&named).unwrap(),
@@ -237,7 +207,6 @@ fn home_opens_the_orchestrator_primary() {
     assert_eq!(desktop::orchestrator_primary_chat_id(&off).unwrap(), None);
     assert!(desktop::orchestrator_primary_chat_id(&json!({})).is_err());
 
-    // The Primary, not the scope's active tab; never an archived one.
     let home = json!({"tabsFile": {"activeTabId": "beside", "tabs": [
         {"id": "beside", "title": "Beside"},
         {"id": "p1", "title": "Orchestrator", "role": "primary"},
@@ -270,8 +239,6 @@ fn bots_list_names_the_orchestrators_picture() {
     };
     let picture = |url: &str| BotGlyph::ImageUrl { url: url.into() };
 
-    // The picture wins over the glyph beside it; the name is checked as
-    // the hello's.
     assert_eq!(
         read(
             json!({"name": "Juniper", "imageUrl": URL, "glyph": {"kind": "emoji",
@@ -282,7 +249,6 @@ fn bots_list_names_the_orchestrators_picture() {
             glyph: Some(picture(URL)),
         })
     );
-    // Reset, or a picture still uploading: the default label and mark.
     assert_eq!(
         read(json!({})),
         Some(OrchestratorIdentity {
@@ -290,7 +256,6 @@ fn bots_list_names_the_orchestrators_picture() {
             glyph: None
         })
     );
-    // Never a URL that isn't https, carries user info, or has no host.
     for bad in [
         "http://storage.example/a.png",
         "https://user:pw@storage.example/a.png",
@@ -306,7 +271,6 @@ fn bots_list_names_the_orchestrators_picture() {
     ] {
         assert_eq!(read(json!({"imageUrl": bad})).unwrap().glyph, None, "{bad}");
     }
-    // A bracketed IPv6 host is a host.
     assert_eq!(
         read(json!({"imageUrl": "https://[2001:db8::1]:443/a.png"}))
             .unwrap()
@@ -315,11 +279,9 @@ fn bots_list_names_the_orchestrators_picture() {
     );
     let long = format!("https://storage.example/{}", "a".repeat(2048));
     assert_eq!(read(json!({"imageUrl": long})).unwrap().glyph, None);
-    // An older computer sends no identity: the hello's fields stand.
     let older = json!({"bots": [{"botId": "app_advisor", "primaryChatId": "p1"}]});
     assert_eq!(orchestrator_identity(&desktop_value(&older)), None);
 
-    // A chat's Bot draws its picture the same way.
     let bot = |image_url: Value| {
         bot_identity(&desktop_value(&json!({
             "botId": "app_advisor",
@@ -337,7 +299,6 @@ fn bots_list_names_the_orchestrators_picture() {
     );
     assert_eq!(bot(Value::Null), BotGlyph::Default);
 
-    // The cue re-reads a Bot's chat even before its identity was read.
     assert!(is_bot_project("app-advisor"));
     assert!(is_bot_project("bot--01hzx3k8q7m2n4p6r8t0v2w4y6"));
     assert!(!is_bot_project("bot--short"));

@@ -7,10 +7,6 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'voice_peer.dart';
 
-/// [VoicePeer] over flutter_webrtc: Opus over DTLS-SRTP, with the
-/// platform's echo cancellation, noise suppression and gain control on the
-/// microphone so the computer's voice from the loudspeaker is not heard back
-/// as the person speaking.
 final class WebRtcVoicePeer implements VoicePeer {
   RTCPeerConnection? _connection;
   MediaStream? _microphone;
@@ -18,8 +14,6 @@ final class WebRtcVoicePeer implements VoicePeer {
   final _states = StreamController<String>.broadcast();
   final _routes = StreamController<void>.broadcast();
 
-  /// This peer's handler in flutter_webrtc's one global device-change slot,
-  /// cleared on close only while it is still the one installed.
   void _deviceChanged(dynamic _) {
     if (!_routes.isClosed) _routes.add(null);
   }
@@ -160,8 +154,6 @@ final class WebRtcVoicePeer implements VoicePeer {
 
   @override
   Future<void> close() async {
-    // A newer call's peer may own the slot by now.
-    // Tear-offs of one instance's method compare equal.
     if (navigator.mediaDevices.ondevicechange == _deviceChanged) {
       navigator.mediaDevices.ondevicechange = null;
     }
@@ -180,15 +172,8 @@ final class WebRtcVoicePeer implements VoicePeer {
   }
 }
 
-/// Speech sits well below full scale; desktop and web use the same factor.
 const _levelScale = 6;
 
-/// The microphone's level from its `media-source` report and the computer's
-/// from its `inbound-rtp` report, as WebRTC's statistics name them. Builds
-/// that report levels only on the older `track` reports fall back to those.
-/// iOS and Android don't report the same fields, so a level missing on one
-/// reads 0. Levels are scaled the way desktop and web scale theirs, so speech
-/// moves the ring the same amount on every platform.
 @visibleForTesting
 VoiceLevels voiceLevelsFromStats(List<StatsReport> reports) {
   double? input, output, trackInput, trackOutput;

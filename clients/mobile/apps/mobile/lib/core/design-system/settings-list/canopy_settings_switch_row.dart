@@ -4,9 +4,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import '../icon/canopy_glyph.dart';
 import 'canopy_settings_row.dart';
 
-/// A [CanopySettingsRow] with a trailing brand-colored switch. Tapping
-/// anywhere on the row toggles it, and screen readers announce one toggle.
-/// A null [onChanged] disables the row.
 class CanopySettingsSwitchRow extends StatelessWidget {
   const CanopySettingsSwitchRow({
     super.key,
@@ -32,8 +29,6 @@ class CanopySettingsSwitchRow extends StatelessWidget {
       glyph: glyph,
       subtitle: subtitle,
       enabled: onChanged != null,
-      // A disabled row keeps its onTap, so the switch still merges into
-      // one toggle; the row ignores the tap while disabled.
       onTap: () => onChanged?.call(!value),
       announcesButton: false,
       trailing: Switch(

@@ -1,13 +1,3 @@
-//! One computer's chat writes (P5b), ported from the write half of the
-//! former `DeviceChatsRepository` (`device_link/chats/dart_sender.dart`)
-//! and `dart_attachments.dart`; comments cite the Dart rule they keep.
-//!
-//! Every write is sent at most once and never retried by the core: an
-//! answer the phone did not get (a timeout, an ended session, a refusal
-//! after the desktop may have written, even a request not sent) leaves the
-//! attempt pending with the same ids, as Dart decides, until the
-//! transcript confirms it or the user retries that attempt. Only a reply
-//! with `refusedAuthDependencies` drops it.
 use super::{
     Actor, ChatRef, Done, FailKind, Failure, Msg, Outcome, Peer, Waiter, call, drafts, object,
     target_of, uuid,
@@ -32,10 +22,8 @@ use std::{
     time::Duration,
 };
 
-/// `DeviceChatAttachments.uploadTimeout`: a whole file is one request.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// Serializes Home task cancellation with queued chat work and first-message dispatch.
 #[derive(Clone, Default)]
 pub(crate) struct SendGate(Arc<Mutex<bool>>);
 
@@ -50,12 +38,9 @@ impl SendGate {
     }
 }
 
-/// A send the host asks for.
 pub(crate) struct SendIntent {
-    /// The chat the send is for; none is the selected chat.
     pub(crate) chat: Option<ChatRef>,
     pub(crate) generation: Option<u64>,
-    /// Home can cancel the first send until it is queued for the session.
     pub(crate) gate: Option<SendGate>,
     pub(crate) text: String,
     pub(crate) retry: bool,
@@ -63,21 +48,15 @@ pub(crate) struct SendIntent {
     pub(crate) attachment_paths: Vec<String>,
 }
 
-/// A created entry's ids before the generation check (Dart builds the ref
-/// after it).
 pub(super) struct Creation {
     project_id: String,
     worktree_id: String,
     tab_id: String,
     entity: Dv,
     title: String,
-    /// `createChat`: a non-string entity id falls back to the tab id;
-    /// `createTab` casts it (`as String?`).
     starter: bool,
 }
 
-/// What the Dart transport throws for `error`, as the caller sees it
-/// (`rust_core/failures.dart` `rustFailure`).
 pub(super) fn transport(error: &Error) -> Failure {
     let message = failures::read_failure(error);
     match (error.kind, message) {
@@ -128,7 +107,6 @@ fn settle(
     }
 }
 
-/// `{...scope, ...}` of `chat`.
 fn scope_with(chat: &ChatRef, extra: Value) -> Value {
     let mut args = json!({"projectId": chat.project_id, "worktreeId": chat.worktree_id});
     if let (Some(args), Value::Object(extra)) = (args.as_object_mut(), extra) {
@@ -137,7 +115,6 @@ fn scope_with(chat: &ChatRef, extra: Value) -> Value {
     args
 }
 
-/// A call with its own reply limit.
 async fn call_with(
     inner: &Inner,
     peer: &Peer,
@@ -160,8 +137,6 @@ async fn call_with(
 }
 
 impl Actor {
-    // ---- Sends (`send`, `_confirm`, `_readerChanged`, `_releaseClosedSend`) ----
-
     pub(super) fn send(&mut self, intent: SendIntent, waiter: Option<Waiter>, done: &mut Done) {
         if intent
             .generation
@@ -225,7 +200,6 @@ impl Actor {
                 None,
             );
         };
-        // Queue the request in the same actor turn that checked the selection.
         let send = || inner.request(&self.peer, "chat:send-message", vec![Value::Object(args)]);
         let request = match intent.gate {
             Some(gate) => gate.dispatch(send),
@@ -261,7 +235,6 @@ impl Actor {
         done: &mut Done,
     ) {
         self.sending = false;
-        // `deviceLinkObject(deviceChatDto(reply))`, then the auth check.
         let refused_auth = match &result {
             Ok(reply) => match dto::desktop_value(reply) {
                 Dv::Map(reply) => Some(!reply.get("refusedAuthDependencies").is_null()),
@@ -273,14 +246,11 @@ impl Actor {
             self.confirm(&attempt);
             return settle(done, waiter, None, Some(Outcome::Sent { accepted: true }));
         }
-        // The transcript may have confirmed it while the call ran.
         if self.confirmed.as_ref().is_some_and(|c| c.id == attempt.id) {
             return settle(done, waiter, None, Some(Outcome::Sent { accepted: true }));
         }
         if refused_auth == Some(true) {
-            if self.pending.as_ref().is_some_and(|p| p.id == attempt.id) {
-                self.pending = None;
-            }
+            send::drop_refused(&mut self.pending, &attempt);
             let failure = Failure {
                 message: copy::text(CopyKey::ProviderSignInRequired).into(),
                 kind: FailKind::Refused,
@@ -289,8 +259,16 @@ impl Actor {
             self.set_error(Some(failure.message.clone()));
             return settle(done, waiter, Some(failure), None);
         }
-        // A generic failure can follow the desktop's durable write: keep
-        // the attempt's identity even when the peer returned an error.
+        if let Some(failure) =
+            result.as_ref().err().map(transport).filter(|f| {
+                f.kind == FailKind::Refused && f.code.as_deref() == Some(send::NOT_SENT)
+            })
+        {
+            if send::drop_refused(&mut self.pending, &attempt) {
+                self.set_error(Some(failure.message.clone()));
+            }
+            return settle(done, waiter, Some(failure), None);
+        }
         let error = match &result {
             Err(e) if e.kind == FailureKind::Refused => {
                 let reason = transport(e).message;
@@ -302,8 +280,6 @@ impl Actor {
         settle(done, waiter, None, Some(Outcome::Sent { accepted: false }))
     }
 
-    /// `_confirm`, and the chat model's `_reconcileDraft`: the confirmed
-    /// text leaves the draft when the draft still equals it.
     pub(super) fn confirm(&mut self, attempt: &PendingSend) {
         let changed = self.confirmed.as_ref().is_none_or(|c| c.id != attempt.id);
         self.confirmed = Some(attempt.clone());
@@ -315,8 +291,6 @@ impl Actor {
         }
     }
 
-    /// After every applied message: the selection may confirm the pending
-    /// send, or show that its chat closed.
     pub(super) fn observe_sends(&mut self) {
         if let Some(pending) = self.pending.clone()
             && send::confirms(self.state(), self.hydrating, &pending)
@@ -336,8 +310,6 @@ impl Actor {
             self.set_error(Some(copy::text(CopyKey::OriginalClosed).into()));
         }
     }
-
-    // ---- Stop (`stop`) ----
 
     pub(super) fn stop(&mut self, chat: ChatRef, waiter: Option<Waiter>, done: &mut Done) {
         if !self.connected {
@@ -362,8 +334,6 @@ impl Actor {
         });
     }
 
-    /// The cancel acknowledgement is authoritative: re-read the chat unless
-    /// the selection moved on (never retarget a late reply).
     pub(super) fn cancelled(
         &mut self,
         epoch: u64,
@@ -380,8 +350,6 @@ impl Actor {
             settle(done, waiter, None, None);
         }
     }
-
-    // ---- Creation (`createChat`, `createTab`) ----
 
     pub(super) fn create_tab(
         &mut self,
@@ -482,7 +450,6 @@ impl Actor {
                 .is_ok_and(|creation| matches!(creation.entity, Dv::Str(_) | Dv::Null))
             && self.state().is_some_and(|state| !state.closed)
         {
-            // The archive succeeded even if its push has yet to arrive.
             self.refresh(None, done);
         }
         let creation = match result {
@@ -490,7 +457,6 @@ impl Actor {
             Err(failure) => return settle(done, waiter, Some(failure), None),
         };
         if !current {
-            // `createTab` returns quietly; `createChat` throws.
             let failure = creation
                 .starter
                 .then(|| Failure::link(CopyKey::FindNewChat));
@@ -499,7 +465,6 @@ impl Actor {
         let id = match (&creation.entity, creation.starter) {
             (Dv::Str(id), _) => id.clone(),
             (_, true) | (Dv::Null, false) => creation.tab_id.clone(),
-            // `result['entityId'] as String?` threw.
             _ => {
                 let failure = Failure {
                     message: String::new(),
@@ -522,8 +487,6 @@ impl Actor {
         }
     }
 
-    // ---- Attachments (`DeviceChatAttachments`) ----
-
     pub(super) fn import_attachment(
         &mut self,
         scope: ChatRef,
@@ -533,8 +496,6 @@ impl Actor {
     ) {
         self.spawn(move |inner, peer| async move {
             let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-            // An import without files opens a file chooser on the
-            // computer, so a request always carries exactly one file.
             let args = scope_with(
                 &scope,
                 json!({
@@ -592,9 +553,6 @@ impl Actor {
         });
     }
 
-    // ---- Drafts ----
-
-    /// The host's draft of `chat`; `seq` orders the host's writes.
     pub(super) fn set_draft(&mut self, chat: &ChatRef, text: &str, seq: u64) {
         self.drafts.seq = self.drafts.seq.max(seq);
         if self.drafts.set(&chat.key(), text, drafts::now_ms()) {
@@ -602,7 +560,6 @@ impl Actor {
         }
     }
 
-    /// Clears `chat`'s draft when it still equals the sent `text`.
     pub(super) fn clear_sent_draft(&mut self, chat: &ChatRef, text: &str) {
         let key = chat.key();
         if self.drafts.get(&key) == text && self.drafts.set(&key, "", drafts::now_ms()) {
@@ -621,12 +578,6 @@ impl Actor {
         });
     }
 
-    /// Writes the drafts record when it changed; `now` writes on this
-    /// thread (at close, after a write still running), otherwise on the
-    /// blocking pool.
-    /// Writes the drafts on this task, redoing a write still running or
-    /// one that failed: once it returns, the store holds them (unless the
-    /// write failed).
     pub(super) fn store_drafts(&mut self) {
         if self.drafts.unconfirmed() {
             self.drafts.dirty = true;
@@ -668,8 +619,6 @@ impl Actor {
     }
 }
 
-/// `deviceLinkObject(...)['attachments']`'s first map: its path, name and
-/// size (else the request's byte count).
 fn stored(reply: &Dv, size: i64) -> std::result::Result<Outcome, Failure> {
     let reply = object(reply).map_err(|_| invalid())?;
     let first = match reply.get("attachments") {
@@ -678,7 +627,6 @@ fn stored(reply: &Dv, size: i64) -> std::result::Result<Outcome, Failure> {
             Dv::Map(map) => Some(map),
             _ => None,
         }),
-        // `as List?` threw.
         _ => {
             return Err(Failure {
                 message: String::new(),
@@ -704,7 +652,6 @@ fn stored(reply: &Dv, size: i64) -> std::result::Result<Outcome, Failure> {
     })
 }
 
-/// One `chat:command` creating a tab; the receipt's `entityId`.
 async fn tab_command(
     inner: &Inner,
     peer: &Peer,
@@ -731,7 +678,6 @@ async fn tab_command(
     Ok(receipt.get("entityId").clone())
 }
 
-/// `createChat`'s calls: the work entry, then its starter tab.
 async fn new_chat(
     inner: &Inner,
     peer: &Peer,

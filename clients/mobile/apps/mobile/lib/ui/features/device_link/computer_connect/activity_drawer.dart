@@ -19,14 +19,16 @@ class DeviceActivityDrawer extends StatefulWidget {
     required this.worktree,
     required this.online,
     this.onBrowseFiles,
+    this.onOpenPreview,
   });
   final ComputerActivity repository;
   final DeviceChatRef ref;
   final WorktreeActivityContext worktree;
   final bool online;
 
-  /// Opens the worktree's file browser; null hides its row.
   final VoidCallback? onBrowseFiles;
+
+  final VoidCallback? onOpenPreview;
   @override
   State<DeviceActivityDrawer> createState() => _DeviceActivityDrawerState();
 }
@@ -133,6 +135,7 @@ class _DeviceActivityDrawerState extends State<DeviceActivityDrawer> {
             ? view.filesStatus
             : ChangedFilesLoadStatus.offline,
         onBrowseFiles: widget.onBrowseFiles,
+        onOpenPreview: widget.online ? widget.onOpenPreview : null,
         onRetryChangedFiles: () =>
             unawaited(widget.repository.load(widget.ref)),
         onOpenDiff: (file) => unawaited(

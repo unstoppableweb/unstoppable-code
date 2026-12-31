@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-/** Public generated-binding integrity; intentionally contains no private source provenance. */
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -18,7 +17,6 @@ const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 export function generatedManifest(sourceRoot) {
   const root = realpathSync(sourceRoot);
   const directory = join(root, generatedDirectory);
-  // Reject linked ancestors as well as linked files.
   let ancestor = root;
   for (const part of generatedDirectory.split('/')) {
     ancestor = join(ancestor, part);

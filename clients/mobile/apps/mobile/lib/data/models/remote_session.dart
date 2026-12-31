@@ -1,16 +1,3 @@
-/// Hand-written Dart mirror of the focused subset of the desktop Portal's
-/// `RemoteControlSessionShellState` wire contract that the mobile Remote Control
-/// (a.k.a. "Workspaces") feature renders.
-///
-/// Field names and JSON keys are kept **wire-accurate** (`localId`,
-/// `workspaceLocalId`, `branch`, `type`, ...) so that when the real Portal
-/// transport lands, the same shell-state payload deserializes here with no
-/// remapping.  See `packages/protocol/src/remote-control/shell/index.ts`
-/// (`RemoteControlSessionShellState`).
-///
-/// The wire shape carries more fields than we display today (`healthIssue`,
-/// `setupPhase`, ...). Those are intentionally omitted here and can be added
-/// incrementally as the UI grows.
 library;
 
 import 'computer_activity/pr_status.dart';
@@ -20,11 +7,6 @@ import 'package:mobile/data/models/remote_pr_merge_queue.dart';
 import 'package:mobile/data/models/remote_provider_usage.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 
-/// Mirrors the desktop's `WorkspaceType` as surfaced on the wire
-/// (`'single-repo' | 'multi-repo' | 'cowork'`).
-///
-/// `cowork` workspaces have no worktrees; consumers that only distinguish
-/// repo layouts should treat `cowork` like a workspace with zero repos.
 enum RemoteWorkspaceType {
   singleRepo('single-repo'),
   multiRepo('multi-repo'),
@@ -34,8 +16,6 @@ enum RemoteWorkspaceType {
 
   final String wire;
 
-  /// Parses a wire value, returning `null` for absent/unknown values so the UI
-  /// can render an explicit degraded state instead of mislabeling it.
   static RemoteWorkspaceType? fromWire(String? wire) {
     if (wire == null) return null;
     for (final value in values) {
@@ -45,9 +25,6 @@ enum RemoteWorkspaceType {
   }
 }
 
-/// Mirrors the desktop's `RemoteControlWorktreePipelineStatus` union
-/// (`'running' | 'unseen' | 'unseen-failure' | 'paused'`), driving the small
-/// pipeline indicator badge in a worktree row.
 enum RemoteWorktreePipelineStatus {
   running('running'),
   unseen('unseen'),
@@ -58,8 +35,6 @@ enum RemoteWorktreePipelineStatus {
 
   final String wire;
 
-  /// Parses a wire value, returning `null` for absent/unknown values so the
-  /// row simply renders no pipeline badge.
   static RemoteWorktreePipelineStatus? fromWire(String? wire) {
     if (wire == null) return null;
     for (final value in values) {
@@ -69,10 +44,6 @@ enum RemoteWorktreePipelineStatus {
   }
 }
 
-/// Background git-setup phase for a worktree row, mirroring the desktop's
-/// `RemoteControlWorktreeSetupPhase` union. A deferred create acknowledges before
-/// `git worktree add` runs, so a `gitPending` row is a reservation that may
-/// still roll back — success is not implied until the phase settles.
 enum RemoteWorktreeSetupPhase {
   idle('idle'),
   gitPending('git-pending'),
@@ -83,7 +54,6 @@ enum RemoteWorktreeSetupPhase {
 
   final String wire;
 
-  /// Parses a wire value, returning `null` for absent/unknown values.
   static RemoteWorktreeSetupPhase? fromWire(String? wire) {
     if (wire == null) return null;
     for (final value in values) {
@@ -93,7 +63,6 @@ enum RemoteWorktreeSetupPhase {
   }
 }
 
-/// A child repo participating in a multi-repo workspace.
 class RemoteRepo {
   const RemoteRepo({
     required this.id,
@@ -112,10 +81,6 @@ class RemoteRepo {
   );
 }
 
-/// Sidebar placement axis for a workspace row, mirroring the protocol's
-/// `workspaces[].layout` (REG-2819 split placement out of `type`): a `tree`
-/// workspace renders worktree children while a `flat` one renders chats
-/// directly. `type` remains the kind badge only.
 enum RemoteWorkspaceLayout {
   tree('tree'),
   flat('flat');
@@ -124,7 +89,6 @@ enum RemoteWorkspaceLayout {
 
   final String wire;
 
-  /// Parses a wire value, returning `null` for absent/unknown values.
   static RemoteWorkspaceLayout? fromWire(String? wire) {
     if (wire == null) return null;
     for (final value in values) {
@@ -134,8 +98,6 @@ enum RemoteWorkspaceLayout {
   }
 }
 
-/// A workspace entry in the desktop sidebar, mirroring one element of
-/// `RemoteControlSessionShellState.workspaces`.
 class RemoteWorkspace {
   const RemoteWorkspace({
     required this.localId,
@@ -153,56 +115,34 @@ class RemoteWorkspace {
     this.placeholder = false,
   });
 
-  /// The context that owns this workspace, from the wire `owner` (CAN-4429).
-  /// A missing owner means Personal, as older desktops send none. Null when
-  /// an owner is present but unrecognized: such a workspace belongs to no
-  /// context, rather than being guessed into Personal. Navigation only; it
-  /// never grants access.
   final WorkspaceContext? ownerContext;
 
-  /// True for a catalog-only row, which is never a local workspace.
   final bool placeholder;
 
-  /// Saved desktop sidebar position; absent on older desktop payloads.
   final num? order;
 
-  /// True for temporary (adhoc-combine) multi-repo workspaces.
   final bool temporary;
 
-  /// The user's explicit hide toggle from the desktop sidebar filter.
   final bool hidden;
 
-  /// Desktop sidebar visibility model: `false` marks workspaces (e.g.
-  /// temporary ones) that only surface while they still hold at least one
-  /// visible worktree. The desktop omits the field when default, so absent
-  /// parses as `true`.
   final bool alwaysShow;
 
   final String localId;
   final String name;
 
-  /// Absolute path of the workspace root on the desktop; may be absent.
   final String? rootPath;
   final RemoteWorkspaceType? type;
 
-  /// Explicit placement axis when the desktop projects one; prefer
-  /// [resolvedLayout], which also covers desktops that predate the field.
   final RemoteWorkspaceLayout? layout;
 
-  /// The effective placement axis: the desktop's explicit [layout] when
-  /// present, else the legacy rule (`cowork → flat, else tree`) — the mobile
-  /// mirror of the protocol's `resolveWorkspaceLayout`.
   RemoteWorkspaceLayout get resolvedLayout =>
       layout ??
       (type == RemoteWorkspaceType.cowork
           ? RemoteWorkspaceLayout.flat
           : RemoteWorkspaceLayout.tree);
 
-  /// Hex color assigned in the desktop sidebar, when present.
   final String? color;
 
-  /// Multi-repo only: child repos that participate in this workspace.
-  /// Single-repo/cowork workspaces omit the field or emit an empty list.
   final List<RemoteRepo>? repos;
 
   factory RemoteWorkspace.fromJson(Map<String, dynamic> json) {
@@ -232,8 +172,6 @@ class RemoteWorkspace {
   }
 }
 
-/// Maps the wire `owner` union to its context: absent is Personal, and an
-/// organization owner needs its recognized type and a nonempty id.
 WorkspaceContext? _ownerContext(Object? owner) {
   if (owner == null) return const WorkspaceContext.personal();
   if (owner is! Map<String, dynamic>) return null;
@@ -246,21 +184,6 @@ WorkspaceContext? _ownerContext(Object? owner) {
   };
 }
 
-/// One repo's most recent PR observation, projected from the worktree's
-/// `lastKnownPrStatus.repos[].status` (null statuses are dropped) or from a
-/// PR-action refresh's or live `pr_status` delta's `repos[].status`
-/// ([RemoteWorktreePr.fromRemoteControl]). Only the Portal shape carries the
-/// per-check list; `lastKnownPrStatus` does not.
-/// Outcome of a `portal.worktree.create` submit.
-///
-/// The server waits for the desktop to reach a terminal state before
-/// responding, because creating a worktree runs a real `git worktree add`
-/// plus setup. That wait has a ceiling, so a create that is still running
-/// when the ceiling elapses comes back with a [commandId] but **no**
-/// [worktreeLocalId] — [isPending]. That is NOT a failure: the desktop keeps
-/// going and the worktree appears in a later snapshot. Resubmitting in that
-/// state would create a duplicate, so callers must reconcile by refreshing
-/// instead of retrying.
 class RemoteWorktreeCreateResult {
   const RemoteWorktreeCreateResult({
     required this.commandId,
@@ -269,16 +192,11 @@ class RemoteWorktreeCreateResult {
 
   final String commandId;
 
-  /// The created worktree's local id, echoed by the desktop when the create
-  /// completed within the server's wait window.
   final String? worktreeLocalId;
 
-  /// True when the create was accepted but has not reported a worktree yet.
   bool get isPending => worktreeLocalId == null;
 }
 
-/// A worktree row under a workspace, mirroring one element of
-/// `RemoteControlSessionShellState.worktrees`.
 enum RemotePrObservationSource { host, actionRead }
 
 class RemoteWorktree {
@@ -316,87 +234,49 @@ class RemoteWorktree {
   final String workspaceLocalId;
   final String branch;
 
-  /// Server notification space for this worktree (CAN-3615). Absent until the
-  /// desktop has registered the space; notification choices need it.
   final String? notificationSpaceId;
 
-  /// Saved desktop sidebar position. Older snapshots may omit it.
   final num? order;
 
-  /// ISO-8601 creation timestamp from the desktop worktree record. Used to
-  /// tell a genuinely new worktree from a pre-existing one that was merely
-  /// missing from a stale snapshot when resolving a create.
   final String? createdAt;
 
-  /// Optional custom title. Falls back to [branch] when blank; the short
-  /// worktree identifier is [localId], displayed separately on the subtitle.
   final String? label;
   final String? status;
 
-  /// Legacy agent-working flag. Current desktops no longer project it —
-  /// prefer [isWorking], which also reads [isStreaming].
   final bool? busy;
 
-  /// True when an agent turn is actively streaming for this worktree
-  /// (`RemoteControlSessionShellState.worktrees[].isStreaming`).
   final bool? isStreaming;
 
-  /// Whether an agent is actively working in this worktree, across both the
-  /// current wire field ([isStreaming]) and the legacy one ([busy]).
   bool get isWorking => busy == true || isStreaming == true;
 
-  /// Delegations and provider tasks still running after the agent's turn
-  /// ended (`RemoteControlSessionShellState.worktrees[].backgroundTasks`).
   final int? backgroundTasks;
 
-  /// True when the worktree has at least one unread chat update.
   final bool? hasUnread;
 
-  /// Mirrors the desktop sidebar's hidden-worktree flag
-  /// (`RemoteControlSessionShellState.worktrees[].hidden`).
   final bool? hidden;
 
-  /// True when an ask-user prompt is awaiting the user's approval.
   final bool? awaitingApproval;
   final RemoteWorktreePipelineStatus? pipelineStatus;
 
-  /// Sidebar script-running badge; wire value `'running'` when any tracked
-  /// script is running (open set).
   final String? scriptStatus;
 
-  /// Sidebar hook-running badge; wire value `'running'` (open set).
   final String? hookStatus;
 
-  /// Sidebar terminal badge: `'running' | 'unseen' | 'unseen-failure'`
-  /// (open set).
   final String? terminalStatus;
 
-  /// Deferred-create/setup phase (`worktrees[].setupPhase`). `gitPending`
-  /// means the desktop acknowledged the create but its background git setup
-  /// is still running and may roll the reservation back.
   final RemoteWorktreeSetupPhase? setupPhase;
 
-  /// ISO-8601 timestamp of the most recent activity on this worktree.
   final String? lastActivityAt;
 
-  /// Aggregate diff stats (`diffStats.insertions` / `.deletions`), driving
-  /// the plain `+N -M` subtitle counters.
   final int? insertions;
   final int? deletions;
 
-  /// Per-repo PR observations from `lastKnownPrStatus`; drives the PR badge.
   final List<RemoteWorktreePr> prStatuses;
 
-  /// Client-only provenance; action reads are not persisted host summaries.
   final RemotePrObservationSource prObservationSource;
 
-  /// The row's own `lastKnownPrStatus`. A live `pr_status` observation
-  /// replaces [prStatuses] only; removing it restores these, as an overview
-  /// read would.
   final List<RemoteWorktreePr> hostPrStatuses;
 
-  /// Live desktop merge state; absent on older snapshots. The flag is
-  /// authoritative so an old phase cannot keep a completed merge spinning.
   final bool mergingPr;
   final String? mergePrPhase;
 
@@ -439,8 +319,6 @@ class RemoteWorktree {
     );
   }
 
-  /// Runtime rows can lag an action read while their host PR summary is empty.
-  /// Full snapshots and non-empty host summaries remain authoritative.
   RemoteWorktree inheritRuntimePr(RemoteWorktree? previous) {
     if (previous != null &&
         previous.prObservationSource == RemotePrObservationSource.actionRead &&
@@ -455,7 +333,6 @@ class RemoteWorktree {
     return inheritPrChecks(previous);
   }
 
-  /// Drops a live PR observation, back to [hostPrStatuses].
   RemoteWorktree withoutPrObservation() => withPrStatuses(hostPrStatuses);
 
   RemoteWorktree _copyWith({
@@ -577,8 +454,6 @@ class RemoteWorktree {
   }
 }
 
-/// A standalone (cowork) chat row, mirroring one element of
-/// `RemoteControlSessionShellState.standaloneChats`.
 class RemoteStandaloneChat {
   const RemoteStandaloneChat({
     required this.localId,
@@ -605,20 +480,14 @@ class RemoteStandaloneChat {
 
   final String localId;
 
-  /// The owning chat-project's `localId`.  For workspace-scoped rendering we
-  /// treat this as the workspace association (the desktop cowork workspace id).
   final String projectLocalId;
   final String title;
   final String? description;
   final String? workEntryId;
   final String? workEntryTitle;
 
-  /// Server notification space for the chat's Work Entry (CAN-3615). Absent
-  /// until the desktop has registered the space, and for a chat outside a
-  /// Work Entry.
   final String? workEntryNotificationSpaceId;
 
-  /// Desktop's resolved container title takes precedence over chat metadata.
   String get displayTitle {
     for (final value in [workEntryTitle, description, title]) {
       if (value != null && value.trim().isNotEmpty) return value.trim();
@@ -626,7 +495,6 @@ class RemoteStandaloneChat {
     return 'Untitled chat';
   }
 
-  /// A row retains a real chat target while reflecting all sibling activity.
   RemoteStandaloneChat withEntryActivity({
     required bool active,
     required bool unread,
@@ -654,41 +522,29 @@ class RemoteStandaloneChat {
   );
   final String? modelLabel;
 
-  /// ISO-8601 timestamp of the most recent message.
   final String? lastMessageAt;
 
-  /// Provider that owns the chat session (`'claude' | 'codex'` on the wire).
   final String? providerType;
   final String? executionHarness;
   final bool? modelHarnessLocked;
 
-  /// True when the chat has been archived from the active list.
   final bool? archived;
 
-  /// Mirrors the desktop cowork entry row's thinking indicator.
   final bool? hasActiveChat;
 
-  /// Mirrors the desktop cowork entry row's unread indicator.
   final bool? hasUnread;
 
-  /// Current model id (registry key) persisted on the chat (CAN-1219).
   final String? model;
 
-  /// Provider availability the desktop cheaply projects from cached auth.
   final ProviderAvailability? providerAvailability;
 
-  /// The desktop's projected model catalog for the standalone model picker.
   final List<ModelOption> availableModels;
 
-  /// True when the desktop explicitly supplied a catalog, including an empty
-  /// owner-filtered list. Missing catalogs may use a cached fallback.
   final bool modelCatalogProjected;
 
   bool get hasProjectedModelCatalog =>
       modelCatalogProjected || availableModels.isNotEmpty;
 
-  /// The chat's own complete plugin selection (CAN-3923). Null until the
-  /// desktop projects it; an empty selection means nothing is selected.
   final Map<String, Object?>? pluginSelectionsDetail;
 
   factory RemoteStandaloneChat.fromJson(Map<String, dynamic> json) =>
@@ -723,14 +579,6 @@ class RemoteStandaloneChat {
       );
 }
 
-/// The focused slice of `RemoteControlSessionShellState` the Remote Control feature
-/// consumes: workspaces plus their worktrees, standalone chats, chat tabs,
-/// and cached transcript rows.
-///
-/// [fromJson] reads the same top-level keys as the full shell-state payload
-/// (`workspaces`, `worktrees`, `standaloneChats`, `chatSummaries`,
-/// `chatMessages`), ignoring the many other keys, so a real shell-state
-/// snapshot deserializes without transformation.
 class RemoteSessionSnapshot {
   const RemoteSessionSnapshot({
     required this.workspaces,
@@ -748,33 +596,16 @@ class RemoteSessionSnapshot {
   final List<RemoteWorktree> worktrees;
   final List<RemoteStandaloneChat> standaloneChats;
 
-  /// The server's projection cursor for an overview read: the shell reflects
-  /// every portal event up to and including this id. Null when unknown
-  /// (older servers, snapshots built directly in mocks/tests).
   final int? eventCursor;
 
-  /// True when the server found its cached projection missing/stale and
-  /// transparently asked the desktop for a fresh snapshot — i.e. this data is
-  /// still syncing and a fuller snapshot is expected to land shortly. Mirrors
-  /// `RemoteControlSessionShellState.refreshing`.
   final bool refreshing;
 
-  /// Chat tabs projected from `state.chatSummaries`; hydrated per worktree by
-  /// worktree-scoped state requests, so this may lag the sidebar lists.
   final List<RemoteChatSummary> chatSummaries;
 
-  /// Cached transcript rows from `state.chatMessages`
-  /// (`RemoteControlChatMessageView` shape), across all hydrated chats.
   final List<RemoteChatMessage> chatMessages;
 
-  /// The raw shell-state map this snapshot was parsed from, retained so the
-  /// activity/files sidebar can extract its per-worktree slices (summaries,
-  /// plans, scripts, pipeline/hook runs, changed files) without a separate
-  /// typed field per slice. Empty for snapshots built directly (mock/tests).
   final Map<String, dynamic> raw;
 
-  /// The account-level `provider_usage` singleton from the read's raw overview
-  /// entities. Null when the response carried no raw overview snapshot.
   final RemoteProviderUsageUpdate? providerUsage;
 
   RemoteSessionSnapshot copyWith({

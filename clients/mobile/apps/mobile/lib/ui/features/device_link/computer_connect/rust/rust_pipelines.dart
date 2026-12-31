@@ -23,8 +23,6 @@ core.ChatRefView _ref(DeviceChatRef ref) => core.ChatRefView(
   title: ref.title,
 );
 
-/// A failure that was neither a `RemoteControlException` nor a
-/// `DeviceLinkException`; [message] is the core's generic wording.
 final class _PipelineFailure implements Exception {
   const _PipelineFailure(this.message);
   final String message;
@@ -32,7 +30,6 @@ final class _PipelineFailure implements Exception {
   String toString() => message;
 }
 
-/// Rethrows a core failure as the exception Dart threw.
 Never _throw(core.PipelineFailure failure) => switch (failure.kind) {
   core.PipelineFailureKind.remote => throw RemoteControlException(
     failure.message,
@@ -54,7 +51,6 @@ List<RemotePipelineRunStep> _steps(List<core.PipelineStepView> steps) => [
     ),
 ];
 
-/// The core's run in the type the shared run screens draw.
 RemotePipelineRun _run(core.PipelineRunView r) => RemotePipelineRun(
   localId: r.localId,
   pipelineId: r.pipelineId,
@@ -168,7 +164,6 @@ RemotePipelineDispatchForm _form(core.DispatchFormView f) =>
       unsupportedReason: f.unsupportedReason,
     );
 
-/// One worktree's latest view, mapped once.
 final class _Scope {
   _Scope(this.view, Map<String, (core.PipelineRunView, RemotePipelineRun)> held)
     : runs = [for (final r in view.runs) _held(held, r)],
@@ -189,8 +184,6 @@ final class _Scope {
   final List<RemotePipelineRun> runs, hidden;
   final List<RemotePipelineDescriptor> pipelines;
 
-  /// Keeps an unchanged run's identity across views, for the runs mapped
-  /// most recently.
   static RemotePipelineRun _held(
     Map<String, (core.PipelineRunView, RemotePipelineRun)> held,
     core.PipelineRunView view,
@@ -207,10 +200,6 @@ final class _Scope {
   static const _heldRuns = 500;
 }
 
-/// One computer's pipelines on the core's [core.PipelinesService] (P7).
-/// The core owns the runs, reads, controls, starts, the feed's run panels
-/// and the work drawers; this model maps each view into the types the
-/// shared run screens draw, once per view.
 final class RustComputerPipelines implements ComputerPipelines {
   RustComputerPipelines(this.service, this._reader) {
     _connection = _reader.updates
@@ -243,7 +232,6 @@ final class RustComputerPipelines implements ComputerPipelines {
 
   String _key(DeviceChatRef ref) => '${ref.projectId}/${ref.worktreeId}';
 
-  /// [ref]'s worktree, followed from the first read until disposal.
   _Scope? _scope(DeviceChatRef ref) {
     final key = _key(ref);
     if (!_disposed && !_watches.containsKey(key)) {
@@ -261,7 +249,6 @@ final class RustComputerPipelines implements ComputerPipelines {
   RemotePipelineRun _map(core.PipelineRunView view) =>
       _Scope._held(_held, view);
 
-  /// The core's run (the comparison reads its display facts).
   core.PipelineRunView? coreRun(DeviceChatRef ref, String id) {
     final view = _scope(ref)?.view;
     if (view == null) return null;
@@ -511,8 +498,6 @@ final class RustComputerPipelines implements ComputerPipelines {
   }
 }
 
-/// A feed's run panels on the core: it follows the chat and reads the runs
-/// the turns link; the panels draw its turns.
 final class RustPipelineChatActivity implements ComputerPipelineChatActivity {
   RustPipelineChatActivity._(this.pipelines, this.token) {
     _subscription = pipelines.service.watchChatActivity(token: token).listen((
@@ -529,7 +514,6 @@ final class RustPipelineChatActivity implements ComputerPipelineChatActivity {
   core.ChatActivityView? _view;
   ({String? key, bool online})? _sent;
 
-  /// The core reads the chat's messages from its own read path.
   @override
   void update({required DeviceChatRef? ref, required bool online}) {
     if (ref != null) pipelines._scope(ref);
@@ -565,8 +549,6 @@ final class RustPipelineChatActivity implements ComputerPipelineChatActivity {
   }
 }
 
-/// A composer's work drawer on the core: the core reads, projects and acts;
-/// the drawer draws its view as is.
 final class RustComputerWorkDrawer implements ComputerWorkDrawer {
   RustComputerWorkDrawer._(this.pipelines, this.token) {
     _subscription = pipelines.service.watchDrawer(token: token).listen((view) {
@@ -596,7 +578,6 @@ final class RustComputerWorkDrawer implements ComputerWorkDrawer {
   @override
   Stream<void> get updates => _updates.stream;
 
-  /// The core reads the chat's state from its own read path.
   @override
   void update(DeviceChatState chat, {required bool online, bool ready = true}) {
     final next = (key: chat.ref.key, online: online, ready: ready);
@@ -612,8 +593,6 @@ final class RustComputerWorkDrawer implements ComputerWorkDrawer {
     );
   }
 
-  /// The core's view of the chat [update] last named: none while the view
-  /// it has is still the previous chat's.
   @override
   core.WorkDrawerView get state => _view.chatKey == _sent?.key ? _view : _none;
   @override

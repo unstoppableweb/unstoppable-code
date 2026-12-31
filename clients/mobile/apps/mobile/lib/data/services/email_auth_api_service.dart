@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:mobile/data/models/sign_in_options.dart';
 import 'package:mobile/data/services/api_client.dart';
+import 'package:mobile/data/services/read_deadline.dart';
 
 sealed class EmailPasswordProof {
   const EmailPasswordProof();
@@ -21,7 +22,6 @@ final class EmailVerificationRequired extends EmailPasswordProof {
   const EmailVerificationRequired();
 }
 
-/// Only locally authored copy crosses into the authentication UI.
 final class EmailAuthException implements Exception {
   const EmailAuthException(this.code, {this.retryAfterSeconds});
   final String code;
@@ -51,34 +51,21 @@ final class EmailAuthException implements Exception {
   };
 }
 
-/// Native email entry uses the guarded mobile password exchange. Ownership and
-/// recovery use the same session-free Better Auth endpoints as the browser.
 final class EmailAuthApiService {
   const EmailAuthApiService({required this.apiClient});
   final ApiClient apiClient;
 
-  /// The sign-in probe in full (CAN-8123). A failed probe or an older
-  /// server's 404 answers [SignInOptions.unknown]: social sign-in stays usable.
   Future<SignInOptions> signInOptions() async {
     try {
-      final body = await apiClient
-          .getJson('/api/mobile/email-auth', retryTransient: false)
-          .timeout(const Duration(seconds: 10));
+      final body = await withReadDeadline(
+        const Duration(seconds: 10),
+        (expired) =>
+            apiClient.getJson('/api/mobile/email-auth', abort: expired),
+      );
       return SignInOptions.fromProbe(body);
-    } catch (_) {
-      return SignInOptions.unknown;
-    }
-  }
-
-  Future<bool> available() async {
-    try {
-      final body = await apiClient
-          .getJson('/api/mobile/email-auth', retryTransient: false)
-          .timeout(const Duration(seconds: 10));
-      return body['enabled'] == true;
-    } catch (_) {
-      // Includes an older server's 404. Social signin remains usable.
-      return false;
+    } on ApiException catch (error) {
+      if (error.statusCode == 404) return SignInOptions.withoutProbe;
+      rethrow;
     }
   }
 
@@ -148,9 +135,7 @@ final class EmailAuthApiService {
           final value = json['code'] ?? json['error'];
           if (value is String) code = value;
         }
-      } catch (_) {
-        /* Non-JSON errors use local fallback copy. */
-      }
+      } catch (_) {}
       final rawRetry = error.headers['retry-after'];
       final seconds = rawRetry == null ? null : int.tryParse(rawRetry);
       final date = rawRetry == null ? null : DateTime.tryParse(rawRetry);

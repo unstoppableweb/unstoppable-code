@@ -27,8 +27,6 @@ final class DeviceChatRef implements ChatTabItem, DeviceWorktreeRef {
       value['projectId'] == projectId && value['worktreeId'] == worktreeId;
 }
 
-/// A Cowork project's Work Entry, a Chats row as the desktop sidebar lists
-/// it: one row per entry, however many chats it holds.
 final class DeviceCoworkEntry {
   const DeviceCoworkEntry({
     required this.projectId,
@@ -41,12 +39,9 @@ final class DeviceCoworkEntry {
   final String projectId, id, title;
   final bool unread, working;
 
-  /// The entry's server notification space, once the computer registered
-  /// one.
   final String? notificationSpaceId;
 }
 
-/// The search catalog's live chats and the computer's chat workspaces.
 typedef DeviceChatCatalog = ({
   List<DeviceChatRef> chats,
   List<DeviceChatWorkspace> workspaces,

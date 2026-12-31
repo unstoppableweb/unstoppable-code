@@ -1,8 +1,3 @@
-// Computer connect chat feed (desktop-parity transcript): FEED_STAGE=after
-// flutter test tool/design_system/chat_feed_capture_test.dart --update-goldens
-// Seeded transcript through the fake computer, bundled fonts, no network,
-// reduce-motion so the streaming spinner renders a static frame. Both color
-// modes are captured on each run; `after` is the default stage.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -118,7 +113,6 @@ void main() {
       expect(find.textContaining('All 42 auth tests pass'), findsOneWidget);
       await capture('collapsed');
 
-      // Expand the first turn's steps.
       await tester.tap(find.byKey(const ValueKey('turn-steps-u-1')));
       await harness.settle(tester);
       expect(find.text('Run the auth tests'), findsOneWidget);

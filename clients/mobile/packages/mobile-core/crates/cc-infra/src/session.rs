@@ -1,7 +1,7 @@
-//! Session and RPC for one computer, mirroring `desktop/session.dart` and
-//! `request_queue.dart`. One owner serializes crypto counters and writes.
 use crate::{
     error::{Error, Kind, Result},
+    live_share::tunnel::Outgoing,
+    preview::{self, Tunnels},
     relay::{Inbound, Socket},
 };
 use cc_app::ports::{Command, Emit, Responder, SessionEnd as End};
@@ -34,20 +34,18 @@ fn end(code: &'static str, reason: &str) -> End {
 }
 
 enum SendError {
-    /// The value could not be encoded: only this message fails.
     Encode,
     End(End),
 }
 
-/// What a wait on the wire produced. Waiting is cancel-safe; processing is not
-/// and always runs outside `select!`.
 pub(crate) enum Wire {
     Inbound(Option<Inbound>),
     Keepalive,
 }
-enum Received {
+pub(crate) enum Received {
     Nothing,
     Response { id: u64, result: Result<Value> },
+    Tunnel { name: String, payload: Value },
     Ended(End),
 }
 
@@ -60,13 +58,12 @@ struct Secure {
 
 pub(crate) struct Session {
     peer: String,
-    public: String,
+    public: Option<String>,
     seed: [u8; 32],
     socket: Socket,
     secure: Option<Secure>,
     next_id: u64,
     visible: bool,
-    /// Set once the session ended on its own; no `close` is sent after that.
     pub end: Option<End>,
     emit: Emit,
 }
@@ -79,9 +76,21 @@ impl Session {
         seed: [u8; 32],
         emit: Emit,
     ) -> Self {
+        Self::with_key(socket, peer, Some(public.into()), seed, emit)
+    }
+    pub(crate) fn unpinned(socket: Socket, peer: &str, seed: [u8; 32], emit: Emit) -> Self {
+        Self::with_key(socket, peer, None, seed, emit)
+    }
+    fn with_key(
+        socket: Socket,
+        peer: &str,
+        public: Option<String>,
+        seed: [u8; 32],
+        emit: Emit,
+    ) -> Self {
         Self {
             peer: peer.into(),
-            public: public.into(),
+            public,
             seed,
             socket,
             secure: None,
@@ -94,15 +103,12 @@ impl Session {
     pub(crate) fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
     }
-    /// Marks the session ended without sending `close`, as Dart's `_end`.
     pub(crate) fn fail(&mut self, code: &'static str, reason: &str) {
         if self.end.is_none() {
             self.end = Some(end(code, reason));
         }
     }
 
-    /// Runs a handshake for `purpose` and returns the pairing code. Any
-    /// failure ends the session, as in Dart.
     pub(crate) async fn establish(&mut self, purpose: &str) -> Result<String> {
         let unfinished = |code: &str| Error::local(code, "The secure connection did not finish.");
         if self.secure.is_some()
@@ -120,8 +126,11 @@ impl Session {
             });
         }
         self.secure = None;
-        let mut handshake = Handshake::new(self.seed, &self.peer, &self.public, purpose)
-            .map_err(|_| unfinished("peer_identity"))?;
+        let mut handshake = match &self.public {
+            Some(public) => Handshake::new(self.seed, &self.peer, public, purpose),
+            None => Handshake::unpinned(self.seed, &self.peer, purpose),
+        }
+        .map_err(|_| unfinished("peer_identity"))?;
         let hello = handshake.start()?;
         let result = timeout(Duration::from_secs(15), async {
             let frame = envelope(
@@ -223,7 +232,30 @@ impl Session {
         Ok(())
     }
 
-    /// Cancel-safe wait for the next frame or keepalive tick.
+    pub(crate) async fn send_value(
+        &mut self,
+        value: &Value,
+    ) -> std::result::Result<(), Option<End>> {
+        match self.send(value).await {
+            Ok(()) => Ok(()),
+            Err(SendError::Encode) => Err(None),
+            Err(SendError::End(end)) => {
+                self.end = Some(end.clone());
+                Err(Some(end))
+            }
+        }
+    }
+
+    pub(crate) async fn step(&mut self, wire: Wire) -> Received {
+        self.process(wire).await
+    }
+
+    pub(crate) fn next_request_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
     pub(crate) async fn wait(&mut self) -> Wire {
         match self.secure.as_mut() {
             Some(secure) => tokio::select! {
@@ -252,9 +284,6 @@ impl Session {
             Wire::Inbound(Some(Inbound::Frame(frame))) => self.receive(frame).await,
         };
         if let Received::Ended(end) = &received {
-            // This phone gave up on a message it could not use; the channel
-            // still works, so the computer frees the session now instead of
-            // at its idle timeout.
             if matches!(end.code, "malformed_message" | "unsupported_message") {
                 self.close_for(end.code).await;
             }
@@ -268,13 +297,11 @@ impl Session {
             return Received::Nothing;
         };
         if frame.len() < 41 || frame[25..41] != secure.handshake.session {
-            // A reply to the just-closed pairing session can still arrive.
             return Received::Nothing;
         }
         if frame[24] != 32 {
             return Received::Ended(end("secure_channel_ended", "The secure connection ended."));
         }
-        // Dart's reasons: a codec FormatException, or the channel's own.
         let unreadable = || {
             Received::Ended(end(
                 "malformed_message",
@@ -292,8 +319,6 @@ impl Session {
             Ok(Some(value)) => value,
             Ok(None) => return Received::Nothing,
             Err(_) => {
-                // One whole message this phone cannot read fails alone; only
-                // broken framing ends the session.
                 let skipped = secure.assembler.take_unreadable();
                 return match skipped {
                     Some(skipped) => self.skipped(skipped).await,
@@ -301,8 +326,6 @@ impl Session {
                 };
             }
         };
-        // `deviceLinkObject`: the message must be a map. The forwarded event
-        // keeps the bridge form; fields are read from the map.
         let message = value;
         let Some(value) = v8::as_map(&message) else {
             return Received::Ended(end(
@@ -323,7 +346,6 @@ impl Session {
                         Err(rpc::refusal(v8::plain(&value["error"])))
                     },
                 },
-                // No request has a negative id.
                 None => Received::Nothing,
             },
             Some("event") => {
@@ -332,6 +354,15 @@ impl Session {
                         "session_ended",
                         "The computer ended the session.",
                     ));
+                }
+                if let Some(name) = value["name"].as_str().filter(|n| n.starts_with("tunnel.")) {
+                    let payload = v8::as_map(v8::plain(&value["payload"]))
+                        .map(std::borrow::Cow::into_owned)
+                        .unwrap_or(Value::Null);
+                    return Received::Tunnel {
+                        name: name.to_owned(),
+                        payload,
+                    };
                 }
                 if value["name"] != "rpc.keepalive" {
                     (self.emit)(json!({"event":"event","computerId":self.peer,"message":message}));
@@ -365,9 +396,6 @@ impl Session {
         }
     }
 
-    /// A message the assembler skipped: a response fails its request, a
-    /// request is refused, and anything else is dropped. Ending the session
-    /// instead would read the same message again after the reconnect.
     async fn skipped(&mut self, skipped: v8::Unreadable) -> Received {
         match (skipped.kind.as_deref(), skipped.id) {
             (Some("response"), Some(id)) => Received::Response {
@@ -389,8 +417,6 @@ impl Session {
         }
     }
 
-    /// One request awaited inline, used while connecting. Inbound events,
-    /// host requests and keepalives are served while it waits.
     pub(crate) async fn call(
         &mut self,
         method: &str,
@@ -437,7 +463,6 @@ impl Session {
         }
     }
 
-    /// Sends `close` when the secure channel is still usable, bounded.
     pub(crate) async fn close(&mut self) {
         self.close_for("closed").await;
     }
@@ -463,8 +488,6 @@ impl Reply {
             Reply::Call(tx) | Reply::HostInfo(tx) => tx.send(result),
         }
     }
-    /// The session could not write it. A request never reached the desktop;
-    /// host info keeps Dart's `send_failed` (`session.dart:260`).
     fn unwritten(self) {
         let error = match &self {
             Reply::Call(_) => rpc::unwritten(),
@@ -472,7 +495,6 @@ impl Reply {
         };
         self.send(Err(error));
     }
-    /// The session ended before writing it.
     fn unsent(self) {
         let error = match &self {
             Reply::Call(_) => not_sent(),
@@ -492,10 +514,6 @@ struct Pending {
     deadline: Instant,
 }
 
-/// What the session has not written: its queue and its unread commands.
-/// Whatever is left when the actor stops fails as never sent, also when
-/// its task is aborted or panics; dropped, a reply would report a request
-/// that may have run.
 struct Unsent {
     queue: VecDeque<Queued>,
     commands: mpsc::UnboundedReceiver<Command>,
@@ -507,6 +525,9 @@ impl Unsent {
             match command {
                 Command::Request { reply, .. } => Reply::Call(reply).unsent(),
                 Command::HostInfo { reply } => Reply::HostInfo(reply).unsent(),
+                Command::Preview { reply } => {
+                    let _ = reply.send(Err(not_connected()));
+                }
                 _ => {}
             }
         }
@@ -524,12 +545,49 @@ impl Drop for Unsent {
 enum Step {
     Command(Option<Command>),
     Wire(Wire),
+    Tunnel(preview::Step),
     Expire,
 }
 
-/// The connected-session actor. Admits at most 8 requests at once, in FIFO
-/// order; a request's timeout starts at admission. Returns why it ended and
-/// whether this device closed it. Emits `closed` exactly once.
+async fn flush_tunnels(
+    session: &mut Session,
+    tunnels: &mut Tunnels,
+) -> std::result::Result<(), End> {
+    loop {
+        let outgoing = tunnels.outgoing();
+        if outgoing.is_empty() {
+            return Ok(());
+        }
+        for message in outgoing {
+            match message {
+                Outgoing::Event { name, payload } => {
+                    match session
+                        .send(&json!({"kind":"event","name":name,"payload":payload}))
+                        .await
+                    {
+                        Ok(()) | Err(SendError::Encode) => {}
+                        Err(SendError::End(end)) => return Err(end),
+                    }
+                }
+                Outgoing::Open { id: stream, params } => {
+                    let id = session.next_id;
+                    session.next_id += 1;
+                    let request =
+                        json!({"kind":"request","id":id,"method":preview::OPEN,"params":params});
+                    match session.send(&request).await {
+                        Ok(()) => tunnels.sent_open(id, stream),
+                        Err(SendError::Encode) => tunnels.unsent_open(stream),
+                        Err(SendError::End(end)) => {
+                            tunnels.unsent_open(stream);
+                            return Err(end);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn run(
     mut session: Session,
     version: u64,
@@ -540,6 +598,7 @@ pub(crate) async fn run(
         commands,
     };
     let mut pending: HashMap<u64, Pending> = HashMap::new();
+    let mut tunnels = Tunnels::new();
     let host_info_failed = || {
         end(
             "host_info_failed",
@@ -579,10 +638,19 @@ pub(crate) async fn run(
                     }
                 }
             }
-            let next_deadline = pending.values().map(|p| p.deadline).min();
+            if let Err(end) = flush_tunnels(&mut session, &mut tunnels).await {
+                session.end = Some(end.clone());
+                break 'session (end, false);
+            }
+            let next_deadline = pending
+                .values()
+                .map(|p| p.deadline)
+                .chain(tunnels.deadline())
+                .min();
             let step = tokio::select! {
                 command = unsent.commands.recv() => Step::Command(command),
                 wire = session.wait() => Step::Wire(wire),
+                step = tunnels.next() => Step::Tunnel(step),
                 _ = sleep_until(next_deadline.unwrap_or_else(Instant::now)), if next_deadline.is_some() => Step::Expire,
             };
             match step {
@@ -621,11 +689,17 @@ pub(crate) async fn run(
                     }
                     break 'session (end(code, LOCAL_CLOSE), true);
                 }
+                Step::Command(Some(Command::Preview { reply })) => {
+                    let _ = reply.send(tunnels.preview().await);
+                }
+                Step::Tunnel(step) => tunnels.apply(step),
                 Step::Wire(wire) => match session.process(wire).await {
                     Received::Nothing => {}
                     Received::Ended(end) => break 'session (end, false),
+                    Received::Tunnel { name, payload } => tunnels.event(&name, &payload),
                     Received::Response { id, result } => {
                         let Some(request) = pending.remove(&id) else {
+                            tunnels.answered(id, &result);
                             continue;
                         };
                         match request.reply {
@@ -638,10 +712,6 @@ pub(crate) async fn run(
                                 });
                                 let failed = checked.is_err();
                                 tx.send(checked);
-                                // The session ends here. Unlike Dart's
-                                // `_end`, it tells the computer, which
-                                // would otherwise hold it to its idle
-                                // timeout.
                                 if failed {
                                     session.close_for("host_info_failed").await;
                                     break 'session (host_info_failed(), false);
@@ -652,6 +722,7 @@ pub(crate) async fn run(
                 },
                 Step::Expire => {
                     let now = Instant::now();
+                    tunnels.expire(now);
                     let expired: Vec<u64> = pending
                         .iter()
                         .filter(|(_, p)| p.deadline <= now)
@@ -674,6 +745,7 @@ pub(crate) async fn run(
             }
         }
     };
+    tunnels.close();
     unsent.fail();
     for (_, request) in pending.drain() {
         request.reply.send(Err(ended(end.code)));

@@ -1,273 +1,141 @@
-//! One computer's chat read path (P5a) and writes (P5b): the selected chat's desktop
-//! state, cache, hydration, revision recovery, older pages, read receipts
-//! and tab archive, and its feed grouped in the core. [`ChatsService::watch`]
-//! streams frames (at most one per 33 ms: the header whole, the feed as
-//! keyed ops); intents are queued in call order and each variant of
-//! [`ChatIntent`] says when it settles.
 use super::{core::CoreFailure, handler, overview::ChatRefView};
 use crate::frb_generated::StreamSink;
 use flutter_rust_bridge::frb;
-
-/// What the host asks of the read path. Queued in call order.
 #[derive(Debug, Clone)]
 pub enum ChatIntent {
-    /// The session became usable or ended. `generation` is the host's
-    /// selection count after its own bump on disconnect.
-    ///
-    /// Resolves when applied.
-    SetConnected { connected: bool, generation: u64 },
-    /// Selects `chat` and reads its state and newest page; fails
-    /// ("Reconnect to your computer first.") when not connected.
-    ///
-    /// Resolves when settled: the reads finished, failed (with the
-    /// failure) or a newer selection superseded them.
-    Open { chat: ChatRefView, generation: u64 },
-    /// Reads the page before the oldest message held.
-    ///
-    /// Resolves when settled: the page applied, failed (into `error`) or
-    /// was superseded; at once when there is nothing to read.
+    SetConnected {
+        connected: bool,
+        generation: u64,
+    },
+    Open {
+        chat: ChatRefView,
+        generation: u64,
+    },
     LoadOlder,
-    /// Leaves the selected chat unless `expected` is set and differs from
-    /// the current generation; then clears the desktop's focus and scopes.
-    ///
-    /// Resolves when settled: after both writes (at once offline).
     Leave {
         expected: Option<u64>,
         generation: u64,
     },
-    /// Opens or closes a turn or a step run in the feed.
-    ///
-    /// Resolves when applied.
-    ToggleTurn { key: String },
-    /// The turns that get a footer row (the host's pipeline panels).
-    ///
-    /// Resolves when applied.
-    SetFooterTurns { keys: Vec<String> },
-    /// Whether the visible chat may be marked read.
-    ///
-    /// Resolves when applied.
-    SetReadReceipts { enabled: bool },
-    /// Forgets pending and attempted read marks.
-    ///
-    /// Resolves when applied.
+    ToggleTurn {
+        key: String,
+    },
+    SetFooterTurns {
+        keys: Vec<String>,
+    },
+    SetReadReceipts {
+        enabled: bool,
+    },
     InvalidateReadReceipts,
-    /// Marks the visible chat read again, even at a revision tried before.
-    ///
-    /// Resolves when applied.
     RetryReadReceipts,
-    /// Archives an open tab and reconciles the selected chat.
-    CloseTab { id: String },
-    /// Re-reads the chat if it is still selected in this generation.
-    Refresh { chat: ChatRefView, generation: u64 },
-    /// Rehydrates a retained selection after a successful catalog read,
-    /// then restores the composer and resumes activity and pipelines.
-    RestoreConnection { catalog_loaded: bool },
-    /// Tracks successful turns while the host observes this chat.
-    TrackTurns { enabled: bool },
-    /// Stops this read path (the drafts are written first).
-    ///
-    /// Resolves when applied.
+    CloseTab {
+        id: String,
+    },
+    Refresh {
+        chat: ChatRefView,
+        generation: u64,
+    },
+    RestoreConnection {
+        catalog_loaded: bool,
+    },
+    TrackTurns {
+        enabled: bool,
+    },
     Close,
-    /// Sends `text` to the selected chat with the selected tab's settings,
-    /// or with `retry` the pending attempt again with its ids and files.
-    /// Fails, with nothing sent, when `chat` is given and another chat is
-    /// selected, the chat is not ready, the text is empty or too long,
-    /// another attempt is unconfirmed, or a retry is not of the pending
-    /// attempt. Sent once: an unanswered or refused send stays pending
-    /// (`Sent { accepted: false }`, its words in `error`); only a provider
-    /// sign-in refusal drops it (a `Refused` failure).
-    ///
-    /// Resolves when settled: the desktop answered, the call failed, or the
-    /// transcript confirmed the attempt first.
     Send {
-        /// The chat the send is for; none sends to the selected chat.
         chat: Option<ChatRefView>,
         text: String,
         retry: bool,
         dictated: bool,
         attachment_paths: Vec<String>,
     },
-    /// Cancels the supplied chat’s turn if it is still selected.
-    /// The actor refreshes the selection after acknowledgement.
-    Stop { chat: ChatRefView },
-    /// Creates a work entry in `workspace_id` (a catalog workspace) and its
-    /// starter chat, each sent once.
-    ///
-    /// Resolves when settled: both calls answered (`Created`: the host
-    /// opens it) or one failed; a `CreationNotSent` failure means no work
-    /// entry was sent.
+    Stop {
+        chat: ChatRefView,
+    },
     CreateChat {
         workspace_id: String,
         title: Option<String>,
     },
-    /// Creates a chat tab in the worktree (sent once).
-    ///
-    /// Resolves when settled: the desktop answered (`Created`: the host
-    /// opens it; no outcome when the selection or session changed
-    /// meanwhile) or the call failed.
     CreateTab {
         project_id: String,
         worktree_id: String,
     },
-    /// The catalog's chat workspaces, which `CreateChat` accepts.
-    ///
-    /// Resolves when applied.
-    SetWorkspaces { ids: Vec<String> },
-    /// The host's draft of `chat`; `seq` (increasing per host) orders its
-    /// writes, and frames echo the last one applied. Written to the
-    /// encrypted store 500 ms after the last change.
-    ///
-    /// Resolves when applied.
+    SetWorkspaces {
+        ids: Vec<String>,
+    },
     SetDraft {
         chat: ChatRefView,
         text: String,
         seq: u64,
     },
-    /// The host learned `text` was sent to `chat`: its draft is cleared
-    /// when it still equals `text`. (The core also does this whenever a
-    /// send is accepted or confirmed.)
-    ///
-    /// Resolves when applied.
-    ClearSentDraft { chat: ChatRefView, text: String },
-    /// Stores `bytes` as `filename` in `scope`'s attachments folder on the
-    /// computer: one file per request, sent once, with five minutes for the
-    /// reply.
-    ///
-    /// Resolves when settled: the computer stored it (`Stored`) or the
-    /// import failed.
+    ClearSentDraft {
+        chat: ChatRefView,
+        text: String,
+    },
     ImportAttachment {
         scope: ChatRefView,
         filename: String,
         bytes: Vec<u8>,
     },
-    /// Deletes `filename` from `scope`'s attachments folder (sent once).
-    ///
-    /// Resolves when settled: the desktop answered or the call failed.
     DeleteAttachment {
         scope: ChatRefView,
         filename: String,
     },
-    // ---- The composer (P5c) ----
-    /// The host reads the composer from the core: the settings catalog is
-    /// read when the selected chat changes from now on.
-    ///
-    /// Resolves when applied.
     EnableComposer,
-    /// Reads the selected chat's settings catalog, or shares the read in
-    /// flight for it. With `report` the outcome shows as the catalog error
-    /// (`loadSettings`); without, the failure is returned
-    /// (`DeviceChatSettings.load`).
-    ///
-    /// Resolves when settled: the read finished (at once without a
-    /// selection).
-    LoadSettings { report: bool },
-    /// The host's listener ran with `chat` showing this model and harness
-    /// (bridge-form JSON) and running state (`_syncSettings`): a change
-    /// reads the catalog, unless a read for that chat was in flight when
-    /// the state showed.
-    ///
-    /// Resolves when applied.
+    LoadSettings {
+        report: bool,
+    },
     SyncSettings {
         chat: ChatRefView,
         model_json: String,
         harness_json: String,
         running: bool,
     },
-    /// Forgets the catalog (offline).
-    ///
-    /// Resolves when applied.
     InvalidateSettings,
-    /// Shows `pick` at once and saves it after the picks before it, each
-    /// with one `chat:command` (`Changed`: whether it was saved for the
-    /// shown chat).
-    ///
-    /// Resolves when settled: the desktop answered, the pick was dropped
-    /// (the chat or connection changed, or an earlier write was
-    /// uncertain) or refused.
     ChangeSetting {
         chat: ChatRefView,
         pick: super::composer::SettingsPick,
     },
-    /// Drops the queued picks (a new tab or selection).
-    ///
-    /// Resolves when applied.
     InvalidatePicks,
-    /// `chat.set_model` once, after the catalog check (`Saved`).
-    ///
-    /// Resolves when settled: the desktop answered or the call failed.
     SelectModel {
         chat: ChatRefView,
         id: String,
         provider: String,
         harness: Option<String>,
     },
-    /// `chat.patch_tab_settings` once with `patch_json` (`Saved`).
-    ///
-    /// Resolves when settled: the desktop answered or the call failed.
     PatchSettings {
         chat: ChatRefView,
         patch_json: String,
     },
-    /// Answers a pending question (`answers_json`: the answer maps), once.
-    ///
-    /// Resolves when settled: the desktop answered (`Saved`) or the call
-    /// failed.
     Answer {
         chat: ChatRefView,
         request_id: String,
         answers_json: String,
     },
-    /// Dismisses a pending question, once.
-    ///
-    /// Resolves when settled: the desktop answered (`Saved`) or the call
-    /// failed.
     DismissQuestion {
         chat: ChatRefView,
         request_id: String,
     },
-    /// Forks `chat` at a message, with ids kept per `(chat, message)`
-    /// until the fork opens (`Forked`: the host opens it).
-    ///
-    /// Resolves when settled: the desktop confirmed the fork or the call
-    /// failed.
     Fork {
         chat: ChatRefView,
         at_message_id: String,
     },
-    /// The fork opened: the next fork at that message is a new one.
-    ///
-    /// Resolves when applied.
     ForkOpened {
         chat: ChatRefView,
         at_message_id: String,
     },
-    /// Reads a composer catalog for the chat `scope` captured
-    /// (`Inventory`, `PluginCatalog` or `Selections`); fails when the
-    /// shown chat no longer matches it.
-    ///
-    /// Resolves when settled: the reads finished or failed.
     LoadComposerSource {
         source: super::composer::ComposerSource,
         scope: super::composer::SourceScopeView,
     },
 }
-
-/// What the host rethrows a failure as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatFailureKind {
-    /// A `DeviceLinkException` with the message.
     Link,
-    /// A `DesktopIpcRefusal`: the desktop refused.
     Refused,
-    /// A `DesktopIpcNotSent`: nothing reached the desktop.
     NotSent,
-    /// A `DeviceChatCreationNotSent`: no work entry was sent.
     CreationNotSent,
-    /// Another error; the host words it.
     Other,
 }
-
-/// A send attempt (`DeviceChatPendingSend`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSendView {
     pub chat: ChatRefView,
@@ -276,66 +144,60 @@ pub struct PendingSendView {
     pub dictated: bool,
     pub attachment_paths: Vec<String>,
 }
-
-/// What a settled intent produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatOutcome {
-    /// The requested selection survived its reads.
-    Opened { selected: bool, generation: u64 },
-    /// The computer accepted the send, or may have (`accepted: false`).
-    Sent { accepted: bool },
-    /// A chat or tab was created; the host opens it.
-    Created { chat: ChatRefView },
-    /// The computer stored the file at `path`.
+    Opened {
+        selected: bool,
+        generation: u64,
+    },
+    Sent {
+        accepted: bool,
+    },
+    Created {
+        chat: ChatRefView,
+    },
     Stored {
         filename: String,
         path: String,
         size: i64,
     },
-    /// A settings pick was saved for the shown chat (`applied`) or not.
-    Changed { applied: bool },
-    /// A settings command or a decision applied at `revision`.
-    Saved { revision: i64 },
-    /// A fork was created; the host opens it.
-    Forked { chat: ChatRefView },
-    /// The invocable rows; `unsettled` when a later load can change them.
+    Changed {
+        applied: bool,
+    },
+    Saved {
+        revision: i64,
+    },
+    Forked {
+        chat: ChatRefView,
+    },
     Inventory {
         commands: Vec<super::composer::CommandRowView>,
         unsettled: bool,
     },
-    /// The plugin picker's catalog, in bridge-form JSON
-    /// (`ComposerPluginCatalog.fromJson`'s input).
-    PluginCatalog { json: String },
-    /// The chat's plugin selections in bridge-form JSON, if any.
-    Selections { json: Option<String> },
+    PluginCatalog {
+        json: String,
+    },
+    Selections {
+        json: Option<String>,
+    },
 }
-
-/// A draft as shown; `""` is none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftView {
-    /// `"<project>/<worktree>/<chat>"`.
     pub key: String,
     pub text: String,
 }
-
-/// A failure the host rethrows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatFailure {
     pub message: String,
     pub kind: ChatFailureKind,
-    /// A refusal's desktop code.
     pub code: Option<String>,
 }
-
-/// How a requested intent ended. Frames from `revision` on show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSettled {
     pub revision: u64,
     pub failure: Option<ChatFailure>,
     pub outcome: Option<ChatOutcome>,
 }
-
-/// A chat tab as the chat screen lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatTabView {
     pub id: String,
@@ -344,8 +206,6 @@ pub struct ChatTabView {
     pub running: bool,
     pub needs_input: bool,
 }
-
-/// The selected chat's header.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatHeaderView {
     pub revision: i64,
@@ -361,7 +221,6 @@ pub struct ChatHeaderView {
     pub has_older: bool,
     pub total_messages: i64,
     pub tabs: Vec<ChatTabView>,
-    /// The worktree's open file tabs, in tab order (P6).
     pub file_tabs: Vec<super::files::FileTabView>,
     pub has_messages: bool,
     pub model: Option<String>,
@@ -372,51 +231,23 @@ pub struct ChatHeaderView {
     pub plugin_selection_count: Option<u32>,
     pub feedback_turns: Vec<FeedbackTurnView>,
     pub feedback_seeds: Vec<FeedbackSeedView>,
-    /// The chat's pending questions (P5c).
     pub questions: Vec<super::composer::QuestionView>,
-    /// The chat's Bot, display only; `None` outside a Bot or from a
-    /// computer that predates it.
     pub bot: Option<BotIdentityView>,
-    /// The next prompt suggestion the empty composer offers as its
-    /// placeholder; `None` when there is none to offer.
     pub prompt_suggestion: Option<String>,
 }
-
-/// A Bot glyph's identity color.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotColorView {
-    /// A theme color key (`neutral`, `categorical-1` to `categorical-6`).
     Theme { key: String },
-    /// Lowercase `#rrggbb`.
     Custom { hex: String },
 }
-
-/// A Bot's avatar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotGlyphView {
-    /// The product's default mark.
     Default,
-    Icon {
-        name: String,
-        color: BotColorView,
-    },
-    Emoji {
-        emoji: String,
-        color: BotColorView,
-    },
-    /// Standard base64 image bytes; a decode failure shows the default mark.
-    Image {
-        media_type: String,
-        data: String,
-    },
-    /// An image the cloud stores at this https URL (CAN-10020); while it
-    /// loads, or when it can't, the default mark shows.
-    ImageUrl {
-        url: String,
-    },
+    Icon { name: String, color: BotColorView },
+    Emoji { emoji: String, color: BotColorView },
+    Image { media_type: String, data: String },
+    ImageUrl { url: String },
 }
-
-/// The Bot a chat belongs to, display only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotIdentityView {
     pub bot_id: String,
@@ -509,17 +340,12 @@ pub struct AttachmentView {
     pub filename: String,
     pub media_type: String,
 }
-
-/// A message part; `data_json` is its payload in bridge form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartView {
     pub kind: String,
     pub tool_family: Option<String>,
     pub data_json: Option<String>,
 }
-
-/// A presented message (`ChatMessage` of the selected chat). An entry never changes: a new
-/// version of a message is a new `uid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageView {
     pub uid: u64,
@@ -533,16 +359,12 @@ pub struct MessageView {
     pub continues_turn: bool,
     pub parts: Vec<PartView>,
 }
-
-/// A presented message's place in the transcript, with what turn feedback
-/// reads of it whether or not a row materializes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageRef {
     pub uid: u64,
     pub id: String,
     pub role: Option<ChatRole>,
     pub continues_turn: bool,
-    /// `hasRenderableContent`.
     pub renderable: bool,
 }
 
@@ -552,8 +374,6 @@ pub struct ToolResultView {
     pub content: String,
     pub is_error: bool,
 }
-
-/// One turn's tool results; rows name them by `turn` and `rev`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResultsView {
     pub turn: u64,
@@ -620,15 +440,14 @@ pub struct StepRef {
     pub uid: u64,
     pub index: u32,
 }
-
-/// A feed row (`TranscriptRow`); messages are named by `uid`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FeedRow {
     Message {
         uid: u64,
         results: Option<ResultsRef>,
         streaming_spinner: bool,
         parts: bool,
+        words: bool,
     },
     Run {
         run_key: String,
@@ -656,20 +475,21 @@ pub enum FeedRow {
         turn_key: String,
         at_message_id: String,
     },
+    Visual {
+        message_id: String,
+        tool_use_id: String,
+        visual: super::visuals::VisualRefView,
+    },
 }
-
-/// A row and its feed key. `keyed` is false for a row Dart drew without a
-/// key; its feed key is a stand-in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FeedItem {
     pub key: String,
     pub keyed: bool,
     pub row: FeedRow,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FeedOp {
-    /// Inserts or replaces `item` after `after` (`None`: first).
     Upsert {
         after: Option<String>,
         item: FeedItem,
@@ -678,11 +498,7 @@ pub enum FeedOp {
         key: String,
     },
 }
-
-/// The feed's changes since the subscriber's previous frame. On `reset`
-/// everything it held is replaced: `messages`, `order` and `results` are
-/// complete and `ops` upsert every row in order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FeedFrame {
     pub reset: bool,
     pub messages: Vec<MessageView>,
@@ -690,21 +506,15 @@ pub struct FeedFrame {
     pub results: Vec<ToolResultsView>,
     pub ops: Vec<FeedOp>,
 }
-
-/// The selection's part of a frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectionFrame {
     pub chat: ChatRefView,
-    /// A new selection: drop what was held.
     pub reset: bool,
     pub header: ChatHeaderView,
     pub feed: FeedFrame,
 }
-
-/// One frame of the read path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatFrame {
-    /// The snapshot revision this frame shows.
     pub revision: u64,
     pub generation: u64,
     pub connected: bool,
@@ -714,23 +524,14 @@ pub struct ChatFrame {
     pub hydrating: bool,
     pub ready: bool,
     pub error: Option<String>,
-    /// Bumped by every write of `error`, a clear included.
     pub error_revision: u64,
     pub selected: Option<SelectionFrame>,
-    /// A send is in flight.
     pub sending: bool,
-    /// The unconfirmed send of this computer.
     pub pending_send: Option<PendingSendView>,
-    /// The last send accepted or confirmed.
     pub confirmed_send: Option<PendingSendView>,
     pub successful_turns: Vec<String>,
-    /// Drafts changed since this subscriber's previous frame (all on the
-    /// first frame).
     pub drafts: Vec<DraftView>,
-    /// The host's last `ChatIntent::SetDraft` `seq` applied.
     pub draft_seq: u64,
-    /// The composer, when it changed since this subscriber's previous
-    /// frame (always on the first).
     pub composer: Option<super::composer::ComposerView>,
 }
 
@@ -1288,11 +1089,13 @@ impl From<cc_core::FeedRow> for FeedRow {
                 results,
                 streaming_spinner,
                 parts,
+                words,
             } => Self::Message {
                 uid,
                 results: results.map(|x| x.into()),
                 streaming_spinner,
                 parts,
+                words,
             },
             cc_core::FeedRow::Run {
                 run_key,
@@ -1334,6 +1137,15 @@ impl From<cc_core::FeedRow> for FeedRow {
                 turn_key,
                 at_message_id,
             },
+            cc_core::FeedRow::Visual {
+                message_id,
+                tool_use_id,
+                visual,
+            } => Self::Visual {
+                message_id,
+                tool_use_id,
+                visual: visual.into(),
+            },
         }
     }
 }
@@ -1360,17 +1172,11 @@ impl From<ChatRefView> for cc_core::ChatRefView {
         }
     }
 }
-
-/// A recent chat as the phone saved it: its newest messages as a full
-/// feed frame (`reset`), shown until the chat's live transcript replaces
-/// them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SavedTranscriptView {
     pub chat: ChatRefView,
     pub feed: FeedFrame,
 }
-
-/// One computer's chat read path. Built by `AccountService.chats`.
 #[frb(opaque)]
 #[derive(Clone)]
 pub struct ChatsService {
@@ -1381,39 +1187,35 @@ impl ChatsService {
     pub(crate) fn new(inner: cc_core::ChatsService) -> Self {
         Self { inner }
     }
-    /// The computer's worktree activity and changed-file diffs (P6),
-    /// whose chat todos follow this read path's selection. Each lives
-    /// until its `ActivityIntent.close`.
     #[frb(sync)]
     pub fn activity(&self) -> super::activity::ActivityService {
         super::activity::ActivityService::new(self.inner.activity())
     }
-    /// The computer's pipelines and the work drawers of its mounted chats
-    /// (P7), whose feed panels and drawers follow this read path's chat.
-    /// Each lives until its `PipelinesIntent.close`.
     #[frb(sync)]
     pub fn pipelines(&self) -> super::pipelines::PipelinesService {
         super::pipelines::PipelinesService::new(self.inner.pipelines())
     }
-    /// The files this read path's chats have open (P6), read on its
-    /// surface: the Orchestrator chat's on `app-advisor`.
     #[frb(sync)]
     pub fn files(&self) -> super::files::FilesService {
         super::files::FilesService::new(self.inner.files())
     }
-    /// Chat `chat_key` (`projectId/worktreeId/id`) as the phone saved it
-    /// when this read path started; none on the Orchestrator's surface.
     #[frb(sync)]
-    pub fn saved_transcript(&self, chat_key: String) -> Option<SavedTranscriptView> {
+    pub fn show_visuals(&self, shown: bool) {
+        self.inner.show_visuals(shown);
+    }
+    #[frb(sync)]
+    pub fn visuals(&self) -> super::visuals::VisualsService {
+        super::visuals::VisualsService::new(self.inner.visuals())
+    }
+    #[frb(sync)]
+    pub fn saved_transcript(&self, chat_key: String, visuals: bool) -> Option<SavedTranscriptView> {
         self.inner
-            .saved_transcript(chat_key)
+            .saved_transcript(chat_key, visuals)
             .map(|saved| SavedTranscriptView {
                 chat: saved.chat.into(),
                 feed: saved.feed.into(),
             })
     }
-    /// The current state as a full frame, then changes, at most one frame
-    /// per 33 ms.
     pub fn watch(&self, sink: StreamSink<ChatFrame>) {
         let mut frames = self.inner.watch();
         handler::runtime().spawn(async move {
@@ -1424,20 +1226,14 @@ impl ChatsService {
             }
         });
     }
-    /// Queues `intent`; its outcome is not reported.
     #[frb(sync)]
     pub fn send(&self, intent: ChatIntent) {
         self.inner.send(intent.into());
     }
-    /// Queues `intent` and returns the ticket `settled` takes.
     #[frb(sync)]
     pub fn request(&self, intent: ChatIntent) -> u64 {
         self.inner.request(intent.into())
     }
-    /// The outcome of a requested intent; frames from its `revision` on
-    /// show it. Fails when the core shut down, and `account_changed` once
-    /// the account the service was opened in was left, also while the
-    /// intent ran.
     pub async fn settled(&self, ticket: u64) -> Result<ChatSettled, CoreFailure> {
         self.inner
             .settled(ticket)

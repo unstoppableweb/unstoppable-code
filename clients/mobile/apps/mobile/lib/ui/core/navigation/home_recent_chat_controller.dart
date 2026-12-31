@@ -5,8 +5,6 @@ import 'package:flutter/widgets.dart';
 import 'home_recent_chats.dart';
 import 'home_recent_chat_loading.dart';
 
-/// Reveals the chosen chat immediately, then binds its live page after the
-/// outgoing screen unmounts. A newer choice cancels an unfinished open.
 class HomeRecentChatController extends ChangeNotifier {
   Widget? get page => _page;
   bool get preparing => _page is HomeRecentChatLoading;
@@ -63,8 +61,6 @@ class HomeRecentChatController extends ChangeNotifier {
     _page = null;
     if (notify && hadPage && !_disposed) notifyListeners();
     if (closed != null) {
-      // Unmount the outgoing screen before releasing its model's selection.
-      // Its dispose must not hide a new chat using the same connection.
       unawaited(
         WidgetsBinding.instance.endOfFrame.then((_) => closed.complete()),
       );

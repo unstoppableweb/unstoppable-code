@@ -2,22 +2,16 @@ import 'dart:async';
 
 import 'package:mobile/services/speech_recognizer.dart';
 
-/// Scripted [SpeechRecognizer]: tests hold the callbacks the controller
-/// registers and push transcripts, statuses, and errors through them.
 final class FakeSpeechRecognizer implements SpeechRecognizer {
   FakeSpeechRecognizer({bool available = true})
     : initialization = available
           ? SpeechRecognizerInitialization.ready
           : SpeechRecognizerInitialization.permissionDenied;
 
-  /// What [initialize] resolves to.
   SpeechRecognizerInitialization initialization;
 
-  /// When set, [initialize] throws this instead of resolving.
   Object? initializeError;
 
-  /// When set, [initialize] waits on it before resolving, so a caller can
-  /// hold the controller in its connecting state until [releaseInitialize].
   Future<void> Function()? initializeGate;
   Completer<void>? _gate;
 
@@ -74,28 +68,20 @@ final class FakeSpeechRecognizer implements SpeechRecognizer {
     _onStatus?.call(SpeechRecognizerStatus.done);
   }
 
-  /// Delivers an interim transcript for the open session.
   void emitInterim(String words) {
     _onResult!(SpeechTranscript(words, isFinal: false));
   }
 
-  /// Ends the current segment the way Android does after a pause: the
-  /// segment's words are settled, the session stays open, and the next
-  /// results describe a new phrase.
   void emitSegmentEnd(String words) {
     _onResult!(SpeechTranscript(words, isFinal: false, isSegmentEnd: true));
   }
 
-  /// Delivers the session's final transcript. Tests emit `done` separately
-  /// when the platform has actually finished closing the recognizer.
   void emitFinal(String words) {
     final onResult = _onResult!;
     _onResult = null;
     onResult(SpeechTranscript(words, isFinal: true));
   }
 
-  /// Ends the session the way the platform does after silence: no final
-  /// result, just the closing edges.
   void emitTimeout() {
     _onResult = null;
     _onStatus?.call(SpeechRecognizerStatus.notListening);
@@ -111,7 +97,6 @@ final class FakeSpeechRecognizer implements SpeechRecognizer {
     _onStatus?.call(SpeechRecognizerStatus.done);
   }
 
-  /// Models a platform callback already queued before cancellation completed.
   void emitLateInterim(String words) {
     _lastResult!(SpeechTranscript(words, isFinal: false));
   }

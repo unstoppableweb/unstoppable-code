@@ -7,7 +7,6 @@ import 'package:mobile/ui/features/stats/views/widgets/stats_palette.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_share_list.dart';
 
-/// Tool calls by category, largest first, each with its share of the calls.
 class ToolsTab extends StatelessWidget {
   const ToolsTab({super.key, required this.usage});
 

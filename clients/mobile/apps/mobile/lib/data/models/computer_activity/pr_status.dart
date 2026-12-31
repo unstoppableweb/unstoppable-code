@@ -22,8 +22,6 @@ class RemoteWorktreePr {
 
   final String? repoId;
 
-  /// False only in incoming partial observations. The session store retains
-  /// that repository's previous PR instead of publishing this placeholder.
   final bool lookupAvailable;
   final int? prNumber;
   final String? url;
@@ -52,45 +50,26 @@ class RemoteWorktreePr {
         ?.toInt(),
   );
 
-  /// Wire `'open' | 'merged' | 'closed' | 'draft'` (open set).
   final String state;
   final String? title;
   final String? baseRefName;
 
-  /// Aggregate CI state: `'passing' | 'failing' | 'pending' | 'neutral' |
-  /// 'none'` (open set).
   final String? checkStatus;
 
-  /// Every CI check in the desktop's (name) order. Empty when the PR has no
-  /// checks or the data came from `lastKnownPrStatus`.
   final List<RemotePrCheck> checks;
 
-  /// Review state: `'approved' | 'changes-requested' | 'pending'` (open
-  /// set). Wire `'none'` is normalized to null — the contract says readers
-  /// treat absent and `'none'` identically.
   final String? reviewStatus;
 
-  /// Host mergeability, independent of aggregate checks and reviews.
   final bool? mergeReady;
   final bool? hasConflicts;
   final int? commentCount;
 
-  /// Count of unresolved review threads. When present it supersedes
-  /// [commentCount] for attention badges — resolved comments are not
-  /// actionable (desktop/web portal-badge parity).
   final int? unresolvedReviewThreadCount;
 
-  /// GitHub merge queue state. Only worktree rows carry it; null means
-  /// unknown, and live `pr_status` updates keep the row's value
-  /// ([carryOverMergeQueue]).
   final RemotePrMergeQueue? mergeQueue;
 
-  /// Queue membership applies only to an open PR: merged and closed states
-  /// win over a stale queue value.
   bool get isInMergeQueue => state == 'open' && mergeQueue?.inQueue == true;
 
-  /// Overview summaries omit check rows and host merge readiness. Keep them
-  /// only for the same PR and aggregate result.
   RemoteWorktreePr inheritChecks(RemoteWorktreePr previous) {
     if (checks.isNotEmpty ||
         url == null ||
@@ -138,8 +117,6 @@ class RemoteWorktreePr {
       );
 }
 
-/// Semantic equality across action reads, pushed observations and overview rows.
-/// Single-repo producers may use different repository aliases for the same PR.
 bool sameRemotePrStatuses(
   List<RemoteWorktreePr>? a,
   List<RemoteWorktreePr>? b,

@@ -22,8 +22,6 @@ import 'rust_composer.dart' show modelOptions;
 import 'rust_writes.dart' show homeContextId;
 import 'view_revisions.dart';
 
-/// What [controller] shows for [context] now: the inventory the core
-/// resolves Home's choices against.
 core.HomeInventoryView homeInventory(
   ComputerConnectController controller,
   WorkspaceContext context,
@@ -63,10 +61,6 @@ ProviderAvailability? _availability(core.ProviderAvailabilityView? v) =>
         copilot: v.copilot,
       );
 
-/// One computer's Home on the core's [core.HomeService] (final sweep): the
-/// core resolves the choices, admits launches, observes their delivery and
-/// runs each new task's flow. This class applies its views and settles its
-/// intents after the view that shows them (read-your-writes).
 final class RustHome implements ComputerHomeFlows {
   RustHome(this.service) {
     _views = service.watch().listen(
@@ -92,7 +86,6 @@ final class RustHome implements ComputerHomeFlows {
     }
   }
 
-  /// Settles [intent] once the view that shows it arrived.
   Future<core.HomeOutcome> settle(core.HomeIntent intent) async {
     if (_disposed) throw StateError('Home disposed.');
     final core.HomeSettled settled;
@@ -147,9 +140,6 @@ final class RustHome implements ComputerHomeFlows {
   }
 }
 
-/// Home's composer choices on the core (`ComputerChatHomeModel`). It tells
-/// the core what the controller shows whenever it notifies, sends the
-/// choices and passes the core's view through.
 final class RustComputerChatHomeModel extends ChangeNotifier
     implements ComputerChatHomeModel {
   RustComputerChatHomeModel(this.home, this.controller, this.context)
@@ -191,7 +181,6 @@ final class RustComputerChatHomeModel extends ChangeNotifier
         inventory: homeInventory(controller, context),
       ),
     );
-    // The project and worktree lists come from the controller.
     notifyListeners();
   }
 
@@ -285,16 +274,11 @@ final class RustComputerChatHomeModel extends ChangeNotifier
   }
 }
 
-/// A launch's delivery in the core: the new task tracks its first message
-/// with it.
 final class RustChatDelivery implements DeviceChatDelivery {
   const RustChatDelivery(this.id);
   final int id;
 }
 
-/// Home's launcher on the core (`ComputerHomeLauncher`): the core admits
-/// launches, saves the choices and drafts, observes delivery and clears a
-/// confirmed draft. The composer drafts' text controllers stay here.
 final class RustComputerHomeLauncher extends ChangeNotifier
     implements ComputerHomeLauncher {
   RustComputerHomeLauncher(
@@ -318,7 +302,6 @@ final class RustComputerHomeLauncher extends ChangeNotifier
     final next = home.view?.launcher;
     if (_disposed || next == null || next == _view) return;
     _view = next;
-    // A confirmed launch clears its draft if the composer still shows it.
     if (next.draftClear case final clear? when clear.seq > _cleared) {
       _cleared = clear.seq;
       final draft = _drafts.existing(clear.context);
@@ -366,8 +349,6 @@ final class RustComputerHomeLauncher extends ChangeNotifier
       _ => null,
     };
     if (launch == null) return null;
-    // The inventory may have changed while the core admitted the launch. A
-    // missing worktree must not become null: that creates a new one.
     final scope = controller.scopeFor(choices.context);
     final project = scope.projects
         .where((p) => p.id == launch.projectId)
@@ -443,7 +424,6 @@ final class RustComputerHomeLauncher extends ChangeNotifier
   }
 }
 
-/// The creation attempt as the core reports it.
 final class _ViewAttempt implements DeviceWorktreeAttempt {
   const _ViewAttempt(this.projectId, this.worktreeId, this.canRetry);
   @override
@@ -454,10 +434,6 @@ final class _ViewAttempt implements DeviceWorktreeAttempt {
   final bool canRetry;
 }
 
-/// A new task on the core (`DeviceNewTaskModel`). The core decides each
-/// step and every check, error and retry; this model takes the steps only
-/// the host can take through its chat model and overview (they hold the
-/// selection and its generation) and reports how they went.
 final class RustDeviceNewTaskModel extends ChangeNotifier
     implements DeviceNewTaskModel {
   RustDeviceNewTaskModel(
@@ -584,11 +560,6 @@ final class RustDeviceNewTaskModel extends ChangeNotifier
   Future<void> retryCreation() =>
       _drive(core.HomeIntent.retry(task: id, text: draft));
 
-  /// Settles [intent], taking each host step the core asks for. The core
-  /// waits for the report of every step it asked for, also once the route
-  /// left: a step already taken (a send the computer may have) reports how
-  /// it went, so the core reconciles Home's files or deletes their uploaded
-  /// copies. A closed task takes no other chat action.
   Future<void> _drive(core.HomeIntent intent) async {
     var next = intent;
     while (true) {
@@ -613,11 +584,8 @@ final class RustDeviceNewTaskModel extends ChangeNotifier
     }
   }
 
-  /// The steps after a send the computer may have, which Dart's send also
-  /// took once disposed: Home's files are spent and the sent draft clears.
   static bool _settlesSend(core.TaskStep step) => step is core.TaskStep_Sent;
 
-  /// A step the core asked for before it learned the route left.
   core.TaskStepResult _notTaken() => core.TaskStepResult(
     failure: const core.TaskFailure(
       kind: core.TaskFailureKind.other,

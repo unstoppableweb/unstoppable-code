@@ -12,8 +12,6 @@ String _sectionTitle(ComposerPluginKind kind) => switch (kind) {
   ComposerPluginKind.mcpServer => 'MCP servers',
 };
 
-/// Opens the plugins sheet for [source], as the `+` sheet's Plugins row and
-/// `/plugins` do. The sheet's controller lives as long as the sheet.
 Future<void> showComposerPluginsSheet(
   BuildContext context,
   ComposerPluginsSource source,
@@ -22,7 +20,6 @@ Future<void> showComposerPluginsSheet(
   showDragHandle: true,
   isScrollControlled: true,
   useSafeArea: true,
-  // The route leaves the bottom inset to its content.
   builder: (_) => SafeArea(child: _ComposerPluginsSheet(source: source)),
 );
 

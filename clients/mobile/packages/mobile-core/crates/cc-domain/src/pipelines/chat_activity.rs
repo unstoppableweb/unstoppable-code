@@ -1,14 +1,10 @@
-//! `device_link/pipelines/chat_activity.dart`: which chat turn each
-//! receipt-backed run belongs to, and the receipts a chat carries.
 use super::run::{Run, compare_recency};
 use crate::chat::{ChatRef, Message};
 use crate::dart::{Dv, DvMap};
-use crate::feed::{FeedText, Role, hidden, present};
+use crate::feed::{FeedText, ReplyContext, Role, hidden, present};
 
-/// One turn's runs, newest first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnRuns {
-    /// The user message that opened the turn.
     pub turn: String,
     pub runs: Vec<Run>,
 }
@@ -26,15 +22,11 @@ fn blocks(raw: &DvMap) -> Vec<&DvMap> {
     }
 }
 
-/// `devicePipelineChatActivity`: tool-result receipts belong to the tool's
-/// opening user turn; runs the desktop attributes to a turn of this chat
-/// join it. `None` where Dart threw (a visible message without a valid id).
 pub fn chat_activity<'a>(
     chat: &ChatRef,
     messages: &[Message],
     runs: impl IntoIterator<Item = &'a Run>,
 ) -> Option<Vec<TurnRuns>> {
-    // `byId`: root, visible runs of this worktree, the last per id.
     let mut by_id: Vec<&Run> = Vec::new();
     for run in runs {
         if run.hidden
@@ -74,10 +66,11 @@ pub fn chat_activity<'a>(
     let text = FeedText {
         additional: String::new(),
     };
+    let context = ReplyContext::default();
     let mut owners: Vec<(String, String)> = Vec::new();
     let mut turn: Option<String> = None;
     for raw in messages.iter().filter(|m| !hidden(&m.raw)) {
-        let message = present(raw, &text, &Default::default())?;
+        let message = present(raw, &text, &Default::default(), context)?;
         if message.role == Some(Role::User) && !message.continues_turn {
             turn = Some(message.id.clone());
         }
@@ -122,8 +115,6 @@ pub fn chat_activity<'a>(
     )
 }
 
-/// `devicePipelineReceiptIds`: every run id a visible message's receipts
-/// name.
 pub fn receipt_ids_of(chat: &ChatRef, messages: &[Message]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for message in messages.iter().filter(|m| !hidden(&m.raw)) {
@@ -138,7 +129,6 @@ pub fn receipt_ids_of(chat: &ChatRef, messages: &[Message]) -> Vec<String> {
     out
 }
 
-/// `_receiptIds(ref, block)`.
 fn receipt_ids(chat: &ChatRef, block: &DvMap) -> Vec<String> {
     if !block.get("type").is_str("tool_result") || block.get("isError").is_true() {
         return Vec::new();

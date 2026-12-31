@@ -9,16 +9,6 @@ import '../account_model.dart';
 import '../usage_model.dart';
 import 'same_name.dart';
 
-/// The selected computer's provider usage over the Rust core's
-/// [core.ProviderUsageService]. The core follows the account's selection,
-/// reads usage, applies pushes, retries failed reads and words every label
-/// and failure; this model maps the latest [core.UsageView] to
-/// [ProviderUsageSource] and forwards refreshes. The mapping exists because
-/// Account's usage screens read the app's `RemoteControlProviderUsage*` types,
-/// which Remote Control shares; enums map by name.
-///
-/// When the core did not open, the source opens it again once [account]
-/// is ready, that is once the account's own retry opened it.
 final class RustProviderUsageSource extends ChangeNotifier
     implements ComputerUsageModel {
   RustProviderUsageSource({required this.open, required this.account}) {
@@ -70,7 +60,6 @@ final class RustProviderUsageSource extends ChangeNotifier
     notifyListeners();
   }
 
-  /// Changes whenever the core's selected computer does.
   @override
   Object? get scopeKey => _view?.scope;
 
@@ -224,7 +213,6 @@ OpenCodeAccountSnapshot _openCodeOf(core.OpenCodeAccounts o) =>
               for (final a in p.accounts)
                 OpenCodeAccount(
                   label: a.label,
-                  // Named differently (`oAuth`, `external_`).
                   method: switch (a.method) {
                     core.OpenCodeMethod.key => OpenCodeAccountMethod.key,
                     core.OpenCodeMethod.oAuth => OpenCodeAccountMethod.oauth,

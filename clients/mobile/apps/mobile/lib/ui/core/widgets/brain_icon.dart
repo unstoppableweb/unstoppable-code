@@ -1,12 +1,5 @@
 import 'package:flutter/material.dart';
 
-/// The canonical Canopy thinking glyph — the two-lobed line-art brain shared
-/// by the desktop (`ThinkingIcon` / `IconBrain2`) and web composers — drawn
-/// from the same 24-viewBox SVG path data. Material has no brain glyph, so
-/// this is a direct port rather than an `Icons.*` stand-in.
-///
-/// Stroke color defaults to the ambient [IconTheme] color, matching how
-/// `Icon` resolves `currentColor`.
 class BrainIcon extends StatelessWidget {
   const BrainIcon({super.key, this.size = 14, this.color});
 
@@ -30,7 +23,6 @@ class _BrainPainter extends CustomPainter {
 
   final Color color;
 
-  // packages/ui-shared/src/icons/ThinkingIcon.tsx path data (24 viewBox).
   static const List<String> _paths = [
     'M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588'
         'A4 4 0 1 0 12 18Z',
@@ -39,7 +31,6 @@ class _BrainPainter extends CustomPainter {
     'M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4',
   ];
 
-  /// Parsed once — the path data is const, and `paint` runs per frame.
   static final List<Path> _parsedPaths = [
     for (final data in _paths) _parseSvgPath(data),
   ];
@@ -49,9 +40,6 @@ class _BrainPainter extends CustomPainter {
     final scale = size.shortestSide / 24;
     final paint = Paint()
       ..style = PaintingStyle.stroke
-      // ViewBox units: the canvas scale below converts to logical pixels.
-      // (Scaling here too would double-apply the transform and render the
-      // stroke near-hairline.)
       ..strokeWidth = 1.5
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
@@ -70,10 +58,6 @@ class _BrainPainter extends CustomPainter {
 
 final RegExp _svgNumber = RegExp(r'[+-]?(?:\d*\.\d+|\d+\.?)(?:[eE][+-]?\d+)?');
 
-/// Minimal SVG path parser covering the command set the brain glyph uses:
-/// absolute/relative moves (`M`/`m`), elliptical arcs (`A`/`a`, including
-/// implicit repeats), and close (`Z`/`z`). Arcs map directly onto
-/// [Path.arcToPoint], which implements the SVG endpoint-arc semantics.
 Path _parseSvgPath(String data) {
   final path = Path();
   var x = 0.0;

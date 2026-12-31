@@ -29,13 +29,6 @@ import 'package:mobile/ui/core/files/changed_files_load_status.dart';
 import 'package:mobile/ui/core/activity/pipeline_run_dot_track.dart';
 import 'package:mobile/ui/core/activity/pr_checks_list.dart';
 
-/// Right-hand drawer for a worktree chat, mirroring the web portal's
-/// ACTIVITY / FILES sidebar: activity cards (summary, PRs, changed files,
-/// plans, scripts, pipeline & hook runs) and the worktree's changed files.
-///
-/// All list data is read from the already-fetched worktree-scoped snapshot;
-/// the only extra Portal round trip is the on-demand per-file diff read
-/// when a changed-file row is tapped ([RemoteFileDiffScreen]).
 class WorktreeActivitySidebar extends StatefulWidget {
   const WorktreeActivitySidebar({
     super.key,
@@ -52,6 +45,7 @@ class WorktreeActivitySidebar extends StatefulWidget {
     this.onRetryChangedFiles,
     required this.onOpenDiff,
     this.onBrowseFiles,
+    this.onOpenPreview,
     this.onOpenPipelinePicker,
     this.onOpenPipelineRun,
     this.pipelineRuns,
@@ -62,31 +56,23 @@ class WorktreeActivitySidebar extends StatefulWidget {
   final WorktreeActivityContext worktree;
   final RemoteWorktreeActivity activity;
 
-  /// The chat the drawer was opened from; scopes the Todos card to that
-  /// conversation (web parity), falling back to all chats when absent.
   final String? selectedChatId;
   final String? todoUnavailableReason;
 
-  /// Invoked with the hook key and the DESIRED paused state when the user
-  /// taps a hook's pause/resume toggle. Null hides the toggles (read-only).
   final void Function(String hookKey, bool paused)? onSetHookPaused;
   final RemotePrActionRunner? runPrAction;
 
-  /// Live PR creation/merge progress for this worktree, pushed by the desktop
-  /// over `pr_status`. Null when nothing is in flight or the host is older
-  /// than the feed; the card then falls back to its flat status line.
   final RemotePrProgressState? prProgress;
   final List<RemotePrRepo>? cachedPrRepos;
   final bool cachedPrBusy;
 
-  /// Whether [activity]'s changed files are loading, loaded, or failed to
-  /// load; the Files tab never shows a list it cannot confirm as empty.
   final ChangedFilesLoadStatus changedFilesStatus;
   final VoidCallback? onRetryChangedFiles;
   final ValueChanged<RemoteChangedFile> onOpenDiff;
 
-  /// Opens the worktree's file browser; null hides its row.
   final VoidCallback? onBrowseFiles;
+
+  final VoidCallback? onOpenPreview;
   final VoidCallback? onOpenPipelinePicker;
   final ValueChanged<RemotePipelineRun>? onOpenPipelineRun;
   final List<RemotePipelineRun>? pipelineRuns;
@@ -100,24 +86,15 @@ class WorktreeActivitySidebar extends StatefulWidget {
 }
 
 class _WorktreeActivitySidebarState extends State<WorktreeActivitySidebar> {
-  /// Check-list expand/collapse choices by repository and PR. The drawer
-  /// owns them so a list that leaves the tree (a failed refresh, the Files
-  /// tab) keeps its user's choice; closing the drawer discards them.
   final Map<String, bool> _checksExpanded = {};
 
   @override
   Widget build(BuildContext context) {
-    // Flutter's 304 default was set for a rail beside a wide app; on a phone
-    // it wastes a third of the screen. Near-full-bleed, capped so a tablet
-    // does not get one enormous column.
     final width = MediaQuery.sizeOf(context).width * 0.88;
     return Drawer(
       width: width > 420 ? 420 : width,
-      // The chat's snack bars draw beneath the open drawer; a messenger of
-      // its own shows the drawer's launch failures where they can be seen.
       child: ScaffoldMessenger(
         child: Scaffold(
-          // The page background, so each section's raised card stands out.
           backgroundColor: AppColors.of(context).background,
           body: SafeArea(
             child: DefaultTabController(
@@ -137,6 +114,7 @@ class _WorktreeActivitySidebarState extends State<WorktreeActivitySidebar> {
                       children: [
                         _ActivityTab(
                           worktree: widget.worktree,
+                          onOpenPreview: widget.onOpenPreview,
                           onOpenPipelinePicker: widget.onOpenPipelinePicker,
                           onOpenPipelineRun: widget.onOpenPipelineRun,
                           pipelineRuns: widget.pipelineRuns,
@@ -192,6 +170,7 @@ class _ActivityTab extends StatelessWidget {
     this.prProgress,
     this.cachedPrRepos,
     this.cachedPrBusy = false,
+    this.onOpenPreview,
     this.onOpenPipelinePicker,
     this.onOpenPipelineRun,
     this.pipelineRuns,
@@ -203,6 +182,7 @@ class _ActivityTab extends StatelessWidget {
   final RemoteWorktreeActivity activity;
   final String? selectedChatId;
   final String? todoUnavailableReason;
+  final VoidCallback? onOpenPreview;
   final VoidCallback? onOpenPipelinePicker;
   final ValueChanged<RemotePipelineRun>? onOpenPipelineRun;
   final List<RemotePipelineRun>? pipelineRuns;
@@ -214,9 +194,6 @@ class _ActivityTab extends StatelessWidget {
   final Map<String, bool> checksExpanded;
   final void Function(String key, bool expanded) onChecksExpandedChanged;
 
-  /// The bound chat's todo lists — scoped strictly when a chat is selected
-  /// (an empty card is honest; another conversation's todos are misleading).
-  /// The all-chats view only applies when no chat is bound.
   List<RemoteChatTodoList> get _visibleTodoLists {
     final chatId = selectedChatId;
     if (chatId == null) return activity.todoLists;
@@ -281,8 +258,6 @@ class _ActivityTab extends StatelessWidget {
                     '${activity.changedFiles.length == 1 ? '' : 's'} changed',
                 trailing: diff,
               )
-            // The overview snapshot carries diff totals before the per-file
-            // list has hydrated — show the totals without claiming "0 files".
             else if (diff != null)
               _LineItem(label: 'Changes detected', trailing: diff),
           ],
@@ -308,22 +283,26 @@ class _ActivityTab extends StatelessWidget {
         _RunCard(
           icon: Icons.rocket_launch_outlined,
           title: 'Scripts',
-          // Every configured script with its latest run status (CAN-4433).
           runs: activity.scriptRows,
+          trailing: onOpenPreview != null
+              ? CanopyMiniButton(
+                  key: const ValueKey('open-preview'),
+                  glyph: CanopyGlyph.globe,
+                  label: 'Preview',
+                  semanticsLabel: 'Preview dev servers',
+                  onPressed: onOpenPreview,
+                )
+              : null,
         ),
         _ActivityCard(
           icon: Icons.account_tree_outlined,
           title: 'Pipeline Runs',
           emptyLabel: 'None yet',
-          // Absent rather than disabled on desktops that cannot describe a
-          // dispatch form (CAN-2865, CAN-3174).
           trailing: onOpenPipelinePicker != null
               ? CanopyMiniButton(
                   key: const ValueKey('pipeline-dispatch-open'),
                   glyph: CanopyGlyph.play,
                   label: 'Run',
-                  // The spoken name states the action; the visible label
-                  // stays short for the card header.
                   semanticsLabel: 'Run a pipeline',
                   onPressed: onOpenPipelinePicker,
                 )
@@ -354,11 +333,17 @@ class _ActivityTab extends StatelessWidget {
 }
 
 class _RunCard extends StatelessWidget {
-  const _RunCard({required this.icon, required this.title, required this.runs});
+  const _RunCard({
+    required this.icon,
+    required this.title,
+    required this.runs,
+    this.trailing,
+  });
 
   final IconData icon;
   final String title;
   final List<RemoteActivityRun> runs;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -366,6 +351,7 @@ class _RunCard extends StatelessWidget {
       icon: icon,
       title: title,
       emptyLabel: 'None yet',
+      trailing: trailing,
       children: [
         for (final run in runs)
           _LineItem(label: run.name, trailing: run.status),
@@ -374,16 +360,12 @@ class _RunCard extends StatelessWidget {
   }
 }
 
-/// One openable pipeline run: trigger icon, name, progress, status, and —
-/// when the desktop sent the run's jobs — the desktop's job progress dots
-/// underneath.
 class _PipelineRunRow extends StatelessWidget {
   const _PipelineRunRow({super.key, required this.run, required this.onTap});
 
   final RemotePipelineRun run;
   final VoidCallback onTap;
 
-  /// Trigger icon plus its gap, so the dots line up under the name.
   static const double _dotsInset = 22;
 
   @override
@@ -486,13 +468,10 @@ class _ActivityCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = AppColors.of(context);
-    // A raised card per section on the drawer's page background, led by
-    // the section's glyph on a neutral tile and a strong title.
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: CanopyCard(
         radius: AppRadii.xl,
-        // Rows inside paint their ink on this, within the card's clip.
         child: Material(
           type: MaterialType.transparency,
           child: Padding(
@@ -586,8 +565,6 @@ class _LineItem extends StatelessWidget {
   }
 }
 
-/// Desktop-computed blockers, phrased as the next step the user can take.
-/// `pr_open` and `no_pr` stay silent: the PR line beside them already says it.
 String? _createBlockedCopy(String? reason) => switch (reason) {
   'pr_status_unavailable' =>
     'Refresh to verify whether a pull request already exists.',
@@ -633,7 +610,6 @@ RemotePrActionIdentity? _actionIdentity(
   );
 }
 
-/// Why an action is missing, in the space the action would have occupied.
 class _BlockedNote extends StatelessWidget {
   const _BlockedNote(this.copy);
 
@@ -654,8 +630,6 @@ class _BlockedNote extends StatelessWidget {
   }
 }
 
-/// The create call reports per-repo outcomes rather than throwing, so a PR that
-/// never opened has to be read out of the response.
 String? _describeUnopenedPr(Map<String, dynamic> result) {
   final localOnly = result['localOnlyCommittedRepos'];
   if (localOnly is List && localOnly.isNotEmpty) {
@@ -722,7 +696,6 @@ CanopyProgressChecklist _mergeChecklist(RemoteMergePrProgress progress) {
       progress.currentPhase != RemoteMergePrPhase.error;
   final orderedWire = [for (final p in kRemoteMergeOrderedPhases) p.wireValue];
 
-  // A queued row only appears when the merge actually waited behind others.
   final queued = progress.steps
       .where((s) => s.phase == RemoteMergePrPhase.queued)
       .lastOrNull;
@@ -845,7 +818,6 @@ class _PullRequestsState extends State<_PullRequests> {
   RemotePrMergeQueue? _mergeQueueOf(RemoteWorktreePr pr) =>
       mergeQueueForActionPr(pr, widget.worktree.prStatuses);
 
-  /// A queued PR has nothing left to merge: GitHub would reject the action.
   bool _offersMerge(RemotePrRepo repo) {
     final pr = repo.pr;
     return repo.canMerge &&
@@ -854,8 +826,6 @@ class _PullRequestsState extends State<_PullRequests> {
         _mergeQueueOf(pr) == null;
   }
 
-  /// Outside the PR link so a row opens its check, not the PR. PR numbers
-  /// repeat across repositories, so the choice is keyed by both.
   Widget _checksList(RemotePrRepo repo, RemoteWorktreePr pr) {
     final key = '${repo.repoId}#${pr.prNumber ?? pr.url}';
     return PrChecksList(
@@ -871,10 +841,6 @@ class _PullRequestsState extends State<_PullRequests> {
   RemotePrRepo _reconcileMergedPr(RemotePrRepo repo) {
     final cached = repo.pr;
     if (cached == null || cached.state == 'merged') return repo;
-    // PR numbers are repository-local. Only a full PR URL can join the
-    // worktree observation to cached action details without confusing siblings
-    // or a previous PR on the same branch. Older hosts without URLs wait for
-    // the normal action-state refresh.
     final merged = widget.worktree.prStatuses
         .where(
           (pr) =>
@@ -891,8 +857,6 @@ class _PullRequestsState extends State<_PullRequests> {
       pr: merged,
       baseBranch: repo.baseBranch,
       headBranch: repo.headBranch,
-      // Eligibility came from the pre-merge cache. The terminal observation
-      // retires those actions; a later host response supplies new eligibility.
     );
   }
 
@@ -967,8 +931,6 @@ class _PullRequestsState extends State<_PullRequests> {
       if (result['cancelled'] == true) {
         throw Exception('The action was cancelled.');
       }
-      // A merge queue chat is a handoff: the pull request has not merged, so
-      // say where the work continues instead of leaving a silent refresh.
       final queueChats = result['mergeQueueChats'];
       if (action == RemotePrAction.merge &&
           queueChats is List &&
@@ -990,9 +952,6 @@ class _PullRequestsState extends State<_PullRequests> {
         }
       }
       if (action == RemotePrAction.create) {
-        // A create can succeed as a call and still open no PR (nothing to
-        // submit, no remote, or a local-only commit); refreshing alone would
-        // read as silent success.
         final opened = (result['repos'] as List? ?? [])
             .whereType<Map<String, dynamic>>()
             .where((repo) => repo['prNumber'] is num)
@@ -1076,14 +1035,6 @@ class _PullRequestsState extends State<_PullRequests> {
               )
               .lastOrNull
               ?.repoId;
-    // Mirrors `showProgress` in
-    // `packages/ui-app/src/code/activity/PullRequestSectionBody.tsx`: a
-    // succeeded feed gives way to the PR card once the state it describes has
-    // arrived. A failed feed keeps rendering — `Failed` is the result.
-    //
-    // Explicit null tombstones clear cancelled feeds. Successful terminal
-    // feeds stay available until the authoritative PR state for the same
-    // repositories arrives, without letting a sibling PR retire them early.
     final createdRepoNames = creationFeed?.steps
         .where(
           (step) =>
@@ -1154,8 +1105,6 @@ class _PullRequestsState extends State<_PullRequests> {
     final mergeSettled =
         mergeFeed?.currentPhase == RemoteMergePrPhase.done ||
         mergeFeed?.currentPhase == RemoteMergePrPhase.error;
-    // Merge wins over creation only while it is still worth showing, so a
-    // settled merge cannot mask a live creation checklist.
     final Widget? pushedProgress =
         mergeFeed != null && showMergeFeed && !(mergeSettled && creationLive)
         ? _mergeChecklist(mergeFeed)
@@ -1214,7 +1163,6 @@ class _PullRequestsState extends State<_PullRequests> {
                   mergeQueue: _mergeQueueOf(pr),
                 )
               else ...[
-                // The list's header carries the CI status.
                 _PrLine(
                   pr: pr,
                   details: _prReviewDetails(pr),
@@ -1235,8 +1183,6 @@ class _PullRequestsState extends State<_PullRequests> {
                         identity: _actionIdentity(repo, needsPr: false),
                       ),
                 glyph: CanopyGlyph.pullRequestSimple,
-                // Naming the base branch keeps the target of an otherwise
-                // one-tap commit-push-open flow visible before the tap.
                 label: repo.baseBranch == null
                     ? 'Create PR'
                     : 'Create PR into ${repo.baseBranch}',
@@ -1249,8 +1195,6 @@ class _PullRequestsState extends State<_PullRequests> {
                 foregroundColor: repo.mergeWarning
                     ? colors.warning
                     : colors.merged,
-                // The pushed checklist owns progress animation while visible;
-                // keep the action disabled without stacking a second spinner.
                 loading:
                     merging &&
                     repo.repoId == activeMergeRepoId &&
@@ -1317,10 +1261,8 @@ class _PrLine extends StatelessWidget {
 
   final RemoteWorktreePr pr;
 
-  /// Set while the open PR is in GitHub's merge queue.
   final RemotePrMergeQueue? mergeQueue;
 
-  /// Summary fragments under the title, joined with `·`.
   final List<String> details;
 
   @override
@@ -1358,9 +1300,7 @@ class _PrLine extends StatelessWidget {
                   )) {
                     return;
                   }
-                } catch (_) {
-                  /* Report a launch failure without losing the drawer. */
-                }
+                } catch (_) {}
                 if (context.mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
@@ -1390,7 +1330,6 @@ class _PrLine extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 8),
-                    // Large text can leave the queue label no room of its own.
                     ConstrainedBox(
                       constraints: BoxConstraints(
                         maxWidth: constraints.maxWidth / 2,
@@ -1435,26 +1374,18 @@ class _PrLine extends StatelessWidget {
   }
 }
 
-/// A PR line's summary: check, review, conflict and comment state. Live
-/// `pr_status` deltas may fill [RemoteWorktreePr.checks] where no check list
-/// is drawn, so only the caller knows whether the CI fragment is needed.
 List<String> _prDetails(RemoteWorktreePr pr) => [
-  // The uninformative `none`/`neutral` check values stay hidden.
   if (pr.checkStatus case final checks?
       when checks != 'none' && checks != 'neutral')
     'checks $checks',
   ..._prReviewDetails(pr),
 ];
 
-/// [_prDetails] without the CI fragment, for a line whose check list's header
-/// carries it. When the desktop reports unresolved review threads, that count
-/// supersedes the raw comment tally (resolved comments are not actionable —
-/// portal-badge parity).
 List<String> _prReviewDetails(RemoteWorktreePr pr) {
   final discussion = switch (pr.unresolvedReviewThreadCount) {
     final threads? when threads > 0 =>
       '$threads unresolved thread${threads == 1 ? '' : 's'}',
-    final int _ => null, // All threads resolved: nothing actionable.
+    final int _ => null,
     null => switch (pr.commentCount) {
       final comments? when comments > 0 =>
         '$comments comment${comments == 1 ? '' : 's'}',

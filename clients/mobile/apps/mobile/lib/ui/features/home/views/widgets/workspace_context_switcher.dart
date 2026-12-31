@@ -12,11 +12,6 @@ import 'package:mobile/ui/core/workspace_context_copy.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:provider/provider.dart';
 
-/// The drawer's workspace context row (CAN-4429): Personal or the selected
-/// organization, which opens the context picker. It sits below the wordmark
-/// on a raised card, like the web sidebar's top `SidebarContextRow` control.
-///
-/// Hidden for an account with no organizations, which is always Personal.
 class WorkspaceContextRow extends StatelessWidget {
   const WorkspaceContextRow({super.key});
 
@@ -28,8 +23,6 @@ class WorkspaceContextRow extends StatelessWidget {
     final label = organization?.name ?? _personalLabel;
     final colors = AppColors.of(context);
     void open() => unawaited(showWorkspaceContextPicker(context));
-    // A raised card, so the context reads as the switch it is, above the
-    // rows it scopes.
     final row = Semantics(
       button: true,
       label: 'Workspace context: $label',
@@ -91,8 +84,6 @@ class WorkspaceContextRow extends StatelessWidget {
 
 const String _personalLabel = 'Personal';
 
-/// The uploaded organization logo, or the context glyph while unavailable.
-/// A fixed slot keeps labels aligned when the image loads or fails.
 class _ContextGlyph extends StatelessWidget {
   const _ContextGlyph({required this.glyph, this.logoUrl});
 
@@ -126,9 +117,6 @@ class _ContextGlyph extends StatelessWidget {
   }
 }
 
-/// Picker title suffixes by organization id. Names that match ignoring case
-/// and surrounding spaces get the last six ID characters, without hyphens, so
-/// each option is distinct; the name itself stays verbatim.
 Map<String, String> _organizationSuffixes(List<OrganizationSummary> orgs) {
   String key(OrganizationSummary org) => org.name.trim().toLowerCase();
   final counts = <String, int>{};
@@ -146,12 +134,9 @@ String _idSuffix(String id) {
   return compact.length > 6 ? compact.substring(compact.length - 6) : compact;
 }
 
-/// Lists Personal and every organization; choosing one switches the global
-/// context. Organization actions stay in Settings (CAN-3558).
 Future<void> showWorkspaceContextPicker(BuildContext context) =>
     _showContextPicker(context, includePersonal: true);
 
-/// Lists the organizations only, for screens that need one.
 Future<void> showOrganizationPicker(BuildContext context) => _showContextPicker(
   context,
   title: 'Choose an organization',
@@ -257,8 +242,6 @@ Future<void> _showContextPicker(
   );
 }
 
-/// One picker row. The selected row carries a checkmark, not a background.
-/// A long title truncates before its [titleSuffix], which stays visible.
 class _ContextOption extends StatelessWidget {
   const _ContextOption({
     required this.glyph,
@@ -285,8 +268,6 @@ class _ContextOption extends StatelessWidget {
     final subtitle = this.subtitle;
     final titleSuffix = this.titleSuffix;
     final name = Text(title, maxLines: 1, overflow: TextOverflow.ellipsis);
-    // One node carries the row's name, tap action and selected state, so a
-    // screen reader announces which context is selected (CAN-3715).
     return MergeSemantics(
       child: Semantics(
         selected: selected,

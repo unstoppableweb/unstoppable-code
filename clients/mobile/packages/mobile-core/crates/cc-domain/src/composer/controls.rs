@@ -1,13 +1,8 @@
-//! What the composer's controls show for the selected chat
-//! (`deviceComposerControls`, `computer_connect/chat_controls.dart`): the
-//! model, its label and catalog, the effort levels and speed, Auto, Plan
-//! mode, the catalog status, the captured harness and the harness it locks.
 use super::model::{ModelOption, ProviderAvailability};
 use super::registry::Catalog;
 use super::selection::{Effort, effective_model_option, resolve_effort};
 use crate::dart::{Dv, DvMap};
 
-/// `ModelCatalogStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogStatus {
     Absent,
@@ -16,42 +11,31 @@ pub enum CatalogStatus {
     Failed,
 }
 
-/// The inputs the controls read.
 #[derive(Debug, Clone, Copy)]
 pub struct Inputs<'a> {
-    /// The selected chat's tab with the queued picks applied.
     pub tab: &'a DvMap,
-    /// The selected chat's key and project, if any.
     pub chat: Option<(&'a str, &'a str)>,
     pub running: bool,
-    /// The catalog and the chat key it was read for.
     pub catalog: &'a Catalog,
     pub catalog_key: Option<&'a str>,
     pub catalog_loading: bool,
     pub catalog_failed: bool,
 }
 
-/// `ComposerControlsData`'s facts (its callbacks stay in the host).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Controls {
-    /// The harness the chat runs, as the controls name it.
     pub provider_type: Option<String>,
     pub model_label: Option<String>,
     pub selected_model_id: Option<String>,
-    /// The catalog rows for this chat (empty for another chat's catalog).
     pub models: Vec<ModelOption>,
     pub provider_availability: Option<ProviderAvailability>,
-    /// `Some(selected)` when Auto is offered.
     pub auto: Option<bool>,
-    /// `Some(enabled)` when Plan mode is offered.
     pub plan_mode: Option<bool>,
     pub effort: Effort,
     pub supports_fast_mode: bool,
     pub running: bool,
     pub catalog_status: CatalogStatus,
-    /// The captured harness for the current selection, even when unlocked.
     pub execution_harness: Option<String>,
-    /// The host runtime's harness, unless the host unlocked the chat.
     pub locked_harness: Option<String>,
 }
 
@@ -59,7 +43,6 @@ fn str_of(value: &Dv) -> Option<&str> {
     value.as_str()
 }
 
-/// `deviceComposerControls`.
 pub fn controls(input: Inputs<'_>) -> Controls {
     let tab = input.tab;
     let key = input.chat.map(|(key, _)| key);
@@ -162,7 +145,6 @@ pub fn controls(input: Inputs<'_>) -> Controls {
             CatalogStatus::Absent
         },
         execution_harness,
-        // Explicitly unlocked chats may switch; older hosts keep their lock.
         locked_harness: if settings.harness_locked == Some(false) {
             None
         } else {

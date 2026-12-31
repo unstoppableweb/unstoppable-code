@@ -1,20 +1,3 @@
-//! Golden: Computer Connect core lifecycle (Rust), recovery after a relay
-//! replacement.
-//!
-//! The real account service, store and hosted auth, with a scripted relay
-//! connector that keeps the production connector's contract
-//! (`relay_replaced_golden.rs`): once it replaced a socket, every open and
-//! `usable` fails `relay_replaced` until `rearm`. Hosted auth is unchanged
-//! except that relay tokens are counted and sent nowhere.
-//!
-//! - After a replacement, nothing automatic reopens the relay: the
-//!   discovery backoff, a resume from the background, or the same account
-//!   restoring again. Try again does, and so does binding another account.
-//! - A tap on a computer the relay doesn't list, or a reconnect that can't
-//!   start, is refused and leaves the replacement terminal.
-//! - A `relay_replaced` from a discovery or a connect that started before
-//!   the person's connect does not make the replacement terminal again; a
-//!   connect the person retried while that one ran starts again.
 use cc_app::api::{AccountView, AppLifecycle, Core};
 use cc_app::ports::{
     AuthPort, AuthSession, BoxFuture, Emit, Notify, PeerSession, RelayConnector, RelayPort,
@@ -34,7 +17,6 @@ use std::{
 use tokio::sync::oneshot;
 
 const ORIGIN: &str = "https://app.canopy.invalid";
-/// Past the first discovery backoff (2 s).
 const PAST_BACKOFF: Duration = Duration::from_millis(2600);
 
 fn replaced() -> RpcFailure {
@@ -44,25 +26,16 @@ fn replaced() -> RpcFailure {
     )
 }
 
-/// What one relay open does.
 enum Open {
-    /// The relay replaces the socket: this and every later open fail.
     Replace,
-    /// A refusal from before the person's latest step, delivered once the
-    /// sender fires (the race a stale result comes from). It leaves the
-    /// connector as the rearm left it; a replacement detected after the
-    /// rearm is a new one, which [`Open::Replace`] covers.
     LateRefusal(oneshot::Receiver<()>),
-    /// Registers, listing no computers.
     Register,
 }
 
 #[derive(Default)]
 struct Scripted {
     replaced: AtomicBool,
-    /// Every relay attempt, refused or not (`usable` runs before each).
     attempts: AtomicUsize,
-    /// Sockets opened.
     opens: AtomicUsize,
     plan: Mutex<VecDeque<Open>>,
 }
@@ -108,7 +81,6 @@ impl RelayConnector for Scripted {
     }
 }
 
-/// A registered relay socket that lists no computers.
 #[derive(Default)]
 struct Registered {
     closed: AtomicBool,
@@ -144,7 +116,6 @@ impl RelayPort for Registered {
     }
 }
 
-/// Hosted auth with counted relay tokens that reach no service.
 struct Auth {
     hosted: Arc<dyn AuthPort>,
     tokens: Arc<AtomicUsize>,
@@ -242,7 +213,6 @@ impl AuthPort for Auth {
     }
 }
 
-/// A store directory removed with the fixture.
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(name: &str) -> Self {
@@ -264,7 +234,6 @@ impl Drop for TempDir {
 }
 
 struct Fixture {
-    // Dropped in this order: the core closes before its store goes.
     core: Core,
     relays: Arc<Scripted>,
     tokens: Arc<AtomicUsize>,
@@ -326,8 +295,6 @@ fn fixture(name: &str, plan: Vec<Open>) -> Fixture {
 }
 
 impl Fixture {
-    /// Signs `account` in, saves its one computer when `saved`, and binds
-    /// it; a saved computer makes the restore find computers on its own.
     fn sign_in(&self, account: &str, saved: bool) -> u64 {
         self.driver
             .block_on(
@@ -356,7 +323,6 @@ impl Fixture {
             .block_on(self.core.account().restore(account.into()))
             .expect("restore")
     }
-    /// The view once discovery and every connect settled.
     fn settled(&self, account: &str) -> AccountView {
         for _ in 0..250 {
             let view = self.view(account);
@@ -367,7 +333,6 @@ impl Fixture {
         }
         panic!("never settled");
     }
-    /// The person connects the computer from its connection.
     fn connect_link(&self, binding: u64) {
         self.driver
             .block_on(
@@ -404,8 +369,6 @@ impl Fixture {
     fn opens(&self) -> usize {
         self.relays.opens.load(Ordering::SeqCst)
     }
-    /// Waits until exactly `n` relay opens started. Opens run one at a
-    /// time, so one still waiting on its step holds off every later one.
     fn until_opened(&self, n: usize) {
         for _ in 0..250 {
             if self.opens() >= n {
@@ -432,14 +395,11 @@ fn only_a_step_of_the_persons_recovers_from_a_replacement() {
     assert!(view.error.is_some(), "the replacement is reported");
     assert_eq!((f.opens(), f.tokens()), (1, 1));
 
-    // The discovery backoff would have retried by now.
     let refused = f.attempts();
     std::thread::sleep(PAST_BACKOFF);
     assert_eq!(f.attempts(), refused, "no automatic retry is scheduled");
-    // Back from the background within the grace: a relay recheck.
     f.lifecycle(AppLifecycle::Hidden);
     f.lifecycle(AppLifecycle::Resumed);
-    // The same account restoring again binds nothing new.
     f.sign_in("acct-1", false);
     let view = f.settled("acct-1");
     assert!(view.error.is_some(), "still replaced");
@@ -449,7 +409,6 @@ fn only_a_step_of_the_persons_recovers_from_a_replacement() {
         "nothing automatic reopened the relay or fetched a token"
     );
 
-    // Try again.
     f.find(binding);
     let view = f.settled("acct-1");
     assert_eq!(view.error, None);
@@ -472,13 +431,7 @@ fn a_refusal_from_before_a_retry_is_not_terminal() {
     let (go, late) = oneshot::channel();
     let f = fixture("stale", vec![Open::LateRefusal(late)]);
     let binding = f.sign_in("acct-1", true);
-    // The restore's discovery is waiting for the relay. Meanwhile the
-    // person reconnects the computer, and only then does the refusal from
-    // before that arrive.
     assert!(f.view("acct-1").finding);
-    // The discovery must have taken the open: a connect that opened first
-    // would get the refusal itself, after the person's step, which is a
-    // new replacement.
     f.until_opened(1);
     f.driver
         .block_on(
@@ -491,8 +444,6 @@ fn a_refusal_from_before_a_retry_is_not_terminal() {
     go.send(()).expect("refusal delivered");
     let view = f.settled("acct-1");
     assert_eq!(view.error, None, "not reported as replaced");
-    // The connect opened the relay after the refusal; the scripted relay
-    // lists no computers, so the connect itself fails, but not as replaced.
     assert_eq!(f.opens(), 2);
     let link = view
         .connections
@@ -508,7 +459,6 @@ fn a_refused_tap_keeps_the_replacement() {
     let binding = f.sign_in("acct-1", true);
     f.settled("acct-1");
     assert_eq!(f.opens(), 1);
-    // The relay lists no computers now: the tap is refused.
     f.driver
         .block_on(f.core.account().connect(f.computer.clone(), binding))
         .expect("tap");
@@ -516,7 +466,6 @@ fn a_refused_tap_keeps_the_replacement() {
         f.relays.replaced.load(Ordering::SeqCst),
         "the connector stays replaced"
     );
-    // So an automatic path still finds it replaced.
     f.lifecycle(AppLifecycle::Hidden);
     f.lifecycle(AppLifecycle::Resumed);
     f.settled("acct-1");
@@ -530,8 +479,6 @@ fn a_reconnect_that_cannot_start_keeps_the_replacement() {
     let binding = f.sign_in("acct-1", true);
     f.settled("acct-1");
     assert_eq!(f.opens(), 1);
-    // The saved computer was never connected in this session, so a
-    // reconnect of it starts nothing.
     f.driver
         .block_on(
             f.core
@@ -544,7 +491,6 @@ fn a_reconnect_that_cannot_start_keeps_the_replacement() {
         f.relays.replaced.load(Ordering::SeqCst),
         "the connector stays replaced"
     );
-    // So an automatic path still finds it replaced.
     f.lifecycle(AppLifecycle::Hidden);
     f.lifecycle(AppLifecycle::Resumed);
     f.settled("acct-1");
@@ -557,18 +503,13 @@ fn a_connect_retried_while_a_refused_one_ran_starts_again() {
     let (go, late) = oneshot::channel();
     let f = fixture("stale-connect", vec![Open::LateRefusal(late)]);
     let binding = f.sign_in("acct-1", false);
-    // The person connects; the connect waits for the relay.
     f.connect_link(binding);
     assert!(f.link(&f.view("acct-1")).phase.busy());
-    // They connect again while it runs, and only then does the refusal
-    // from before that arrive.
     f.connect_link(binding);
     go.send(()).expect("refusal delivered");
     let view = f.settled("acct-1");
     let link = f.link(&view);
     assert!(!link.recovery_expired, "not terminal: {:?}", link.error);
-    // The retried connect opened the relay again; the scripted relay lists
-    // no computers, so it fails, but not as replaced.
     assert_eq!(f.opens(), 2, "the retried connect ran");
     assert_eq!(view.error, None);
 }

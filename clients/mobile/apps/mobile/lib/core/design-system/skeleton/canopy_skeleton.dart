@@ -4,15 +4,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// A measured loading state: [child] is the real component with sample data,
-/// laid out but never painted. One bar is drawn per line of its text and one
-/// block per [CanopySkeletonBlock], so the skeleton has the loaded layout and
-/// nothing moves when the content arrives. Fills, small icons and controls
-/// are left out on purpose, except a [CanopySkeletonSurface].
-///
-/// Only those bars and blocks are painted: nothing of [child] itself, so a
-/// repaint boundary, platform view or animation inside it never shows.
-/// Give it plain rows.
 class CanopySkeleton extends StatelessWidget {
   const CanopySkeleton({super.key, required this.child});
 
@@ -29,9 +20,6 @@ class CanopySkeleton extends StatelessWidget {
   );
 }
 
-/// Marks a slot that is part of a row's structure, such as its leading
-/// icon, so [CanopySkeleton] draws it as a neutral block instead of leaving
-/// a gap. Outside a skeleton it paints [child] as usual.
 class CanopySkeletonBlock extends SingleChildRenderObjectWidget {
   const CanopySkeletonBlock({
     super.key,
@@ -52,7 +40,6 @@ class CanopySkeletonBlock extends SingleChildRenderObjectWidget {
   ) => renderObject.radius = radius;
 }
 
-/// What [CanopySkeleton] finds to draw a [CanopySkeletonBlock].
 class RenderCanopySkeletonBlock extends RenderProxyBox {
   RenderCanopySkeletonBlock(this._radius);
 
@@ -65,9 +52,6 @@ class RenderCanopySkeletonBlock extends RenderProxyBox {
   }
 }
 
-/// Marks a card behind a row's content, so [CanopySkeleton] keeps its
-/// [color] fill under the bars and the card does not appear on load.
-/// Outside a skeleton it paints [child] as usual.
 class CanopySkeletonSurface extends SingleChildRenderObjectWidget {
   const CanopySkeletonSurface({
     super.key,
@@ -92,7 +76,6 @@ class CanopySkeletonSurface extends SingleChildRenderObjectWidget {
     ..radius = radius;
 }
 
-/// What [CanopySkeleton] finds to draw a [CanopySkeletonSurface].
 class RenderCanopySkeletonSurface extends RenderProxyBox {
   RenderCanopySkeletonSurface(this._color, this._radius);
 
@@ -136,7 +119,6 @@ class _RenderSkeleton extends RenderProxyBox {
 
   Color color;
 
-  /// A bar's share of its line's height, so lines read as text, not slabs.
   static const double _barShare = 0.62;
 
   @override
@@ -144,7 +126,6 @@ class _RenderSkeleton extends RenderProxyBox {
     final paint = Paint()..color = color;
     final bounds = offset & size;
     final canvas = context.canvas;
-    // [node]'s box within this skeleton, if any of it is.
     void fill(RenderBox node, double radius, Paint paint) {
       final rect = _rectOf(
         node,
@@ -194,7 +175,6 @@ class _RenderSkeleton extends RenderProxyBox {
   Rect _rectOf(RenderBox node, Rect local, Offset offset) =>
       MatrixUtils.transformRect(node.getTransformTo(this), local).shift(offset);
 
-  /// The painted extent of each line of [paragraph], one rect per line.
   static List<Rect> _lines(RenderParagraph paragraph) {
     final length = paragraph.text.toPlainText(includeSemanticsLabels: false);
     final boxes = paragraph.getBoxesForSelection(

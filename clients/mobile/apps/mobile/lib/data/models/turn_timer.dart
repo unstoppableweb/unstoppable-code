@@ -1,20 +1,9 @@
-/// Pure turn-timer logic for the mobile chat transcript. Dart port
-/// of the shared desktop/web `TurnTimer` rules
-/// (`packages/ui-shared/src/components/TurnTimer.tsx`): elapsed time excludes
-/// completed and active pause windows, clamps at zero against desktop/phone
-/// clock skew, and a finished turn reads "Worked for 3m 24s".
-///
-/// Shared with Remote Control. Computer Connect uses the Rust port in
-/// cc-domain::feed::turns; keep both in step until cleanup C5.
 library;
 
 import 'dart:math' as math;
 
 import 'package:mobile/data/models/chat_message.dart';
 
-/// Parsed `turn_timer` part payload (`createPortalTurnTimer` /
-/// `persistedParts` on the desktop). All fields are epoch milliseconds from
-/// the desktop's clock.
 class TurnTimer {
   const TurnTimer({
     this.startedAt,
@@ -31,19 +20,13 @@ class TurnTimer {
   final int? accumulatedPausedDurationMs;
   final int? completedAt;
 
-  /// Why the turn ended abnormally (`cancelled` or `failed`), stamped by the
-  /// desktop on the completed timer. Null for a normal completion and for
-  /// producers that predate the field.
   final String? endReason;
 
-  /// Waiting on user input mid-turn: paused and never resumed.
   bool get isPaused =>
       completedAt == null && pausedAt != null && resumedAt == null;
 
-  /// Actively running: not finished, not paused.
   bool get isLive => completedAt == null && !isPaused;
 
-  /// Parses a `turn_timer` chat part; null for other kinds or missing data.
   static TurnTimer? fromPart(ChatPart part) {
     if (part.kind != 'turn_timer') return null;
     final data = part.data;
@@ -64,8 +47,6 @@ class TurnTimer {
     );
   }
 
-  /// Elapsed milliseconds at desktop-clock instant [nowMs], excluding pause
-  /// time and clamped at zero. Zero without a start timestamp.
   int elapsedMs(int nowMs) {
     final startedAt = this.startedAt;
     if (startedAt == null) return 0;
@@ -86,10 +67,6 @@ class TurnTimer {
   }
 }
 
-/// "28s", "3m 24s", "1h 5m": a turn's duration in words, as desktop's
-/// `formatWorkDuration`. Surface-specific exception to the spelled-out
-/// elapsed-time rule: the header is one quiet step line that must read the
-/// same as the desktop clean turn header it mirrors.
 String formatWorkDuration(int seconds) {
   final hours = seconds ~/ 3600;
   final minutes = (seconds % 3600) ~/ 60;
@@ -101,9 +78,6 @@ String formatWorkDuration(int seconds) {
   return '${remaining}s';
 }
 
-/// A finished turn's header, as desktop's clean `TurnWorkHeader`: "Worked
-/// for 3m 24s", "Stopped after 12s" or "Failed after 4s", or the bare words
-/// when the turn carries no start timestamp. Reads only desktop timestamps.
 String turnWorkLabel(TurnTimer? timer) {
   final completedAt = timer?.completedAt;
   final seconds = timer?.startedAt == null || completedAt == null
@@ -117,9 +91,6 @@ String turnWorkLabel(TurnTimer? timer) {
   };
 }
 
-/// The transcript's newest turn-timer part, parsed. Only the newest matters:
-/// at most one turn is ever live, and a completed newest timer means the last
-/// turn settled.
 TurnTimer? findNewestTurnTimer(List<ChatMessage> messages) {
   for (var i = messages.length - 1; i >= 0; i -= 1) {
     final message = messages[i];

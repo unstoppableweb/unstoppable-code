@@ -14,8 +14,6 @@ const String _costDisclaimer =
     "Standard list price for these AI interactions. What you're actually "
     'billed may differ on subscription plans.';
 
-/// Observed cost over time by provider or model: a stacked chart of
-/// `totalCostUsd` per bucket with the list-price note, then each key's share.
 class CostTab extends StatefulWidget {
   const CostTab({super.key, required this.usage});
 

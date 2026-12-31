@@ -1,27 +1,3 @@
-//! One computer's Home (architecture §3.7, P8): the launcher options read,
-//! ported from `device_link/chats/home_options.dart` (the model catalog and
-//! saved default with the chat composer's `composer::registry` rules), and
-//! Home's two records in the encrypted store,
-//! which replace Dart's `ComputerChatSelectionStore` (choices) and the
-//! `computer:home:*` drafts in the account's draft file (D9: Dart's are not
-//! imported). Comments cite the Dart rule they keep.
-//!
-//! One actor task owns the records: intents apply in order, store reads and
-//! writes run on the blocking pool and finish before the next intent, and
-//! drafts are written 500 ms after the last change (`FileChatDraftStore`'s
-//! debounce), on `FlushDrafts` and at close. A failed draft write keeps the
-//! drafts and is retried with the next change or flush. The options read
-//! needs no state and runs on its own.
-//!
-//! Since the final sweep the actor also runs Home's choice models
-//! (`model`), the launcher with the delivery observers of its launches, and
-//! starts one actor per new task (`task`). It follows the chats actor's
-//! published selection (`bind_chats`) for the computer's unconfirmed send.
-//!
-//! Records: drafts `{"v": 1, "drafts": {"<context>": {"text": "…",
-//! "updatedAtMs": <ms>}}}`; choices `{"v": 1, "choices": {"<context>":
-//! {"projectId": …, "worktreeId": …, "baseBranch": …, "modelId": …,
-//! "executionHarness": …, "thinkingLevel": …}}}` (absent fields are null).
 mod model;
 mod task;
 
@@ -68,7 +44,6 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// `FileChatDraftStore`'s write debounce.
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const VERSION: u64 = 1;
 
@@ -90,15 +65,12 @@ pub(crate) enum Intent {
     },
     FlushDrafts,
     Close,
-    /// The final sweep's intents, as the API declares them.
     Flow(Box<HomeIntent>),
-    /// A new choice model (`ComputerChatHomeModel`'s constructor).
     Mount {
         model: u64,
         context: String,
         inventory: Inventory,
     },
-    /// A new task attempt; its view goes to `publish`.
     StartTask {
         task: u64,
         request: Box<NewTaskRequest>,
@@ -114,38 +86,28 @@ pub(crate) enum Outcome {
     Options(Box<HomeOptionsView>),
     Choices(HomeChoicesView),
     Drafts(Vec<(String, String)>),
-    /// Whether a write reached the store.
     Saved(bool),
     Failed(Failure),
     Done,
-    /// A final-sweep outcome and the view revision that shows it.
     Flow(Box<HomeOutcome>, u64),
 }
 
 pub(crate) type Waiter = oneshot::Sender<Outcome>;
 
-/// A task's message about the delivery of its first message.
 pub(crate) enum DeliveryCmd {
-    /// `track(ref, text)`; answers `false` when the delivery already
-    /// tracks another chat or prompt (Dart threw).
     Track(ChatRef, String),
-    /// `release()`.
     Release,
 }
 
 pub(crate) enum Msg {
     Intent(Intent, Option<Waiter>),
     Timer(u64),
-    /// The options read of `model`'s `generation` for a project of `kind`.
     Options {
         model: u64,
         generation: u64,
         kind: String,
         result: std::result::Result<Box<Options>, Option<String>>,
     },
-    /// `load()` after its `await store.read()`: the saved choices of
-    /// `model`, applied behind the inventory changes that arrived while
-    /// the read ran.
     Restore {
         model: u64,
         saved: HomeChoicesView,
@@ -153,17 +115,11 @@ pub(crate) enum Msg {
     },
     Chats(Arc<ChatsPublished>),
     Delivery(u64, DeliveryCmd, oneshot::Sender<bool>),
-    /// Task `.1` left; its own delivery `.0` goes with it.
     DeliveryDropped(u64, u64),
-    /// The task's actor ended. A task that left keeps its inbox until
-    /// then, so the host still reports the step it was taking.
     TaskEnded(u64),
 }
 
 impl Msg {
-    /// Draft edits and choice saves still apply when queued as the account
-    /// is left, so their records keep them. A project pick saves only
-    /// after a read of the computer, which the account no longer reaches.
     fn saves(&self) -> bool {
         match self {
             Self::Intent(
@@ -189,8 +145,6 @@ impl Handle {
     pub(crate) fn start(inner: &Arc<Inner>, runtime: &Runtime, computer: String) -> Self {
         let (scope, writes) = inner.writing_scope();
         let (inbox, rx) = mpsc::unbounded_channel();
-        // A service closing on the same records stores them before this
-        // one reads them.
         let records = format!("home/{computer}");
         let earlier = inner.flushed(Some(&records));
         inner.flushes(Flusher::new(records, &inbox, |tx| {
@@ -253,26 +207,18 @@ impl Handle {
 struct Actor {
     inner: Weak<Inner>,
     inbox: mpsc::UnboundedSender<Msg>,
-    /// The computer in Home's account scope: its reads reach only a
-    /// session of that scope.
     computer: Peer,
-    /// The account the records belong to; none keeps them in memory.
     account: Option<String>,
     loaded: bool,
     drafts: DraftBook,
     dirty: bool,
-    /// The pending debounce's token.
     timer: u64,
-    /// The choices record, read on first use.
     choices: Option<BTreeMap<String, HomeChoicesView>>,
     disposed: bool,
     publish: watch::Sender<Arc<HomeView>>,
-    // ---- The final sweep: models, launcher, deliveries, tasks ----
     models: BTreeMap<u64, Model>,
-    /// What runs once a model's refresh of a generation finished.
     after: Vec<(u64, u64, After)>,
     chats: Option<chats::Handle>,
-    /// The chats actor's last published selection.
     published: Option<Arc<ChatsPublished>>,
     worktrees: Option<WorktreesService>,
     overview: Option<OverviewService>,
@@ -280,42 +226,30 @@ struct Actor {
     deliveries: BTreeMap<u64, Delivery>,
     deliveries_issued: u64,
     tasks: HashMap<u64, task::Handle>,
-    /// Waiters to answer after this message's view is published.
     done: Vec<(Waiter, HomeOutcome)>,
-    /// Holds the account's sign-out until the records are stored.
     _writes: Writes,
 }
 
-/// What follows a model's refresh.
 enum After {
     Settle(Option<Waiter>, HomeOutcome),
-    /// `save()`, then settle.
     Save(Option<Waiter>, HomeOutcome),
 }
 
-/// `ComputerHomeLauncher`'s state.
 #[derive(Default)]
 struct Launcher {
     busy: bool,
     error: Option<String>,
-    /// The launch's delivery (`_delivery`).
     delivery: Option<u64>,
-    /// The chat a resume opens.
     resuming: Option<ChatRef>,
     clears: u64,
     draft_clear: Option<HomeDraftClearView>,
 }
 
-/// Who a delivery reports its confirmation to.
 enum Owner {
-    /// The launcher: clear the context's Home draft if it still holds the
-    /// launched text.
     Launcher { context: String, text: String },
-    /// A task's own delivery (`onSent`).
     Task(u64),
 }
 
-/// `DeviceChatDelivery`: one submitted prompt observed on its chat.
 struct Delivery {
     owner: Owner,
     target: Option<ChatRef>,
@@ -372,21 +306,17 @@ pub(crate) fn inventory(v: HomeInventoryView) -> Inventory {
     }
 }
 
-/// `_allowed(ref, context)`.
 fn allowed(chat: &ChatRef, inv: &Inventory) -> bool {
     inv.active && inv.online && !inv.scope_pending && inv.owns(&chat.project_id)
 }
 
 impl Actor {
     async fn run(mut self, mut rx: Inbox<Msg>, scope: Scope, settled: impl Future<Output = ()>) {
-        // What the scopes before this one, and the services closing on the
-        // same records, still wrote is stored first.
         settled.await;
         self.load(&scope).await;
         while let Some(msg) = rx.recv(|| Msg::Intent(Intent::Close, None)).await {
             match msg {
                 Msg::Intent(Intent::Options { workspace_id }, waiter) => {
-                    // No state: the read runs on its own.
                     let (Some(inner), computer) = (self.inner.upgrade(), self.computer.clone())
                     else {
                         continue;
@@ -451,11 +381,6 @@ impl Actor {
         }
     }
 
-    /// Reads the drafts record and prunes it (`FileChatDraftStore.open`);
-    /// an unreadable one starts empty. They, the choices and every later
-    /// write belong to `scope`'s account, also when auth took another
-    /// account meanwhile; nothing is read while auth reports another
-    /// account and the scope lasts.
     async fn load(&mut self, scope: &Scope) {
         self.loaded = true;
         let Some(inner) = self.inner.upgrade() else {
@@ -501,7 +426,6 @@ impl Actor {
 
     async fn write(&self, kind: HomeRecord, record: Value) -> bool {
         let (Some(inner), Some(account)) = (self.inner.upgrade(), self.account.clone()) else {
-            // No account: kept in memory, as an unbound Dart store.
             return true;
         };
         let computer = self.computer.computer.clone();
@@ -515,7 +439,6 @@ impl Actor {
 
     async fn intent(&mut self, intent: Intent) -> Option<Outcome> {
         Some(match intent {
-            // Spawned in `run`.
             Intent::Options { .. } => return None,
             Intent::Choices { context } => {
                 let choices = self.choices().await;
@@ -601,12 +524,9 @@ impl Actor {
                 self.tasks.insert(task, handle);
                 Outcome::Done
             }
-            // Routed in `run`.
             Intent::Flow(_) => return None,
         })
     }
-
-    // ---- The final sweep: models, launcher, deliveries, tasks ----
 
     fn publish_view(&self) {
         let models: Vec<HomeModelView> = self.models.values().map(Model::view).collect();
@@ -635,7 +555,6 @@ impl Actor {
         });
     }
 
-    /// The computer's unconfirmed send's chat (`pendingSend?.ref`).
     fn pending(&self) -> Option<&ChatRef> {
         self.published
             .as_ref()
@@ -643,7 +562,6 @@ impl Actor {
             .map(|p| &p.chat)
     }
 
-    /// Answers `waiter` once this message's view is published.
     fn settle(&mut self, waiter: Option<Waiter>, outcome: HomeOutcome) {
         if let Some(waiter) = waiter {
             self.done.push((waiter, outcome));
@@ -674,7 +592,6 @@ impl Actor {
             }
             HomeIntent::Select { model, pick } => self.select(model, pick, waiter).await,
             HomeIntent::Unmount { model } => {
-                // `dispose`: late reads change nothing.
                 self.models.remove(&model);
                 self.settle(waiter, HomeOutcome::Done);
             }
@@ -737,7 +654,6 @@ impl Actor {
                 }
                 self.settle(waiter, HomeOutcome::Done);
             }
-            // The P8 intents arrive as their own variants.
             other => {
                 let _ = other;
                 self.settle(waiter, HomeOutcome::Done);
@@ -745,7 +661,6 @@ impl Actor {
         }
     }
 
-    /// Forwards `msg` to `task`, which settles `waiter` (when it takes one).
     fn forward_task(&mut self, task: u64, msg: TaskMsg, waiter: Option<Waiter>) {
         let msg = match msg {
             TaskMsg::Prepare(_) => TaskMsg::Prepare(waiter),
@@ -760,7 +675,6 @@ impl Actor {
             self.tasks.remove(&task);
             self.answer_dropped(task, msg);
         } else if !self.tasks.contains_key(&task) {
-            // `msg` was moved only when sent; nothing to answer here.
         }
     }
 
@@ -775,11 +689,6 @@ impl Actor {
         self.settle(waiter, HomeOutcome::Task { task, view: None });
     }
 
-    /// `load()` up to its `await store.read()`. Like Dart, a load while
-    /// another one reads changes nothing, and the rest (`restore_model`)
-    /// runs as a message of its own, so it sees the inventory the host
-    /// reported meanwhile, as Dart's `load` reads the controller after the
-    /// read.
     async fn load_model(&mut self, id: u64, waiter: Option<Waiter>) {
         let context = match self.models.get_mut(&id) {
             Some(m) if !(m.disposed || m.loading_saved || m.inv.scope_pending || !m.inv.online) => {
@@ -801,8 +710,6 @@ impl Actor {
         });
     }
 
-    /// The rest of `load()`: restores the saved choices, then refreshes,
-    /// unless the scope went pending or offline while the read ran.
     async fn restore_model(&mut self, id: u64, saved: &HomeChoicesView, waiter: Option<Waiter>) {
         match self.models.get_mut(&id) {
             Some(m) => {
@@ -818,7 +725,6 @@ impl Actor {
             .await;
     }
 
-    /// `refreshChoices()`, then `after` once it finished.
     async fn refresh(&mut self, id: u64, after: After) {
         let Some(m) = self.models.get_mut(&id) else {
             return self.run_after(id, after).await;
@@ -838,7 +744,6 @@ impl Actor {
         tokio::spawn(async move {
             let result = match load_options(&inner, &computer, &project).await {
                 Ok(options) => Ok(Box::new(options)),
-                // `cause is DeviceLinkException ? cause.message : …`.
                 Err(f) if f.kind == FailKind::Other => Err(None),
                 Err(f) => Err(Some(f.message)),
             };
@@ -880,7 +785,6 @@ impl Actor {
         }
     }
 
-    /// `save()`.
     async fn save_model(&mut self, id: u64) {
         let Some((context, choices)) = self
             .models
@@ -933,13 +837,10 @@ impl Actor {
                 }
             }
         }
-        // `_notify()` before the save.
         self.publish_view();
         self.run_after(id, After::Save(waiter, accepted)).await;
     }
 
-    /// `begin(choices)`: launch admission, then the choices and drafts are
-    /// saved.
     async fn begin(&mut self, id: u64, text: String) -> HomeOutcome {
         let startable = self.models.get(&id).is_some_and(Model::can_start);
         if self.launcher.busy || self.pending().is_some() || !startable {
@@ -995,8 +896,6 @@ impl Actor {
         }
     }
 
-    /// `resume(context)`: the unconfirmed send's chat, if the context may
-    /// open it.
     fn resume(&mut self, inv: &Inventory) -> HomeOutcome {
         let Some(chat) = self.pending().cloned() else {
             return HomeOutcome::NotStarted;
@@ -1030,7 +929,6 @@ impl Actor {
     fn delivery_cmd(&mut self, id: u64, cmd: DeliveryCmd) -> bool {
         let published = self.published.clone();
         let Some(d) = self.deliveries.get_mut(&id) else {
-            // A disposed delivery tracks nothing (Dart's `_disposed`).
             return true;
         };
         match cmd {
@@ -1052,7 +950,6 @@ impl Actor {
         }
     }
 
-    /// `_observe` for every delivery, on each published selection.
     fn chats_changed(&mut self, published: Arc<ChatsPublished>) {
         self.published = Some(published.clone());
         let mut confirmed = Vec::new();
@@ -1074,7 +971,6 @@ impl Actor {
             match self.deliveries.get(&id).map(|d| &d.owner) {
                 Some(Owner::Launcher { context, text }) => {
                     let (context, text) = (context.clone(), text.clone());
-                    // `if (draft.text == text) draft.clear()`.
                     let stored = self
                         .drafts
                         .iter()
@@ -1100,7 +996,6 @@ impl Actor {
         }
     }
 
-    /// Sets `context`'s draft; written 500 ms after the last change.
     fn set_draft(&mut self, context: &str, text: &str) {
         if self.drafts.set(context, text, now_ms()) {
             self.dirty = true;
@@ -1113,8 +1008,6 @@ impl Actor {
         }
     }
 
-    /// Replaces `context`'s choices and writes the record; whether it was
-    /// stored.
     async fn save_choices(&mut self, context: String, choices: HomeChoicesView) -> bool {
         let mut all = self.choices().await.clone();
         all.insert(context, choices);
@@ -1137,8 +1030,6 @@ impl Actor {
             .await
     }
 
-    /// The choices record by context, read on first use; an unreadable one
-    /// is empty, as Dart ignored an unreadable record.
     async fn choices(&mut self) -> &BTreeMap<String, HomeChoicesView> {
         if self.choices.is_none() {
             let record = self.read(HomeRecord::Choices).await;
@@ -1167,8 +1058,6 @@ impl Actor {
         self.choices.get_or_insert_with(BTreeMap::new)
     }
 
-    /// Writes the drafts record when it changed; whether every change is
-    /// stored.
     async fn write_drafts(&mut self) -> bool {
         self.timer += 1;
         if !self.dirty {
@@ -1197,8 +1086,6 @@ impl Actor {
     }
 }
 
-/// `DeviceChatHomeOptionsService.load`: the reads in Dart's order. Sequential
-/// reads leave headroom in the session's eight-request budget.
 pub(crate) async fn load_options(
     inner: &Inner,
     computer: &Peer,
@@ -1221,7 +1108,6 @@ pub(crate) async fn load_options(
         result => Some(read(result)?),
     };
     let registry = read(call(inner, computer, "model-registry:get", vec![], None).await)?;
-    // Older hosts may omit the scoped read.
     let projection = call(
         inner,
         computer,
@@ -1237,12 +1123,10 @@ pub(crate) async fn load_options(
         _ => None,
     });
     let models = match projection.as_ref().map(|p| p.get("availableModels")) {
-        // `ModelOption.fromJson(deviceLinkObject(row))`.
         Some(Dv::List(rows)) => rows
             .iter()
             .map(|row| object(row).map(ModelOption::from_json))
             .collect::<std::result::Result<Vec<_>, _>>(),
-        // A `Uint8List` is a list of ints, none of them an object.
         Some(Dv::Bytes(bytes)) if !bytes.is_empty() => Err(Thrown::Invalid),
         Some(Dv::Bytes(_)) => Ok(Vec::new()),
         _ => registry::registry_models(&registry),
@@ -1270,7 +1154,6 @@ pub(crate) async fn load_options(
     })
 }
 
-/// The options as `HomeService`'s `LoadOptions` reports them.
 fn options_view(o: &Options) -> HomeOptionsView {
     HomeOptionsView {
         branches_supported: o.branches_supported,
@@ -1283,7 +1166,6 @@ fn options_view(o: &Options) -> HomeOptionsView {
     }
 }
 
-/// `readDeviceDefaultModel`: any failure reads as no default.
 async fn default_model(
     inner: &Inner,
     computer: &Peer,
@@ -1296,7 +1178,6 @@ async fn default_model(
             .ok()?;
         return registry::orchestrator_default(registry, &dto::desktop_value(&preferences));
     }
-    // `Future.wait`: both requests leave before either answer.
     let preferences = inner.request(computer, "preferences:load", vec![]);
     let projects = inner.request(computer, "projects:load", vec![]);
     let answer = |rx: Result<oneshot::Receiver<Result<Value>>>| async move {
@@ -1304,7 +1185,6 @@ async fn default_model(
             .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
     };
     let (preferences, projects) = futures_util::join!(answer(preferences), answer(projects));
-    // `DeviceChatRef(projectId: workspaceId, worktreeId: '', id: '')`.
     let chat = ChatRef {
         project_id: project_id.to_owned(),
         worktree_id: String::new(),
@@ -1319,7 +1199,6 @@ async fn default_model(
     )
 }
 
-/// `_runtimeAvailable`: optional on older hosts, so any failure is unknown.
 async fn runtime_available(inner: &Inner, computer: &Peer, channel: &str) -> Option<bool> {
     let status = call(inner, computer, channel, vec![], None).await.ok()?;
     domain::runtime_available(&dto::desktop_value(&status))

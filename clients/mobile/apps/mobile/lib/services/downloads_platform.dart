@@ -1,27 +1,19 @@
 import 'package:flutter/services.dart';
 
-/// Where the phone keeps downloaded files, and how it opens them.
-///
-/// Android saves to the shared Downloads folder (an app folder before
-/// Android 10) and opens the file in the app the phone uses for its type.
-/// iOS has no shared Downloads folder: files go to the app's folder in the
-/// Files app and open in a preview whose share button offers Open in.
 abstract interface class DownloadsPlatform {
-  /// Moves or copies the finished download at [path] to Downloads as
-  /// [name], and answers a handle for [open]. The phone may rename it when
-  /// [name] is taken.
   Future<String> save({
     required String path,
     required String name,
     required String mimeType,
   });
 
-  /// Opens a saved download. False when no app on the phone opens it.
   Future<bool> open({required String saved, required String mimeType});
+
+  Future<bool> openFile({required String path, required String mimeType});
+
+  Future<void> closeFile({required String path});
 }
 
-/// `com.unstoppabledomains.canopy/downloads`, served by `DownloadsBridge`
-/// on Android and `DownloadsChannel` on iOS.
 final class MethodChannelDownloadsPlatform implements DownloadsPlatform {
   const MethodChannelDownloadsPlatform();
 
@@ -53,4 +45,19 @@ final class MethodChannelDownloadsPlatform implements DownloadsPlatform {
         'mimeType': mimeType,
       }) ??
       false;
+
+  @override
+  Future<bool> openFile({
+    required String path,
+    required String mimeType,
+  }) async =>
+      await _channel.invokeMethod<bool>('openFile', {
+        'path': path,
+        'mimeType': mimeType,
+      }) ??
+      false;
+
+  @override
+  Future<void> closeFile({required String path}) =>
+      _channel.invokeMethod<void>('closeFile', {'path': path});
 }

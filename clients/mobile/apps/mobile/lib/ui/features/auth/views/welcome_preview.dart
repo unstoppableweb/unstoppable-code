@@ -8,9 +8,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/workspaces/project_tint.dart';
 
-/// Three cards fanned out on the welcome screen, each a feature the app has:
-/// a question that needs the person, a project with chats working, and
-/// voice. Illustration only, so screen readers hear one summary instead.
 class WelcomePreview extends StatelessWidget {
   const WelcomePreview({super.key});
 

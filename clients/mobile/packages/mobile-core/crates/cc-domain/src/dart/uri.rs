@@ -1,7 +1,3 @@
-//! Dart's `Uri.tryParse(..).port`.
-
-/// `Uri.tryParse(text)?.port`: the explicit port, else 80 for `http` and
-/// 443 for `https`, else 0; `None` when Dart cannot parse it.
 pub fn uri_port(text: &str) -> Option<i64> {
     let scheme_end = text.find(':').filter(|&end| {
         let scheme = &text[..end];

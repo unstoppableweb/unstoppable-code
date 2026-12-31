@@ -3,18 +3,12 @@ import 'package:mobile/core/design-system/button/canopy_button.dart';
 import 'package:mobile/core/design-system/text-field/canopy_text_field.dart';
 import 'package:mobile/data/models/git_remote_url.dart';
 
-/// Shown when a URL fails the on-phone check.
 const String kAddProjectInvalidUrlMessage =
     'Enter a remote git URL, like https://github.com/org/repo.git or '
     'git@github.com:org/repo.git.';
 
-/// Sends one validated, trimmed URL. Resolves to a message for the sheet when
-/// nothing was sent, or null once a pending row took over.
 typedef AddProjectSubmit = Future<String?> Function(String remoteUrl);
 
-/// Opens the Add project sheet: the connected computer clones a git URL into
-/// a new Personal project (CAN-3988). The sheet stays busy through [onSubmit],
-/// then closes into the list's pending row. [description] names that computer.
 Future<void> showAddProjectSheet(
   BuildContext context, {
   required String description,
@@ -26,7 +20,6 @@ Future<void> showAddProjectSheet(
     useSafeArea: true,
     showDragHandle: true,
     builder: (sheetContext) => Padding(
-      // Keeps the action above the keyboard.
       padding: EdgeInsets.only(
         bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
       ),

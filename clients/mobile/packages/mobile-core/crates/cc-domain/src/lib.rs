@@ -1,5 +1,3 @@
-//! Identifiers and pure domain rules of Computer Connect. No IO, no wire
-//! format: the protocol and app layers map their values onto these rules.
 pub mod activity;
 pub mod chat;
 pub mod clones;

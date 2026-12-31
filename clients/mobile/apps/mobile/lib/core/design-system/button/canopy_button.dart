@@ -4,22 +4,8 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import '../icon/canopy_glyph.dart';
 import '../icon/canopy_icon.dart';
 
-enum CanopyButtonVariant {
-  /// Solid accent action: the one button a surface uses for its primary move.
-  primary,
+enum CanopyButtonVariant { primary, inline }
 
-  /// Unfilled action for compact cards and action lists.
-  inline,
-}
-
-/// Shared labeled action with primary and compact inline treatments.
-///
-/// It exists so feature code stops hand-rolling
-/// `FilledButton.styleFrom(backgroundColor: colors.accent, ...)` per call
-/// site, which is how the same action ended up with three heights and two
-/// corner radii across the app. Height and radius match the sign-in screen's
-/// deliberate 48/12 pairing — 48 clears the 44px touch-target floor, and 12 is
-/// the app's card corner.
 class CanopyButton extends StatelessWidget {
   const CanopyButton({
     super.key,
@@ -33,36 +19,24 @@ class CanopyButton extends StatelessWidget {
     this.semanticsLabel,
   });
 
-  /// Control height, comfortably above the mobile touch-target minimum.
   static const double height = 48;
 
-  /// Leading glyph size. Reads alongside the label without competing with it.
   static const double _glyphSize = 20;
 
   final String label;
 
-  /// A null callback disables the button.
   final VoidCallback? onPressed;
 
-  /// Optional leading glyph from the CanopyGlyph catalog.
   final CanopyGlyph? glyph;
 
-  /// Stretch to the parent's full width, for a sheet's or form's pinned
-  /// action.
   final bool expand;
 
-  /// Visual treatment. Inline actions retain the same 48px touch target.
   final CanopyButtonVariant variant;
 
-  /// Semantic action color for an inline button. Primary buttons always use
-  /// the theme accent and its paired foreground color.
   final Color? foregroundColor;
 
-  /// Keeps the active treatment, disables taps, and adds a trailing spinner.
   final bool loading;
 
-  /// Spoken name when a short visible [label] needs context, such as "Run"
-  /// announced as "Run a pipeline". Defaults to [label].
   final String? semanticsLabel;
 
   @override
@@ -82,14 +56,9 @@ class CanopyButton extends StatelessWidget {
             minimumSize: minimumSize,
           )
         : FilledButton.styleFrom(
-            // The 16px emphasis step of the shared scale. Material's default label
-            // role is 14, which left the primary action reading smaller than the
-            // content it acts on.
             textStyle: Theme.of(context).textTheme.titleMedium,
             backgroundColor: colors.accent,
             foregroundColor: foreground,
-            // Dim the whole control rather than swapping in a grey fill: the accent
-            // still identifies which action this is while it is unavailable.
             disabledBackgroundColor: loading
                 ? colors.accent
                 : colors.accent.withValues(alpha: 0.4),
@@ -107,7 +76,6 @@ class CanopyButton extends StatelessWidget {
     final content = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        // The label names the action; the glyph is decoration.
         if (glyph case final glyph?) ...[
           ExcludeSemantics(
             child: CanopyIcon(
@@ -121,6 +89,8 @@ class CanopyButton extends StatelessWidget {
         Flexible(
           child: Text(
             label,
+            maxLines: expand ? 2 : 1,
+            textAlign: TextAlign.center,
             overflow: TextOverflow.ellipsis,
             semanticsLabel: semanticsLabel,
           ),

@@ -1,9 +1,3 @@
-// Icon size increase and font license screen removal: deterministic before/after visual evidence.
-// From apps/mobile:
-// DESIGN_SYSTEM_STAGE=before flutter test tool/design_system/icon_sizes_capture_test.dart --update-goldens
-// DESIGN_SYSTEM_STAGE=after flutter test tool/design_system/icon_sizes_capture_test.dart --update-goldens
-// Run before production edits, then after. Default is after. Uses bundled fonts,
-// real navigation and widgets, no account or network. Captures light and dark.
 import 'dart:io';
 
 import 'package:flutter/material.dart';

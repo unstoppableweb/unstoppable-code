@@ -2,10 +2,6 @@ import 'dart:io';
 
 import 'package:package_info_plus/package_info_plus.dart';
 
-/// Platform and build context attached to feedback submissions.
-///
-/// Carries nothing user-authored: no conversation content, no workspace
-/// content, no tokens. Just what an engineer needs to reproduce a report.
 final class AppBuildInfo {
   const AppBuildInfo({
     required this.version,
@@ -19,7 +15,6 @@ final class AppBuildInfo {
   final String platform;
   final String osVersion;
 
-  /// The form the turn-feedback `appVersion` column expects.
   String get appVersion => '$version+$buildNumber';
 
   static Future<AppBuildInfo> load() async {

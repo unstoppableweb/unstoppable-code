@@ -18,27 +18,11 @@ import 'package:mobile/ui/core/file_viewer/file_viewer_view_model.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/message_markdown.dart';
 
-/// Full-screen, read-only view of one file on a connected computer
-/// (CAN-5130). Markdown opens formatted, with images read from the same
-/// root; HTML opens rendered; an image file opens zoomable; other text opens
-/// as source. A file it cannot preview (documents, video, binary files, an
-/// image too large to preview) offers [download] instead, which saves it to
-/// the phone and opens it in the phone's app for it; a spreadsheet's text
-/// offers it beside the preview.
-///
-/// The caller owns [file] and its session: when the session ends it calls
-/// [FileViewerViewModel.endSession], and the screen then closes an open
-/// image. Closing the screen or ending the session also releases the decoded
-/// images it shows from Flutter's image cache.
 class FileViewerScreen extends StatefulWidget {
-  const FileViewerScreen({
-    super.key,
-    required this.file,
-    required this.download,
-  });
+  const FileViewerScreen({super.key, required this.file, this.download});
 
   final FileViewerViewModel file;
-  final FileDownloadModel download;
+  final FileDownloadModel? download;
 
   @override
   State<FileViewerScreen> createState() => _FileViewerScreenState();
@@ -47,26 +31,22 @@ class FileViewerScreen extends StatefulWidget {
 class _FileViewerScreenState extends State<FileViewerScreen> {
   Route<void>? _imageRoute;
 
-  /// Every image buffer this screen showed. `Image.memory` caches each one
-  /// globally under `MemoryImage(bytes)`, outside the view model's budget
-  /// and even after the view model evicts it. Weak references find those
-  /// entries without keeping the buffers alive.
   final _shownImages = <WeakReference<Uint8List>>[];
 
   FileViewerViewModel get _file => widget.file;
-  FileDownloadModel get _download => widget.download;
+  FileDownloadModel? get _download => widget.download;
 
   @override
   void initState() {
     super.initState();
     _file.addListener(_onFileChanged);
-    _download.addListener(_onDownloadChanged);
+    _download?.addListener(_onDownloadChanged);
   }
 
   @override
   void dispose() {
     _file.removeListener(_onFileChanged);
-    _download.removeListener(_onDownloadChanged);
+    _download?.removeListener(_onDownloadChanged);
     _releaseImages();
     super.dispose();
   }
@@ -83,19 +63,19 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
   FileDownloadPhase? _shownPhase;
   bool _shownNoApp = false;
 
-  /// The header's Download has no panel to report in, so a spreadsheet's
-  /// failed or unopenable download is told in a snackbar.
   void _onDownloadChanged() {
-    final phase = _download.phase;
-    final noApp = _download.noApp;
+    final download = _download;
+    if (download == null) return;
+    final phase = download.phase;
+    final noApp = download.noApp;
     final changed = phase != _shownPhase || noApp != _shownNoApp;
     _shownPhase = phase;
     _shownNoApp = noApp;
     if (!changed || _file.offersDownloadOnly) return;
     final message = switch (phase) {
-      FileDownloadPhase.failed => _downloadProblemMessage(_download.problem),
+      FileDownloadPhase.failed => _downloadProblemMessage(download.problem),
       FileDownloadPhase.saved when noApp => _savedNoAppMessage(context),
-      FileDownloadPhase.saved when _download.problem != null =>
+      FileDownloadPhase.saved when download.problem != null =>
         _savedOpenFailedMessage(context),
       _ => null,
     };
@@ -116,7 +96,6 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
     return bytes;
   }
 
-  /// Evicts only this screen's keys; other cached images stay.
   void _releaseImages() {
     for (final shown in _shownImages) {
       if (shown.target case final bytes?) {
@@ -127,7 +106,6 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
   }
 
   void _openImage(String source, Uint8List bytes) {
-    // One image at a time, so a session change can close every one.
     if (_file.ended || (_imageRoute?.isActive ?? false)) return;
     _trackImage(bytes);
     final name = source.split(RegExp('[?#]')).first.split('/').last;
@@ -144,23 +122,26 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     return ListenableBuilder(
-      listenable: Listenable.merge([_file, _download]),
+      listenable: Listenable.merge([_file, ?_download]),
       builder: (context, _) {
         final folders = _file.folders;
-        final downloading = _download.phase == FileDownloadPhase.downloading;
+        final download = _download;
+        final downloading = download?.phase == FileDownloadPhase.downloading;
         return CanopyScaffold(
           appBar: CanopyAppBar(
             automaticallyImplyLeading: true,
             content: Text(_file.fileName),
             trailing:
-                _file.offersDownloadBesidePreview && _file.contents != null
+                download != null &&
+                    _file.offersDownloadBesidePreview &&
+                    _file.contents != null
                 ? CanopyIconButton(
                     key: const ValueKey('file-viewer-header-download'),
                     glyph: CanopyGlyph.fileDown,
                     tooltip: downloading ? 'Downloading…' : 'Download',
                     onPressed: downloading
                         ? null
-                        : () => unawaited(_download.start()),
+                        : () => unawaited(download.start()),
                   )
                 : null,
             subtitle: folders.isEmpty
@@ -179,7 +160,14 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
               final padding = CanopyScaffold.contentPaddingOf(context);
               final contents = _file.contents;
               if (_file.offersDownloadOnly) {
-                return _DownloadBody(padding: padding, download: _download);
+                return download == null
+                    ? _ProblemBody(
+                        padding: padding,
+                        problem: FileViewerProblem.unsupported,
+                        retrying: false,
+                        onRetry: null,
+                      )
+                    : _DownloadBody(padding: padding, download: download);
               }
               if (_file.problem case final problem?) {
                 return _ProblemBody(
@@ -264,8 +252,6 @@ String _downloadProblemMessage(FileViewerProblem? problem) => switch (problem) {
 bool _isIos(BuildContext context) =>
     Theme.of(context).platform == TargetPlatform.iOS;
 
-/// Where the file went: Android's Downloads, or the app's folder in the
-/// iOS Files app, which has no shared Downloads folder.
 String _savedMessage(BuildContext context) =>
     _isIos(context) ? 'Saved in the Files app.' : 'Saved to Downloads.';
 
@@ -286,7 +272,7 @@ class _ProblemBody extends StatelessWidget {
   final EdgeInsets padding;
   final FileViewerProblem problem;
   final bool retrying;
-  final VoidCallback onRetry;
+  final VoidCallback? onRetry;
 
   bool get _canRetry =>
       problem == FileViewerProblem.timedOut ||
@@ -326,8 +312,6 @@ class _ProblemBody extends StatelessWidget {
   }
 }
 
-/// A file the viewer cannot preview: its size once known, and one button
-/// that downloads it, shows progress, then opens it again.
 class _DownloadBody extends StatelessWidget {
   const _DownloadBody({required this.padding, required this.download});
 
@@ -406,7 +390,6 @@ class _DownloadBody extends StatelessWidget {
   }
 }
 
-/// A byte count as the phone's file apps show it, in decimal units.
 String formatFileDownloadSize(int bytes) {
   if (bytes < 1000) return '$bytes bytes';
   const units = ['KB', 'MB', 'GB'];
@@ -463,7 +446,6 @@ class _ContentBody extends StatelessWidget {
             style: theme.textTheme.bodyMedium?.copyWith(
               color: colors.foreground,
             ),
-            // The computer cannot serve images: alt text only, no reads.
             imageResolver: file.imagesUnavailable ? null : imageResolver,
             onImageTap: onImageTap,
           ),
@@ -472,7 +454,6 @@ class _ContentBody extends StatelessWidget {
     }
     final lines = text.isEmpty ? const <String>[] : text.split('\n');
     final lineStyle = AppTypography.code.copyWith(color: colors.foreground);
-    // Source lines stay lazy so a large file does not lay out at once.
     return _list(
       itemCount: lines.length,
       itemBuilder: (index) => Padding(
@@ -529,7 +510,6 @@ class _ContentBody extends StatelessWidget {
   }
 }
 
-/// An image file, zoomable in place. SVG draws as vectors.
 class _ImageBody extends StatelessWidget {
   const _ImageBody({
     required this.padding,
@@ -588,9 +568,6 @@ class _Note extends StatelessWidget {
   );
 }
 
-/// Reserves the body, then shows a spinner after 200ms. A file's shape is
-/// unknown until it arrives, so DESIGN.md's measured skeletons cannot apply
-/// (see docs/design/feedback.md, loading skeletons).
 class _LoadingBody extends StatefulWidget {
   const _LoadingBody({required this.padding});
 

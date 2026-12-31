@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/dimens.dart';
 
-/// The geometry of Remote Control's two-line worktree row. Hosts supply
-/// status and metadata widgets without coupling the row to their wire model.
 class WorkspaceNavigationRow extends StatelessWidget {
   const WorkspaceNavigationRow({
     super.key,
@@ -16,7 +14,6 @@ class WorkspaceNavigationRow extends StatelessWidget {
   });
   final String title;
 
-  /// Defaults to `bodyLarge`; the leading slot centers on its first line.
   final TextStyle? titleStyle;
   final Widget metadata, titleSignals;
   final Widget? leading;
@@ -44,8 +41,6 @@ class WorkspaceNavigationRow extends StatelessWidget {
                     ? CrossAxisAlignment.center
                     : CrossAxisAlignment.start,
                 children: [
-                  // Without a leading widget the title starts at the inset,
-                  // so a host can align it with a column of its own.
                   if (leading != null) ...[
                     SizedBox(
                       key: const ValueKey('worktree-leading'),

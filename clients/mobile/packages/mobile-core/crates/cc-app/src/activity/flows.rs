@@ -1,8 +1,3 @@
-//! The activity's multi-step desktop reads, as Dart's `async` methods ran
-//! them: `DeviceActivityRepository._load` (with `_scripts`) and
-//! `DeviceHookRepository._request`. Each runs in its own task and
-//! re-checks the connection generation where Dart did; the actor applies
-//! the result.
 use super::{Fail, Shared};
 use crate::chats::Peer;
 use crate::{
@@ -37,7 +32,6 @@ pub(crate) async fn call(
         .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
 }
 
-/// `ipc.invoke` then `deviceChatDto`.
 pub(crate) async fn read(
     inner: &Inner,
     computer: &Peer,
@@ -49,7 +43,6 @@ pub(crate) async fn read(
         .map(|v| desktop_value(&v))
 }
 
-/// `ref.scope`.
 pub(crate) fn scope(chat: &ChatRef) -> Map<String, Value> {
     let mut scope = Map::new();
     scope.insert("projectId".into(), json!(chat.project_id));
@@ -57,8 +50,6 @@ pub(crate) fn scope(chat: &ChatRef) -> Map<String, Value> {
     scope
 }
 
-/// A source-info request: `{target, projectId|workspaceId, worktreeId,
-/// repoId?, <name key>: name}`.
 fn source_args(chat: &ChatRef, source: &Source, name_key: &str, name: &str) -> Value {
     let mut args = Map::new();
     args.insert("target".into(), json!(source.target));
@@ -76,19 +67,15 @@ fn source_args(chat: &ChatRef, source: &Source, name_key: &str, name: &str) -> V
     Value::Object(args)
 }
 
-/// `cause is DesktopIpcRefusal && cause.code == 'remote_channel_unavailable'`.
 fn outdated(error: &Error) -> bool {
     error.kind == FailureKind::Refused && error.code == "remote_channel_unavailable"
 }
 
-/// What one `_load` read.
 pub(crate) struct LoadResult {
     pub(crate) loaded: std::result::Result<Loaded, Thrown>,
     pub(crate) errors: Vec<String>,
 }
 
-/// `_load(ref)`: three reads, then three more, then the activity. `None`
-/// when a newer connection superseded it between its awaits.
 pub(crate) async fn load(
     inner: &Inner,
     computer: &Peer,
@@ -176,8 +163,6 @@ pub(crate) async fn load(
     })
 }
 
-/// `_scripts(ref)`: every configured script with an effective command.
-/// Any failure is reported once by the caller.
 async fn scripts(
     inner: &Inner,
     computer: &Peer,
@@ -224,9 +209,6 @@ async fn scripts(
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// `DeviceHookRepository._request`: lists the configured hooks, or (with
-/// `set`) writes one hook's paused state from a fresh full-key read and
-/// lists them again.
 pub(crate) fn hooks<'a>(
     inner: &'a Inner,
     computer: &'a Peer,
@@ -265,7 +247,6 @@ pub(crate) fn hooks<'a>(
         let sources = effective_sources(&workspace.project, &chat.worktree_id, "effectiveHooks")
             .map_err(Fail::thrown)?;
         let fallbacks = copy::fallbacks();
-        // (name, hook key, trigger name, paused)
         let mut rows: Vec<(String, String, String, bool)> = Vec::new();
         for source in &sources {
             for (name, value) in &source.values {

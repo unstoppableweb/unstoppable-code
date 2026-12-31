@@ -1,11 +1,3 @@
-// CAN-7218 restored features on Computer connect: CAN_7218_STAGE=after
-// flutter test tool/can_7218/features_capture_test.dart --update-goldens
-// Thumbs rated up and down, the thumbs-down sheet, the notification choices
-// sheet (writable and read-only) and the satisfaction prompt over a quiet
-// chat, all through the fake computer with bundled fonts and no network.
-// These surfaces only exist with their feature scopes mounted, so there is
-// no `before` stage; see baseline_capture_test.dart for the render without
-// them. Both color modes are captured on each run.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -36,7 +28,6 @@ import '../../test/support/reduced_motion.dart';
 
 const _root = ValueKey('can-7218-root');
 
-/// Serves one fixed policy.
 final class _Policies implements SpaceNotificationsRepository {
   _Policies({required bool writesEnabled})
     : _policy = SpaceNotificationPolicy(
@@ -82,7 +73,6 @@ void main() {
     )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   });
 
-  /// The whole app, overlays included, so sheets are captured.
   Future<void> capture(WidgetTester tester, String name, String mode) async {
     expect(tester.takeException(), isNull);
     await expectLater(
@@ -266,9 +256,6 @@ void main() {
   }
 }
 
-/// Runs one successful turn on `chat-pkce` the way the desktop reports it:
-/// the prompt and reply, a completed turn timer, the runtime going idle, then
-/// the turn's `completed` end record.
 Future<void> _completeTurn(
   WidgetTester tester,
   DeviceChatHarness harness,
@@ -314,8 +301,6 @@ Future<void> _completeTurn(
     },
   });
   await harness.settle(tester);
-  // The controller can schedule the quiet delay from a Rust frame on the
-  // real clock, while Flutter's route animations still use the test clock.
   await tester.runAsync(
     () => Future<void>.delayed(const Duration(milliseconds: 1600)),
   );

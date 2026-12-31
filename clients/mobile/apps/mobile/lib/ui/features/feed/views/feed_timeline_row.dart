@@ -7,11 +7,8 @@ import 'package:mobile/ui/core/format.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// One piece of a row's metadata: plain, or a status in its color.
 typedef _Fact = ({String label, Color? ink});
 
-/// How a row presents its item: the node glyph and its color, what the
-/// actor did, the subject, and the facts under it.
 typedef _Presentation = ({
   CanopyGlyph glyph,
   Color ink,
@@ -20,8 +17,6 @@ typedef _Presentation = ({
   List<_Fact> facts,
 });
 
-/// The color a status string reads in, from the operational vocabulary;
-/// null for a status with no settled meaning.
 Color? feedStatusInk(String status, StatusColors colors) =>
     switch (status.toLowerCase()) {
       'success' || 'completed' || 'passed' || 'approved' => colors.success,
@@ -30,12 +25,6 @@ Color? feedStatusInk(String status, StatusColors colors) =>
       _ => null,
     };
 
-/// One [FeedItem] on the Timeline: a glyph node on the day's rail beside who
-/// did what, its subject and its facts, then the next day's heading when the
-/// next row starts a new day.
-///
-/// The [switch] over [FeedItem] is exhaustive; a new variant fails to
-/// compile until it has a presentation here.
 class FeedTimelineRow extends StatelessWidget {
   const FeedTimelineRow({
     super.key,
@@ -46,11 +35,8 @@ class FeedTimelineRow extends StatelessWidget {
 
   final FeedItem item;
 
-  /// Whether another row of the same day follows, so the rail runs on.
   final bool continues;
 
-  /// The next day's heading, when the next row starts a new day. A row never
-  /// carries its own heading, so rows arriving above it can't move it.
   final String? headingAfter;
 
   static const double _node = 36;
@@ -117,7 +103,6 @@ class FeedTimelineRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // The actor and what they did, centered on the node.
                     ConstrainedBox(
                       constraints: const BoxConstraints(minHeight: _node),
                       child: Row(
@@ -189,9 +174,6 @@ class FeedTimelineRow extends StatelessWidget {
         ),
       ],
     );
-    // The heading stays its own node, so heading navigation reaches it. The
-    // Column is there either way, so the tree keeps its shape when the next
-    // row's day changes.
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -200,8 +182,6 @@ class FeedTimelineRow extends StatelessWidget {
       ],
     );
   }
-
-  // ── Presentations ──────────────────────────────────────────────────────
 
   static _Fact _fact(String label) => (label: label, ink: null);
 
@@ -228,7 +208,6 @@ class FeedTimelineRow extends StatelessWidget {
 
   static _Presentation _prMerged(PrMergedFeedItem item, StatusColors colors) =>
       (
-        // Merged is always purple in the shared status vocabulary.
         glyph: CanopyGlyph.merged,
         ink: colors.merged,
         verb: 'merged a pull request',
@@ -244,7 +223,6 @@ class FeedTimelineRow extends StatelessWidget {
 
   static _Presentation _prOpened(PrOpenedFeedItem item, StatusColors colors) =>
       (
-        // Open PRs read green, matching the desktop PR-state badge.
         glyph: CanopyGlyph.pullRequest,
         ink: colors.success,
         verb: 'opened a pull request',
@@ -367,8 +345,6 @@ class FeedTimelineRow extends StatelessWidget {
   );
 }
 
-/// A day's heading on the Timeline: above the first row, and at the end of a
-/// day's last row before the next day.
 class FeedDayHeading extends StatelessWidget {
   const FeedDayHeading({super.key, required this.label});
 
@@ -379,7 +355,6 @@ class FeedDayHeading extends StatelessWidget {
     padding: const EdgeInsets.fromLTRB(2, 12, 2, 14),
     child: Semantics(
       header: true,
-      // One line, so a longer label can't change the height above the rows.
       child: Text(
         label,
         maxLines: 1,
@@ -392,7 +367,6 @@ class FeedDayHeading extends StatelessWidget {
   );
 }
 
-/// `in_progress` → `In progress`, for raw status and scope values.
 String _sentence(String value) {
   final words = value.replaceAll(RegExp(r'[_-]+'), ' ').trim().toLowerCase();
   if (words.isEmpty) return value;
@@ -410,7 +384,6 @@ class _FactPill extends StatelessWidget {
     final ink = fact.ink;
     final dark = Theme.of(context).brightness == Brightness.dark;
     return ConstrainedBox(
-      // A long branch, workspace or repo name ellipsizes in place.
       constraints: const BoxConstraints(maxWidth: 220),
       child: DecoratedBox(
         decoration: BoxDecoration(

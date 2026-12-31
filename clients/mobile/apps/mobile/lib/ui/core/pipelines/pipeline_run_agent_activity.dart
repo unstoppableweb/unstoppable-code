@@ -9,9 +9,6 @@ import 'package:mobile/ui/core/activity/pipeline_run_display.dart';
 import 'package:mobile/ui/core/activity/pipeline_run_dot_track.dart';
 import 'pipeline_run_status_chip.dart';
 
-/// "Agent activity · N items" under one turn: a disclosure header and, while
-/// expanded, a card per run. Expansion is the controller's screen-session
-/// state, so it survives the feed recycling this row.
 class PipelineRunAgentActivityPanel extends StatelessWidget {
   const PipelineRunAgentActivityPanel({
     super.key,
@@ -108,9 +105,6 @@ class PipelineRunAgentActivityPanel extends StatelessWidget {
   }
 }
 
-/// One run: status, start time, name and job dots open the run screen;
-/// Cancel sits beside them as its own target, so a tap on it (even while
-/// disabled) never opens the run.
 class _RunCard extends StatelessWidget {
   const _RunCard({
     super.key,
@@ -182,8 +176,6 @@ class _RunCard extends StatelessWidget {
                 ),
                 if (tiers.isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  // Start-aligned like the desktop card; the track centers
-                  // itself in a wider box.
                   Align(
                     alignment: AlignmentDirectional.centerStart,
                     child: PipelineRunDotTrack(
@@ -241,8 +233,6 @@ class _RunCard extends StatelessWidget {
   }
 }
 
-/// Cancel, or a disabled "Cancelling…" until the desktop answers. Any other
-/// control in flight for the run also disables it, as on the run screen.
 class _CancelButton extends StatelessWidget {
   const _CancelButton({
     super.key,

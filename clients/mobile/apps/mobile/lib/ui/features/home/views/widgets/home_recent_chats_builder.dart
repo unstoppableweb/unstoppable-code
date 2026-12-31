@@ -5,12 +5,9 @@ import 'package:mobile/ui/core/workspace_context_label.dart';
 import 'package:mobile/ui/core/widgets/chat_list_notice.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 
-/// Reads the drawer's Recents from the app-composed [HomeRecentChatsSource],
-/// rebuilding only the drawer subtree when it changes.
 class HomeRecentChatsBuilder extends StatelessWidget {
   const HomeRecentChatsBuilder({super.key, required this.builder});
 
-  /// Builds the drawer from Recents and loading or empty feedback.
   final Widget Function(
     BuildContext context,
     List<HomeRecentChat> recentChats,

@@ -10,16 +10,12 @@ import 'package:mobile/data/models/workspace_context.dart';
 import 'home_flows.dart';
 import 'overview_model.dart';
 
-// An interrupted open needs a next step while ownership is being re-read.
 const deviceScopeRefreshingMessage =
     'Projects are refreshing. Try opening this task again when they finish.';
 
-// Missing ownership is not an empty computer or a Personal project.
 const deviceOwnershipHiddenMessage =
     'Some projects are hidden because their ownership is unavailable.';
 
-/// One computer's writes the overview and Home drive (P8): worktree creation
-/// and archive, project clones, and Home's launcher options.
 typedef ComputerConnectWrites = ({
   DeviceWorktreeCreation worktrees,
   DeviceWorktreeArchive archive,
@@ -27,7 +23,6 @@ typedef ComputerConnectWrites = ({
   ComputerHomeFlows homeFlows,
 });
 
-/// The selected computer's Projects screen and its chat navigation.
 class ComputerConnectController extends ChangeNotifier {
   ComputerConnectController(
     this.chats, {
@@ -55,14 +50,12 @@ class ComputerConnectController extends ChangeNotifier {
   bool _active = true;
   bool get active => !_disposed && _active;
 
-  /// Navigation only. Other computers keep their sessions, caches and drafts.
   void setActive(bool value) {
     if (_active == value) return;
     _active = value;
     _notify();
   }
 
-  /// Actions need current ownership even while the overview shows cached rows.
   DeviceOverviewScope scopeFor(WorkspaceContext? context) =>
       scopePending ? const EmptyOverviewScope() : overviewScopeFor(context);
 
@@ -79,7 +72,6 @@ class ComputerConnectController extends ChangeNotifier {
     _notify();
   }
 
-  /// Explicit search retry acknowledges prior open errors before reloading.
   Future<void> retrySearch() {
     if (!active) return Future.value();
     chats.error = null;
@@ -88,7 +80,6 @@ class ComputerConnectController extends ChangeNotifier {
 
   Future<void> refresh() => overview.refresh();
 
-  /// Re-reads [worktree]'s chats into it.
   Future<WorktreeRead> loadWorktree(DeviceWorktree worktree) =>
       overview.loadWorktree(worktree);
 
@@ -99,8 +90,6 @@ class ComputerConnectController extends ChangeNotifier {
   bool isArchivingWorktree(DeviceWorktree worktree) =>
       _writes.archive.isArchiving(worktree);
 
-  /// Keeps the row archiving until a re-read drops it, so it does not flash
-  /// back between the archive reply and the overview refresh.
   Future<void> archiveWorktree(DeviceWorktree worktree) async {
     if (!canArchiveWorktree(worktree)) return;
     await _writes.archive.archive(worktree);

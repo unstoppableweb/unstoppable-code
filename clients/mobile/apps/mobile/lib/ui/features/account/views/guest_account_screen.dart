@@ -11,10 +11,6 @@ import 'package:mobile/ui/core/dimens.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
 import 'package:mobile/ui/features/settings/views/help_settings_section.dart';
 
-/// Settings for a guest (CAN-2872). A guest has no profile, sign-in methods,
-/// two-factor or API keys, and the server takes feedback only from accounts,
-/// so this offers sign-in, the licenses and repository link, and leaving guest
-/// mode instead of [AccountScreen]'s sections.
 class GuestAccountScreen extends StatelessWidget {
   const GuestAccountScreen({
     super.key,
@@ -22,11 +18,8 @@ class GuestAccountScreen extends StatelessWidget {
     required this.onLeaveGuestMode,
   });
 
-  /// Opens the guest sign-in screen. The app shell supplies both actions, so
-  /// Settings does not reach into the auth feature.
   final void Function(BuildContext context) onSignIn;
 
-  /// Ends the guest session.
   final Future<void> Function() onLeaveGuestMode;
 
   static const _sectionGap = SizedBox(height: AppDimens.padding32);

@@ -7,7 +7,6 @@ import 'package:mobile/device_link/worktrees/models.dart';
 import 'package:mobile/ui/core/chat/view_models/chat_attachment_draft.dart';
 import 'controller.dart';
 
-/// A single chat-first creation attempt. Disposing the route ends the attempt.
 abstract interface class DeviceNewTaskModel implements Listenable {
   factory DeviceNewTaskModel(
     ComputerConnectController controller,
@@ -44,12 +43,9 @@ abstract interface class DeviceNewTaskModel implements Listenable {
   DeviceCreatedWorktree? get created;
   DeviceWorktreeAttempt get attempt;
 
-  /// "Creating worktree…" until the computer answered the create, then
-  /// "Setting up worktree…".
   String get statusLabel;
   bool get canRetryCreation;
 
-  /// The screen composer's text.
   String get draft;
   set draft(String value);
   Future<void> retryCreation();

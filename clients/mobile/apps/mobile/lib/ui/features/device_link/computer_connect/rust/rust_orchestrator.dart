@@ -17,12 +17,6 @@ import 'rust_composer.dart';
 import 'rust_pipelines.dart';
 import 'rust_sends.dart';
 
-/// One computer's Orchestrator on the core's [core.OrchestratorService]
-/// (P9). The core owns the work entries, the tool requests, the window
-/// state, the renderer handshake, the entries' chat interest and the
-/// bounded refresh after pushes; the Orchestrator chat runs on the core's
-/// chats over the `app-advisor` surface. This model only tells the core
-/// when its chat model or route is visible and renders the core's views.
 final class RustComputerOrchestrator extends ChangeNotifier
     implements ComputerOrchestrator {
   factory RustComputerOrchestrator({
@@ -58,9 +52,6 @@ final class RustComputerOrchestrator extends ChangeNotifier
     );
   }
 
-  /// An ended session's questions go when the connection goes offline
-  /// ([_connectionChanged]): the computer's bound connection forwards no
-  /// `closed`.
   RustComputerOrchestrator._(
     this.chats,
     this.service,
@@ -94,7 +85,6 @@ final class RustComputerOrchestrator extends ChangeNotifier
     final previous = _view;
     _view = view;
     questions._apply(view.questions);
-    // The pushes the list follows asked for a fresh one.
     if (previous != null && view.refreshes != previous.refreshes) {
       unawaited(refresh());
     }
@@ -233,8 +223,6 @@ final class RustComputerOrchestrator extends ChangeNotifier
     if (refreshCatalog) {
       await refresh();
     } else {
-      // Failed opens must still release chat interests and restore the
-      // list's subscriptions; a refresh would erase their error.
       try {
         await _settle(const core.OrchestratorIntent.watchEntries());
       } catch (_) {}
@@ -254,8 +242,6 @@ final class RustComputerOrchestrator extends ChangeNotifier
   }
 }
 
-/// The Orchestrator's questions as the core holds them: the desktop's
-/// `ask_user_question` tool requests for each chat.
 final class RustOrchestratorQuestions implements DeviceChatQuestions {
   RustOrchestratorQuestions(this.service);
   final core.OrchestratorService service;

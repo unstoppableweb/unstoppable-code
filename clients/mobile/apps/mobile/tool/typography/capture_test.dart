@@ -1,8 +1,3 @@
-// Deterministic Android Material typography specimens, with real fonts.
-// From apps/mobile, before editing production code and again after:
-// flutter test tool/typography/capture_test.dart --update-goldens \
-//   --dart-define=TYPOGRAPHY_STAGE=before
-// Default stage is after. Produces light/dark images at 1x and 2x text scale.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -21,7 +16,6 @@ void main() {
   const focusedOnly = bool.fromEnvironment('TYPOGRAPHY_FOCUSED_ONLY');
   setUpAll(() async {
     final manifest = File('build/unit_test_assets/FontManifest.json');
-    // Font loading is explicit because widget tests otherwise use Ahem.
     for (final family in ['Inter', 'JetBrainsMono']) {
       final loader = FontLoader(family);
       final folder = family == 'Inter' ? 'inter' : 'jetbrains-mono';

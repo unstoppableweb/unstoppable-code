@@ -7,14 +7,6 @@ import 'package:mobile/ui/core/provider_usage_source.dart';
 
 import 'usage_limits_policy.dart';
 
-/// State of the Usage limits detail screen (CAN-3636), owned by that screen.
-///
-/// Mirrors the paired desktop's usage while it is available. When the
-/// desktop goes away the last values stay on screen, marked disconnected,
-/// and refresh is disabled. Selecting another computer clears those retained
-/// values immediately; reconnecting the same computer replaces them. The
-/// [clock] and [timer] drive the passed-reset overlay, which flips when a
-/// reset time arrives even without a usage update.
 final class UsageLimitsViewModel extends ChangeNotifier
     with DisposeSafeNotifier {
   UsageLimitsViewModel({
@@ -37,13 +29,10 @@ final class UsageLimitsViewModel extends ChangeNotifier
   ProviderUsageDelivery _delivery = ProviderUsageDelivery.live;
   Timer? _resetTimer;
 
-  /// The values on screen: live while available, the last ones otherwise.
   RemoteControlProviderUsageProjection? get projection => _projection;
 
-  /// False once the desktop stopped answering for usage.
   bool get isDesktopAvailable => _available;
 
-  /// This phone's delivery of updates, independent of the desktop.
   ProviderUsageDelivery get delivery => _delivery;
 
   DateTime now() => _clock();

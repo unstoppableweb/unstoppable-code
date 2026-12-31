@@ -1,27 +1,3 @@
-//! Golden: Computer Connect desktop worktree rows (Rust).
-//!
-//! `projects:load` worktree rows as both released desktop shapes send them:
-//! remote protocol 29 lists `uuid` and `displayName` with no `id`; an older
-//! desktop lists only `id`, the worktree's name. The phone builds its
-//! project roster from either, joins the session projection and pipeline
-//! executions by the worktree's ID, and addresses the desktop as it expects:
-//! names to avoid on create, IDs in archive's remaining order. A protocol-29
-//! row once failed the whole roster with "The peer sent an invalid message."
-//!
-//! A row the phone cannot read, or one without a usable ID, is left out
-//! and reported; the rest of the roster still loads. A reply that cannot
-//! be read from a desktop newer than the core was checked against asks the
-//! person to update the phone's app; from any other desktop it says the
-//! reply was unreadable. The checked version follows the desktop's
-//! recorded remote-control contract, so a desktop protocol bump fails here
-//! until the mobile core is checked against it.
-//!
-//! A Cowork project's Chats rows are its `work-entries:list` Work Entries as
-//! the desktop sidebar lists them: one row per entry with its title, never a
-//! never-sent empty entry, pinned ones first, then the list's (manual) order,
-//! or newest first by parsed time when `projects:load` names the project's
-//! `itemSortMode` `last-updated`; an entry without a time keeps its slot,
-//! and a row the phone cannot read is left out.
 use cc_domain::{activity, worktrees};
 use cc_protocol::desktop::{self, Fallbacks, SkippedRow, Unreadable};
 use cc_protocol::dto::desktop_value;
@@ -41,7 +17,6 @@ fn fallbacks() -> Fallbacks {
     }
 }
 
-/// A protocol-29 desktop's reply: two worktrees with no `id`.
 fn protocol_29() -> Value {
     json!({"items": [{
         "id": "canopy",
@@ -58,7 +33,6 @@ fn protocol_29() -> Value {
     }]})
 }
 
-/// An older desktop's reply: the same worktrees addressed by name.
 fn older() -> Value {
     json!({"items": [{
         "id": "canopy",
@@ -75,8 +49,6 @@ fn older() -> Value {
     }]})
 }
 
-/// Each row's id, name and pipeline status. Both worktrees have a failed
-/// run; only the first worktree has seen its run.
 fn roster(reply: &Value, first: &str, second: &str) -> Vec<(String, String, Option<String>)> {
     let snapshot = json!({"worktrees": [
         {"workspaceLocalId": "canopy", "localId": first, "label": "Roster fix"}
@@ -124,12 +96,10 @@ fn worktree_requests_address_the_desktop_as_it_expects() {
     for (reply, spider, wasp) in [(protocol_29(), SPIDER, WASP), (older(), "spider", "wasp")] {
         let reply = desktop_value(&reply);
         let project = worktrees::live_project(&reply, "canopy").expect("listed");
-        // The desktop avoids these names when it names a new worktree.
         let create = worktrees::create_request(project).expect("create request");
         assert_eq!(create.existing, vec!["spider", "wasp"]);
         assert!(worktrees::readiness(project, spider).expect("reads").ready);
         assert!(!worktrees::readiness(project, wasp).expect("reads").ready);
-        // `remainingWorktreeOrder` is keyed by the worktree's ID.
         let archive = worktrees::archive_request(&reply, "canopy", spider).expect("archive");
         assert_eq!(archive.remaining, vec![wasp]);
         assert_eq!(
@@ -146,17 +116,14 @@ fn an_unreadable_row_is_left_out_and_the_roster_still_loads() {
     let rows = reply["items"][0]["worktrees"]
         .as_array_mut()
         .expect("worktrees");
-    // No usable ID: never listed under a guessed one.
     rows.insert(0, json!({"uuid": 42, "branchName": "fix/bad-id"}));
     rows.insert(
         1,
         json!({"displayName": "no-id", "branchName": "fix/no-id"}),
     );
-    // Not a row, and rows whose fields have the wrong types.
     rows.insert(2, json!("not a row"));
     rows.insert(3, json!({"uuid": "c1", "status": 5}));
     rows.insert(4, json!({"uuid": "c2", "seenPipelineExecutionIds": "run"}));
-    // A skipped row with a listed row's ID: its seen runs stay its own.
     rows.push(json!({"uuid": WASP, "status": 5, "seenPipelineExecutionIds": ["run-new"]}));
     let executions = json!({"success": true, "data": [
         {"project_id": "canopy", "worktree_id": WASP, "id": "run-new", "status": "failure"}
@@ -192,7 +159,6 @@ fn an_unreadable_row_is_left_out_and_the_roster_still_loads() {
             skipped(7, Unreadable::Unexpected),
         ]
     );
-    // The project itself still has to be readable.
     let broken = json!({"items": [{"id": "canopy", "worktrees": []}]});
     let error = desktop::inventory(&broken, None, None, &HashMap::new(), 1, &fallbacks())
         .expect_err("a project without a name");
@@ -228,7 +194,6 @@ fn an_unreadable_reply_asks_for_a_phone_update_only_from_a_newer_desktop() {
         ReplyFailure::of(Unreadable::Unexpected, Some(TESTED_PROTOCOL)).code(),
         "unreadable"
     );
-    // The catalog's failure names the channel whose reply it could not read.
     let entries = json!({"entries": []});
     let projects = json!({"projects": []});
     let broken = json!({"projects": "not a list"});
@@ -239,9 +204,6 @@ fn an_unreadable_reply_asks_for_a_phone_update_only_from_a_newer_desktop() {
     assert_eq!(error.channel, "chat-search:catalog");
 }
 
-/// The desktop's recorded remote-control contract, which its lint keeps
-/// equal to `REMOTE_PROTOCOL_VERSION`. Read when the test runs, so a
-/// checkout without it fails this test alone.
 const DESKTOP_CONTRACT: &str =
     "../../../../apps/desktop-app/src/main/remote-control/remote-protocol-contract.json";
 
@@ -274,14 +236,12 @@ fn cowork_rows_are_the_desktop_sidebars_work_entries() {
     assert_eq!(inventory.recency_sorted, ["chats"]);
     let entries = json!({"entries": [
         {"id": "empty", "title": "New Chat", "createdAt": "2026-12-18T21:39:10.000Z"},
-        // 15:00Z: older than the deck, though its text sorts after the deck's.
         {"id": "site", "title": "Manage saved website",
             "lastMessageAt": "2026-12-11T20:00:00+05:00", "hasActiveChat": true},
         {"id": "kept", "title": "Customized", "hasUserChanges": true, "createdAt": "nope"},
         {"id": "deck", "title": "How Our Team Uses AI for Development",
             "lastMessageAt": "2026-12-11T16:21:42.000Z", "unreadChats": [{"chatId": "c"}]},
         {"id": "pinned", "pinned": true},
-        // Unreadable rows are left out; the rest still list.
         {"title": "No id", "lastMessageAt": "2026-12-20T00:00:00.000Z"},
         {"id": "bad", "lastMessageAt": "2026-12-20T00:00:00.000Z", "unreadChats": "c"},
     ]});
@@ -302,4 +262,39 @@ fn cowork_rows_are_the_desktop_sidebars_work_entries() {
         [pinned.clone(), site.clone(), kept.clone(), deck.clone()]
     );
     assert_eq!(rows(true), [pinned, deck, kept, site]);
+}
+
+#[test]
+fn bot_rows_are_the_bots_other_conversations() {
+    let entries = json!({"entries": [
+        {"id": "home", "title": "Home", "lastMessageAt": "2026-12-22T00:00:00.000Z"},
+        {"id": "empty", "title": "New Chat", "createdAt": "2026-12-21T00:00:00.000Z"},
+        {"id": "empty-pin", "title": "New Chat", "pinned": true},
+        {"id": "older", "title": "Weekly report", "lastMessageAt": "2026-12-10T00:00:00.000Z",
+            "hasActiveChat": true},
+        {"id": "touched", "title": "Kept", "hasUserChanges": true,
+            "createdAt": "2026-12-09T00:00:00.000Z", "lastTouchedAt": "2026-12-22T00:00:00.000Z"},
+        {"id": "newer", "title": "Fix the build", "lastMessageAt": "2026-12-20T00:00:00.000Z",
+            "unreadChats": [{"chatId": "c"}]},
+        {"id": "pin-old", "title": "Pinned first", "pinned": true,
+            "lastMessageAt": "2026-12-01T00:00:00.000Z"},
+        {"id": "pin-new", "pinned": true, "lastMessageAt": "2026-12-02T00:00:00.000Z"},
+        {"title": "No id", "lastMessageAt": "2026-12-20T00:00:00.000Z"},
+    ]});
+    let rows: Vec<_> = desktop::bot_entries(&entries, &fallbacks())
+        .expect("the entries read")
+        .into_iter()
+        .map(|e| (e.id, e.title, e.unread, e.working))
+        .collect();
+    let row = |id: &str, title: &str, unread, working| (id.into(), title.into(), unread, working);
+    assert_eq!(
+        rows,
+        [
+            row("pin-new", "Chat", false, false),
+            row("pin-old", "Pinned first", false, false),
+            row("newer", "Fix the build", true, false),
+            row("older", "Weekly report", false, true),
+            row("touched", "Kept", false, false),
+        ]
+    );
 }

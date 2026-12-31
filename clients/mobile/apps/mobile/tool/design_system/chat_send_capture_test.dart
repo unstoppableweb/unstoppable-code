@@ -1,7 +1,3 @@
-// Pending send on a Computer connect chat: SEND_STAGE=after
-// flutter test tool/design_system/chat_send_capture_test.dart --update-goldens
-// Captures both themes while the fake computer holds the send open. No
-// network.
 import 'dart:async';
 import 'dart:io';
 
@@ -57,8 +53,6 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('composer-send')));
       await tester.pump(const Duration(milliseconds: 100));
 
-      // Computer connect keeps the draft until the computer accepts the
-      // message, so the pending frame shows it beside the sending control.
       expect(harness.model.chats.sending, isTrue);
       expect(
         tester

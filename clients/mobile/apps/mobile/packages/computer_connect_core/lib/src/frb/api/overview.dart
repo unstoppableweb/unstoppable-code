@@ -10,10 +10,16 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'overview.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `overviewed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner< OverviewService>>
 abstract class OverviewService implements RustOpaqueInterface {
+  /// The Bot of `project_id`'s conversations beside its Primary scope, as
+  /// the desktop's Bot page lists them: pinned first, then newest first.
+  ///
+  /// Resolves when settled, with the read.
+  Future<List<CoworkEntryView>> botEntries({required String projectId});
+
   /// Stops this overview: no more reads, its claim released.
   ///
   /// Resolves when applied.
@@ -86,7 +92,7 @@ abstract class OverviewService implements RustOpaqueInterface {
   /// starts finished (at once when offline).
   Future<OverviewView> watchOverview();
 
-  /// The chat a Cowork Work Entry row opens: the entry's active chat,
+  /// The chat a Cowork or Bot Work Entry row opens: the entry's active chat,
   /// else its first open one, or `None` when it holds no open chat.
   ///
   /// Resolves when settled, with the read.
@@ -286,7 +292,8 @@ class ContextScopeView {
           attention == other.attention;
 }
 
-/// A Cowork project's Work Entry as the desktop sidebar lists it.
+/// A Cowork project's Work Entry as the desktop sidebar lists it, or a
+/// Bot's as its Conversations do.
 class CoworkEntryView {
   final String projectId;
   final String id;
@@ -294,7 +301,8 @@ class CoworkEntryView {
   final bool unread;
   final bool working;
 
-  /// The entry's server notification space, from the session snapshot.
+  /// The entry's server notification space, from the session snapshot;
+  /// none for a Bot's.
   final String? notificationSpaceId;
 
   const CoworkEntryView({

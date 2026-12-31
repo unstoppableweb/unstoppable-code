@@ -2,7 +2,6 @@ import 'dart:math' as math;
 
 import 'package:mobile/data/protocol/generated/usage.dart';
 
-/// A time-series pivoted for a stacked bar chart.
 class PivotedSeries {
   const PivotedSeries({
     required this.buckets,
@@ -10,13 +9,10 @@ class PivotedSeries {
     required this.valuesByBucket,
   });
 
-  /// Bucket ISO starts, sorted ascending.
   final List<String> buckets;
 
-  /// Distinct series keys, in first-seen order.
   final List<String> keys;
 
-  /// `valuesByBucket[bucketIso][key]` -> summed value (0 for absent keys).
   final Map<String, Map<String, double>> valuesByBucket;
 }
 
@@ -26,9 +22,6 @@ const Map<TelemetryTimeGranularity, int> _stepMsByGranularity = {
   TelemetryTimeGranularity.week: 604800000,
 };
 
-/// Reproduce the DB-aligned bucket starts across `[startIso, endIso)`, phased
-/// off [anchorIso] and walked in exact UTC step multiples so a single active
-/// bucket renders one slot instead of stretching across the chart.
 List<String> _expectedBucketStarts(
   TeamUsageResponseRange range,
   String anchorIso,
@@ -54,8 +47,6 @@ List<String> _expectedBucketStarts(
   return starts;
 }
 
-/// Pivot flat [rows] into per-key series keyed by bucket, gap-filling the
-/// expected bucket grid from [range]. Returns empty series when [rows] is empty.
 PivotedSeries pivotBuckets<T>(
   List<T> rows,
   String Function(T) bucketOf,
@@ -103,7 +94,6 @@ PivotedSeries pivotBuckets<T>(
   );
 }
 
-/// Total tokens (all four categories) for a token bucket.
 double tokenBucketTotal(TelemetryTokenBucket bucket) =>
     (bucket.inputTokens +
             bucket.outputTokens +
@@ -111,7 +101,6 @@ double tokenBucketTotal(TelemetryTokenBucket bucket) =>
             bucket.cacheCreationInputTokens)
         .toDouble();
 
-/// One aggregated token row for the breakdown table.
 class TokenBreakdownRow {
   const TokenBreakdownRow({
     required this.key,
@@ -126,7 +115,6 @@ class TokenBreakdownRow {
   final double total;
 }
 
-/// Group token buckets by key, sum, and sort by total descending.
 List<TokenBreakdownRow> aggregateTokenBreakdown(
   List<TelemetryTokenBucket> buckets,
 ) {
@@ -154,7 +142,6 @@ List<TokenBreakdownRow> aggregateTokenBreakdown(
   return rows;
 }
 
-/// One aggregated cost row for the breakdown table.
 class CostBreakdownRow {
   const CostBreakdownRow({required this.key, required this.total});
 
@@ -162,7 +149,6 @@ class CostBreakdownRow {
   final double total;
 }
 
-/// Group cost buckets by key, sum, and sort by total descending.
 List<CostBreakdownRow> aggregateCostBreakdown(
   List<TelemetryCostBucket> buckets,
 ) {
@@ -179,14 +165,10 @@ List<CostBreakdownRow> aggregateCostBreakdown(
   return rows;
 }
 
-/// Pipeline type classification derived purely from the client pipeline id.
 enum PipelineUsageType { bundled, shared, project, private }
 
 final RegExp _yamlSuffix = RegExp(r'\.ya?ml$', caseSensitive: false);
 
-/// Classify a pipeline's type from its [clientPipelineId] using stable id
-/// conventions: `shared:` -> shared, `bundled-` -> bundled, `*.yaml`/path ->
-/// project, anything else -> private.
 PipelineUsageType classifyPipelineType(String clientPipelineId) {
   if (clientPipelineId.startsWith('shared:')) return PipelineUsageType.shared;
   if (clientPipelineId.startsWith('bundled-')) {
@@ -200,7 +182,6 @@ PipelineUsageType classifyPipelineType(String clientPipelineId) {
   return PipelineUsageType.private;
 }
 
-/// Title-case a snake/UPPER enum string, e.g. `WORKTREE_CHAT` -> "Worktree Chat".
 String _humanizeEnum(String value) => value
     .split(RegExp(r'[_\s]+'))
     .where((part) => part.isNotEmpty)
@@ -226,7 +207,6 @@ const Map<String, String> _eventTypeLabels = {
   'WORKTREE_PLAN_DIAGRAM': 'Plan Diagram',
 };
 
-/// Friendly label for a telemetry event-type enum value.
 String eventTypeLabel(String key) =>
     _eventTypeLabels[key] ?? _humanizeEnum(key);
 
@@ -238,23 +218,14 @@ const Map<String, String> _turnStatusLabels = {
   'INTERRUPTED': 'Interrupted',
 };
 
-/// Friendly label for a telemetry turn-status enum value.
 String turnStatusLabel(String key) =>
     _turnStatusLabels[key] ?? _humanizeEnum(key);
 
-const Map<String, String> _toolCategoryLabels = {
-  // Retain the legacy telemetry key while keeping the visible category
-  // independent of the active product brand.
-  'CANOPY': 'Built-in',
-};
+const Map<String, String> _toolCategoryLabels = {'CANOPY': 'Built-in'};
 
-/// Friendly, brand-neutral label for a telemetry tool category.
 String toolCategoryLabel(String key) =>
     _toolCategoryLabels[key.toUpperCase()] ?? _humanizeEnum(key);
 
-/// Keep the top [maxKeys] series by grand total and merge the remainder into a
-/// single [othersKey] series (values summed per bucket). Series with <=
-/// [maxKeys] keys are returned unchanged.
 PivotedSeries foldTopKeys(
   PivotedSeries series, {
   int maxKeys = 6,
@@ -307,7 +278,6 @@ PivotedSeries foldTopKeys(
   );
 }
 
-/// The stacked total of each bucket in [series], in bucket order.
 List<double> seriesBucketTotals(PivotedSeries series) => [
   for (final bucket in series.buckets)
     (series.valuesByBucket[bucket] ?? const <String, double>{}).values.fold(
@@ -316,8 +286,6 @@ List<double> seriesBucketTotals(PivotedSeries series) => [
     ),
 ];
 
-/// The per-bucket totals behind a headline card, for its sparkline; null
-/// when no time series backs that card.
 List<double>? headlineSeries(
   TeamUsageResponse usage,
   TelemetryHeadlineCard card,
@@ -343,10 +311,8 @@ List<double>? headlineSeries(
   return seriesBucketTotals(series);
 }
 
-/// How a turn status reads: the operational status vocabulary.
 enum StatusTone { positive, negative, active, neutral }
 
-/// The tone of a raw turn status (`SUCCESS`, `FAILURE`, `RUNNING`...).
 StatusTone turnStatusTone(String status) => switch (status.toUpperCase()) {
   'SUCCESS' || 'COMPLETED' => StatusTone.positive,
   'FAILURE' || 'ERROR' || 'FAILED' => StatusTone.negative,
@@ -354,19 +320,15 @@ StatusTone turnStatusTone(String status) => switch (status.toUpperCase()) {
   _ => StatusTone.neutral,
 };
 
-/// One event type's turns by status, for the Activity section.
 class EventTypeActivity {
   EventTypeActivity(this.eventType);
 
   final String eventType;
 
-  /// Status rows, largest first.
   final List<TelemetryEventStatusCount> statuses = [];
   double total = 0;
 }
 
-/// Groups [counts] by event type, each group's statuses largest first and
-/// the groups by total, largest first.
 List<EventTypeActivity> groupEventTypeActivity(
   List<TelemetryEventStatusCount> counts,
 ) {
@@ -385,8 +347,6 @@ List<EventTypeActivity> groupEventTypeActivity(
   return byType.values.toList()..sort((a, b) => b.total.compareTo(a.total));
 }
 
-/// A round grid step (1, 2, 2.5 or 5 times a power of ten) that splits
-/// [max] into about [ticks] lines, so axis labels read as round numbers.
 double niceAxisStep(double max, {int ticks = 3}) {
   if (!max.isFinite || max <= 0) return 1;
   final rough = max / ticks;

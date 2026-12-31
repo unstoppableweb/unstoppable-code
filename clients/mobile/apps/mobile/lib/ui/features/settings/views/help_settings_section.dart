@@ -7,8 +7,6 @@ import 'package:mobile/core/design-system/settings-list/canopy_settings_section.
 import 'package:mobile/ui/core/external_links.dart';
 import 'package:mobile/ui/features/settings/views/widgets/feedback_report_sheet.dart';
 
-/// Settings' Help section: Send feedback, the offline open source licenses
-/// for bundled fonts and dependencies, then a link to the source repository.
 class HelpSettingsSection extends StatelessWidget {
   const HelpSettingsSection({super.key});
 
@@ -29,8 +27,6 @@ class HelpSettingsSection extends StatelessWidget {
   );
 }
 
-/// Opens the app's public source repository in the browser. Shared with the
-/// guest Settings screen's Help section.
 class OpenSourceRepositoryRow extends StatelessWidget {
   const OpenSourceRepositoryRow({super.key});
 

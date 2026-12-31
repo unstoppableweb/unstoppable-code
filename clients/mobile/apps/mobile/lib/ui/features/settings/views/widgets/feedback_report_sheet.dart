@@ -9,15 +9,9 @@ import 'package:mobile/data/repositories/feedback_report_repository.dart';
 import 'package:mobile/data/services/api_client.dart';
 import 'package:mobile/services/app_build_info.dart';
 
-/// Shown when a submit fails with no server-authored 4xx reason.
-/// [presentableErrorMessage] returns null for every 5xx by design (see its
-/// doc comment), so a submit failure needs its own retryable copy rather than
-/// a blank error.
 const String _genericSubmitErrorMessage =
     'Could not send your feedback. Please try again.';
 
-/// Matches the desktop feedback modal's copy exactly
-/// (`FeedbackModal.tsx`'s `REPORT_TYPE_OPTIONS`).
 String _reportTypeLabel(FeedbackReportType type) => switch (type) {
   FeedbackReportType.bug => 'Bug',
   FeedbackReportType.idea => 'Idea',
@@ -29,29 +23,8 @@ String _reportTypeHelper(FeedbackReportType type) => switch (type) {
     'A suggestion, feature request, or general feedback.',
 };
 
-/// How the feedback sheet closed, for callers that need to react to it
-/// (the satisfaction prompt snoozes on [dismissed]).
 enum FeedbackSheetOutcome { submitted, dismissed }
 
-/// Opens the app-wide "Report a bug / Share an idea" sheet.
-///
-/// Reads [FeedbackReportRepository] from `context` before the first `await`,
-/// per this codebase's async-context-safety convention. That repository must
-/// be registered in `buildRootProviders()` (see `main.dart`), NOT
-/// `buildSharedShellProviders()`: `SettingsScreen` is reached by
-/// `Navigator.push` on the ROOT navigator, above anything the shell-scoped
-/// providers supply, so a shell-scoped registration throws
-/// `ProviderNotFoundException` the moment this sheet opens from Settings even
-/// though the identical call from Account (a shell tab) would look fine.
-///
-/// On a successful submit the sheet pops with the [FeedbackReportResult] and
-/// this function shows a confirmation [SnackBar] naming the returned issue
-/// identifier. On cancel/dismiss the sheet pops with `null` and nothing
-/// further happens. A failed or malformed submit never pops — see
-/// [_FeedbackReportSheetBodyState._submit].
-///
-/// [source] is added to the submitted context (for example `satisfaction_prompt`)
-/// so triage can tell where the report came from.
 Future<FeedbackSheetOutcome> showFeedbackReportSheet(
   BuildContext context, {
   String? source,
@@ -63,8 +36,6 @@ Future<FeedbackSheetOutcome> showFeedbackReportSheet(
     isScrollControlled: true,
     useSafeArea: true,
     builder: (sheetContext) => Padding(
-      // Keeps Submit above the keyboard once the description field is
-      // focused.
       padding: EdgeInsets.only(
         bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
       ),
@@ -78,8 +49,6 @@ Future<FeedbackSheetOutcome> showFeedbackReportSheet(
       SnackBar(content: Text('Thanks! Filed as ${result.issueIdentifier}.')),
     );
   }
-  // Return submitted: the report was successfully filed, regardless of whether
-  // the caller's context is now unmounted.
   return FeedbackSheetOutcome.submitted;
 }
 
@@ -100,17 +69,11 @@ class _FeedbackReportSheetBodyState extends State<_FeedbackReportSheetBody> {
   bool _submitting = false;
   String? _error;
 
-  /// Loaded in the background rather than awaited before the sheet opens:
-  /// platform build metadata is a nice-to-have on the report, not something
-  /// worth making the user wait on (or, if the platform call never resolves,
-  /// blocking the sheet from opening at all). A submit before this finishes
-  /// just goes out with an empty context map.
   AppBuildInfo? _buildInfo;
 
   @override
   void initState() {
     super.initState();
-    // Submit's enabled state depends on the description text.
     _descriptionController.addListener(_onDescriptionChanged);
     unawaited(_loadBuildInfo());
   }
@@ -120,10 +83,7 @@ class _FeedbackReportSheetBodyState extends State<_FeedbackReportSheetBody> {
       final info = await AppBuildInfo.load();
       if (!mounted) return;
       setState(() => _buildInfo = info);
-    } catch (_) {
-      // Best-effort context for the report; not worth surfacing an error
-      // over. The context line simply stays blank.
-    }
+    } catch (_) {}
   }
 
   @override
@@ -154,10 +114,6 @@ class _FeedbackReportSheetBodyState extends State<_FeedbackReportSheetBody> {
         },
       );
       if (!mounted) return;
-      // `FeedbackReportResult.fromJson` defensively defaults a missing
-      // `issueIdentifier` to '' instead of throwing — never present that as
-      // a named success. Treat it like a failure so the typed text and an
-      // actionable retry stay in front of the user.
       if (result.issueIdentifier.trim().isEmpty) {
         setState(() {
           _submitting = false;
@@ -287,7 +243,6 @@ class _FeedbackReportSheetBodyState extends State<_FeedbackReportSheetBody> {
   }
 }
 
-/// Entry-point row for [showFeedbackReportSheet], in Settings' Help section.
 class SendFeedbackTile extends StatelessWidget {
   const SendFeedbackTile({super.key});
 

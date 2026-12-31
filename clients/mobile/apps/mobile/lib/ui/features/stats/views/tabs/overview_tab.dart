@@ -10,8 +10,6 @@ import 'package:mobile/ui/features/stats/stats_aggregation.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_metric_tile.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
 
-/// The Overview: the leading headline as a hero with its sparkline, the
-/// other headlines two to a row, then the most expensive runs.
 class OverviewTab extends StatelessWidget {
   const OverviewTab({super.key, required this.usage});
 

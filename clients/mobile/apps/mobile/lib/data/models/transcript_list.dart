@@ -1,8 +1,6 @@
 import 'dart:collection';
 import 'dart:math' as math;
 
-/// Immutable transcript snapshots can report a changed suffix without comparing
-/// every historical message. Null asks consumers to compare rows normally.
 abstract class TranscriptList<T> extends ListBase<T> {
   int? firstChangeSince(Object previous);
 
@@ -13,9 +11,6 @@ abstract class TranscriptList<T> extends ListBase<T> {
       throw UnsupportedError('Immutable transcript');
 }
 
-/// Mutable storage with copy-on-write chunks. Publishing is constant time;
-/// appends and revisions copy one small chunk and the chunk-reference table.
-/// Infrequent middle inserts/removals rebuild storage in transcript order.
 class TranscriptBuffer<T> extends ListBase<T> {
   static const _chunkSize = 128;
   final _history = _ChangeHistory();
@@ -96,9 +91,6 @@ class TranscriptBuffer<T> extends ListBase<T> {
   }
 }
 
-/// A snapshot of stored rows followed by a small optimistic/delivery tail.
-/// Neither list may be mutable. Only the tail is compared when the base is
-/// unchanged, including when a send is removed before the next projection.
 class JoinedTranscript<T> extends TranscriptList<T> {
   JoinedTranscript(this.base, Iterable<T> tail)
     : tail = List.unmodifiable(tail);
@@ -166,7 +158,6 @@ class _ChunkSnapshot<T> extends TranscriptList<T> {
   }
 }
 
-/// Bounded metadata only; snapshots never retain a chain of old transcripts.
 class _ChangeHistory {
   int _revision = 0;
   final _changes = <int, int>{};

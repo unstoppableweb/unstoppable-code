@@ -1,9 +1,3 @@
-// CAN-2859 manual Android emulator harness. Build with:
-// flutter build apk --debug --target=tool/auth/emulator_verification.dart
-// --dart-define=AUTH_TEST_ORIGIN=http://10.0.2.2:8789
-// Uses production repository, secure storage, view model, auth gate and recovery
-// screen. Only the backend and authenticated destination are test fixtures.
-// Storage has a separate namespace and never reads/writes the user's session.
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:mobile/data/repositories/auth_repository.dart';

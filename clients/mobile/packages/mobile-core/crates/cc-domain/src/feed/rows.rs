@@ -1,27 +1,13 @@
-//! The rows the feed draws (`TranscriptProjection.rows`,
-//! `transcript_projection.dart`) and the step runs between replies
-//! (`segmentTurn`, `step_runs.dart`). A pure function of the presented
-//! messages, the host's liveness, the open turns and runs, and the turns
-//! that get a footer; the app diffs successive projections into ops.
 use super::turns::{self, StepCategory, Turn, TurnTimer};
-use super::{Part, Presented, Role, Status};
+use super::{Part, Presented, Role, Status, VisualRef, silence};
 use std::collections::HashSet;
-
-/// Newest steps a running turn keeps in view under its run's line
-/// (`recentStepCount`).
 pub const RECENT_STEPS: usize = 3;
-
-/// One tool call's outcome (`ToolCallResult`); `content: None` is an error
-/// without output, which the feed words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResult {
     pub tool_use_id: String,
     pub content: Option<String>,
     pub is_error: bool,
 }
-
-/// One feed row. Messages are named by their entry `uid`; `results` names
-/// the turn (by its first row's `uid`) whose tool results a row shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
     Message {
@@ -30,10 +16,10 @@ pub enum Row {
         results: Option<u64>,
         streaming_spinner: bool,
         parts: bool,
+        words: bool,
     },
     Run {
         key: String,
-        /// `(message uid, part index)`.
         steps: Vec<(u64, usize)>,
         shown_from: usize,
         expanded: bool,
@@ -46,8 +32,6 @@ pub enum Row {
         expanded: bool,
         timer: Option<TurnTimer>,
     },
-    /// A running turn's timer, or the bottom "Thinking" bridge (`turn_key:
-    /// None`).
     Timer {
         turn_key: Option<String>,
         timer: Option<TurnTimer>,
@@ -60,10 +44,14 @@ pub enum Row {
         turn_key: String,
         at_message_id: String,
     },
+    Visual {
+        message_id: String,
+        tool_use_id: String,
+        visual: VisualRef,
+    },
 }
 
 impl Row {
-    /// The Dart row's `key`; `None` for a row without one.
     pub fn key(&self) -> Option<String> {
         match self {
             Row::Message { id, .. } => Some(format!("message-{id}")),
@@ -79,20 +67,19 @@ impl Row {
             } => Some(format!("turn-timer-{k}")),
             Row::TurnFooter { turn_key } => Some(format!("turn-footer-{turn_key}")),
             Row::ResponseActions { turn_key, .. } => Some(format!("response-actions-{turn_key}")),
+            Row::Visual {
+                message_id,
+                tool_use_id,
+                ..
+            } => Some(format!("visual-{message_id}-{tool_use_id}")),
         }
     }
 }
-
-/// The projection: rows in order, and each turn's tool results.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Projection {
     pub rows: Vec<Row>,
-    /// `(turn's first row uid, results)` for every turn.
     pub results: Vec<(u64, Vec<ToolResult>)>,
 }
-
-/// `_turnToolResults`: a turn's `tool_result` outcomes by `toolUseId`, the
-/// last one winning, in first-seen order.
 fn tool_results(messages: &[&Presented], turn: &Turn) -> Vec<ToolResult> {
     let mut out: Vec<ToolResult> = Vec::new();
     for i in turn.ordered() {
@@ -120,9 +107,6 @@ fn tool_results(messages: &[&Presented], turn: &Turn) -> Vec<ToolResult> {
     }
     out
 }
-
-/// A question, under any of its names, or the plan exit: the tool calls a
-/// turn's steps break at (`clean-turn-steps.tsx` `partRole`).
 fn is_break_tool(name: &str) -> bool {
     name == "ExitPlanMode" || super::is_ask_user_tool(name)
 }
@@ -140,10 +124,10 @@ fn is_break(part: &Part) -> bool {
     part.kind == "tool_use" && part.tool_name().is_some_and(is_break_tool)
 }
 
-/// `_hasBody`: words, files or a failure besides its steps.
 fn has_body(message: &Presented) -> bool {
     message.has_text()
         || !message.attachments.is_empty()
+        || silence::is_silent(message)
         || matches!(message.status, Status::Failed | Status::Cancelled)
 }
 
@@ -151,17 +135,18 @@ enum Segment {
     Message {
         at: usize,
         parts: bool,
+        words: bool,
     },
     Run {
         key: String,
         steps: Vec<(usize, usize)>,
         anchor: Option<String>,
     },
+    Visuals {
+        at: usize,
+    },
 }
-
-/// `segmentTurn`: replies and runs of steps, a message's steps going to the
-/// run and its words to the reply after it.
-fn segments(messages: &[&Presented], turn_rows: &[usize]) -> Vec<Segment> {
+fn segments(messages: &[&Presented], turn_rows: &[usize], held: Option<usize>) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut run: Vec<(usize, usize)> = Vec::new();
     let mut anchor: Option<String> = None;
@@ -177,9 +162,19 @@ fn segments(messages: &[&Presented], turn_rows: &[usize]) -> Vec<Segment> {
         };
     for &at in turn_rows {
         let message = messages[at];
+        let visuals = |out: &mut Vec<Segment>| {
+            if message.has_visual() {
+                out.push(Segment::Visuals { at });
+            }
+        };
         if message.parts.iter().any(is_break) {
             flush(&mut out, &mut run, &mut anchor);
-            out.push(Segment::Message { at, parts: true });
+            out.push(Segment::Message {
+                at,
+                parts: true,
+                words: held != Some(at),
+            });
+            visuals(&mut out);
             continue;
         }
         let steps: Vec<(usize, usize)> = message
@@ -190,19 +185,34 @@ fn segments(messages: &[&Presented], turn_rows: &[usize]) -> Vec<Segment> {
             .map(|(i, _)| (at, i))
             .collect();
         if steps.is_empty() {
-            if !turns::renderable(message) {
-                continue;
+            let renderable = held != Some(at) && turns::renderable(message);
+            if renderable || message.has_visual() {
+                flush(&mut out, &mut run, &mut anchor);
             }
-            flush(&mut out, &mut run, &mut anchor);
-            out.push(Segment::Message { at, parts: true });
+            if renderable {
+                out.push(Segment::Message {
+                    at,
+                    parts: true,
+                    words: true,
+                });
+            }
+            visuals(&mut out);
             continue;
         }
         run.extend(steps);
-        if has_body(message) {
+        if held != Some(at) && has_body(message) {
             flush(&mut out, &mut run, &mut anchor);
-            out.push(Segment::Message { at, parts: false });
+            out.push(Segment::Message {
+                at,
+                parts: false,
+                words: true,
+            });
         } else if anchor.is_none() {
             anchor = Some(message.id.clone());
+        }
+        if message.has_visual() {
+            flush(&mut out, &mut run, &mut anchor);
+            visuals(&mut out);
         }
     }
     flush(&mut out, &mut run, &mut anchor);
@@ -215,7 +225,14 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn message_row(&self, at: usize, results: Option<u64>, spinner: bool, parts: bool) -> Row {
+    fn message_row(
+        &self,
+        at: usize,
+        results: Option<u64>,
+        spinner: bool,
+        parts: bool,
+        words: bool,
+    ) -> Row {
         let m = self.messages[at];
         Row::Message {
             uid: m.uid,
@@ -223,10 +240,20 @@ impl Context<'_> {
             results,
             streaming_spinner: spinner,
             parts,
+            words,
         }
     }
 
-    /// `_addSegments`.
+    fn add_visuals(&self, rows: &mut Vec<Row>, at: usize) {
+        let message = self.messages[at];
+        rows.extend(message.parts.iter().filter_map(|part| {
+            Some(Row::Visual {
+                message_id: message.id.clone(),
+                tool_use_id: part.tool_use_id().filter(|id| !id.is_empty())?.to_owned(),
+                visual: part.visual.clone()?,
+            })
+        }));
+    }
     fn add_segments(
         &self,
         rows: &mut Vec<Row>,
@@ -235,15 +262,23 @@ impl Context<'_> {
         live: bool,
         spinner: bool,
     ) {
-        let segments = segments(self.messages, turn_rows);
-        let last = segments.len().saturating_sub(1);
+        let held = if live {
+            silence::held_back(self.messages, turn_rows)
+        } else {
+            None
+        };
+        let segments = segments(self.messages, turn_rows, held);
+        let last = segments
+            .iter()
+            .rposition(|segment| !matches!(segment, Segment::Visuals { .. }));
         for (index, segment) in segments.into_iter().enumerate() {
             match segment {
-                Segment::Message { at, parts } => {
-                    rows.push(self.message_row(at, Some(results), spinner, parts));
+                Segment::Message { at, parts, words } => {
+                    rows.push(self.message_row(at, Some(results), spinner, parts, words));
                 }
+                Segment::Visuals { at } => self.add_visuals(rows, at),
                 Segment::Run { key, steps, anchor } => {
-                    let tail = live && index == last;
+                    let tail = live && Some(index) == last;
                     let len = steps.len();
                     rows.push(Row::Run {
                         expanded: self.expanded.contains(&key),
@@ -264,8 +299,6 @@ impl Context<'_> {
             }
         }
     }
-
-    /// `_TurnFacts._build`.
     fn turn_rows(
         &self,
         turn: &Turn,
@@ -296,7 +329,10 @@ impl Context<'_> {
         if let Some(user) = turn.user
             && turns::renderable(messages[user])
         {
-            rows.push(self.message_row(user, None, true, true));
+            rows.push(self.message_row(user, None, true, true, true));
+        }
+        if let Some(user) = turn.user {
+            self.add_visuals(rows, user);
         }
         if in_progress {
             self.add_segments(rows, &turn.assistant, results, true, !shows_working_row);
@@ -306,8 +342,9 @@ impl Context<'_> {
             } else {
                 Vec::new()
             };
+            let counts_empty = counts.is_empty();
             let finished = timer.clone().filter(|t| t.completed_at.is_some());
-            if !counts.is_empty() {
+            if !counts_empty {
                 rows.push(Row::Steps {
                     turn_key: key.clone(),
                     counts,
@@ -317,8 +354,9 @@ impl Context<'_> {
                 if expanded {
                     for i in turn.intermediate() {
                         if turns::renderable(messages[i]) {
-                            rows.push(self.message_row(i, Some(results), true, true));
+                            rows.push(self.message_row(i, Some(results), true, true, true));
                         }
+                        self.add_visuals(rows, i);
                     }
                 }
             } else if finished.is_some() {
@@ -329,11 +367,17 @@ impl Context<'_> {
                     timer: finished,
                 });
             }
+            if !expanded || counts_empty {
+                for i in turn.intermediate() {
+                    self.add_visuals(rows, i);
+                }
+            }
             self.add_segments(rows, &finals, results, false, true);
-            let response = finals
-                .iter()
-                .rev()
-                .find(|&&i| messages[i].role == Some(Role::Assistant) && messages[i].has_text());
+            let response = finals.iter().rev().find(|&&i| {
+                messages[i].role == Some(Role::Assistant)
+                    && messages[i].has_text()
+                    && !messages[i].silenced
+            });
             if let Some(&response) = response {
                 let last = *turn.assistant.last().unwrap_or(&response);
                 rows.push(Row::ResponseActions {
@@ -352,10 +396,6 @@ impl Context<'_> {
         timer
     }
 }
-
-/// `TranscriptProjection.rows`: [`Row`]s for `messages` (presented, oldest
-/// first). `expanded` holds open turns and run lines alike; `footers` the
-/// turn keys that get a footer row.
 pub fn project(
     messages: &[&Presented],
     turn_in_progress: bool,
@@ -391,8 +431,6 @@ pub fn project(
             }
         }
     }
-    // Without an authoritative timer part, the send/streaming bridge reads
-    // as a bottom "Thinking" row.
     if turn_in_progress && newest_timer.is_none_or(|t| t.completed_at.is_some()) {
         rows.push(Row::Timer {
             turn_key: None,

@@ -1,11 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// The two fixed API origins a distributed mobile build may use.
-///
-/// This intentionally is not a free-form URL setting: release builds may switch
-/// between the known production and staging services, but must never send auth
-/// tokens to an operator-entered host.
 enum ApiEnvironment {
   production('Production'),
   staging('Staging');
@@ -21,7 +16,6 @@ abstract interface class ApiEnvironmentPreferenceStore {
   Future<void> write(ApiEnvironment environment);
 }
 
-/// Persists the selected API environment across app launches.
 final class SharedPrefsApiEnvironmentPreferenceStore
     implements ApiEnvironmentPreferenceStore {
   static const String preferenceKey = 'mobile.api_environment';
@@ -43,7 +37,6 @@ final class SharedPrefsApiEnvironmentPreferenceStore
   }
 }
 
-/// Test-friendly in-memory preference store.
 final class InMemoryApiEnvironmentPreferenceStore
     implements ApiEnvironmentPreferenceStore {
   InMemoryApiEnvironmentPreferenceStore([this.environment]);
@@ -59,7 +52,6 @@ final class InMemoryApiEnvironmentPreferenceStore
   }
 }
 
-/// Owns the selected environment and the two build-injected, fixed origins.
 final class ApiEnvironmentController extends ValueNotifier<ApiEnvironment> {
   ApiEnvironmentController({
     required this.productionBaseUrl,

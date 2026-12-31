@@ -10,10 +10,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/workspaces/project_tint.dart';
 import 'account_model.dart';
 
-/// One computer in setup's list: its name, the core's status label beside a
-/// status dot, and what a tap does. A computer that can connect shows a
-/// Connect pill; an unreachable one stays listed, dimmed and unfilled, so
-/// the person can tell it was found but can't be reached.
 class SetupComputerCard extends StatelessWidget {
   const SetupComputerCard({
     super.key,
@@ -25,11 +21,9 @@ class SetupComputerCard extends StatelessWidget {
 
   final SetupRow row;
 
-  /// Connects; null while the account is busy.
   final VoidCallback? onTap;
   final VoidCallback onCancel;
 
-  /// A saved computer's options.
   final Widget? menu;
 
   @override
@@ -116,7 +110,6 @@ class SetupComputerCard extends StatelessWidget {
     );
 
     if (unreachable) {
-      // Unfilled and dimmed: found, but not reachable right now.
       return Opacity(
         opacity: 0.6,
         child: Material(
@@ -141,8 +134,6 @@ class SetupComputerCard extends StatelessWidget {
   }
 }
 
-/// The filled action on a computer that can connect. The whole card is the
-/// button; the pill only shows what a tap does.
 class _ConnectPill extends StatelessWidget {
   const _ConnectPill();
 

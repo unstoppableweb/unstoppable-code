@@ -1,5 +1,3 @@
-//! Hosted HTTP calls for the mobile app's sign-in and recovery flow.
-//! The host owns the browser callback, session policy and secure storage.
 use crate::{
     auth::{API_BODY_LIMIT, secure_url},
     error::{Error, Result},
@@ -24,8 +22,6 @@ pub struct AppAuthResponse {
     pub body: Vec<u8>,
 }
 
-/// Stateless with respect to the signed-in account. The credentials belong
-/// only to the request that supplied them.
 pub struct AppAuthHttp(Http);
 
 impl AppAuthHttp {
@@ -35,8 +31,6 @@ impl AppAuthHttp {
         Ok(Self(http))
     }
 
-    /// Makes one request. The caller owns session validation retries and
-    /// interprets HTTP statuses according to the endpoint.
     pub async fn request(&self, request: AppAuthRequest) -> Result<AppAuthResponse> {
         let origin = secure_url(&request.origin, false)?;
         if origin.path() != "/" {

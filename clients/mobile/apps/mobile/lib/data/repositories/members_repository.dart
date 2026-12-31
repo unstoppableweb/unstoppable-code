@@ -3,54 +3,35 @@ import 'package:mobile/data/models/org_invite.dart';
 import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/data/services/members_api_service.dart';
 
-/// Abstraction over the organization members + invites backend.
-///
-/// [MockMembersRepository] backs the UI today; a real implementation will hit
-/// `GET /api/account/organizations/{orgId}` (members), `GET /api/account/invites`
-/// (pending), and `POST /api/account/invites` (create) once wired.
 abstract interface class MembersRepository {
-  /// Loads the organization detail, including its member list + `viewerRole`.
   Future<OrganizationDetail> fetchOrganization();
 
-  /// Loads the current user's outgoing invites for this organization.
   Future<List<OutgoingInvite>> fetchPendingInvites();
 
-  /// Creates an invite for [email] with [role].  Throws on failure.
   Future<OutgoingInvite> inviteMember({
     required String email,
     required OrganizationRole role,
   });
 
-  /// Loads the pending team invitations addressed to the current user.
   Future<List<IncomingInvitation>> fetchIncomingInvitations();
 
-  /// Changes [memberId]'s role.  Returns the updated org detail.
   Future<OrganizationDetail> changeMemberRole({
     required String memberId,
     required OrganizationRole role,
   });
 
-  /// Removes [memberId] from the org.  Returns the updated org detail.
   Future<OrganizationDetail> removeMember(String memberId);
 
-  /// Revokes an outgoing invite the viewer created.
   Future<void> revokeInvite(String inviteId);
 
-  /// Accepts or declines an incoming invitation.
   Future<void> respondToInvitation({
     required String inviteId,
     required bool accept,
   });
 
-  /// Sets the org usage-stats minimum role.  Returns the new minimum role.
   Future<OrganizationRole> setUsageStatsMinRole(OrganizationRole role);
 }
 
-/// In-memory [MembersRepository] returning representative sample data.
-///
-/// The viewer defaults to ADMIN (configurable via [viewerRole], so the invite
-/// affordance shows).  Newly created invites are prepended to the in-memory
-/// pending list.
 final class MockMembersRepository implements MembersRepository {
   MockMembersRepository({
     this.latency = const Duration(milliseconds: 600),
@@ -168,9 +149,6 @@ final class MockMembersRepository implements MembersRepository {
   }
 }
 
-/// Returns a copy of [org] overriding only the given fields. The single place
-/// that enumerates every [OrganizationDetail] field, so a newly-required field
-/// (as `githubConnection` once was) only needs adding here.
 OrganizationDetail _copyOrg(
   OrganizationDetail org, {
   List<OrganizationMember>? members,
@@ -187,7 +165,6 @@ OrganizationDetail _copyOrg(
   githubConnection: org.githubConnection,
 );
 
-/// Live [MembersRepository] backed by [MembersApiService].
 final class HttpMembersRepository implements MembersRepository {
   const HttpMembersRepository({required this.service, required this.orgId});
 
@@ -235,9 +212,6 @@ final class HttpMembersRepository implements MembersRepository {
       service.updateUsageStatsMinRole(orgId: orgId, role: role);
 }
 
-/// Returns [_sampleOrg] with its `viewerRole` overridden to [viewerRole].
-/// Used by [MockMembersRepository] to seed non-default viewer ranks (e.g. a
-/// MEMBER viewer) for permission-gate tests.
 OrganizationDetail _sampleOrgWithViewerRole(OrganizationRole viewerRole) =>
     OrganizationDetail(
       id: _sampleOrg.id,

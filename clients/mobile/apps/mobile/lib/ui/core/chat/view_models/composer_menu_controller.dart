@@ -6,8 +6,6 @@ import 'package:mobile/ui/core/dispose_safe_notifier.dart';
 
 import 'package:mobile/ui/core/chat/view_models/composer_command_menu.dart';
 
-/// The owning chat's feed of host suggestions. Hosts cache by scope, so
-/// [load] may answer from memory.
 final class ComposerCommandSource {
   const ComposerCommandSource({
     required this.scope,
@@ -18,45 +16,24 @@ final class ComposerCommandSource {
     this.unsettled,
   });
 
-  /// What [load] answers for (chat, model, harness, selections). A different
-  /// scope discards the shown rows and loads again.
   final Object scope;
 
-  /// Host rows for [scope]; null when the chat has built-in actions only.
   final Future<List<ComposerCommand>> Function()? load;
 
-  /// What [load]'s rows also depend on that can change without a new source,
-  /// such as a draft's capability selection. When it differs from the value
-  /// the shown rows were loaded for, the list loads again, even while open.
   final Object? Function()? revision;
 
-  /// Whether [load] last answered rows that a later load can change, as a
-  /// stale or rebuilding host inventory does. Those rows stay shown and load
-  /// again as the list next opens, not while it stays open.
   final bool Function()? unsettled;
 
-  /// Enables an "Available to enable" row. Completes with true only after the
-  /// host has authoritatively enabled it, with false when the request was
-  /// superseded (an account or organization change) and should be dropped
-  /// silently, and throws when it could not be enabled.
   final Future<bool> Function(ComposerCommand command)? enable;
 
-  /// Resolves a row that [ComposerCommand.requiresResolution]: enables it on
-  /// the host and completes with the authoritative text to insert, or with
-  /// null when the request was superseded and should be dropped silently.
-  /// Throws when it could not be resolved.
   final Future<String?> Function(ComposerCommand command)? resolve;
 }
 
 enum ComposerCommandsStatus { idle, loading, loaded, failed }
 
-/// Shown when an "Available to enable" row could not be enabled.
 const String kComposerEnableFailedMessage =
     'Could not enable that item. Try again or use the Plugins picker.';
 
-/// Coordinates one composer's suggestion list: watches the draft for a
-/// trigger, loads host rows lazily when the list opens, and applies a
-/// selection to the draft. Rendering stays in the widget layer.
 class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
   ComposerMenuController(this._draft) {
     _draft.addListener(_onDraftChanged);
@@ -71,14 +48,10 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
   bool _focused = false;
   ComposerTrigger? _trigger;
 
-  /// The draft right after a selection; the list stays closed until the
-  /// draft changes again, even when the inserted text keeps a token open.
   TextEditingValue? _closedAt;
 
-  /// Whether the list was open at the last load check.
   bool _wasOpen = false;
 
-  /// Whether the shown rows load again as the list next opens.
   bool _unsettled = false;
 
   Object? _scope;
@@ -90,8 +63,6 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
   ComposerCommand? _enabling;
   String? _enableError;
 
-  /// The trigger whose typed search shows every ranked row. Any query change,
-  /// close or chat change collapses the list again.
   ComposerTrigger? _expandedFor;
   int _selectionGeneration = 0;
 
@@ -101,11 +72,8 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
   ComposerTrigger? get trigger => _trigger;
   ComposerCommandsStatus get status => _status;
 
-  /// The row whose enablement is in flight, if any.
   ComposerCommand? get enabling => _enabling;
 
-  /// [kComposerEnableFailedMessage] after a failed enablement, until the
-  /// draft changes.
   String? get enableError => _enableError;
 
   List<ComposerMenuSection> get sections => buildComposerMenu(
@@ -115,8 +83,6 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
     expanded: _trigger != null && _expandedFor == _trigger,
   );
 
-  /// Applies the owning composer's current state. Called while building, so
-  /// it never notifies; the caller renders the updated state itself.
   void configure({
     required ComposerCommandSource? source,
     required List<ComposerAction> actions,
@@ -141,7 +107,6 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
     _loadIfOpen();
   }
 
-  /// Tracks draft focus; the list only shows while the draft is focused.
   void setFocused(bool focused) {
     if (_focused == focused) return;
     _focused = focused;
@@ -149,7 +114,6 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
     notifyListenersSafe();
   }
 
-  /// Loads host rows again after a failure.
   void retry() {
     _status = ComposerCommandsStatus.idle;
     _loadIfOpen();
@@ -181,7 +145,6 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
     final revision = _source?.revision?.call();
     if (_status != ComposerCommandsStatus.idle) {
       if (revision != _revision) {
-        // The rows were loaded for another revision: discard them.
         _commands = const [];
       } else if (!opening || !_unsettled) {
         return;
@@ -208,14 +171,11 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
     }());
   }
 
-  /// Applies [entry]: a built-in action consumes its token and runs; a host
-  /// row replaces the token with its insertion. Nothing is sent.
   Future<void> select(ComposerMenuEntry entry) async {
     final trigger = _trigger;
     if (trigger == null || !isOpen) return;
     switch (entry) {
       case ComposerShowAllEntry():
-        // Expands in place: the draft, focus and enablement stay untouched.
         _expandedFor = trigger;
         notifyListenersSafe();
       case ComposerActionEntry(:final action):
@@ -248,10 +208,6 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
     }
   }
 
-  /// Enables [command] through [request] and returns the text to insert
-  /// while it may still be inserted: the draft, its trigger, and the chat
-  /// must be unchanged when it lands. Null when it failed, was superseded,
-  /// or arrived too late.
   Future<String?> _prepare(
     ComposerCommand command,
     ComposerTrigger trigger,
@@ -283,8 +239,6 @@ class ComposerMenuController extends ChangeNotifier with DisposeSafeNotifier {
       notifyListenersSafe();
       return null;
     }
-    // The enabled row moves out of "Available to enable": load again on the
-    // next open.
     if (_scope == scope) {
       _loadGeneration++;
       _status = ComposerCommandsStatus.idle;

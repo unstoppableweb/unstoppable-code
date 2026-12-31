@@ -3,7 +3,6 @@ import 'package:flutter/foundation.dart';
 
 import 'core_client.dart';
 
-/// The signed-in app session used by the Rust account service.
 final class RustDesktopAccountLink {
   RustDesktopAccountLink(
     Future<ComputerConnectCore> Function() core, {

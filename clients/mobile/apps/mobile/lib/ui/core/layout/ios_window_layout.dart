@@ -1,8 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'package:mobile/services/ios_fold_regions.dart';
 
-/// Scene-local system chrome geometry. Missing or stale native data never
-/// removes the normal safe areas from a Flutter view.
 class IosWindowLayout extends InheritedWidget {
   const IosWindowLayout({
     super.key,

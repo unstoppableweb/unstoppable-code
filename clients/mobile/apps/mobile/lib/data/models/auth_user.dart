@@ -1,10 +1,3 @@
-/// Better Auth user object, as returned in the `user` field of the
-/// `POST /api/auth/sign-in/email` response.
-///
-/// Hand-written (not code-generated) because Better Auth's types live in the
-/// auth library, not in `@canopy/protocol`.  Mirrors the exact server shape so
-/// the future real `AuthRepository` parses responses without drift.  Dates are
-/// kept as ISO-8601 [String]s, matching the generated protocol layer.
 final class AuthUser {
   const AuthUser({
     required this.id,
@@ -26,21 +19,15 @@ final class AuthUser {
   final String name;
   final String? image;
 
-  /// Better Auth additional field: one of `VIEWER`, `DEVELOPER`, `ADMIN`.
   final String role;
 
-  /// Better Auth additional field: one of `PENDING`, `ACTIVE`, `INACTIVE`.
   final String status;
 
-  /// Added by the Better Auth `twoFactor` plugin.  When `true`, sign-in does
-  /// not grant a full session until the 2FA challenge is completed.
   final bool twoFactorEnabled;
 
   final String createdAt;
   final String updatedAt;
 
-  /// Added by the Better Auth `anonymous` plugin: a guest session (CAN-2872)
-  /// with no sign-in method, which merges into a real account on sign-in.
   final bool isAnonymous;
 
   factory AuthUser.fromJson(Map<String, dynamic> json) => AuthUser(

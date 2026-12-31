@@ -8,17 +8,10 @@ import 'package:mobile/data/models/chat_attachment.dart';
 
 import 'attachment_picker.dart';
 
-/// Resolves the allowlisted media type for a picked file.
-///
-/// The desktop rejects a ref whose `mediaType` differs from the media type
-/// derived from the filename extension, so an unrecognized extension must be
-/// rejected even when the platform reports an otherwise allowlisted type.
 String? resolvePickedMediaType({String? reported, required String filename}) {
   return chatAttachmentMediaTypeForFilename(filename);
 }
 
-/// Extensions offered in the document picker; the media-type allowlist the
-/// controller enforces is the authority, this only narrows the browser.
 const List<String> kAttachmentPickerExtensions = [
   'png',
   'jpg',
@@ -35,7 +28,6 @@ const List<String> kAttachmentPickerExtensions = [
   'json',
 ];
 
-/// The `FilePicker.pickFiles` surface this adapter depends on.
 typedef FilePickerDelegate =
     Future<List<PlatformFile>> Function({
       required FileType type,
@@ -47,20 +39,6 @@ Future<List<PlatformFile>> _pickFilesWithFilePicker({
   required List<String>? allowedExtensions,
 }) => FilePicker.pickFiles(type: type, allowedExtensions: allowedExtensions);
 
-/// `image_picker` for camera and photo library, `file_picker` for documents.
-///
-/// No `imageQuality` is passed: any value below 100 makes Android re-encode
-/// the pick as JPEG (PNG only when it has alpha) while keeping the original
-/// `.png`/`.webp`/`.gif` name, so the bytes and the extension would disagree
-/// and the desktop — which cross-checks the declared media type against the
-/// filename extension — would reject the ref. The adapter checks metadata
-/// before reading and enforces the same 10 MiB cap again while buffering.
-///
-/// Files with a media type outside the allowlist are returned with
-/// [AttachmentPickerOutcome.picked] and an empty list is NOT used to hide
-/// them: the controller reports them so the user learns why (design: an
-/// unsupported HEIC must not vanish silently). Unsupported files carry
-/// `mediaType == ''` and the controller rejects them with a message.
 final class PlatformAttachmentPicker
     implements AttachmentPicker, RecoverableAttachmentPicker {
   PlatformAttachmentPicker({
@@ -72,19 +50,14 @@ final class PlatformAttachmentPicker
 
   final ImagePicker _imagePicker;
 
-  /// Called after reading finishes, including rejected/overflow picker copies.
   final Future<void> Function(Iterable<String> paths)? onFilesRead;
 
   Future<void> _recordFiles(Iterable<String> paths) async {
     try {
       await onFilesRead?.call(paths);
-    } catch (_) {
-      // Cache bookkeeping must not prevent attaching a successfully read file.
-    }
+    } catch (_) {}
   }
 
-  /// `FilePicker.pickFiles` is static, so the document path is injected the
-  /// same way `ImagePicker` is: tests script it without a platform channel.
   final FilePickerDelegate _filePicker;
 
   Future<({PickedAttachment? attachment, bool tooLarge, bool unavailable})>
@@ -186,8 +159,6 @@ final class PlatformAttachmentPicker
     } on MissingPluginException {
       return const AttachmentPickResult(AttachmentPickerOutcome.unavailable);
     } on UnimplementedError {
-      // `retrieveLostData` is Android-only. Other platforms have no retained
-      // activity result to recover.
       return AttachmentPickResult.cancelled;
     }
   }

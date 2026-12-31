@@ -1,7 +1,5 @@
 import 'package:flutter/material.dart';
 
-/// Keeps the composer at the bottom and bounds it by the space left after
-/// the host's chrome, notices and keyboard. The transcript gets the remainder.
 class ChatBody extends StatelessWidget {
   const ChatBody({
     super.key,
@@ -13,7 +11,6 @@ class ChatBody extends StatelessWidget {
   final Widget transcript;
   final Widget composer;
 
-  /// Keeps transcript controls clear of overlaid chrome when the composer grows.
   final double minimumTranscriptHeight;
 
   @override

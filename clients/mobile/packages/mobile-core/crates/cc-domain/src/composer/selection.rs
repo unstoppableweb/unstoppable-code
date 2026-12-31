@@ -1,10 +1,5 @@
-//! How a model selection resolves against the catalog
-//! (`data/models/{selection_metadata,agent_model_selection}.dart`), the
-//! effort levels it offers (`ui/core/chat/view_models/thinking_levels.dart`)
-//! and the effort and speed a composer shows (`composer_effort.dart`).
 use super::model::{ModelOption, THINKING_LEVEL_ORDER, concrete_str, lookup};
 
-/// `providerFallbackThinkingLevels`.
 pub fn provider_fallback_levels(provider_hint: Option<&str>) -> Vec<String> {
     let levels: &[&str] = match provider_hint {
         Some("unknown" | "cursor" | "copilot" | "opencode") => &[],
@@ -14,7 +9,6 @@ pub fn provider_fallback_levels(provider_hint: Option<&str>) -> Vec<String> {
     levels.iter().map(|l| (*l).to_owned()).collect()
 }
 
-/// `^agent_model_[a-z0-9]+(?:_[a-z0-9]+)*$`.
 fn agent_id_shape(id: &str) -> bool {
     id.strip_prefix("agent_model_").is_some_and(|rest| {
         rest.split('_').all(|segment| {
@@ -26,7 +20,6 @@ fn agent_id_shape(id: &str) -> bool {
     })
 }
 
-/// `selectedAgentId`.
 pub fn selected_agent_id(selection: Option<&str>) -> Option<&str> {
     let selection = selection?;
     let (id, model) = match selection.find('@') {
@@ -44,7 +37,6 @@ pub fn selected_agent_id(selection: Option<&str>) -> Option<&str> {
     Some(id)
 }
 
-/// `explicitAgentModel`.
 pub fn explicit_agent_model(selection: Option<&str>) -> Option<&str> {
     let selection = selection?;
     selected_agent_id(Some(selection))?;
@@ -53,7 +45,6 @@ pub fn explicit_agent_model(selection: Option<&str>) -> Option<&str> {
     concrete_str(model).then_some(model)
 }
 
-/// `ModelSelectionMetadata`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Metadata {
     pub agent_row: Option<ModelOption>,
@@ -64,8 +55,6 @@ pub struct Metadata {
     pub thinking_levels: Vec<String>,
 }
 
-/// `resolveModelSelectionMetadata`: describes existing state without
-/// requiring current admission or availability.
 pub fn resolve_metadata(
     catalog: &[ModelOption],
     selection: Option<&str>,
@@ -152,7 +141,6 @@ pub fn resolve_metadata(
     }
 }
 
-/// `effectiveModelOption`.
 pub fn effective_model_option(
     catalog: &[ModelOption],
     selection: Option<&str>,
@@ -162,7 +150,6 @@ pub fn effective_model_option(
     resolve_metadata(catalog, selection, execution_harness, None, default_model).metadata_row
 }
 
-/// `validAgentSelection`.
 pub fn valid_agent_selection(catalog: &[ModelOption], selection: Option<&str>) -> bool {
     let Some(selection) = selection else {
         return false;
@@ -202,8 +189,6 @@ pub fn valid_agent_selection(catalog: &[ModelOption], selection: Option<&str>) -
     }
 }
 
-/// `selectionModelOption`: a transport choice keeps the canonical route
-/// while taking hints from its concrete row.
 pub fn selection_model_option(
     catalog: &[ModelOption],
     selection: Option<&str>,
@@ -218,7 +203,6 @@ pub fn selection_model_option(
         .map(|row| row.for_execution(selection, None))
 }
 
-/// `resolveThinkingLevels`.
 pub fn resolve_thinking_levels(
     catalog: &[ModelOption],
     model_id: Option<&str>,
@@ -228,8 +212,6 @@ pub fn resolve_thinking_levels(
     resolve_metadata(catalog, selection, provider_hint, None, None).thinking_levels
 }
 
-/// `clampThinkingLevelTo`: the nearest supported level at or below
-/// `level`, else the weakest supported one, else `off`.
 pub fn clamp_level(level: &str, supported: &[String]) -> String {
     if supported.iter().any(|s| s == level) {
         return level.to_owned();
@@ -248,7 +230,6 @@ pub fn clamp_level(level: &str, supported: &[String]) -> String {
         .map_or_else(|| "off".to_owned(), |c| (*c).to_owned())
 }
 
-/// `CanopyEffortSpeed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Speed {
     Regular,
@@ -256,7 +237,6 @@ pub enum Speed {
     UltraFast,
 }
 
-/// `RemoteComposerEffort.speedOf`.
 pub fn speed_of(pending_fast: Option<bool>, speed: Option<&str>, fast_mode: Option<bool>) -> Speed {
     match (pending_fast, speed) {
         (_, Some("ultrafast")) => Speed::UltraFast,
@@ -274,17 +254,13 @@ pub fn speed_of(pending_fast: Option<bool>, speed: Option<&str>, fast_mode: Opti
     }
 }
 
-/// `RemoteComposerEffort`: the effort levels and speed one chat shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effort {
-    /// Weakest first; empty when the model does not think.
     pub levels: Vec<String>,
-    /// The shown level, clamped to `levels`.
     pub level: String,
     pub speed: Speed,
 }
 
-/// `RemoteComposerEffort.resolve`.
 pub fn resolve_effort(
     catalog: &[ModelOption],
     model_id: Option<&str>,

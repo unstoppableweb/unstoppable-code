@@ -1,11 +1,6 @@
 import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/data/services/org_api_service.dart';
 
-/// Contract for the organization lifecycle actions surfaced on the Members
-/// screen: create, rename, leave, and delete.
-///
-/// Create and rename return the affected organization's detail; leave and
-/// delete complete without a value.
 abstract interface class OrgRepository {
   Future<OrganizationDetail> create(String name);
   Future<OrganizationDetail> rename({
@@ -16,9 +11,6 @@ abstract interface class OrgRepository {
   Future<void> delete(String orgId);
 }
 
-/// In-memory [OrgRepository] used in mock mode (no API config) and in tests.
-/// It does not own the canonical org list — that lives in `AuthViewModel` — so
-/// these methods only fabricate a plausible result for the caller.
 final class MockOrgRepository implements OrgRepository {
   MockOrgRepository({this.latency = const Duration(milliseconds: 400)});
 
@@ -65,7 +57,6 @@ final class MockOrgRepository implements OrgRepository {
       );
 }
 
-/// Live [OrgRepository] backed by [OrgApiService].
 final class HttpOrgRepository implements OrgRepository {
   const HttpOrgRepository({required this.service});
 

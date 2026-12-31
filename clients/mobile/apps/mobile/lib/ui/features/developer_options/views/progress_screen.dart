@@ -4,8 +4,6 @@ import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:mobile/core/design-system/progress/canopy_progress_checklist.dart';
 import 'package:mobile/data/models/remote_progress_phases.dart';
 
-/// Reference states for [CanopyProgressChecklist], mirroring the desktop
-/// Pull Requests card's in-progress, completed, and failed checklists.
 class ProgressScreen extends StatelessWidget {
   const ProgressScreen({super.key});
 

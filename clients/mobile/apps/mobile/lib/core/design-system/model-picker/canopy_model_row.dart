@@ -5,11 +5,6 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Compact model picker row: vendor icon, label and an optional trailing
-/// [tag], such as [aiCreditsTag]. A selected row is tinted and its icon takes the
-/// vendor's brand hue; there is no checkmark. A disabled row stays tappable so
-/// it can show [explanation] inline. A [glyph] replaces the vendor icon for a
-/// row that is not a model, such as Auto.
 class CanopyModelRow extends StatelessWidget {
   const CanopyModelRow({
     super.key,
@@ -30,13 +25,10 @@ class CanopyModelRow extends StatelessWidget {
   final bool selected;
   final bool enabled;
 
-  /// Short trailing label: [aiCreditsTag] for a row billed to AI Credits, or
-  /// the remedy for a locked row, such as `Sign in`.
   final String? tag;
 
   static const String aiCreditsTag = 'AI credits';
 
-  /// Inline text under the label, such as why a disabled row cannot run.
   final String? explanation;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;

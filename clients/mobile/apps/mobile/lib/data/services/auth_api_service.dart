@@ -2,10 +2,6 @@ import 'package:mobile/data/models/apple_native_result.dart';
 import 'package:mobile/data/models/auth_user.dart';
 import 'package:mobile/data/services/api_client.dart';
 
-/// Result of exchanging a mobile OAuth code for a Better Auth bearer token.
-///
-/// [twoFactorProof] is present only for 2FA-enabled users; the client stores it
-/// and sends it back as the `x-two-factor-verified` header on API calls.
 final class MobileOAuthTokenResult {
   const MobileOAuthTokenResult({required this.token, this.twoFactorProof});
 
@@ -13,22 +9,12 @@ final class MobileOAuthTokenResult {
   final String? twoFactorProof;
 }
 
-/// Wraps the Better Auth REST endpoints used by the real auth repository.
-///
-/// Base path `/api/auth`:
-///   GET  /get-session    → `{ session, user }` or `null` (needs bearer token)
-///   POST /sign-out       → `{}` (needs bearer token)
 final class AuthApiService {
   const AuthApiService({required this.apiClient});
 
   final ApiClient apiClient;
 
-  /// Returns the user for the current bearer token, or `null` when there is no
-  /// valid session.
   Future<AuthUser?> currentUser() async {
-    // Session restoration owns its confirmation policy. A hidden transport
-    // retry here would multiply those probes and blur the distinction between
-    // an authoritative invalidation and an inconclusive transient failure.
     final json = await apiClient.getNullableJson(
       '/api/auth/get-session',
       retryTransient: false,
@@ -43,13 +29,10 @@ final class AuthApiService {
     return AuthUser.fromJson(user);
   }
 
-  /// Invalidates the current session server-side.
   Future<void> signOut() async {
     await apiClient.postJson('/api/auth/sign-out');
   }
 
-  /// Exchanges the one-time OAuth [code] (plus the PKCE [codeVerifier]) for the
-  /// Better Auth bearer token. See web `POST /api/mobile/oauth-token`.
   Future<MobileOAuthTokenResult> exchangeOAuthCode({
     required String code,
     required String codeVerifier,
@@ -72,9 +55,6 @@ final class AuthApiService {
     );
   }
 
-  /// Verifies a TOTP or backup [code] against the 2FA [challenge] (bound to the
-  /// PKCE [verifier]) and returns a fresh one-time exchange code to feed into
-  /// [exchangeOAuthCode]. See web `POST /api/mobile/two-factor/verify`.
   Future<String> verifyTwoFactor({
     required String challenge,
     required String verifier,
@@ -94,16 +74,6 @@ final class AuthApiService {
     return exchangeCode;
   }
 
-  /// Completes native "Sign in with Apple" by POSTing the Apple
-  /// [identityToken] (verified server-side against Apple's JWKS), the RAW SIWA
-  /// [nonce] (the client sends Apple its SHA-256 hash and forwards the raw value
-  /// here; the server re-hashes before Better Auth's claim compare), and the
-  /// PKCE [codeChallenge] bound to this attempt. [name] is Apple's one-time
-  /// full-name consent and is only sent when present.
-  ///
-  /// Returns a single-use [AppleNativeCode] to feed into [exchangeOAuthCode],
-  /// or an [AppleNativeTwoFactor] challenge for 2FA-enabled accounts (to feed
-  /// into [verifyTwoFactor]). See web `POST /api/mobile/oauth-apple-native`.
   Future<AppleNativeResult> appleNativeSignIn({
     required String identityToken,
     required String nonce,

@@ -2,9 +2,6 @@ import 'package:mobile/data/models/feed_sharing_status.dart';
 import 'package:mobile/data/protocol/generated/feed.dart';
 import 'package:mobile/data/services/feed_api_service.dart';
 
-/// Contract for fetching paginated feed data, optionally filtered by item
-/// [types], a free-text [query], and a single actor via [actorId] (a member's
-/// user externalId).
 abstract interface class FeedRepository {
   Future<FeedPageResponse> fetchFeed({
     String? cursor,
@@ -13,23 +10,15 @@ abstract interface class FeedRepository {
     String? actorId,
   });
 
-  /// The viewer's data-sharing evidence for this feed's organization, or null
-  /// when the feed has none (Personal Activity, or mock data).
   Future<FeedSharingStatus?> fetchSharingStatus();
 }
 
-/// Reads the viewer's data-sharing evidence for organization [orgId].
 typedef FeedSharingStatusReader =
     Future<FeedSharingStatus?> Function({required String orgId});
 
-/// The [FeedSharingStatusReader] for a feed without organization sharing
-/// evidence (Personal Activity). It sends no request.
 Future<FeedSharingStatus?> noFeedSharingStatus({required String orgId}) async =>
     null;
 
-/// In-memory stub that returns a realistic sample page covering five
-/// different [FeedItem] variants.  Includes a small artificial delay
-/// to simulate a network round-trip so the loading state is visible.
 final class MockFeedRepository implements FeedRepository {
   static const _delay = Duration(milliseconds: 600);
 
@@ -126,8 +115,6 @@ final class MockFeedRepository implements FeedRepository {
       ),
     ];
 
-    // The mock applies the type and actor filters so filtering is demoable
-    // without a backend; free-text `query` is handled server-side only.
     final trimmedActorId = actorId?.trim();
     final filtered = items.where((item) {
       if (types != null && types.isNotEmpty && !types.contains(item.type)) {
@@ -145,19 +132,6 @@ final class MockFeedRepository implements FeedRepository {
   Future<FeedSharingStatus?> fetchSharingStatus() async => null;
 }
 
-/// Live [FeedRepository] that fetches data from the Canopy web API via
-/// [FeedApiService].
-///
-/// [orgId] may be a team organization or the Personal organization. Only a
-/// team organization has organization data-sharing evidence, so the shell
-/// injects [readSharingStatus]: the team feed passes
-/// [FeedApiService.fetchSharingStatus], and Personal Activity passes
-/// [noFeedSharingStatus], which never calls that endpoint.
-///
-/// Constructed only when [AppConfig.hasAuthApiConfig] is true (i.e. at least one
-/// fixed brand-prefixed API URL was supplied at build/run time). Otherwise
-/// [MockFeedRepository] is used so `flutter test` and CI continue to work
-/// without any network configuration.
 final class HttpFeedRepository implements FeedRepository {
   const HttpFeedRepository({
     required this.service,

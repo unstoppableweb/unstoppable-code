@@ -1,5 +1,3 @@
-//! A context's slice of the inventory and its attention sections
-//! (`DeviceContextScope`, `RemoteContextScope`, `computeAttentionSections`).
 use super::{
     model::{Owner, Project, Worktree, WorktreeRow},
     order::{Collation, compare_rows},
@@ -7,14 +5,12 @@ use super::{
 };
 use std::collections::HashSet;
 
-/// One attention row: a worktree and its workspace's name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttentionEntry {
     pub worktree_key: String,
     pub workspace_name: String,
 }
 
-/// The five shared attention sections, in workspace and sidebar order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Attention {
     pub awaiting_approval: Vec<AttentionEntry>,
@@ -24,8 +20,6 @@ pub struct Attention {
     pub pipelines_finished: Vec<AttentionEntry>,
 }
 
-/// The phone's queue: approvals, unread results and finished pipelines,
-/// one row per worktree (`attentionEntries`).
 pub fn attention_entries(attention: &Attention) -> Vec<AttentionEntry> {
     let mut seen = HashSet::new();
     attention
@@ -38,22 +32,16 @@ pub fn attention_entries(attention: &Attention) -> Vec<AttentionEntry> {
         .collect()
 }
 
-/// A context's projects and worktrees, by id and key.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextScope {
     pub owner: Owner,
     pub project_ids: Vec<String>,
-    /// Visible worktrees: browser, search and Recents.
     pub worktree_keys: Vec<String>,
-    /// Hidden ones too, for attention.
     pub all_worktree_keys: Vec<String>,
-    /// Cowork projects, whose chats the context lists.
     pub cowork_project_ids: Vec<String>,
     pub attention: Attention,
 }
 
-/// [`ContextScope`] for `owner`: projects it owns, in inventory order, and
-/// their worktrees. Unknown owners belong to no context.
 pub fn context_scope(
     owner: &Owner,
     projects: &[Project],
@@ -69,8 +57,6 @@ pub fn context_scope(
         .iter()
         .filter(|w| ids.contains(w.project_id.as_str()))
         .collect();
-    // Hidden policy (intentional asymmetry of the shared store): only the
-    // unread section leaves hidden worktrees out.
     let mut entries: Vec<(WorktreeRow, String)> = Vec::new();
     for project in &scoped {
         let mut rows: Vec<WorktreeRow> = all

@@ -6,9 +6,6 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/motion.dart';
 
-/// Circular primary or stop action: a filled [diameter] circle centered in a
-/// [touchTarget] square, which is also the space it takes in the composer
-/// row beside the mic, `+` and toolbar chips.
 class CanopyComposerAction extends StatelessWidget {
   const CanopyComposerAction({
     super.key,
@@ -17,17 +14,12 @@ class CanopyComposerAction extends StatelessWidget {
     this.busy = false,
   });
 
-  /// The visible circle.
   static const double diameter = 40;
 
-  /// The touch target and laid-out size of every composer button.
   static const double touchTarget = 48;
 
-  /// The size of a composer button's glyph.
   static const double iconSize = 20;
 
-  /// The size of Stop's square: the compact UI glyph size, since [CanopyIcon]
-  /// renders UI glyphs only at 14 or 20.
   static const double stopIconSize = 14;
 
   final VoidCallback? onPressed;
@@ -41,8 +33,6 @@ class CanopyComposerAction extends StatelessWidget {
     final stopTint = error.withValues(alpha: 0.7);
     final onPressed = this.onPressed;
     final enabled = onPressed != null;
-    // Send fills with the accent only when there is something to send; at
-    // rest it is a quiet, slightly smaller circle, so the change reads.
     final surfaceColor = stopping
         ? error.withValues(alpha: 0.1)
         : enabled

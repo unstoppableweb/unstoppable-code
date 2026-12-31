@@ -1,22 +1,8 @@
-//! The signed-in account's computers and their connections: saved computers
-//! and selection, discovery and its backoff, per-outage recovery, access
-//! denial, the background grace, the offline banner and the reconnect
-//! notice. Ported from `computer_connect/{account,engine,reconnect_status,
-//! reconnect_notice_delay}.dart`, `desktop_link_model.dart` and
-//! `desktop_link_recovery.dart`; comments cite the Dart rule they keep.
-//!
-//! One actor task owns all of it by value. Intents, relay and session
-//! signals, timer fires and the results of the network work it spawns all
-//! arrive on one inbox and apply in order; a message that changes the view
-//! publishes one [`AccountView`] (an unchanged view is not republished).
-//! Network work (relay, connect, stop, probe) runs in spawned tasks that
-//! report back with the revision they belong to, so late results are
-//! ignored as Dart's generation checks ignore them.
 use crate::{
     account::Scope,
     api::{
-        AccountView, AppLifecycle, BotGlyphView, ConnectionView, CustomBotView, Notice, NoticeCode,
-        SavedComputerView, SetupRow, SwitcherRow,
+        AccountView, AppLifecycle, BotGlyphView, ConnectionView, CustomBotView, DecisionsSupport,
+        Notice, NoticeCode, SavedComputerView, SetupRow, SwitcherRow,
     },
     bridge::{Inner, RelaySnapshot},
     chats::Peer as SessionPeer,
@@ -42,41 +28,18 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-/// Relay and session signals from the bridge.
 pub(crate) enum Signal {
-    /// The current relay's notice, numbered in the order the bridge
-    /// forwarded it.
     Relay(u64, RelayNotice),
-    SessionClosed {
-        computer: String,
-    },
-    PairingCode {
-        computer: String,
-        code: String,
-    },
+    SessionClosed { computer: String },
+    PairingCode { computer: String, code: String },
 }
 
 pub(crate) enum Intent {
-    /// Binds the service to `account` in the current account scope
-    /// (resetting it for another account or scope) and restores its saved
-    /// computers.
-    Restore {
-        account: String,
-    },
-    /// Applies `command` to the bound account if `binding` restored it in
-    /// the account scope that still lasts; otherwise fails with
-    /// `account_changed` before any effect.
-    Account {
-        binding: u64,
-        command: Command,
-    },
+    Restore { account: String },
+    Account { binding: u64, command: Command },
     Lifecycle(AppLifecycle),
-    /// The device's network changed.
     NetworkChanged,
-    /// Releases binding `binding`, unless a newer one exists.
-    Close {
-        binding: u64,
-    },
+    Close { binding: u64 },
 }
 
 pub(crate) enum Command {
@@ -98,12 +61,8 @@ pub(crate) enum LinkIntent {
     Forget,
 }
 
-/// Answers an intent with the view right after it applied.
 type Reply = oneshot::Sender<Result<Arc<AccountView>>>;
 
-/// Spawned work reports with the `epoch` it started in; a reset moves to
-/// the next epoch, so results of the previous account's work are dropped
-/// even where its flow and link revisions repeat.
 pub(crate) enum Msg {
     Signal(Signal),
     Intent(Intent, Reply),
@@ -137,17 +96,12 @@ pub(crate) enum Msg {
     Suspended {
         token: u64,
     },
-    /// The account scope binding `binding` restored in ended.
     ScopeEnded {
         binding: u64,
     },
-    /// `computer` pushed `bots:changed`, or its pushes were dropped: read
-    /// the Orchestrator's name and avatar again (CAN-10020).
     BotsChanged {
         computer: String,
     },
-    /// A `bots:list` read for the Orchestrator's identity of link
-    /// revision `rev` finished; `None` when it failed.
     OrchestratorRead {
         epoch: u64,
         computer: String,
@@ -156,23 +110,18 @@ pub(crate) enum Msg {
     },
 }
 
-/// The pushes the account follows: the Orchestrator's identity cue.
 const PUSHES: [&str; 1] = ["bots:changed"];
 
-/// The service's handle: its inbox and published view.
 #[derive(Clone)]
 pub(crate) struct Handle {
     inbox: mpsc::UnboundedSender<Msg>,
     view: watch::Receiver<Arc<AccountView>>,
-    /// The `bots:changed` pushes; the service lives as long as the core.
     _pushes: Arc<Subscription>,
 }
 
 impl Handle {
     pub(crate) fn start(inner: &Arc<Inner>, runtime: &Runtime) -> Self {
         let (inbox, rx) = mpsc::unbounded_channel();
-        // Observed before the relay is read: a notice sent in between is
-        // queued, and one the read already reflects is skipped.
         inner.observe_signals(inbox.clone());
         let actor = Actor::new(
             Arc::downgrade(inner),
@@ -207,7 +156,6 @@ impl Handle {
     pub(crate) fn view(&self) -> watch::Receiver<Arc<AccountView>> {
         self.view.clone()
     }
-    /// Applies `intent`; resolves with the view right after it applied.
     pub(crate) async fn request(&self, intent: Intent) -> Result<Arc<AccountView>> {
         let (tx, rx) = oneshot::channel();
         self.inbox
@@ -240,8 +188,6 @@ enum Timer {
     Notice,
 }
 
-/// One outage has one deadline, even when an attempt never finishes
-/// (`desktop_link_recovery.dart`).
 #[derive(Default)]
 struct Recovery {
     generation: u64,
@@ -255,54 +201,37 @@ struct Recovery {
 
 struct Connecting {
     rev: u64,
-    /// [`Actor::rearms`] when it started.
     rearm: u64,
     recovering: bool,
-    /// The recovery generation of a recovery attempt.
     recovery: Option<u64>,
-    /// Cancels the attempt at any step, even before its session has a
-    /// slot in the bridge.
     abort: watch::Sender<bool>,
 }
 
-/// One computer's connection (`desktop_link_model.dart`).
 struct Link {
     phase: LinkPhase,
     code: Option<String>,
     error: Option<String>,
     host_name: Option<String>,
-    /// The hello announced voice calls (`features.voiceCall`).
     voice_call: bool,
-    /// The Orchestrator's custom name from the hello (CAN-10102).
     orchestrator_name: Option<String>,
-    /// The Orchestrator's picked avatar from the hello, or its picture's
-    /// URL from `bots:list` (CAN-10020).
     orchestrator_glyph: Option<BotGlyph>,
-    /// The link revision whose `bots:list` read is running.
     orchestrator_read: Option<u64>,
-    /// `orchestrator_glyph` is a picture kept from before the latest hello,
-    /// which only that hello's `bots:list` read may confirm.
     orchestrator_kept: bool,
-    /// A cue arrived while it ran: read again once it settles.
     orchestrator_again: bool,
-    /// The active custom Bots from the latest `bots:list` read.
     custom_bots: Vec<rules::CustomBot>,
-    /// `_target != null`: a computer to reconnect to.
+    decisions: DecisionsSupport,
+    bots_changes: u64,
     target: bool,
     recovery_expired: bool,
     revision: u64,
     suspended: bool,
     resume: bool,
-    /// This link owns a session the core still runs; its `closed` counts.
     session_live: bool,
-    /// The sessions this link opened; the latest is the live one.
     sessions: u64,
     connecting: Option<Connecting>,
     recovery: Recovery,
     notice_visible: bool,
     notice_timer: Option<u64>,
-    /// Completes when this link's latest stop released the session, so a
-    /// later connect never races it.
     stopped: watch::Receiver<bool>,
 }
 
@@ -320,6 +249,8 @@ impl Link {
             orchestrator_kept: false,
             orchestrator_again: false,
             custom_bots: Vec::new(),
+            decisions: DecisionsSupport::Unknown,
+            bots_changes: 0,
             target: false,
             recovery_expired: false,
             revision: 0,
@@ -345,21 +276,16 @@ impl Link {
     }
 }
 
-/// The work an account flow waits on.
 enum Flow {
     Idle,
-    /// `findComputers`: waiting for the relay.
     Discovering {
         flow: u64,
-        /// [`Actor::rearms`] when it started.
         rearm: u64,
     },
-    /// `findComputers`: connecting saved computers one at a time.
     AutoConnect {
         queue: VecDeque<String>,
         waiting: Option<(String, u64)>,
     },
-    /// `connect`: waiting for the computer's connect to settle.
     Connecting {
         id: String,
         name: String,
@@ -367,11 +293,9 @@ enum Flow {
     },
 }
 
-/// What a finished `_closeSessions` continues with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AfterClose {
     Nothing,
-    /// `resume` after the grace: open again unless hidden again.
     Resume,
 }
 
@@ -380,40 +304,24 @@ struct Actor {
     inbox: mpsc::UnboundedSender<Msg>,
     revision: u64,
     binding: u64,
-    /// The binding that bound `account`; it and the later restores of the
-    /// same account in the same scope may command it.
     account_binding: u64,
-    /// The account scope `account` was bound in. Once it ends, every
-    /// binding of it is refused at once, before the next restore.
     scope: Option<Scope>,
     epoch: u64,
     account: Option<String>,
-    // Saved computers (`SavedComputerConnection`), in saved order.
     saved: Vec<Saved>,
     saved_selected: Option<String>,
     credential: Value,
     creating_credential: bool,
     record_origin: Option<Value>,
-    // Account state (`ComputerConnectAccount`).
     ready: bool,
     busy: bool,
     finding: bool,
     access_denied: bool,
     access_status: Option<u16>,
-    /// The relay replaced this core's connection with another one of the
-    /// same device (`relay_replaced`). Terminal for everything automatic:
-    /// reconnecting would take the relay back from it, and the two would
-    /// replace each other. Only a step the person takes clears it
-    /// ([`Actor::rearm`]).
     replaced: bool,
-    /// Counts [`Actor::rearm`]s. A `relay_replaced` from an attempt that
-    /// started before the latest one is stale: the person's step came after
-    /// it and opens the relay again.
     rearms: u64,
     error: Option<(NoticeCode, String)>,
     unreadable: bool,
-    // The app's lifecycle, kept while no account is bound and across
-    // accounts (`reset`).
     foreground: bool,
     hidden: bool,
     ui_foreground: bool,
@@ -425,30 +333,20 @@ struct Actor {
     cleanup_running: bool,
     flow: Flow,
     flows: u64,
-    // The relay (`_relay`): seen at least once, and open now.
     relay_seen: bool,
     relay_open: bool,
-    /// The last relay notice the relay state reflects; earlier ones queued
-    /// behind a read of the relay are skipped.
     relay_seq: u64,
     peers: BTreeMap<String, Peer>,
-    // Sessions (`ComputerConnectEngine`): one link per remembered computer,
-    // in remembered order, and the selected one.
     links: Vec<(String, Link)>,
     selected: Option<String>,
-    // `_closeSessions` in flight with its completion, and a resume waiting
-    // for it.
     suspending: Option<(u64, AfterClose, watch::Receiver<bool>)>,
     resume_links: bool,
-    // The offline banner (`ComputerReconnectStatus`).
     offline_computer: Option<String>,
     offline_online: bool,
     offline: bool,
     offline_timer: Option<u64>,
     timers: HashMap<u64, (Option<String>, Timer)>,
     tokens: u64,
-    /// Completes when every earlier binding's teardown finished; this
-    /// binding's relay and session work waits for it.
     teardown: watch::Receiver<bool>,
 }
 
@@ -517,9 +415,6 @@ impl Actor {
             let reply = self.apply(msg);
             self.schedule();
             self.update_offline();
-            // Publish only a change: the stores following the account (and
-            // Dart) wake only when what they read moved. `self.revision`
-            // is the published view's, so a view equal to it is unchanged.
             let next = self.view();
             if next != *current {
                 self.revision += 1;
@@ -535,7 +430,6 @@ impl Actor {
         }
     }
 
-    /// Applies `msg`; an intent returns its reply and whether it applied.
     fn apply(&mut self, msg: Msg) -> Option<(Reply, Result<()>)> {
         match msg {
             Msg::Intent(intent, reply) => return Some((reply, self.intent(intent))),
@@ -574,7 +468,12 @@ impl Actor {
                     self.find_computers();
                 }
             }
-            Msg::BotsChanged { computer } => self.read_orchestrator(&computer),
+            Msg::BotsChanged { computer } => {
+                if let Some(link) = self.link_mut(&computer) {
+                    link.bots_changes += 1;
+                }
+                self.read_orchestrator(&computer);
+            }
             Msg::OrchestratorRead {
                 computer,
                 rev,
@@ -583,10 +482,6 @@ impl Actor {
             } => self.orchestrator_read(&computer, rev, reply),
             Msg::Suspended { token } => self.suspended(token),
             Msg::ScopeEnded { binding } => {
-                // The binding of the next scope is not this one's: its
-                // sessions, relay and caches were taken with the scope, and
-                // nothing of the left account runs on. Every binding of it
-                // is retired, so its views and closes no longer match.
                 if self.account.is_some() && self.account_binding == binding && !self.live() {
                     self.reset(false);
                     self.binding += 1;
@@ -602,8 +497,6 @@ impl Actor {
                 let Some(inner) = self.inner.upgrade() else {
                     return Ok(());
                 };
-                // The scope of `account`: bound to it, a restore of a scope
-                // that ends right after binds nothing that lasts.
                 if inner.account().ok().as_deref() != Some(&account) {
                     return Ok(());
                 }
@@ -615,8 +508,6 @@ impl Actor {
                 let bound = self.account.as_deref() == Some(&account)
                     && self.scope.as_ref().is_some_and(|s| s.same(&scope));
                 if !bound {
-                    // The core tore the old scope's relay down when it left
-                    // it; only its sessions are left to stop.
                     if self.account.is_some() {
                         self.reset(false);
                     }
@@ -629,9 +520,6 @@ impl Actor {
                 self.restore();
             }
             Intent::Account { binding, command } => {
-                // A scope's command can queue behind the end of its scope
-                // and the next restore; it must not reach the next scope,
-                // even of the same account.
                 if self.account.is_none()
                     || !self.live()
                     || !(self.account_binding..=self.binding).contains(&binding)
@@ -639,14 +527,10 @@ impl Actor {
                     return Err(Error::new("account_changed"));
                 }
                 self.command(command);
-                // Ended while it applied: what it removed or wrote was
-                // refused from then on.
                 if !self.live() {
                     return Err(Error::new("account_changed"));
                 }
             }
-            // The app's state, not an account's: it applies while no account
-            // is bound, so a restore that binds one later starts hidden.
             Intent::Lifecycle(state) => self.lifecycle(state),
             _ if self.account.is_none() => {}
             Intent::NetworkChanged => self.network_changed(),
@@ -659,12 +543,10 @@ impl Actor {
         Ok(())
     }
 
-    /// Whether the scope the account was bound in lasts.
     fn live(&self) -> bool {
         self.scope.as_ref().is_some_and(Scope::live)
     }
 
-    /// Reports the end of `scope`, bound by the current binding.
     fn watch_scope(&self, scope: &Scope) {
         let (ended, inbox, binding) = (scope.ended(), self.inbox.clone(), self.binding);
         tokio::spawn(async move {
@@ -675,15 +557,12 @@ impl Actor {
 
     fn command(&mut self, command: Command) {
         match command {
-            // Rearmed only when the step goes ahead: a refused tap leaves
-            // the replacement terminal.
             Command::FindComputers => {
                 if !self.busy && self.foreground && self.live() {
                     self.rearm();
                 }
                 self.find_computers();
             }
-            // `connect` rearms once it admits the tap.
             Command::Connect(id) => self.connect(&id),
             Command::Select(id) => self.select(&id),
             Command::Disconnect(id) => self.disconnect(&id),
@@ -698,8 +577,6 @@ impl Actor {
             Command::Link(id, intent) => self.link_intent(&id, intent),
         }
     }
-
-    // ---- Timers ----
 
     fn timer_start(&mut self, computer: Option<&str>, kind: Timer, delay: Duration) -> u64 {
         self.tokens += 1;
@@ -758,7 +635,6 @@ impl Actor {
                 });
                 if current {
                     self.recovery_cancel(&id);
-                    // `onExpired`: the outage did not recover within a minute.
                     if let Some(link) = self.link_mut(&id) {
                         link.recovery_expired = true;
                     }
@@ -777,18 +653,12 @@ impl Actor {
         }
     }
 
-    // ---- Links (`desktop_link_model.dart`) ----
-
     fn link(&self, id: &str) -> Option<&Link> {
         self.links.iter().find(|(i, _)| i == id).map(|(_, l)| l)
     }
     fn link_mut(&mut self, id: &str) -> Option<&mut Link> {
         self.links.iter_mut().find(|(i, _)| i == id).map(|(_, l)| l)
     }
-    /// `rememberComputer`: every remembered computer keeps its link. The
-    /// first one remembered adopts the engine's initial selection, so a
-    /// restore without a saved selection shows the first saved computer;
-    /// the adoption is not saved.
     fn remember(&mut self, id: &str) {
         if self.link(id).is_none() {
             self.links.push((id.to_owned(), Link::new()));
@@ -798,13 +668,6 @@ impl Actor {
         }
     }
 
-    /// Whether a person's connect (`connect`) or reconnect of `id` can start
-    /// an attempt, or retry one still running: only then may it rearm
-    /// ([`Actor::rearm`]). In the background, with the account's scope
-    /// ended, or for a suspended link, or a reconnect of a computer never
-    /// connected, it starts nothing and leaves a replacement terminal. A
-    /// busy link is admitted: its attempt, if refused before this step,
-    /// runs again ([`Actor::connect_done`]).
     fn link_admits(&self, id: &str, connect: bool) -> bool {
         self.live()
             && self.foreground
@@ -813,7 +676,6 @@ impl Actor {
                 .is_some_and(|l| !l.suspended && (connect || l.target))
     }
 
-    /// `connectWith`.
     fn link_connect_with(&mut self, id: &str) -> Option<u64> {
         let link = self.link_mut(id)?;
         if link.busy() {
@@ -822,7 +684,6 @@ impl Actor {
         link.target = true;
         self.link_reconnect(id)
     }
-    /// `reconnect`.
     fn link_reconnect(&mut self, id: &str) -> Option<u64> {
         let link = self.link_mut(id)?;
         if link.busy() {
@@ -832,10 +693,7 @@ impl Actor {
         self.start_connect(id, false)
     }
 
-    /// `_connect`: starts an attempt and returns its revision, or `None`
-    /// when there is nothing to connect.
     fn start_connect(&mut self, id: &str, recovering: bool) -> Option<u64> {
-        // A recovery or retry of an ended scope opens nothing for the next.
         if !self.live() {
             return None;
         }
@@ -866,6 +724,7 @@ impl Actor {
             link.orchestrator_name = None;
             link.orchestrator_glyph = None;
             link.custom_bots.clear();
+            link.decisions = DecisionsSupport::Unknown;
         }
         let (abort, aborted) = watch::channel(false);
         link.connecting = Some(Connecting {
@@ -879,8 +738,6 @@ impl Actor {
         let mut teardown = self.teardown.clone();
         let computer = id.to_owned();
         tokio::spawn(async move {
-            // `_token`: opening the relay needs the app in the foreground
-            // and an account with access.
             let result = if relay_open {
                 Ok(())
             } else if !foreground {
@@ -894,8 +751,6 @@ impl Actor {
                 Ok(()) => {
                     let _ = teardown.wait_for(|done| *done).await;
                     let _ = stopped.wait_for(|done| *done).await;
-                    // `connect` starts with `disconnect()`: a session the
-                    // desktop ended still holds the computer's channel.
                     inner.release_ended(&scope, &computer).await;
                     let opened = inbox.clone();
                     let peer = computer.clone();
@@ -941,11 +796,12 @@ impl Actor {
         link.sessions += 1;
         link.host_name = hello["name"].as_str().map(String::from);
         link.voice_call = hello["features"]["voiceCall"] == true;
+        link.decisions = match hello["features"]["botDecisions"].as_bool() {
+            Some(true) => DecisionsSupport::On,
+            Some(false) => DecisionsSupport::Off,
+            None => DecisionsSupport::Outdated,
+        };
         link.orchestrator_name = rules::orchestrator_name(hello["orchestratorName"].as_str());
-        // The hello is plain JSON, which `desktop_value` reads as itself. It
-        // never carries a picture: one the link already shows (a resume or
-        // reconnect) stays until the `bots:list` read below settles it, so
-        // it doesn't flicker to the mark.
         let glyph = rules::orchestrator_glyph(&desktop_value(&hello["orchestratorGlyph"]));
         link.orchestrator_kept =
             glyph.is_none() && matches!(link.orchestrator_glyph, Some(BotGlyph::ImageUrl { .. }));
@@ -955,14 +811,9 @@ impl Actor {
         link.code = None;
         link.phase = LinkPhase::Connected;
         self.recovery_cancel(id);
-        // The hello can't carry a picture's URL, and a computer may have
-        // stored it since: `bots:list` names both (CAN-10020).
         self.read_orchestrator(id);
     }
 
-    /// Reads the Orchestrator's name and avatar (`PhoneOrchestratorIdentity`)
-    /// and the custom Bots (`PhoneCustomBot`) from `bots:list` for an online
-    /// link; one read at a time.
     fn read_orchestrator(&mut self, id: &str) {
         let (Some(inner), Some(scope)) = (self.inner.upgrade(), self.scope.clone()) else {
             return;
@@ -1001,12 +852,6 @@ impl Actor {
         });
     }
 
-    /// Applies a `bots:list` read to the link it was read for: the custom
-    /// Bots it lists replace the link's, and its Orchestrator identity
-    /// replaces the name and avatar. A failed read keeps both; a computer
-    /// that predates the identity keeps what the link shows, except a
-    /// picture kept from before the hello, which gives way to the hello's own
-    /// mark.
     fn orchestrator_read(&mut self, id: &str, rev: u64, reply: Option<Value>) {
         let Some(link) = self.link_mut(id) else {
             return;
@@ -1019,8 +864,6 @@ impl Actor {
             return;
         }
         let reply = reply.as_ref().map(desktop_value);
-        // A failed read, or a reply with no `bots` list, keeps the Bots the
-        // link lists.
         if let Some(bots) = reply.as_ref().and_then(rules::custom_bots) {
             link.custom_bots = bots;
         }
@@ -1029,8 +872,6 @@ impl Actor {
                 link.orchestrator_name = identity.name;
                 link.orchestrator_glyph = identity.glyph;
             }
-            // Unconfirmed, a picture kept across the reconnect may have been
-            // Reset meanwhile: the hello's mark stands instead.
             None if link.orchestrator_kept => link.orchestrator_glyph = None,
             None => {}
         }
@@ -1053,8 +894,6 @@ impl Actor {
             let recovering = attempt.as_ref().is_some_and(|c| c.recovering);
             let stale = attempt.as_ref().is_some_and(|c| c.rearm != rearms);
             if failures::replaced(e) && !stale {
-                // Terminal, as `replaced` says: no recovery. Still the same
-                // computer, so unlike an access failure it keeps `host_name`.
                 link.error = Some(failures::connection_failure(e));
                 link.phase = LinkPhase::Failed;
                 link.recovery_expired = true;
@@ -1068,11 +907,11 @@ impl Actor {
                 link.orchestrator_name = None;
                 link.orchestrator_glyph = None;
                 link.custom_bots.clear();
+                link.decisions = DecisionsSupport::Unknown;
                 link.phase = LinkPhase::Failed;
                 link.recovery_expired = true;
                 link.code = None;
                 self.recovery_cancel(id);
-                // `_token` denies access when opening the relay failed.
                 if !relay_was_open && self.foreground {
                     self.deny_access(status);
                 }
@@ -1086,14 +925,9 @@ impl Actor {
                     LinkPhase::Failed
                 };
                 link.code = None;
-                // Refused before the person's later step, which found the
-                // computer busy with this attempt: it runs now. Only this
-                // branch can see it: `relay_replaced` carries no access
-                // status.
                 restart = stale && !recovering && failures::replaced(e);
             }
         }
-        // The recovery attempt this connect was, if any, has finished.
         if let Some(generation) = attempt.and_then(|c| c.recovery) {
             self.recovery_done(id, generation, restored);
         }
@@ -1103,7 +937,6 @@ impl Actor {
         }
     }
 
-    /// `retryNow`.
     fn link_retry_now(&mut self, id: &str) {
         if self
             .link(id)
@@ -1113,7 +946,6 @@ impl Actor {
         }
     }
 
-    /// `_drop`: ends the session or the attempt and releases the computer.
     fn drop_link(&mut self, id: &str) {
         self.recovery_cancel(id);
         let Some(link) = self.link_mut(id) else {
@@ -1127,10 +959,10 @@ impl Actor {
         link.orchestrator_name = None;
         link.orchestrator_glyph = None;
         link.custom_bots.clear();
+        link.decisions = DecisionsSupport::Unknown;
         self.stop_session(id);
     }
 
-    /// `repository.disconnect()`.
     fn stop_session(&mut self, id: &str) {
         let Some(inner) = self.inner.upgrade() else {
             return;
@@ -1145,8 +977,6 @@ impl Actor {
         let (done, stopped) = watch::channel(false);
         link.stopped = stopped;
         let computer = id.to_owned();
-        // Only the session of the scope the account was bound in: once it
-        // ended, leaving the account took that session.
         let scope = self.scope.clone();
         tokio::spawn(async move {
             if let Some(scope) = scope {
@@ -1156,14 +986,12 @@ impl Actor {
         });
     }
 
-    /// `disconnect`.
     fn link_disconnect(&mut self, id: &str) {
         if let Some(link) = self.link_mut(id) {
             link.resume = false;
             self.drop_link(id);
         }
     }
-    /// `disconnectAndClear`.
     fn link_disconnect_and_clear(&mut self, id: &str) {
         self.link_disconnect(id);
         if let Some(link) = self.link_mut(id) {
@@ -1171,7 +999,6 @@ impl Actor {
         }
     }
 
-    /// `suspend`: a connected or recovering link resumes recovery later.
     fn link_suspend(&mut self, id: &str) -> Option<watch::Receiver<bool>> {
         let link = self.link_mut(id)?;
         if link.suspended {
@@ -1191,7 +1018,6 @@ impl Actor {
         }
         self.link(id).map(|l| l.stopped.clone())
     }
-    /// `resume`.
     fn link_resume(&mut self, id: &str) {
         let Some(link) = self.link_mut(id) else {
             return;
@@ -1208,7 +1034,6 @@ impl Actor {
         let Some(link) = self.link_mut(id) else {
             return;
         };
-        // Only the session this link owns counts; stops it caused are its own.
         if !link.session_live {
             return;
         }
@@ -1271,8 +1096,6 @@ impl Actor {
         }
     }
 
-    // ---- Recovery (`desktop_link_recovery.dart`) ----
-
     fn recovery_start(&mut self, id: &str) {
         let Some(link) = self.link_mut(id) else {
             return;
@@ -1310,7 +1133,6 @@ impl Actor {
             link.recovery.retry = Some(token);
         }
     }
-    /// Tries again now; an attempt in flight is followed at once if it fails.
     fn recovery_retry_now(&mut self, id: &str) {
         let Some(link) = self.link_mut(id) else {
             return;
@@ -1363,8 +1185,6 @@ impl Actor {
         }
     }
 
-    // ---- Account (`account.dart`) ----
-
     fn saved_index(&self, id: &str) -> Option<usize> {
         self.saved.iter().position(|c| c.id == id)
     }
@@ -1376,8 +1196,6 @@ impl Actor {
         self.error = Some((notice_code(key), copy::text(key).into()));
     }
 
-    /// Drops every computer, session and timer of the bound account, and
-    /// with `close_relay` the relay (`hub.dispose`).
     fn reset(&mut self, close_relay: bool) {
         let ids: Vec<String> = self.links.iter().map(|(id, _)| id.clone()).collect();
         for id in &ids {
@@ -1388,8 +1206,6 @@ impl Actor {
         }
         let inner = self.inner.upgrade();
         let scope = self.scope.clone();
-        // The next binding starts only after this teardown, and this one
-        // only after the earlier teardown and any `_closeSessions` it left.
         let mut waits: Vec<_> = ids.iter().filter_map(|id| self.link_suspend(id)).collect();
         waits.push(self.teardown.clone());
         waits.extend(self.suspending.as_ref().map(|(_, _, done)| done.clone()));
@@ -1405,9 +1221,6 @@ impl Actor {
                 let _ = done.send(true);
             });
         }
-        // Another account's relay is already gone; one open now is the next
-        // account's (its link may open it before the restore). A close
-        // closes the relay.
         let mut relay = self
             .inner
             .upgrade()
@@ -1425,10 +1238,6 @@ impl Actor {
         self.flows = old.flows;
         self.rearms = old.rearms;
         self.teardown = teardown;
-        // The app's lifecycle outlives the account: the next binding starts
-        // hidden, with the background grace still running or the sessions
-        // already closed. Visible again, a close still in flight is part of
-        // the teardown the next binding waits for.
         self.hidden = old.hidden;
         self.ui_foreground = old.ui_foreground;
         self.hidden_at = old.hidden_at;
@@ -1469,8 +1278,6 @@ impl Actor {
                 return;
             }
         }
-        // A person who connected before reconnects on open; a first run waits
-        // for an explicit tap.
         if !self.saved.is_empty() || self.had_legacy_setup() {
             self.find_computers();
         }
@@ -1499,8 +1306,6 @@ impl Actor {
         !self.credential.is_null() || self.creating_credential
     }
 
-    /// `_save`. Keeps the legacy-key fields the store holds now, which the
-    /// cleanup may have cleared meanwhile.
     fn save(&mut self) -> Result<()> {
         let inner = self
             .inner
@@ -1547,12 +1352,6 @@ impl Actor {
         });
     }
 
-    /// After a replacement, a step the person took (Try again, a tap on a
-    /// computer, an explicit connect or reconnect, another account bound)
-    /// may take the relay back: the other connection stops on its own, as
-    /// this one did, so the two don't trade it in turn. Saved computers
-    /// reconnect again, as after access denial, and a `relay_replaced` from
-    /// an attempt started before this step is stale ([`Actor::rearms`]).
     fn rearm(&mut self) {
         self.rearms += 1;
         if let Some(inner) = self.inner.upgrade() {
@@ -1586,8 +1385,6 @@ impl Actor {
             self.restore();
             return;
         }
-        // Automatic discovery stops at access denial. A tap or a foreground
-        // resume rechecks once, picking up a renewed sign-in.
         if self.access_denied {
             self.access_denied = false;
             self.access_status = None;
@@ -1632,7 +1429,6 @@ impl Actor {
         tokio::spawn(async move {
             let cleared = match inner.auth.cleanup_legacy_key(&account).await {
                 Ok(v) => v["cleared"] == true,
-                // The recorded key stays for a later retry.
                 Err(_) => false,
             };
             let _ = inbox.send(Msg::CleanupDone { epoch, cleared });
@@ -1652,8 +1448,6 @@ impl Actor {
         match result {
             Ok(relay) => {
                 self.relay_seen = true;
-                // A notice sent after the read (the relay closed or was
-                // replaced meanwhile) already moved the relay on.
                 if relay.seq >= self.relay_seq {
                     self.relay_seq = relay.seq;
                     self.relay_open = relay.peers.is_some();
@@ -1673,10 +1467,6 @@ impl Actor {
                 };
                 self.auto_connect();
             }
-            // Refused before a later step of the person's: not terminal, and
-            // nothing to report. That step opens the relay for its own
-            // computer; the others wait for the next discovery (a resume or
-            // Try again), as nothing schedules one here.
             Err(e) if failures::replaced(&e) && rearm != self.rearms => self.finish_discovery(),
             Err(e) => {
                 self.replaced |= failures::replaced(&e);
@@ -1691,7 +1481,6 @@ impl Actor {
         }
     }
 
-    /// The loop of `findComputers` that connects saved computers in turn.
     fn auto_connect(&mut self) {
         loop {
             let Flow::AutoConnect { queue, waiting } = &mut self.flow else {
@@ -1741,7 +1530,6 @@ impl Actor {
         self.finding = false;
     }
 
-    /// A computer's connect settled: continue the flow waiting on it.
     fn flow_settled(&mut self, id: &str, rev: u64) {
         match &mut self.flow {
             Flow::AutoConnect { waiting, .. }
@@ -1759,8 +1547,6 @@ impl Actor {
         }
     }
 
-    /// `engine.connectDevice`: returns the connect to wait for, if one
-    /// started.
     fn connect_device(&mut self, id: &str, select: bool) -> Option<u64> {
         if !self.foreground {
             return None;
@@ -1784,7 +1570,6 @@ impl Actor {
             self.set_error(CopyKey::ComputerUnavailable);
             return;
         };
-        // A tap on a computer the relay lists: the person's step goes ahead.
         self.rearm();
         self.busy = true;
         self.connecting_id = Some(id.to_owned());
@@ -1829,15 +1614,12 @@ impl Actor {
         self.busy = false;
     }
 
-    /// `engine.select`.
     fn engine_select(&mut self, id: &str) {
         if self.link(id).is_some() {
             self.selected = Some(id.to_owned());
         }
     }
 
-    /// Selection is navigation: every session keeps running; only the next
-    /// cold start's choice depends on the write.
     fn select(&mut self, id: &str) {
         if self.saved_index(id).is_none() {
             return;
@@ -1847,7 +1629,6 @@ impl Actor {
             return;
         }
         self.saved_selected = Some(id.to_owned());
-        // The switch already took effect; a cold start reopens the prior one.
         let _ = self.save();
     }
 
@@ -1855,12 +1636,9 @@ impl Actor {
         let Some(i) = self.saved_index(id) else {
             return;
         };
-        // A handshake may finish while the intent write is pending. Its
-        // completion must not overwrite this disconnect with reconnect=true.
         if self.connecting_id.as_deref() == Some(id) {
             self.connecting_id = None;
         }
-        // Persist intent before closing: a cold start honors it.
         let before = self.saved[i].clone();
         self.saved[i].reconnect = false;
         match self.save() {
@@ -1890,9 +1668,6 @@ impl Actor {
         }
     }
 
-    /// `hub.forget`: the pin and the computer's caches. The pin is the
-    /// installation's, as Dart's hub keeps it: only a command of the scope
-    /// that lasts removes it.
     fn forget_pin(&mut self, id: &str) -> Result<()> {
         let inner = self
             .inner
@@ -1910,8 +1685,6 @@ impl Actor {
         })
     }
 
-    /// `_schedule`: retries discovery with backoff while a saved computer
-    /// that reconnects is not connected.
     fn schedule(&mut self) {
         if !self.live()
             || !self.foreground
@@ -1939,11 +1712,8 @@ impl Actor {
         self.retry = Some(self.timer_start(None, Timer::DiscoveryRetry, delay));
     }
 
-    // ---- Relay ----
-
     fn signal(&mut self, signal: Signal) {
         match signal {
-            // A read of the relay already reflects it.
             Signal::Relay(seq, _) if seq <= self.relay_seq => {}
             Signal::Relay(seq, notice) => {
                 self.relay_seq = seq;
@@ -1977,7 +1747,6 @@ impl Actor {
         }
     }
 
-    /// `_readPeers`: returns the saved computers that just became reachable.
     fn read_peers(&mut self, peers: &[Value]) -> Vec<String> {
         let mut next = BTreeMap::new();
         for peer in peers {
@@ -2013,7 +1782,6 @@ impl Actor {
         returned
     }
 
-    /// `_retryReturned`: a computer that comes back is retried now.
     fn retry_returned(&mut self, returned: Vec<String>) {
         let mut discover = false;
         for id in returned {
@@ -2033,8 +1801,6 @@ impl Actor {
         }
     }
 
-    // ---- Lifecycle ----
-
     fn lifecycle(&mut self, state: AppLifecycle) {
         self.ui_foreground = state == AppLifecycle::Resumed;
         match state {
@@ -2044,13 +1810,11 @@ impl Actor {
         }
     }
 
-    /// Leaving briefly keeps the sessions; they close after the grace.
     fn suspend(&mut self) {
         if self.hidden {
             return;
         }
         self.hidden = true;
-        // Sessions are already closed or closing.
         if !self.foreground {
             return;
         }
@@ -2058,8 +1822,6 @@ impl Actor {
         self.closing = Some(self.timer_start(None, Timer::Closing, policy::BACKGROUND_GRACE));
     }
 
-    /// `_closeSessions`, then `engine.suspend`: every link suspends, then
-    /// the relay and every session drop (`hub.disconnect`).
     fn close_sessions(&mut self, then: AfterClose) {
         self.foreground = false;
         let retry = self.retry.take();
@@ -2093,7 +1855,6 @@ impl Actor {
         }
         self.suspending = None;
         if then == AfterClose::Resume {
-            // Hidden again while closing: stay closed until the next resume.
             if !self.hidden {
                 self.foreground_resume();
             }
@@ -2103,20 +1864,17 @@ impl Actor {
     }
 
     fn resume(&mut self) {
-        // Returning gives foreground reconnection a fresh offline grace.
         self.offline_reset();
         self.hidden = false;
         let closing = self.closing.take();
         let hidden_at = self.hidden_at.take();
         if let (Some(closing), Some(hidden_at)) = (closing, hidden_at) {
             self.timer_cancel(Some(closing));
-            // Timers stop while the OS suspends the app: measure the absence.
             let away = SystemTime::now()
                 .duration_since(hidden_at)
                 .unwrap_or_default();
             if away < policy::BACKGROUND_GRACE {
                 self.reset_recovery();
-                // The socket may have died silently, as on a network change.
                 self.probe_or_find();
                 return;
             }
@@ -2126,8 +1884,6 @@ impl Actor {
         self.foreground_resume();
     }
 
-    /// Probes an open relay, whose socket may have died silently, then
-    /// rediscovers; with none open, rediscovers now.
     fn probe_or_find(&mut self) {
         if self.relay_open
             && let Some(inner) = self.inner.upgrade()
@@ -2144,13 +1900,7 @@ impl Actor {
         }
     }
 
-    /// The device's network changed, so sockets on the old one may be gone
-    /// and a network that was missing may be back. In the foreground,
-    /// recovering computers try again now and discovery restarts its
-    /// backoff instead of waiting out the delays it reached while offline.
     fn network_changed(&mut self) {
-        // While a suspend is still closing the sessions, the resume after it
-        // rediscovers anyway.
         if self.hidden || !self.foreground || self.suspending.is_some() || !self.live() {
             return;
         }
@@ -2166,7 +1916,6 @@ impl Actor {
     fn foreground_resume(&mut self) {
         self.foreground = true;
         self.reset_recovery();
-        // `engine.resume` runs after the suspend in flight finished.
         if self.suspending.is_some() {
             self.resume_links = true;
         } else {
@@ -2182,8 +1931,6 @@ impl Actor {
         self.find_computers();
     }
 
-    // ---- Offline banner and reconnect notice ----
-
     fn offline_reset(&mut self) {
         let timer = self.offline_timer.take();
         self.timer_cancel(timer);
@@ -2192,7 +1939,6 @@ impl Actor {
         self.offline = false;
     }
 
-    /// `ComputerReconnectStatus.update` and each link's notice delay.
     fn update_offline(&mut self) {
         let computer = self
             .has_selected_computer()
@@ -2231,8 +1977,6 @@ impl Actor {
             }
         }
     }
-
-    // ---- View ----
 
     fn selectable(&self, c: &Saved) -> bool {
         c.reconnect
@@ -2380,6 +2124,8 @@ impl Actor {
                     voice_call: l.voice_call && l.phase == LinkPhase::Connected,
                     orchestrator_name: l.orchestrator_name.clone(),
                     orchestrator_glyph: l.orchestrator_glyph.as_ref().map(BotGlyphView::from),
+                    decisions: l.decisions,
+                    bots_changes: l.bots_changes,
                     custom_bots: l
                         .custom_bots
                         .iter()

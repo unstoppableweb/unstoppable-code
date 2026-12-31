@@ -5,25 +5,8 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// What a pending project row tells the user about its clone.
-enum ProjectCloneStatus {
-  cloning,
+enum ProjectCloneStatus { cloning, queued, awaitingProject, failed, unknown }
 
-  /// The computer is reconnecting; the clone starts when it is back.
-  queued,
-
-  /// The computer created the project; the list does not show it yet.
-  awaitingProject,
-
-  /// The computer confirmed that the clone failed.
-  failed,
-
-  /// The result could not be confirmed.
-  unknown,
-}
-
-/// Status copy for a clone row. A failure only says the clone failed when
-/// the computer confirmed it.
 String projectCloneStatusText(
   ProjectCloneStatus status, {
   required String name,
@@ -40,8 +23,6 @@ String projectCloneStatusText(
         'again.',
 };
 
-/// A project the connected computer is cloning, in a project list. A null
-/// [onDismiss] hides Dismiss; Dismiss only hides the row on this phone.
 class ProjectCloneRow extends StatelessWidget {
   const ProjectCloneRow({
     super.key,
@@ -51,11 +32,9 @@ class ProjectCloneRow extends StatelessWidget {
     this.onDismiss,
   });
 
-  /// The repository name derived from the URL, for display only.
   final String name;
   final ProjectCloneStatus status;
 
-  /// Path-free failure copy for [ProjectCloneStatus.failed].
   final String? failure;
   final VoidCallback? onDismiss;
 

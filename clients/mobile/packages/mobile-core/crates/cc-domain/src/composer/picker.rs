@@ -1,14 +1,8 @@
-//! The model picker's policy (`model_picker_catalog.dart`, mirroring the
-//! desktop `ModelPickerMenu`): harness tabs, vendor sections with Legacy
-//! rows, fuzzy search, why a row cannot be picked and the Auto row. Titles
-//! and reasons are keys; `words` renders a title where its text orders
-//! sections.
 use super::model::{ModelOption, ProviderAvailability};
 use super::selection::{Metadata, resolve_metadata};
 use super::utf16::{index_of, units};
 use std::cmp::Ordering;
 
-/// Harness tabs, in desktop rail order after All models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     All,
@@ -29,7 +23,6 @@ impl Tab {
         Tab::Other,
     ];
 
-    /// `ModelPickerTab.forHarness`.
     pub fn for_harness(harness: Option<&str>) -> Tab {
         match harness {
             Some("claude") => Tab::Claude,
@@ -40,7 +33,6 @@ impl Tab {
         }
     }
 
-    /// The enum member name (`ModelPickerTab.name`).
     pub fn name(self) -> &'static str {
         match self {
             Tab::All => "all",
@@ -53,22 +45,17 @@ impl Tab {
     }
 }
 
-/// A section title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Title {
     Agents,
-    /// A declared vendor, trimmed and lowercased.
     Vendor(String),
     Cursor,
     Ollama,
-    /// Rows with no declared vendor.
     OtherModels,
     OtherSupported,
-    /// A search group: the tab's label.
     Tab(Tab),
 }
 
-/// `ModelPickerSection`: rows by their index in the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
     pub key: String,
@@ -77,7 +64,6 @@ pub struct Section {
     pub legacy: Vec<usize>,
 }
 
-/// A model library lock (`modelLibraryUnlockHint`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lock {
     SignIn,
@@ -94,25 +80,17 @@ impl Lock {
     }
 }
 
-/// Why a row cannot be picked (`modelRowDisabledReason`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disabled {
-    /// The harness is not connected on the host.
     Connect(Tab),
     CopilotNotConnected,
     AgentUnavailable,
-    /// The chat runs on `locked`; `harness` runs the row.
-    Locked {
-        locked: String,
-        harness: String,
-    },
-    /// `provider` is not signed in on the host.
+    Locked { locked: String, harness: String },
     NotSignedIn(String),
     Unlock(Lock),
     Unavailable,
 }
 
-/// `ModelRoutingAvailability`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Routing {
     Loading,
@@ -121,7 +99,6 @@ pub enum Routing {
     Hidden,
 }
 
-/// Why the Auto row cannot be picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoReason {
     CheckingCredits,
@@ -129,15 +106,12 @@ pub enum AutoReason {
     NeedsTwoModels,
 }
 
-/// `ModelAutoRow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoRow {
     pub selected: bool,
     pub reason: Option<AutoReason>,
 }
 
-/// `modelRowHarness`: its declared harness, else its source, else its
-/// provider.
 pub fn row_harness(row: &ModelOption) -> &str {
     if let Some(h) = row.harness.as_deref() {
         return h;
@@ -148,14 +122,12 @@ pub fn row_harness(row: &ModelOption) -> &str {
     }
 }
 
-/// `modelCandidateHarness`.
 pub fn candidate_harness<'a>(row: &ModelOption, locked: Option<&'a str>) -> Option<&'a str> {
     let locked = locked?;
     (row_harness(row) == locked || row.harness_providers.iter().any(|(k, _)| k == locked))
         .then_some(locked)
 }
 
-/// `modelRowTabHarness`: a native catalog source keeps its tab.
 pub fn row_tab_harness(row: &ModelOption) -> &str {
     match row.source.as_deref() {
         Some("ai-gateway") => row_harness(row),
@@ -164,18 +136,14 @@ pub fn row_tab_harness(row: &ModelOption) -> &str {
     }
 }
 
-/// `modelRowTab`.
 pub fn row_tab(row: &ModelOption) -> Tab {
     Tab::for_harness(Some(row_tab_harness(row)))
 }
 
-/// `modelUsesAiCredits`.
 pub fn uses_ai_credits(row: &ModelOption) -> bool {
     row.source.as_deref() == Some("ai-gateway")
 }
 
-/// `modelHarnessConnected`: Cursor must be confirmed; the others are
-/// optimistic when unknown.
 pub fn harness_connected(tab: Tab, availability: Option<&ProviderAvailability>) -> bool {
     match tab {
         Tab::Claude => availability.and_then(|a| a.claude).unwrap_or(true),
@@ -197,8 +165,6 @@ fn reported_disconnected(tab: Tab, availability: Option<&ProviderAvailability>) 
     value == Some(false)
 }
 
-/// `modelPickerTabs`: All, then tabs with rows or a reported disconnected
-/// harness; connected tabs first.
 pub fn tabs(rows: &[ModelOption], availability: Option<&ProviderAvailability>) -> Vec<Tab> {
     let populated: Vec<Tab> = rows.iter().map(row_tab).collect();
     let candidates: Vec<Tab> = Tab::VALUES[1..]
@@ -220,7 +186,6 @@ pub fn tabs(rows: &[ModelOption], availability: Option<&ProviderAvailability>) -
     out
 }
 
-/// `modelRowDisabledReason`.
 pub fn disabled_reason(
     row: &ModelOption,
     availability: Option<&ProviderAvailability>,
@@ -266,7 +231,6 @@ pub fn disabled_reason(
     None
 }
 
-/// `modelAutoRow`: `None` when Auto is hidden.
 pub fn auto_row(
     selected: bool,
     routing: Routing,
@@ -295,7 +259,6 @@ pub fn auto_row(
     })
 }
 
-/// Dart `String.compareTo`: by UTF-16 code units.
 pub fn compare_strings(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
@@ -334,8 +297,6 @@ fn section(rows: &[ModelOption], key: String, title: Title, members: &[usize]) -
     }
 }
 
-/// `_sectionOf`: Cursor and Ollama keep their own heading; other rows
-/// group by declared vendor.
 fn section_of(row: &ModelOption) -> (String, Title) {
     if row.provider == "cursor" && row.source.as_deref().is_none_or(|s| s == "cursor") {
         return ("provider:cursor".into(), Title::Cursor);
@@ -387,8 +348,6 @@ fn by_vendor(
     sections
 }
 
-/// `modelPickerSections`: Agents first; a harness tab keeps only its own
-/// Agents.
 pub fn sections(rows: &[ModelOption], tab: Tab, words: &dyn Fn(&Title) -> String) -> Vec<Section> {
     let shown: Vec<usize> = (0..rows.len())
         .filter(|i| tab == Tab::All || row_tab(&rows[*i]) == tab)
@@ -445,7 +404,6 @@ pub fn sections(rows: &[ModelOption], tab: Tab, words: &dyn Fn(&Title) -> String
     out
 }
 
-/// `fuzzyModelScore`: lower is better; `None` is no match.
 pub fn fuzzy_score(row: &ModelOption, query: &str) -> Option<f64> {
     let needle = units(&crate::dart::to_lower(crate::chat::trim(query)));
     if needle.is_empty() {
@@ -471,7 +429,6 @@ pub fn fuzzy_score(row: &ModelOption, query: &str) -> Option<f64> {
     Some(100.0 + gaps as f64)
 }
 
-/// `modelPickerSearch`: matches grouped by harness tab.
 pub fn search(rows: &[ModelOption], query: &str) -> Vec<Section> {
     let mut scored: Vec<(usize, f64)> = rows
         .iter()
@@ -501,7 +458,6 @@ pub fn search(rows: &[ModelOption], query: &str) -> Vec<Section> {
         .collect()
 }
 
-/// `formatModelContextWindow`: `200K`, `1M`, `1.5M`.
 pub fn format_context_window(tokens: Option<i64>) -> Option<String> {
     let tokens = tokens.filter(|t| *t > 0)?;
     let compact = |value: f64, suffix: &str| {
@@ -525,16 +481,13 @@ pub fn format_context_window(tokens: Option<i64>) -> Option<String> {
     })
 }
 
-/// What the picker reads of `ComposerControlsData` beside the catalog.
 #[derive(Debug, Clone, Copy)]
 pub struct Selection<'a> {
     pub selected: Option<&'a str>,
-    /// The captured harness, even when unlocked.
     pub execution: Option<&'a str>,
     pub locked: Option<&'a str>,
 }
 
-/// The harnesses the selection's Agent supports its concrete model on.
 fn agent_support(metadata: &Metadata) -> Option<&Vec<String>> {
     metadata
         .agent_row
@@ -543,9 +496,6 @@ fn agent_support(metadata: &Metadata) -> Option<&Vec<String>> {
         .and_then(|a| a.supports(metadata.concrete_model_id.as_deref()))
 }
 
-/// `ComposerControlsData._selectionHarness` for the next selection's
-/// metadata: the captured runtime only when the next Agent can also use it.
-/// `current` is the chat's concrete model.
 fn selection_harness<'a>(
     next: &Metadata,
     current: Option<&str>,
@@ -567,8 +517,6 @@ fn selection_harness<'a>(
     candidate_harness(next.model_row.as_ref()?, selection.execution)
 }
 
-/// `ComposerControlsData.pickerModels`: every row, Agents included, as it
-/// would run when picked.
 pub fn picker_models(catalog: &[ModelOption], selection: Selection<'_>) -> Vec<ModelOption> {
     let current = resolve_metadata(catalog, selection.selected, None, None, None).concrete_model_id;
     catalog

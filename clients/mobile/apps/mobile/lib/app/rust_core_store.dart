@@ -10,9 +10,6 @@ const _noBackup = MethodChannel(
   'com.unstoppabledomains.canopy/no_backup_directory',
 );
 
-/// An app-private directory the OS does not back up: Android's no-backup
-/// files, or an Application Support folder excluded from iOS backups.
-/// Elsewhere, Application Support.
 Future<Directory> noBackupDirectory() async {
   if (!Platform.isIOS && !Platform.isAndroid) {
     return getApplicationSupportDirectory();
@@ -22,15 +19,6 @@ Future<Directory> noBackupDirectory() async {
   return Directory(path);
 }
 
-/// Readies the Rust core's databases under [root] and returns the key that
-/// wraps them.
-///
-/// The key never leaves the device, so [root] must be a directory the OS
-/// does not back up: a restored database could not be opened. A store kept
-/// in [legacy], the backed-up directory used before, moves to [root] while
-/// its key is present. A key that is absent means every store left was
-/// wrapped by a key that is gone, so both directories are removed before a
-/// new key is made. A key that fails to read leaves both untouched.
 Future<String> openRustCoreStore({
   required Directory root,
   required Directory legacy,

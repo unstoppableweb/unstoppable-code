@@ -3,8 +3,6 @@ import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Mirrors desktop ModelProviderIcon: vendor logos with an initial fallback.
-/// The execution harness must not brand third-party gateway models.
 class CanopyModelIcon extends StatelessWidget {
   const CanopyModelIcon({
     super.key,
@@ -16,9 +14,6 @@ class CanopyModelIcon extends StatelessWidget {
   final Color tint;
   final double size;
 
-  /// Desktop `selectedModelIconColor`: the vendor's own brand hue on a
-  /// selected picker row (provider-owned brand colors are a documented
-  /// exception to semantic tokens). Monochrome vendors use [fallback].
   static Color selectedTint(String vendor, Color fallback) =>
       switch (vendor.trim().toLowerCase()) {
         'anthropic' || 'claude' => const Color(0xFFD97757),

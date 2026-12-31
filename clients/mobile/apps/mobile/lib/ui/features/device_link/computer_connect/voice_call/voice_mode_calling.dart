@@ -7,10 +7,6 @@ import 'voice_cues.dart';
 import 'voice_mode_state.dart';
 import 'voice_mode_turn_line.dart';
 
-/// The halo around who the phone calls while the call is placed: a quiet
-/// ring just outside the identity and, while it rings, ripples that leave it
-/// in time with the ringback's tone. Still with animations off, and while
-/// the call is placed but not yet ringing.
 class VoiceCallingHalo extends StatefulWidget {
   const VoiceCallingHalo({
     super.key,
@@ -21,18 +17,13 @@ class VoiceCallingHalo extends StatefulWidget {
     required this.ringingSince,
   });
 
-  /// The identity's diameter.
   final double diameter;
 
-  /// The ring's radius, in halves of [diameter].
   final double halo;
 
-  /// The square the halo paints in.
   final double box;
   final Color color;
 
-  /// When the ringback started (epoch milliseconds), so the ripples follow
-  /// its tone; null while it doesn't ring.
   final int? ringingSince;
 
   @override
@@ -45,7 +36,6 @@ class _VoiceCallingHaloState extends State<VoiceCallingHalo>
   final _cycle = ValueNotifier<double>(0);
   bool _animationsOff = false;
 
-  /// Where in the ring's cycle the ticker started, in milliseconds.
   int _offset = 0;
 
   @override
@@ -96,7 +86,6 @@ class _VoiceCallingHaloState extends State<VoiceCallingHalo>
         painter: _CallingHalo(
           diameter: widget.diameter,
           halo: widget.halo,
-          // Ripples stay inside the box, in halves of the diameter.
           spread: (widget.box / widget.diameter - widget.halo).clamp(0, 0.5),
           color: widget.color,
           cycle: widget.ringingSince == null || _animationsOff ? null : cycle,
@@ -106,8 +95,6 @@ class _VoiceCallingHaloState extends State<VoiceCallingHalo>
   );
 }
 
-/// A ring at [halo] and, at [cycle] through the ringback's cycle, ripples
-/// that spread from it during the tone's first two seconds.
 class _CallingHalo extends CustomPainter {
   const _CallingHalo({
     required this.diameter,
@@ -123,11 +110,8 @@ class _CallingHalo extends CustomPainter {
   final Color color;
   final double? cycle;
 
-  /// The tone's share of the cycle: 2 s of 6.
   static const _tone = 2 / 6;
 
-  /// Each ripple's life, as a share of the cycle, and when the second
-  /// starts after the first.
   static const _ripple = 1.5 / 6;
   static const _second = 0.7 / 6;
 
@@ -137,7 +121,6 @@ class _CallingHalo extends CustomPainter {
     final half = diameter / 2;
     final ring = half * halo;
     final cycle = this.cycle;
-    // The glow breathes with the tone.
     final swell = cycle != null && cycle < _tone
         ? Curves.easeInOut.transform(1 - (cycle / _tone - 0.5).abs() * 2)
         : 0.0;
@@ -187,10 +170,6 @@ class _CallingHalo extends CustomPainter {
       old.cycle != cycle;
 }
 
-/// Who the phone calls and where the call stands, under the focal while it
-/// is placed: the name in the captions' type, so the greeting takes its
-/// place when the call is answered, and "Calling…" (or the computer's
-/// download) beneath it, read out as it changes.
 class VoiceCallingTitle extends StatelessWidget {
   const VoiceCallingTitle({
     super.key,
@@ -223,7 +202,6 @@ class VoiceCallingTitle extends StatelessWidget {
           Semantics(
             liveRegion: true,
             child: Text(
-              // The name is right above: only the status here.
               voiceModeTurnLine(state),
               key: const ValueKey('voice-mode-calling-status'),
               textAlign: TextAlign.center,

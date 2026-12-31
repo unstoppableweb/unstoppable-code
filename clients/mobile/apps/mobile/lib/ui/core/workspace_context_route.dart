@@ -2,13 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 
-/// A page route that belongs to the workspace context it opened in
-/// (CAN-4429): [workspaceContext] when given, else the one provided at
-/// [context]. Pushed routes sit beside the shell, so a screen that shows one
-/// context's data must not outlive that context.
-///
-/// When the provided context changes, the route closes with the screens
-/// opened above it. A host without a provided context keeps the route open.
 Route<void> workspaceContextRoute(
   BuildContext context,
   WidgetBuilder builder, {
@@ -47,7 +40,6 @@ class _ContextExitState extends State<_ContextExit> {
         route is _WorkspaceContextRoute &&
         _leftContext(route, current)) {
       _closing = true;
-      // The navigator cannot change during a build.
       WidgetsBinding.instance.addPostFrameCallback((_) => _close(route));
     }
     return widget.child;
@@ -65,8 +57,6 @@ class _ContextExitState extends State<_ContextExit> {
     if (!mounted || !route.isActive) return;
     final current = context.read<WorkspaceContext?>();
     final navigator = route.navigator!;
-    // Close the screens this route opened, but keep a route opened since in
-    // the new context: it owns that decision.
     _WorkspaceContextRoute? kept;
     navigator.popUntil((above) {
       if (above is _WorkspaceContextRoute && !_leftContext(above, current)) {
@@ -79,9 +69,6 @@ class _ContextExitState extends State<_ContextExit> {
       navigator.pop();
       return;
     }
-    // The kept route opened above this one: remove this route and the
-    // screens it opened from beneath it, so going back does not show them
-    // again.
     while (route.isActive) {
       navigator.removeRouteBelow(keptRoute);
     }

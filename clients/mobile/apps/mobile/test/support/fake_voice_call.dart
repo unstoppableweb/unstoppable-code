@@ -7,8 +7,6 @@ import 'package:mobile/services/voice_peer.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_greetings.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_controller.dart';
 
-/// A computer's voice service that records what the phone asks of it and
-/// lets a test hold its replies and push its events.
 final class FakeVoiceService implements VoiceService {
   FakeVoiceService({this.answerOnReady = true});
   bool answerOnReady;
@@ -78,7 +76,6 @@ final class FakeVoiceService implements VoiceService {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-/// A peer that records the microphone and closing in its platform's log.
 final class FakeVoicePeer implements VoicePeer {
   FakeVoicePeer(this.log);
   final List<String> log;
@@ -113,7 +110,6 @@ final class FakeVoicePeer implements VoicePeer {
   Future<void> close() async => log.add('peer-close');
 }
 
-/// A platform that records holds, cues and the ringback.
 final class FakeVoiceCallPlatform implements VoiceCallPlatform {
   final log = <String>[];
   @override
@@ -155,7 +151,6 @@ final class FakeVoiceCallPlatform implements VoiceCallPlatform {
       log.add('ring-stop');
 }
 
-/// Timers that fire only when [advance] passes them.
 final class FakeTimers {
   final pending = <({Duration at, void Function() cb, _FakeTimer t})>[];
   Duration now = Duration.zero;
@@ -188,7 +183,6 @@ final class _FakeTimer implements Timer {
 
 const _target = VoiceChatTarget(projectId: 'p', worktreeId: 'w', chatId: 'c');
 
-/// A voice mode controller on fakes, with its fakes.
 typedef VoiceCallHarness = ({
   VoiceModeController c,
   FakeVoiceService s,
@@ -196,8 +190,6 @@ typedef VoiceCallHarness = ({
   FakeTimers t,
 });
 
-/// A voice mode controller for the chat `p/w/c` on fakes, at 09:00 local
-/// time, whose account's first name is Aaron.
 VoiceCallHarness voiceCallHarness({
   bool answerOnReady = true,
   int Function()? now,
@@ -222,5 +214,4 @@ VoiceCallHarness voiceCallHarness({
   return (c: c, s: s, p: p, t: t);
 }
 
-/// Lets the fakes' futures and events run.
 Future<void> settleVoice() => Future<void>.delayed(Duration.zero);

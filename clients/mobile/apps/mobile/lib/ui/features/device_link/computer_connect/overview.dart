@@ -44,7 +44,6 @@ class DeviceProjectsOverview extends StatefulWidget {
   });
   final ComputerConnectController controller;
 
-  /// Leads the list, above Projects: Home's Recent.
   final Widget? header;
   final ValueChanged<DeviceProject>? onCreateTask;
   final bool opening;
@@ -64,8 +63,6 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
     final controller = widget.controller;
     final workspaceContext = context.watch<WorkspaceContext?>();
     final scope = controller.overviewScopeFor(workspaceContext);
-    // A clone is added as Personal, so adding one and its pending rows stay
-    // out of organization contexts.
     final addsProjects = workspaceContext?.isPersonal ?? true;
     final clones = addsProjects && controller.active
         ? controller.clones.clones
@@ -77,7 +74,6 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
       for (final project in projects)
         if (project.type == 'cowork') project.id,
     };
-    // Cowork projects list their Work Entries as the desktop sidebar does.
     final entries = controller.overview.coworkEntries
         .where((entry) => coworkProjectIds.contains(entry.projectId))
         .toList();
@@ -91,12 +87,10 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
       if (controller.error case final error?) Text(error),
       if (widget.openError case final error?) Text(error),
       if (scope.hasUnknownOwners)
-        // Missing ownership is not an empty computer or a Personal project.
         ChatListNotice(
           message: deviceOwnershipHiddenMessage,
           onRetry: controller.refresh,
         ),
-      // Worktrees belong under their projects, without a duplicate attention queue.
       Padding(
         padding: const EdgeInsets.only(bottom: 8),
         child: Row(
@@ -198,7 +192,6 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
         ),
       ),
     );
-    // Projects shown with nothing in them fold into one row after the rest.
     final emptyProjects = <DeviceProject>[];
     for (final project in projects) {
       final branches = worktrees
@@ -260,11 +253,7 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
         !controller.chats.online ||
         controller.loading ||
         controller.scopePending;
-    // An error or unknown owners explain an empty list themselves.
     final explained = controller.error != null || scope.hasUnknownOwners;
-    // Home's loading bar shows initial loads and invalidated ownership; the
-    // list is never known empty until they finish, and holds the shape of
-    // projects meanwhile.
     final unread = pending && !controller.overview.hasInventory;
     if (!explained && clones.isEmpty) {
       if (!unread) {
@@ -293,8 +282,6 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
       child: ListView.builder(
         key: const ValueKey('device-projects-list'),
         physics: const AlwaysScrollableScrollPhysics(),
-        // Home's composer floats over the bottom: the last project stays
-        // reachable above it.
         padding: EdgeInsets.fromLTRB(
           16,
           12,
@@ -310,9 +297,6 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
 
   Future<void> _addProject() async {
     final controller = widget.controller;
-    // An unknown result blocks another clone, even when its row is hidden,
-    // until the user checks Projects on the computer and accepts a possible
-    // duplicate. Dismiss only hides the row.
     if (controller.clones.unconfirmed case final unknown?) {
       final confirmed = await confirmDestructive(
         context,
@@ -335,8 +319,6 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
       context,
       description:
           'Your computer clones the repository and adds it to Personal.',
-      // The context or selected computer can change while the computer looks
-      // up its clone folder.
       onSubmit: (url) =>
           controller.clones.add(url, stillAllowed: () => _canAdd(controller)),
     );
@@ -348,9 +330,6 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
       controller.active &&
       (context.read<WorkspaceContext?>()?.isPersonal ?? true);
 
-  /// A Cowork Work Entry row. A long press (or the "Notifications"
-  /// accessibility action) opens its notification choices once the computer
-  /// has registered the entry's notification space.
   Widget _entry(DeviceCoworkEntry entry) {
     final key = ValueKey(
       'device-overview-entry-${entry.projectId}/${entry.id}',
@@ -395,15 +374,12 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
       );
 }
 
-/// Sample projects for the loading state: a name and its item count.
 const _sampleProjects = [
   ('canopy', '4 worktrees'),
   ('Planning', '2 chats'),
   ('website', '1 worktree'),
 ];
 
-/// A loading project: a real card with sample data, measured into a
-/// skeleton.
 class _ProjectSkeleton extends StatelessWidget {
   const _ProjectSkeleton(this.sample, {super.key});
 
@@ -426,7 +402,6 @@ class _ProjectSkeleton extends StatelessWidget {
             accent: null,
             collapsed: true,
             onToggle: () {},
-            // Holds the room Home's new-task button takes.
             onCreateTask: () {},
           ),
         ),
@@ -435,8 +410,6 @@ class _ProjectSkeleton extends StatelessWidget {
   );
 }
 
-/// One row standing for every shown project with nothing in it; a tap
-/// lists them, each with its own new chat button.
 class _EmptyProjectsRow extends StatelessWidget {
   const _EmptyProjectsRow({
     required this.count,

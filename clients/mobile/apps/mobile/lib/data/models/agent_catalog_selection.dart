@@ -1,4 +1,3 @@
-/// Absent is an older host; empty is a checked, unsupported combination.
 final class AgentCatalogSelection {
   const AgentCatalogSelection({
     this.preferredModel,

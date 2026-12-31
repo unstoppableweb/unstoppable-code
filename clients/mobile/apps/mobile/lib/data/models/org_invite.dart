@@ -1,6 +1,5 @@
 import 'package:mobile/data/protocol/generated/organization.dart';
 
-/// Lifecycle status of an outgoing invite (mirrors the web `InviteListItem`).
 enum InviteStatus {
   active('ACTIVE'),
   redeemed('REDEEMED'),
@@ -18,9 +17,6 @@ enum InviteStatus {
   );
 }
 
-/// An invite the current user has sent, mirroring the web `InviteListItem`
-/// (`apps/web/src/lib/invite-service.ts`).  Hand-written because the invite
-/// types are web-local, not in `@canopy/protocol`.
 class OutgoingInvite {
   const OutgoingInvite({
     required this.id,
@@ -43,12 +39,10 @@ class OutgoingInvite {
 
   final String id;
 
-  /// URL-safe token used to build the invite link (`{origin}/invite/{code}`).
   final String code;
   final InviteStatus status;
   final String createdAt;
 
-  /// ISO timestamp; invites have a 14-day TTL server-side.
   final String expiresAt;
   final String? organizationId;
   final String? organizationName;
@@ -56,8 +50,6 @@ class OutgoingInvite {
   final OrganizationRole? role;
   final String? invitedEmail;
 
-  /// True when the invitee already has an account — they accept from their
-  /// dashboard and no invite link is surfaced.
   final bool invitedUserExists;
   final String? redeemedByName;
   final String? redeemedByEmail;

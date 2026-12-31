@@ -8,8 +8,6 @@ import 'package:mobile/core/design-system/settings-list/canopy_settings_section.
 import 'package:mobile/core/design-system/settings-list/canopy_settings_switch_row.dart';
 import 'package:mobile/ui/core/dimens.dart';
 
-/// Interactive reference for the grouped settings list in the current
-/// appearance. The switch and menu rows hold local preview state only.
 class SettingsListScreen extends StatefulWidget {
   const SettingsListScreen({super.key});
 

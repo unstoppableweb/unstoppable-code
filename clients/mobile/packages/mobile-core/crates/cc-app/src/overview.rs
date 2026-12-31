@@ -1,16 +1,3 @@
-//! One computer's overview (architecture §3.3, P4). Ported from
-//! `computer_connect/controller.dart` (the overview part, now
-//! `dart_overview.dart`), `device_link/worktrees/repository.dart`,
-//! `device_link/chats/{overview_repository,recents,recent_inventory,
-//! catalog}.dart` and `computer_connect/recent_chat_inventory.dart`;
-//! comments cite the Dart rule they keep.
-//!
-//! One actor task owns the overview by value. Intents, pushes, the
-//! computer's connection changes, timer fires and the results of the reads
-//! it spawns arrive on one inbox and apply in order; every applied message
-//! publishes one [`OverviewView`]. Each Dart `async` flow is a flow here
-//! that advances when its read returns, with Dart's generation checks: a
-//! result from an older generation is dropped exactly where Dart drops it.
 use crate::{
     account::{Inbox, View},
     api::{
@@ -55,13 +42,10 @@ use tokio::{
     time::Instant,
 };
 
-/// Bulk inventory pushes: a refresh after a 2-second quiet period.
 const DEBOUNCED: [&str; 13] = [
     "worktrees:file-changed",
     "workspace:worktrees-updated",
     "chat:state-changed",
-    // Snapshot invalidation is Portal-scoped. Lifecycle pushes also arrive
-    // without Portal, so observe them directly for execution indicators.
     "desktop:session-snapshot-stale",
     "script:started",
     "script:complete",
@@ -76,17 +60,10 @@ const DEBOUNCED: [&str; 13] = [
 const CODE_GRAPH: &str = "code-graph:build-status-changed";
 const OWNERSHIP: &str = "org-projects:ownership-changed";
 const DEBOUNCE: Duration = Duration::from_secs(2);
-/// How long after live data arrives the overview is saved, so a burst of
-/// reads is saved once.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
-/// Below the session's eight-request admission.
 const BATCH: usize = 3;
-/// How long a Cowork scope a refresh read stays current without catalog
-/// activity: a push the overview missed, or one it could not read, is
-/// caught up within this time.
 const COWORK_RECHECK: Duration = Duration::from_secs(10 * 60);
 
-/// Every push channel the overview reads.
 const OBSERVED: [&str; 15] = [
     DEBOUNCED[0],
     DEBOUNCED[1],
@@ -117,7 +94,6 @@ pub(crate) enum Intent {
     Close(Waiter),
 }
 
-/// How an explicit worktree read ended.
 pub(crate) enum LoadOutcome {
     Loaded(WorktreeChats, u64),
     Unavailable,
@@ -143,20 +119,13 @@ struct WorktreeReads {
 
 #[derive(Clone)]
 pub(crate) enum LoadPurpose {
-    /// The roster read `flow`'s batch.
-    Batch {
-        flow: u64,
-    },
-    /// `_readScopes`.
+    Batch { flow: u64 },
     Scope,
     Explicit,
 }
 
-/// Why a read failed: the transport, or a reply that arrived and could
-/// not be read.
 pub(crate) enum ReadError {
     Rpc(Error),
-    /// With the remote protocol the replying session's hello negotiated.
     Unreadable(UnreadableReply, Option<u64>),
 }
 impl From<Error> for ReadError {
@@ -164,7 +133,6 @@ impl From<Error> for ReadError {
         Self::Rpc(e)
     }
 }
-/// The account stream publishes connection loss independently of RPC replies.
 fn session_lost(error: &ReadError) -> bool {
     matches!(error, ReadError::Rpc(error) if rpc_session_lost(error))
 }
@@ -175,18 +143,13 @@ fn rpc_session_lost(error: &Error) -> bool {
             && matches!(error.code.as_str(), "session_ended" | "not_connected"))
 }
 
-/// A failure as the overview shows it.
 #[derive(Clone)]
 struct Shown {
     message: String,
     code: String,
-    /// The channel whose reply could not be read.
     channel: Option<&'static str>,
 }
 
-/// `_describe`: a transport failure reads as its Dart message, else
-/// generic. A reply that could not be read asks for an app update only
-/// when its session's protocol is newer than this core was checked against.
 fn describe(error: &ReadError) -> Shown {
     match error {
         ReadError::Rpc(e) => Shown {
@@ -217,21 +180,16 @@ pub(crate) enum Msg {
     },
     Push(push::Push),
     SessionOpened,
-    /// Pushes were dropped (the fan-out's bound): re-read everything.
     Lagged(Delivery),
-    /// A newer overview of this computer took over.
     Replaced,
     Timer(u64),
-    /// The save timer fired.
     Save(u64),
-    /// A save failed in the store: the next save writes it again.
     SaveFailed,
     Inventory {
         flow: u64,
         projects: Result<Value>,
         snapshot: Option<Value>,
         executions: Option<Value>,
-        /// The protocol and generation of the session that answered.
         protocol: Option<u64>,
         writer: Option<u64>,
     },
@@ -250,8 +208,6 @@ pub(crate) enum Msg {
         flow: Option<u64>,
         result: Result<Value>,
     },
-    /// Each Cowork project's `work-entries:list` read for refresh `flow`;
-    /// `None` for a project whose read failed, which keeps its entries.
     CoworkEntries {
         generation: u64,
         flow: u64,
@@ -259,19 +215,15 @@ pub(crate) enum Msg {
     },
     Catalog {
         flow: u64,
-        /// The generation of the session that answered.
         writer: Option<u64>,
         result: std::result::Result<Catalog, ReadError>,
     },
     Recents {
         generation: u64,
-        /// The connection the read started on.
         connection: u64,
         result: std::result::Result<RecentSnapshot, ()>,
-        /// The full snapshot was too large or unreadable.
         full_unreadable: bool,
     },
-    /// The scopes claim of the connection `connection` answered.
     Claimed {
         connection: u64,
         result: Result<Value>,
@@ -279,7 +231,6 @@ pub(crate) enum Msg {
     },
 }
 
-/// The service's handle: its inbox and published view.
 #[derive(Clone)]
 pub(crate) struct Handle {
     inbox: mpsc::UnboundedSender<Msg>,
@@ -289,7 +240,6 @@ pub(crate) struct Handle {
 }
 
 impl Handle {
-    /// A fresh overview for `computer`, replacing any earlier one.
     pub(crate) fn start(
         inner: &Arc<Inner>,
         runtime: &Runtime,
@@ -302,7 +252,6 @@ impl Handle {
         let peer = Peer::main(computer.clone(), scope.clone());
         let mut actor = Actor::new(Arc::downgrade(inner), inbox.clone(), peer.clone());
         actor.collation = Collation::new(locale);
-        // Read before the first view, so it already shows the saved copy.
         actor.saved = saved::read(inner, &scope, &computer, CachedRecord::Overview)
             .and_then(|record| saved::Overview::decode(&record));
         let (publish, view) = watch::channel(Arc::new(actor.view()));
@@ -336,8 +285,6 @@ impl Handle {
     pub(crate) fn view(&self) -> View<OverviewView> {
         self.view.clone()
     }
-    /// Queues `intent` while the scope lasts; the view it settled with,
-    /// unless the scope ended first (`account_changed`).
     pub(crate) async fn request(
         &self,
         intent: impl FnOnce(Waiter) -> Intent,
@@ -373,9 +320,6 @@ impl Handle {
         };
         self.view.scope().within(sent).await
     }
-    /// One catalog read (`readDeviceChatCatalog`), for the chats feature.
-    /// Both of its requests reach only a session of the overview's scope,
-    /// and a read the scope ended under fails `account_changed`.
     pub(crate) async fn read_catalog(&self) -> Result<CatalogView> {
         let inner = self.inner.upgrade().ok_or_else(shutdown_failure)?;
         let read = async {
@@ -390,9 +334,36 @@ impl Handle {
         };
         self.computer.scope.within(read).await
     }
-    /// The chat a Cowork Work Entry row opens: its active tab, else its
-    /// first open one (`OrchestratorCatalog.activeChat`). `None` when the
-    /// entry holds no open chat.
+    pub(crate) async fn bot_entries(&self, project_id: String) -> Result<Vec<CoworkEntryView>> {
+        let inner = self.inner.upgrade().ok_or_else(shutdown_failure)?;
+        let read = async {
+            let writer = inner.writer(&self.computer)?;
+            let args = vec![json!({"projectId": project_id})];
+            let reply = call_on(&writer, "work-entries:list", args).await?;
+            match desktop::bot_entries(&reply, &copy::fallbacks()) {
+                Ok(entries) => Ok(entries
+                    .into_iter()
+                    .map(|e| CoworkEntryView {
+                        project_id: project_id.clone(),
+                        id: e.id,
+                        title: e.title,
+                        unread: e.unread,
+                        working: e.working,
+                        notification_space_id: None,
+                    })
+                    .collect()),
+                Err(error) => {
+                    let reply = UnreadableReply {
+                        channel: "work-entries:list",
+                        error,
+                    };
+                    let shown = describe(&ReadError::Unreadable(reply, Some(writer.protocol)));
+                    Err(Error::local(&shown.code, &shown.message))
+                }
+            }
+        };
+        self.computer.scope.within(read).await
+    }
     pub(crate) async fn work_entry_chat(
         &self,
         project_id: String,
@@ -429,27 +400,18 @@ async fn call(inner: &Inner, computer: &Peer, channel: &str, args: Vec<Value>) -
     rx.await
         .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
 }
-/// [`call`] on one session writer: a request sent after that session was
-/// replaced fails instead of reaching the next one.
 async fn call_on(writer: &Writer, channel: &str, args: Vec<Value>) -> Result<Value> {
     let rx = writer.request(channel, args)?;
     rx.await
         .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
 }
 
-/// `readDeviceChatCatalog`: the catalog, then the chat workspaces, both
-/// from one session: replies of two sessions never form one catalog, and
-/// an unreadable reply is judged by the protocol of the session that sent
-/// it.
-/// A read that settles after its session lost the computer's slot fails
-/// `session_ended`, even with every reply in hand.
 pub(crate) async fn read_catalog(
     inner: &Inner,
     computer: &Peer,
 ) -> std::result::Result<Catalog, ReadError> {
     read_catalog_on(inner, computer).await.1
 }
-/// [`read_catalog`] and its session's generation.
 async fn read_catalog_on(
     inner: &Inner,
     computer: &Peer,
@@ -470,17 +432,6 @@ async fn read_catalog_on(
     (Some(writer.generation), read.await)
 }
 
-/// `readRecentInventory`: the complete snapshot, or after a refusal or a
-/// reply this phone cannot read the overview and each code worktree's own
-/// summaries. Every read asks for compact chats (`compactChats`): Recent
-/// reads none of the per-chat model catalogs and capability details that
-/// make a large computer's snapshot pass the size this phone reads. Older
-/// hosts ignore it.
-///
-/// With `skip_full`, goes straight to the per-worktree reads: this
-/// connection's full snapshot was already too large or unreadable, and an
-/// older host sends it whole every time. The second value says the full read
-/// was too large or unreadable now.
 async fn read_recents(
     inner: &Inner,
     computer: &Peer,
@@ -522,7 +473,6 @@ async fn read_recents(
     )
 }
 
-/// The overview, then each code worktree's own summaries.
 async fn read_recents_by_worktree(
     inner: &Inner,
     computer: &Peer,
@@ -575,8 +525,6 @@ async fn read_recents_by_worktree(
                         desktop::worktree_summaries(&reply, workspace, worktree, fallbacks)
                             .map_err(|_| ())
                     }
-                    // Leave the failed scope unavailable; never let it
-                    // discard independently readable scopes.
                     Err(e)
                         if e.kind == FailureKind::Refused
                             || matches!(
@@ -598,7 +546,6 @@ async fn read_recents_by_worktree(
     Ok(overview)
 }
 
-/// One roster read (`DeviceWorktreesRepository.refresh`) in flight.
 enum WorktreesFor {
     Full(u64),
     Reload(Vec<Waiter>),
@@ -606,34 +553,26 @@ enum WorktreesFor {
 struct WorktreesFlow {
     connection: u64,
     purpose: WorktreesFor,
-    /// The rows the batches read, from this flow's roster.
     batch: Vec<(String, String, Option<String>, u64)>,
     offset: usize,
     outstanding: usize,
 }
 
-/// One Cowork refresh (`DeviceChatOverviewRepository.refresh`).
 struct CoworkFlow {
     full: u64,
     targets: Vec<ChatRef>,
     offset: usize,
     outstanding: usize,
-    /// Each target scope's catalog activity as this flow started.
     activity: HashMap<String, Option<i64>>,
 }
 
-/// One `refresh` (the controller's) in flight.
 struct Full {
     worktrees: Option<()>,
     catalog: Option<()>,
-    /// The first ordinary failure, in completion order.
     error: Option<ReadError>,
     waiters: Vec<Waiter>,
-    /// Its Cowork reads skip scopes whose activity has not moved.
     skip_unchanged: bool,
-    /// Its Cowork scope reads finished.
     cowork_done: bool,
-    /// Its Work Entry reads are still out; the refresh ends after them.
     entries_pending: bool,
 }
 
@@ -648,25 +587,17 @@ impl Full {
 struct Actor {
     inner: Weak<Inner>,
     inbox: mpsc::UnboundedSender<Msg>,
-    /// The computer in the overview's account scope: its reads reach only
-    /// a session of that scope.
     computer: Peer,
     fallbacks: Fallbacks,
     collation: Collation,
     revision: u64,
     disposed: bool,
-    /// This overview's pushes and new sessions; ends with the actor.
     pushes: Option<push::Subscription>,
-    // Connection (`chats.online`, `connection.reconnecting`).
     online: bool,
     reconnecting: bool,
     connection: Option<crate::api::ConnectionView>,
-    /// Bumped whenever `online` changes: a claim of an earlier connection
-    /// answers for a session that has ended.
     connections: u64,
-    /// An RPC can report session loss before the account stream catches up.
     session_ended: bool,
-    // The controller.
     watching: bool,
     refresh_generation: u64,
     loading: bool,
@@ -677,10 +608,8 @@ struct Actor {
     timer: u64,
     pending_scopes: Vec<String>,
     reading_scope: bool,
-    /// The refresh generation a running scope read started in.
     scope_generation: u64,
     fulls: HashMap<u64, Full>,
-    // The worktrees repository.
     worktrees_generation: u64,
     worktree_read_sequence: u64,
     worktree_reads: HashMap<(String, u64), WorktreeReads>,
@@ -690,49 +619,31 @@ struct Actor {
     worktrees: Vec<Worktree>,
     code_project_ids: Vec<String>,
     skipped: Vec<SkippedRow>,
-    /// The latest roster's chat state by key; kept across invalidation.
     cached: HashMap<String, WorktreeChats>,
     code_graph: Vec<String>,
     worktree_flows: HashMap<u64, WorktreesFlow>,
-    // The Cowork repository.
     cowork_generation: u64,
     targets: Vec<(String, ChatRef)>,
     cowork: HashMap<String, (i64, ScopeSnapshot)>,
     cowork_flows: HashMap<u64, CoworkFlow>,
-    /// Each scope's catalog activity when a refresh last read it, and when.
     cowork_read_at: HashMap<String, (i64, Instant)>,
-    /// The next refresh reads every Cowork scope: the overview just started
-    /// watching, so pushes it missed meanwhile may have changed any of them
-    /// without moving their activity, or the person asked for it.
     cowork_full_next: bool,
-    /// Each Cowork project's Work Entries by project ID, and the generation
-    /// their reads carry.
     cowork_entries: HashMap<String, Vec<CoworkEntry>>,
     entries_generation: u64,
-    /// The roster's Cowork projects that sort their entries by recency.
     recency_sorted: HashSet<String>,
-    /// How many Cowork projects' latest Work Entry read failed, for logs.
     failed_entry_reads: u32,
-    // The catalog (the chats repository's `catalog`).
     catalog: Catalog,
     catalog_revision: u64,
     catalog_current: bool,
-    // Recents.
     recents: Option<RecentSnapshot>,
     recents_generation: Arc<AtomicU64>,
     recents_refreshing: bool,
     recents_again: bool,
-    /// The connection whose full Recents snapshot was too large or
-    /// unreadable: its later reads go straight to the per-worktree ones.
     recents_full_unreadable_on: Option<u64>,
-    // The saved copy (CAN-10068).
-    /// What the phone saved, each part shown until its live counterpart
-    /// arrives in this overview.
     saved: Option<saved::Overview>,
     saves: saved::Writes,
     save_timer: u64,
     save_scheduled: bool,
-    /// The record last written, so an unchanged overview is not rewritten.
     last_saved: Option<Value>,
 }
 
@@ -808,7 +719,6 @@ impl Actor {
         publish: watch::Sender<Arc<OverviewView>>,
         mut account: watch::Receiver<Arc<AccountView>>,
     ) {
-        // The computer's connection as the account last published it.
         let current = account.borrow_and_update().clone();
         self.account_changed(&current);
         self.publish(&publish);
@@ -850,8 +760,6 @@ impl Actor {
         self.inner.upgrade()
     }
 
-    /// `result` as applied now: `session_ended` once the session that
-    /// answered (`writer`) no longer holds the computer's slot.
     fn settled<T, E: From<Error>>(
         &self,
         writer: Option<u64>,
@@ -870,9 +778,6 @@ impl Actor {
         }
     }
 
-    /// Runs `read` on the runtime and posts its message.
-    /// Starts `read`; returns whether it started (not when the core is
-    /// shutting down), so a flow never waits for a read that never runs.
     fn spawn<F>(&self, read: impl FnOnce(Arc<Inner>, Peer) -> F + Send + 'static) -> bool
     where
         F: std::future::Future<Output = Msg> + Send + 'static,
@@ -889,7 +794,6 @@ impl Actor {
         true
     }
 
-    /// Applies `msg`; returns the waiters to resolve with the next view.
     fn apply(&mut self, msg: Msg) -> Vec<Waiter> {
         let mut done = Vec::new();
         match msg {
@@ -915,14 +819,11 @@ impl Actor {
                 }
             }
             Msg::Replaced => {
-                // Stops without releasing: the claim is the newer overview's.
                 self.disposed = true;
                 self.refresh_generation += 1;
                 self.timer += 1;
             }
             Msg::SessionOpened => {
-                // A reconnect the account's latest-wins view never showed
-                // as a drop: the overview still sees a new session.
                 if self.online {
                     self.connection_changed(false, true, &mut done);
                     self.connection_changed(true, false, &mut done);
@@ -1034,7 +935,6 @@ impl Actor {
                     self.cowork_read_at
                         .insert(chat.scope_key(), (at, Instant::now()));
                 } else if !current {
-                    // A failed read leaves the scope due.
                     self.cowork_read_at.remove(&chat.scope_key());
                 }
                 match flow {
@@ -1056,9 +956,6 @@ impl Actor {
                 }
                 let result = match result {
                     Ok(catalog) => {
-                        // `refreshCatalog`: kept only while connected, and
-                        // only from the current refresh: a superseded one
-                        // can finish after newer data.
                         if self.online && flow == self.refresh_generation {
                             self.catalog = catalog;
                             self.catalog_revision += 1;
@@ -1092,7 +989,6 @@ impl Actor {
                 result,
                 waiter,
             } => {
-                // The newer connection claims and refreshes on its own.
                 let current = !self.disposed && self.watching && connection == self.connections;
                 match result {
                     Ok(_) => {
@@ -1102,8 +998,6 @@ impl Actor {
                         }
                     }
                     Err(error) => {
-                        // The desktop's state is unknown either way: the
-                        // next claim is sent.
                         if let Some(inner) = self.inner() {
                             inner.interest_unsent(&self.computer, SCOPES);
                         }
@@ -1123,7 +1017,6 @@ impl Actor {
         match intent {
             Intent::Watch(waiter) => self.watch(Some(waiter), done),
             Intent::EnterChat(waiter) => {
-                // `enterChat`: overview reads stop; nothing is written.
                 self.watching = false;
                 self.pending_scopes.clear();
                 self.timer += 1;
@@ -1137,7 +1030,6 @@ impl Actor {
                 self.refresh(Some(waiter), done);
             }
             Intent::RefreshSoon(waiter) => {
-                // A read already in flight may predate the change.
                 if self.loading {
                     self.refresh_again = true;
                     done.push(waiter);
@@ -1153,7 +1045,6 @@ impl Actor {
                 done.push(waiter);
             }
             Intent::Close(waiter) => {
-                // A save still waiting on its delay is stored now.
                 if self.save_scheduled {
                     self.save();
                 }
@@ -1169,8 +1060,6 @@ impl Actor {
             }
         }
     }
-
-    // ---- Connection (`_connectionChanged`) ----
 
     fn account_changed(&mut self, view: &AccountView) {
         let connection = view
@@ -1200,7 +1089,6 @@ impl Actor {
             phase == Some(LinkPhase::Reconnecting),
             &mut done,
         );
-        // Waiters only come from intents; a connection change has none.
         drop(done);
     }
 
@@ -1209,8 +1097,6 @@ impl Actor {
             return;
         }
         self.reconnecting = reconnecting;
-        // An explicit disconnect can follow suspension without changing
-        // `online`.
         if !online && !reconnecting {
             self.invalidate_all();
         }
@@ -1221,12 +1107,9 @@ impl Actor {
         self.connections += 1;
         self.session_ended = false;
         self.refresh_generation += 1;
-        // The new session's interest claim can be pending before refresh().
         self.error = None;
         self.catalog_current = false;
         if online {
-            // Reads sent while offline may have been answered by the
-            // session that was ending.
             self.worktrees_generation += 1;
             self.cowork_generation += 1;
             self.entries_generation += 1;
@@ -1247,7 +1130,6 @@ impl Actor {
         }
     }
 
-    /// `worktrees.pause()`, `overviewChats.pause()`, `recents.pause()`.
     fn pause_all(&mut self) {
         self.worktrees_generation += 1;
         self.code_graph.clear();
@@ -1256,7 +1138,6 @@ impl Actor {
         self.pause_recents();
     }
 
-    /// `invalidate()` on all three.
     fn invalidate_all(&mut self) {
         self.code_graph.clear();
         self.invalidate_inventory();
@@ -1285,8 +1166,6 @@ impl Actor {
         self.cowork.clear();
         self.cowork_read_at.clear();
     }
-
-    // ---- Interest (`watchOverview`) ----
 
     fn watch(&mut self, waiter: Option<Waiter>, done: &mut Vec<Waiter>) {
         self.watching = true;
@@ -1329,11 +1208,6 @@ impl Actor {
         }
     }
 
-    // ---- Pushes (`_event`) ----
-
-    /// Ownership changed (or pushes were lost): retire old evidence and
-    /// re-read at once; a failed re-read must not keep filtering Recents by
-    /// the old owner.
     fn ownership_changed(&mut self, done: &mut Vec<Waiter>) {
         self.catalog_current = false;
         self.refresh_generation += 1;
@@ -1343,7 +1217,6 @@ impl Actor {
         self.invalidate_cowork();
         self.pause_recents();
         self.recents = None;
-        // Saved Recents were filtered by the ownership that just changed.
         if let Some(saved) = &mut self.saved {
             saved.recents = None;
         }
@@ -1361,8 +1234,6 @@ impl Actor {
         let Some(push) = desktop::push(message) else {
             return;
         };
-        // Desktop sends each build transition once, so track them while a
-        // chat is open too; going offline clears the set.
         if push.channel == CODE_GRAPH
             && let Some((key, building)) = desktop::code_graph_status(&push)
         {
@@ -1389,8 +1260,6 @@ impl Actor {
             self.read_scopes(done);
         }
         if DEBOUNCED.contains(&push.channel.as_str()) {
-            // Bulk inventory waits for a quiet period; tab and read changes
-            // refresh their own scope at once.
             self.timer += 1;
             let (token, inbox) = (self.timer, self.inbox.clone());
             tokio::spawn(async move {
@@ -1400,8 +1269,6 @@ impl Actor {
         }
     }
 
-    // ---- Scope reads (`_readScopes`) ----
-
     fn read_scopes(&mut self, done: &mut Vec<Waiter>) {
         if self.reading_scope {
             return;
@@ -1409,7 +1276,6 @@ impl Actor {
         self.next_scope(done);
     }
 
-    /// The loop body: starts the next pending scope's read, or ends.
     fn next_scope(&mut self, done: &mut Vec<Waiter>) {
         let _ = done;
         while !self.disposed
@@ -1454,7 +1320,6 @@ impl Actor {
         self.reading_scope = false;
     }
 
-    /// A scope read finished: replay it when a refresh replaced its row.
     fn scope_read(&mut self, key: &str, instance: Option<u64>, done: &mut Vec<Waiter>) {
         let replaced = instance.is_some_and(|instance| {
             !self
@@ -1474,8 +1339,6 @@ impl Actor {
         self.next_scope(done);
     }
 
-    // ---- Refresh (`refresh`) ----
-
     fn refresh(&mut self, waiter: Option<Waiter>, done: &mut Vec<Waiter>) {
         if !self.online || self.session_ended || self.loading || self.disposed {
             done.extend(waiter);
@@ -1487,8 +1350,6 @@ impl Actor {
         self.error = None;
         self.refreshes += 1;
         self.refresh_recents();
-        // Cleared only when a full Cowork pass finishes (`cowork_done`): a
-        // refresh that ends before its Cowork reads leaves it set.
         let skip_unchanged = !self.cowork_full_next;
         self.fulls.insert(
             flow,
@@ -1513,7 +1374,6 @@ impl Actor {
         });
     }
 
-    /// Both reads of `flow` finished: Cowork states, then the end.
     fn full_joined(&mut self, flow: u64, done: &mut Vec<Waiter>) {
         let Some(full) = self.fulls.get_mut(&flow) else {
             return;
@@ -1548,10 +1408,6 @@ impl Actor {
         self.cowork_refresh(targets, flow, skip_unchanged, done);
     }
 
-    /// Reads each Cowork project's Work Entries, which the Chats rows list
-    /// as the desktop sidebar does (the search catalog holds only its newest
-    /// rows, one per chat, and no Work Entry titles). Refresh `flow` ends
-    /// after them, so its rows are current when it resolves.
     fn read_cowork_entries(&mut self, flow: u64) {
         self.entries_generation += 1;
         let generation = self.entries_generation;
@@ -1576,7 +1432,6 @@ impl Actor {
                     (project, entries)
                 }
             });
-            // Below the session's request admission, as the scope reads are.
             Msg::CoworkEntries {
                 generation,
                 flow,
@@ -1595,8 +1450,6 @@ impl Actor {
         self.full_settled(flow, done);
     }
 
-    /// Ends refresh `flow` once its Cowork scope reads and its Work Entry
-    /// reads have both finished.
     fn full_settled(&mut self, flow: u64, done: &mut Vec<Waiter>) {
         if self
             .fulls
@@ -1619,11 +1472,8 @@ impl Actor {
         self.finish(flow, done);
     }
 
-    /// The `finally` of `refresh`.
     fn finish(&mut self, flow: u64, done: &mut Vec<Waiter>) {
         if let Some(full) = self.fulls.remove(&flow) {
-            // A superseded refresh's waiters wait for the current one, whose
-            // reads are newer; with none running they settle now.
             match self.fulls.get_mut(&self.refresh_generation) {
                 Some(current) if flow != self.refresh_generation => {
                     current.waiters.extend(full.waiters);
@@ -1642,8 +1492,6 @@ impl Actor {
         }
     }
 
-    // ---- Roster (`DeviceWorktreesRepository`) ----
-
     fn reload_worktrees(&mut self, purpose: WorktreesFor) {
         self.worktrees_generation += 1;
         let flow = self.worktrees_generation;
@@ -1658,7 +1506,6 @@ impl Actor {
             },
         );
         self.spawn(move |inner, computer| async move {
-            // All three from one session, judged by its protocol.
             let writer = match inner.writer(&computer) {
                 Ok(writer) => writer,
                 Err(error) => {
@@ -1672,7 +1519,6 @@ impl Actor {
                     };
                 }
             };
-            // Optional reads: older hosts may refuse or lack them.
             let (projects, snapshot, executions) = join3(
                 call_on(&writer, "projects:load", vec![]),
                 call_on(&writer, "desktop:session-snapshot", vec![]),
@@ -1764,8 +1610,6 @@ impl Actor {
         };
         domain::sort_projects(&mut inventory.projects);
         domain::sort_worktrees(&mut inventory.worktrees, &self.collation);
-        // Fresh inventory and owner evidence are enough to show the
-        // roster; chat details can take many round trips.
         self.projects = inventory.projects;
         self.worktrees = inventory.worktrees;
         self.worktree_reads = self
@@ -1845,13 +1689,11 @@ impl Actor {
             self.worktrees_ended(flow, Ok(()), done);
             return;
         }
-        // `onChanged`: the controller marks ownership as read.
         self.scope_pending = false;
         self.schedule_save();
         self.next_batch(flow, done);
     }
 
-    /// `load`: one worktree's `chat:get-state`.
     fn load(
         &mut self,
         project_id: String,
@@ -1960,10 +1802,6 @@ impl Actor {
         }
     }
 
-    // ---- Cowork states (`DeviceChatOverviewRepository`) ----
-
-    /// With `skip_unchanged`, reads only the scopes [`domain::scope_due`]
-    /// names; the others keep their last state.
     fn cowork_refresh(
         &mut self,
         chats: Vec<ChatRef>,
@@ -2064,7 +1902,6 @@ impl Actor {
         self.next_cowork_batch(flow, done);
     }
 
-    /// `load`: returns whether a read started (the target must be listed).
     fn cowork_load(&mut self, chat: ChatRef, flow: Option<u64>) -> bool {
         let key = chat.scope_key();
         if !self.targets.iter().any(|(k, _)| *k == key) {
@@ -2084,12 +1921,10 @@ impl Actor {
         true
     }
 
-    /// Whether the scope's state is now as new as this read or newer.
     fn cowork_loaded(&mut self, generation: u64, chat: &ChatRef, result: Result<Value>) -> bool {
         if generation != self.cowork_generation {
             return false;
         }
-        // Keep the last observation when a read fails or does not hydrate.
         let Some((revision, state)) = result
             .ok()
             .and_then(|reply| desktop::cowork_scope(&reply, &self.fallbacks))
@@ -2103,8 +1938,6 @@ impl Actor {
         self.cowork.insert(key, (revision, state));
         true
     }
-
-    // ---- Recents (`DeviceRecentChatsRepository`) ----
 
     fn refresh_recents(&mut self) {
         if self.recents_refreshing {
@@ -2142,7 +1975,6 @@ impl Actor {
         if generation != self.recents_generation.load(Ordering::SeqCst) {
             return;
         }
-        // Keep the last observation until a later refresh succeeds.
         if let Ok(snapshot) = result {
             self.recents = Some(snapshot);
             self.schedule_save();
@@ -2160,10 +1992,6 @@ impl Actor {
         self.recents_again = false;
     }
 
-    // ---- The saved copy (CAN-10068) ----
-
-    /// Drops each saved part once its live counterpart arrived: from then
-    /// on this overview shows only what the computer answered.
     fn retire_saved(&mut self) {
         if let Some(saved) = &mut self.saved {
             if self.has_inventory {
@@ -2184,23 +2012,18 @@ impl Actor {
         }
     }
 
-    /// The saved roster while no live one arrived.
     fn saved_roster(&self) -> Option<&saved::Overview> {
         self.saved
             .as_ref()
             .filter(|s| !self.has_inventory && !(s.projects.is_empty() && s.worktrees.is_empty()))
     }
 
-    /// The live Recents, else the saved ones.
     fn shown_recents(&self) -> Option<&RecentSnapshot> {
         self.recents
             .as_ref()
             .or_else(|| self.saved.as_ref()?.recents.as_ref())
     }
 
-    /// Saves the live overview after [`SAVE_DELAY`], once a roster was read:
-    /// each later read (Recents, worktree chat states) within the delay is
-    /// saved with it.
     fn schedule_save(&mut self) {
         if self.save_scheduled || self.disposed || !self.has_inventory {
             return;
@@ -2214,13 +2037,8 @@ impl Actor {
         });
     }
 
-    /// Stores the live roster of the session it was read in, with the live
-    /// Recents, or the saved ones while no live Recents arrived (a slow or
-    /// failed read must not erase them).
     fn save(&mut self) {
         self.save_scheduled = false;
-        // Until ownership is read the roster names no owners: an
-        // organization context would hide those projects on the next launch.
         if !self.has_inventory || self.scope_pending || self.session_ended || !self.online {
             return;
         }
@@ -2253,8 +2071,6 @@ impl Actor {
         self.last_saved = Some(record);
     }
 
-    // ---- View ----
-
     fn view(&self) -> OverviewView {
         let saved_roster = self.saved_roster();
         let (projects, worktrees, code_project_ids) = match saved_roster {
@@ -2281,9 +2097,6 @@ impl Actor {
         let orchestrator =
             domain::orchestrator_recents(&self.catalog, crate::orchestrator::PROJECT);
         let shown = self.error.as_ref().filter(|_| !self.session_ended);
-        // Each Work Entry's notification space, from its first chat that has one
-        // in the shown Recents (the source the per-chat spaces had); an entry
-        // with no chat there has none until Recents lists one.
         let mut entry_spaces: HashMap<&str, &String> = HashMap::new();
         for chat in recents.iter().flat_map(|r| &r.standalone_chats) {
             if let (Some(entry), Some(space)) = (
@@ -2350,12 +2163,6 @@ impl Actor {
                 .filter_map(|p| Some((p, self.cowork_entries.get(&p.id)?)))
                 .flat_map(|(p, entries)| {
                     entries.iter().map(|e| {
-                        // The entry's scope state, when the core holds one, follows
-                        // its pushes between refreshes; the list's flags only change
-                        // with the next refresh. It can be older than the list when
-                        // a refresh skipped the unchanged scope. Unread also takes the
-                        // list's flag, which counts chats that are not open tabs, as
-                        // the desktop's badge does.
                         let (unread, working) = match self.cowork.get(&format!("{}/{}", p.id, e.id))
                         {
                             Some((_, state)) => state

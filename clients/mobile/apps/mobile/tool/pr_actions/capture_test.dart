@@ -1,10 +1,3 @@
-// Mobile PR actions: deterministic Activity drawer evidence, no network.
-// Run PR_ACTIONS_STAGE=after flutter test tool/pr_actions/capture_test.dart
-// --update-goldens from apps/mobile. Both color modes are captured together.
-//
-// Pumps the shared WorktreeActivitySidebar that Computer connect's Activity
-// drawer renders, with a scripted PR action runner in place of the computer.
-// `unsupported` is the drawer with no runner, as when the computer is offline.
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';

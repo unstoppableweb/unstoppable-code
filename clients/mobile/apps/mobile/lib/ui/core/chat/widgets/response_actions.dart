@@ -11,8 +11,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/chat_list_notice.dart';
 
-/// The quiet reply footer, shared by every native chat transport. Controls
-/// retain the design system's 48px touch targets even though the glyphs are small.
 class ResponseActions extends StatefulWidget {
   const ResponseActions({
     super.key,

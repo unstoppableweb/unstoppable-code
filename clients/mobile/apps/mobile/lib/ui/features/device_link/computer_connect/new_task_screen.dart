@@ -17,8 +17,6 @@ import '../chats_screen.dart';
 import 'controller.dart';
 import 'new_task_model.dart';
 
-/// The same chat-first creation flow as mobile Remote Control. Code projects
-/// provision on entry; flat projects create their entry on the first send.
 class DeviceNewTaskScreen extends StatefulWidget {
   const DeviceNewTaskScreen({
     super.key,
@@ -48,12 +46,9 @@ class DeviceNewTaskScreen extends StatefulWidget {
   final DeviceChatDelivery? delivery;
   final WorkspaceContext? workspaceContext;
 
-  /// See [DeviceNewTaskModel.attachments].
   final List<ChatAttachmentDraft> attachments;
   final ValueChanged<List<ChatAttachmentDraft>>? onAttachmentsSent;
 
-  /// Starts voice mode in the new chat once it exists: Home's voice button
-  /// with a new chat in a code project as its target.
   final bool startVoiceMode;
   @override
   State<DeviceNewTaskScreen> createState() => _DeviceNewTaskScreenState();
@@ -135,7 +130,6 @@ class _DeviceNewTaskScreenState extends State<DeviceNewTaskScreen> {
           computer: model.connection.hostName,
         ),
       ),
-      // The scaffold's insets are only visible below it.
       body: Builder(
         builder: (context) => Padding(
           padding: CanopyScaffold.contentPaddingOf(context),

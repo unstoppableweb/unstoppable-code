@@ -2,8 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/button/canopy_button.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// What the user did with the satisfaction prompt. [dismissed] covers swipe
-/// down, tapping outside, and the system back gesture.
 enum SatisfactionPromptChoice { yes, no, notNow, dismissed }
 
 Future<SatisfactionPromptChoice> showSatisfactionPromptSheet(
@@ -17,9 +15,6 @@ Future<SatisfactionPromptChoice> showSatisfactionPromptSheet(
   return choice ?? SatisfactionPromptChoice.dismissed;
 }
 
-/// "Are you enjoying the app?" with Yes / Not really / Not now. Actions are
-/// stacked in reading order so screen-reader focus follows heading → Yes →
-/// Not really → Not now.
 class SatisfactionPromptSheet extends StatelessWidget {
   const SatisfactionPromptSheet({super.key});
 
@@ -57,8 +52,6 @@ class SatisfactionPromptSheet extends StatelessWidget {
             label: 'Not really',
             expand: true,
             variant: CanopyButtonVariant.inline,
-            // The default accent label is 4.39:1 on the sheet surface, under
-            // the 4.5:1 WCAG AA minimum for this text size.
             foregroundColor: AppColors.of(context).foreground,
             onPressed: () => choose(SatisfactionPromptChoice.no),
           ),

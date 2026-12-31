@@ -6,9 +6,6 @@ import 'package:mobile/device_link/chats/models.dart';
 import 'package:mobile/device_link/protocol.dart';
 import 'package:mobile/ui/core/chat/view_models/chat_attachment_uploader.dart';
 
-/// Stores staged files in [scope]'s attachments folder on the computer. The
-/// ref's [ChatAttachmentRef.attachmentId] is the computer's path, which the
-/// send names in `attachmentPaths`.
 final class DeviceChatAttachmentUploader implements ChatAttachmentUploader {
   const DeviceChatAttachmentUploader(this._attachments, this._scope);
 
@@ -38,7 +35,6 @@ final class DeviceChatAttachmentUploader implements ChatAttachmentUploader {
     );
   }
 
-  /// The stored name is the last segment of the computer's path.
   @override
   Future<void> delete(String attachmentId) =>
       _attachments.delete(_scope, attachmentId.split(RegExp(r'[/\\]')).last);

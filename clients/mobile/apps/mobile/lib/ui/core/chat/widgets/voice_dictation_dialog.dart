@@ -3,9 +3,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/external_links.dart';
 import 'package:mobile/ui/core/chat/view_models/voice_dictation_controller.dart';
 
-/// Explains why dictation could not start, the way the desktop voice error
-/// modal does: a title, one line on what is blocked, the steps to fix it,
-/// and a deep link into the app's settings where the platform offers one.
 Future<void> showVoiceDictationIssueDialog(
   BuildContext context,
   VoiceDictationIssue issue,
@@ -56,8 +53,6 @@ Future<void> showVoiceDictationIssueDialog(
           onPressed: () => Navigator.of(dialogContext).pop(),
           child: const Text('Close'),
         ),
-        // iOS resolves `app-settings:` to this app's page in Settings; Android
-        // has no URL equivalent without a native intent, so it gets the steps.
         if (issue == VoiceDictationIssue.permissionDenied &&
             defaultTargetPlatform == TargetPlatform.iOS)
           FilledButton(

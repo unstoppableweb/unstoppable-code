@@ -4,7 +4,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
 
-/// One row of a [StatsShareList].
 typedef StatsShare = ({
   String label,
   double value,
@@ -13,13 +12,9 @@ typedef StatsShare = ({
   Color color,
 });
 
-/// A ranked breakdown in a card: each row's name in its chart color, its
-/// value, an optional detail line and a bar showing its share of the
-/// largest row, so the ranking reads at a glance.
 class StatsShareList extends StatelessWidget {
   const StatsShareList({super.key, required this.rows});
 
-  /// Largest first.
   final List<StatsShare> rows;
 
   @override
@@ -118,7 +113,6 @@ class _ShareRow extends StatelessWidget {
   }
 }
 
-/// A rounded track with [share] of it filled in [color].
 class StatsShareBar extends StatelessWidget {
   const StatsShareBar({
     super.key,

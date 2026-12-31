@@ -4,21 +4,13 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/ui/core/external_links.dart';
 import 'package:mobile/ui/core/file_viewer/file_viewer_page.dart';
 import 'package:mobile/ui/core/file_viewer/file_viewer_view_model.dart';
+import 'package:mobile/ui/core/web_page_process.dart';
+import 'package:mobile/ui/core/widgets/state_message_view.dart';
 
-/// Renders an HTML file with its stylesheets and images, in a webview the
-/// page cannot leave.
-///
-/// The page and every file it links to are answered from the computer root
-/// through [FileViewerViewModel.readPageAsset]. Scripts do not run: a script
-/// on this origin could read other files under the root, and no browser
-/// setting closes every channel it could send them through. The webview also
-/// refuses every request off the page's origin, the document carries
-/// [fileViewerPagePolicy], dotfiles are never served, and only a link the
-/// person taps opens in the browser. The page gets its own origin and cannot
-/// open windows or ask for device permissions.
 class FileViewerPageView extends StatefulWidget {
   const FileViewerPageView({super.key, required this.file});
 
@@ -30,6 +22,9 @@ class FileViewerPageView extends StatefulWidget {
 
 class _FileViewerPageViewState extends State<FileViewerPageView> {
   static final _intercepts = defaultTargetPlatform == TargetPlatform.android;
+
+  final _process = WebPageProcess();
+  bool _ended = false;
 
   late final FileViewerPageOrigin _origin = _intercepts
       ? FileViewerPageOrigin.interceptedHttps(fileViewerPageId())
@@ -45,8 +40,6 @@ class _FileViewerPageViewState extends State<FileViewerPageView> {
     cacheEnabled: false,
     javaScriptEnabled: false,
     javaScriptBridgeEnabled: false,
-    // Android answers every request in [_intercept]; WebKit cannot intercept
-    // HTTPS, so content rules block the network there.
     contentBlockers: _intercepts
         ? const []
         : [
@@ -78,7 +71,6 @@ class _FileViewerPageViewState extends State<FileViewerPageView> {
     final type = fileViewerMediaType(path);
     final bytes = await widget.file.readPageAsset(path);
     if (bytes == null || type != 'text/html') return (bytes: bytes, type: type);
-    // Each HTML document, including frames, carries the policy.
     final html = utf8.decode(bytes, allowMalformed: true);
     return (
       bytes: utf8.encode(fileViewerPageDocument(html, _origin)),
@@ -86,8 +78,6 @@ class _FileViewerPageViewState extends State<FileViewerPageView> {
     );
   }
 
-  /// WebKit waits on a request the handler never answers, so a missing file
-  /// gets an empty body.
   Future<CustomSchemeResponse?> _customScheme(
     WebResourceRequest request,
   ) async {
@@ -98,8 +88,6 @@ class _FileViewerPageViewState extends State<FileViewerPageView> {
     );
   }
 
-  /// Every request is answered here: off the page's origin it is refused,
-  /// so nothing reaches the network.
   Future<WebResourceResponse?> _intercept(WebResourceRequest request) async {
     if (!_origin.owns(request.url)) {
       return WebResourceResponse(
@@ -141,20 +129,42 @@ class _FileViewerPageViewState extends State<FileViewerPageView> {
     }
   }
 
-  /// Android reports a gesture; iOS reports an activated link, which only a
-  /// person can cause while scripts are off.
   static bool _tapped(NavigationAction action) =>
       action.hasGesture == true ||
       action.navigationType == NavigationType.LINK_ACTIVATED;
 
   @override
+  void dispose() {
+    unawaited(_process.closed());
+    super.dispose();
+  }
+
+  void _processEnded() {
+    if (!mounted) return;
+    setState(() => _ended = true);
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => unawaited(_process.closed()),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final path = widget.file.path;
     if (path == null) return const SizedBox.shrink();
+    if (_ended) {
+      return StateMessageView(
+        glyph: CanopyGlyph.fileText,
+        title: "Couldn't show this page",
+        retryLabel: 'Try again',
+        onRetry: () async => setState(() => _ended = false),
+      );
+    }
     return InAppWebView(
       key: const ValueKey('file-viewer-page'),
       initialUrlRequest: URLRequest(url: WebUri.uri(_origin.url(path))),
       initialSettings: _settings,
+      onWebViewCreated: (controller) => unawaited(_process.opened(controller)),
+      onRenderProcessGone: (_, _) => _processEnded(),
       onLoadResourceWithCustomScheme: _intercepts
           ? null
           : (_, request) => _customScheme(request),

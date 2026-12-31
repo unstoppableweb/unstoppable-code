@@ -19,9 +19,6 @@ import 'package:mobile/data/models/workspace_context.dart';
 import 'package:mobile/ui/core/workspace_context_label.dart';
 import 'package:mobile/ui/core/orchestrator_name.dart';
 
-/// Every chat on the selected computer: its Recents first, in Home's order
-/// and with Orchestrator chats, then the rest of the search catalog, with a
-/// search across titles, projects and branches.
 class DeviceChatSearchScreen extends StatefulWidget {
   const DeviceChatSearchScreen({
     super.key,
@@ -34,7 +31,6 @@ class DeviceChatSearchScreen extends StatefulWidget {
   final ComputerRecentChats recentChats;
   final String computerId;
 
-  /// Opens the keyboard on the search field; See all lists first.
   final bool autofocus;
   @override
   State<DeviceChatSearchScreen> createState() => _DeviceChatSearchScreenState();
@@ -49,8 +45,6 @@ class _DeviceChatSearchScreenState extends State<DeviceChatSearchScreen> {
   void _changed() {
     if (_updatePending) return;
     _updatePending = true;
-    // Account teardown can notify while the home route is being disposed.
-    // A pushed search route outlives it; rebuild after that locked frame.
     scheduleMicrotask(() {
       _updatePending = false;
       if (mounted) setState(() {});
@@ -142,8 +136,6 @@ class _DeviceChatSearchScreenState extends State<DeviceChatSearchScreen> {
     );
   }
 
-  /// The computer's Recents in Home's order, keyed like catalog rows so
-  /// the catalog doesn't list them twice.
   List<ChatSearchItem> _recentItems(
     WorkspaceContext workspaceContext,
     DeviceOverviewScope scope,
@@ -166,8 +158,6 @@ class _DeviceChatSearchScreenState extends State<DeviceChatSearchScreen> {
             avatar: row.avatar,
             terms: [
               ?_branch(widget.controller, scope, chat.ref),
-              // Its subtitle is the Orchestrator's custom name, and
-              // "Orchestrator" still finds it (CAN-10102).
               if (row.kind == RecentChatKind.orchestrator) orchestratorLabel,
             ],
             onOpen: () => unawaited(
@@ -239,7 +229,6 @@ class _DeviceChatSearchScreenState extends State<DeviceChatSearchScreen> {
   }
 }
 
-/// A search row's id for [ref], the same for its Recents and catalog rows.
 String deviceChatSearchId(DeviceChatRef ref) => ref.key;
 
 String? _branch(
@@ -251,8 +240,6 @@ String? _branch(
     .map((w) => controller.overview.row(w).branch)
     .firstOrNull;
 
-/// [scope]'s chats in [controller]'s search catalog as search rows, each
-/// with its worktree's name when it has one. [onOpen] gives a row's tap.
 List<ChatSearchItem> deviceChatSearchItems(
   ComputerConnectController controller,
   DeviceOverviewScope scope, {

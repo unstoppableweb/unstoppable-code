@@ -20,9 +20,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import '../icon/canopy_glyph.dart';
 import 'bot_picture.dart';
 
-/// The glyph for each icon a Bot can pick, by its manifest name, as
-/// `BOT_ICON_OPTIONS` in `packages/ui-shared/src/components/bots/bot-icons.ts`
-/// draws them.
 const Map<String, CanopyGlyph> botIconGlyphs = {
   'rocket': CanopyGlyph.rocket,
   'bug': CanopyGlyph.bug,
@@ -51,20 +48,13 @@ const Map<String, CanopyGlyph> botIconGlyphs = {
   'camera': CanopyGlyph.camera1,
 };
 
-/// A Bot icon's glyph; an icon this build doesn't know draws the robot.
 CanopyGlyph botIconGlyph(String name) =>
     botIconGlyphs[name] ?? CanopyGlyph.robot;
 
-/// The default Bot mark (the Orchestrator's), as desktop's `AppAdvisorIcon`.
 const CanopyGlyph botDefaultGlyph = CanopyGlyph.orbit;
 
-/// An icon's or emoji's side in a [BotGlyph] of [size]: about half the
-/// circle, which keeps a square glyph's corners well inside it, plus a
-/// little so it still reads at list sizes (12 of 20, 68 of 132).
 double _glyphSide(double size) => size / 2 + 2;
 
-/// Resolved semantic colors of the surface a glyph sits on, as
-/// `BotColorTheme` in `bot-colors.ts`.
 final class BotColorTheme {
   const BotColorTheme({
     required this.surface,
@@ -73,7 +63,6 @@ final class BotColorTheme {
     required this.palette,
   });
 
-  /// The same tokens desktop's `useBotColorTheme` reads.
   factory BotColorTheme.of(AppColors colors) {
     final neutral = colors['fg-secondary'];
     return BotColorTheme(
@@ -94,7 +83,6 @@ final class BotColorTheme {
   final Map<String, Color> palette;
 }
 
-/// A Bot color resolved against a surface, as `BotColors` in `bot-colors.ts`.
 typedef BotColors = ({
   String ink,
   String tile,
@@ -108,7 +96,6 @@ typedef BotColors = ({
 
 typedef _Rgb = (int, int, int);
 
-/// Accepts user color data as `#rgb` or `#rrggbb`, never anything else.
 String? normalizeBotHex(String value) {
   final match = RegExp(
     r'^#?([a-f\d]{3}|[a-f\d]{6})$',
@@ -137,7 +124,6 @@ _Rgb _rgbOf(Color color) =>
 String _hex(_Rgb color) =>
     '#${[color.$1, color.$2, color.$3].map((c) => c.toRadixString(16).padLeft(2, '0')).join()}';
 
-// JavaScript's Math.round: halves round up, also for negatives.
 int _jsRound(double value) => (value + 0.5).floor();
 
 _Rgb _mix(_Rgb a, _Rgb b, double amount) => (
@@ -168,9 +154,6 @@ double _contrast(_Rgb a, _Rgb b) {
 const _Rgb _black = (0, 0, 0);
 const _Rgb _white = (255, 255, 255);
 
-/// A Bot's color tinted onto [theme]'s surface, with ink solved for 4.5:1
-/// contrast on every resulting fill. A port of `deriveBotColors` in
-/// `packages/ui-shared/src/lib/bot-colors.ts`; keep the two in step.
 BotColors deriveBotColors(BotColorView color, BotColorTheme theme) {
   final normalized = switch (color) {
     BotColorView_Custom(:final hex) => normalizeBotHex(hex),
@@ -213,13 +196,6 @@ BotColors deriveBotColors(BotColorView color, BotColorTheme theme) {
 Color _colorOfHex(String hex) =>
     Color(int.parse('ff${hex.substring(1)}', radix: 16));
 
-/// A Bot's glyph in a [size] circle, like a contact's avatar, so every kind
-/// keeps one silhouette and sits evenly inside voice mode's round rings: its
-/// icon on a disc tinted with its color, its emoji on a muted disc, or its
-/// image cropped to fill the circle, from its bytes or the cloud URL the
-/// computer sent ([BotPicture]). The default glyph, and an image that
-/// doesn't load or decode, draw [botDefaultGlyph] on a muted disc.
-/// Decorative: the Bot's name sits beside it or in the surrounding label.
 class BotGlyph extends StatefulWidget {
   const BotGlyph({super.key, required this.value, this.size = 32});
 
@@ -231,8 +207,6 @@ class BotGlyph extends StatefulWidget {
 }
 
 class _BotGlyphState extends State<BotGlyph> {
-  /// The image's base64 and its bytes, decoded once so a rebuild never
-  /// decodes them again or hands [Image.memory] new bytes.
   String? _imageData;
   Uint8List? _imageBytes;
 

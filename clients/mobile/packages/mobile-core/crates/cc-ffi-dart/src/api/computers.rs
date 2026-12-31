@@ -1,6 +1,3 @@
-//! The signed-in account's computers and their connections. Every intent
-//! resolves with the view right after it applied; outcomes of network work
-//! arrive on [`AccountService::watch`].
 use super::{core::CoreFailure, handler};
 use crate::frb_generated::StreamSink;
 use flutter_rust_bridge::frb;
@@ -54,7 +51,6 @@ pub struct SavedComputerView {
     pub reconnect: bool,
 }
 
-/// One row of setup's list: saved computers, then unsaved online ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupRow {
     pub computer_id: String,
@@ -84,36 +80,22 @@ pub struct ConnectionView {
     pub can_reconnect: bool,
     pub recovery_expired: bool,
     pub reconnect_notice_visible: bool,
-    /// Counts the sessions this computer opened; the latest is the live
-    /// one. Views coalesce, so a connected view with another count than
-    /// the connected view before it is a new session even when no other
-    /// phase was seen between them.
     pub session: u64,
-    /// The computer's hello announced voice calls for this phone.
     pub voice_call: bool,
-    /// The name the person gave the computer's Orchestrator, from its
-    /// hello (CAN-10102); none means "Orchestrator".
     pub orchestrator_name: Option<String>,
-    /// The avatar the person picked for the computer's Orchestrator, from
-    /// its hello (CAN-10020): an icon or emoji only; none means its own mark.
     pub orchestrator_glyph: Option<super::chats::BotGlyphView>,
-    /// The computer's active custom Bots, which the menu lists under Agents
-    /// beside the Orchestrator; none from a computer that predates them.
     pub custom_bots: Vec<CustomBotView>,
+    pub decisions: super::decisions::DecisionsSupport,
+    pub bots_changes: u64,
 }
 
-/// A custom Bot of a computer, as the menu lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomBotView {
     pub bot_id: String,
-    /// Its own project.
     pub project_id: String,
-    /// The scope in [`Self::project_id`] that holds its Primary chat.
     pub primary_scope_id: String,
     pub name: String,
-    /// Its picture's URL, icon or emoji; none for the default mark.
     pub glyph: Option<super::chats::BotGlyphView>,
-    /// Its Primary chat; none while it has none.
     pub primary_chat_id: Option<String>,
 }
 
@@ -252,6 +234,8 @@ impl From<cc_core::AccountView> for AccountView {
                     voice_call: c.voice_call,
                     orchestrator_name: c.orchestrator_name,
                     orchestrator_glyph: c.orchestrator_glyph.map(Into::into),
+                    decisions: c.decisions.into(),
+                    bots_changes: c.bots_changes,
                     custom_bots: c
                         .custom_bots
                         .into_iter()
@@ -276,10 +260,6 @@ fn viewed(r: Result<cc_core::AccountView, cc_core::CoreFailure>) -> Viewed {
     r.map(Into::into).map_err(Into::into)
 }
 
-/// Every account and connection intent takes the `binding` its account
-/// restored. Once the account scope it restored in ended (signed out, or
-/// another account signed in), it fails with `account_changed` before any
-/// effect, also after the same account signs in again and restores.
 #[frb(opaque)]
 #[derive(Clone)]
 pub struct AccountService {
@@ -291,7 +271,6 @@ impl AccountService {
         Self { inner }
     }
 
-    /// The current view, then every change (latest wins).
     pub fn watch(&self, sink: StreamSink<AccountView>) {
         let mut views = self.inner.watch();
         handler::runtime().spawn(async move {
@@ -302,62 +281,27 @@ impl AccountService {
             }
         });
     }
-    /// Binds the service to `account_id` (the account the host signed in
-    /// and the core adopted) and restores its saved computers. Another
-    /// account resets every computer and session first.
-    ///
-    /// Resolves when applied, with the binding to pass with the account's
-    /// intents and to [`AccountService::close`]; reconnects follow on the
-    /// stream.
     pub async fn restore(&self, account_id: String) -> Viewed {
         viewed(self.inner.restore(account_id).await)
     }
-    /// Opens the relay and lists the account's computers, retrying with
-    /// the discovery backoff.
-    ///
-    /// Resolves when applied (`finding` set); the computers found follow on
-    /// the stream.
     pub async fn find_computers(&self, binding: u64) -> Viewed {
         viewed(self.inner.find_computers(binding).await)
     }
-    /// Connects (pairing if needed) and saves the computer once connected.
-    ///
-    /// Resolves when applied (the attempt started); the pairing code and
-    /// the outcome follow on the stream.
     pub async fn connect(&self, computer_id: String, binding: u64) -> Viewed {
         viewed(self.inner.connect(computer_id, binding).await)
     }
-    /// Makes the computer the selected one.
-    ///
-    /// Resolves when applied.
     pub async fn select(&self, computer_id: String, binding: u64) -> Viewed {
         viewed(self.inner.select(computer_id, binding).await)
     }
-    /// Saves `reconnect: false` first, then disconnects.
-    ///
-    /// Resolves when applied; the session's end follows on the stream.
     pub async fn disconnect(&self, computer_id: String, binding: u64) -> Viewed {
         viewed(self.inner.disconnect(computer_id, binding).await)
     }
-    /// Disconnects; a computer saved with `reconnect: false` is then
-    /// removed with its pairing.
-    ///
-    /// Resolves when applied; the session's end follows on the stream.
     pub async fn forget(&self, computer_id: String, binding: u64) -> Viewed {
         viewed(self.inner.forget(computer_id, binding).await)
     }
-    /// Cancels the attempt shown on the computer's setup row.
-    ///
-    /// Resolves when applied.
     pub async fn cancel_connect(&self, computer_id: String, binding: u64) -> Viewed {
         viewed(self.inner.cancel_connect(computer_id, binding).await)
     }
-    /// The app's lifecycle: `Hidden` starts the background grace,
-    /// `Resumed` probes and reconnects, `Inactive` hides reconnect notices.
-    /// It describes the app, so it takes no binding: it applies with no
-    /// account restored, and the account restored next starts in it.
-    ///
-    /// Resolves when applied; the grace and reconnects follow on the stream.
     pub async fn app_lifecycle(&self, state: AppLifecycle) -> Viewed {
         let state = match state {
             AppLifecycle::Resumed => cc_core::AppLifecycle::Resumed,
@@ -366,29 +310,15 @@ impl AccountService {
         };
         viewed(self.inner.app_lifecycle(state).await)
     }
-    /// The device's network changed (for example, Wi-Fi came back or the
-    /// default network switched). In the foreground, computers that are
-    /// reconnecting try again now and discovery starts over, instead of
-    /// waiting out the backoff they reached while the network was gone.
-    /// Ignored in the background.
     pub async fn network_changed(&self) -> Viewed {
         viewed(self.inner.network_changed().await)
     }
-    /// Stores the chat and Home drafts every service holds now instead of
-    /// after their 500 ms debounce, as the app leaves the foreground.
-    /// Resolves once they are stored, or after 3 s.
     pub async fn flush_drafts(&self) -> Result<(), CoreFailure> {
         Ok(self.inner.flush_drafts().await?)
     }
-    /// Releases binding `binding`: its sessions and the relay close. A newer
-    /// binding (the next account scope) is kept.
-    ///
-    /// Resolves when applied; the sessions close in the background.
     pub async fn close(&self, binding: u64) -> Viewed {
         viewed(self.inner.close(binding).await)
     }
-    /// A fresh chat read path of the computer (P5a); it lives until its
-    /// `ChatIntent.close`.
     #[frb(sync)]
     pub fn chats(&self, computer_id: String) -> Result<super::chats::ChatsService, CoreFailure> {
         self.inner
@@ -396,7 +326,6 @@ impl AccountService {
             .map(super::chats::ChatsService::new)
             .map_err(Into::into)
     }
-    /// The computer's files (P6): file tab roots and viewer reads.
     #[frb(sync)]
     pub fn files(&self, computer_id: String) -> Result<super::files::FilesService, CoreFailure> {
         self.inner
@@ -404,7 +333,26 @@ impl AccountService {
             .map(super::files::FilesService::new)
             .map_err(Into::into)
     }
-    /// The computer's voice calls (mobile only).
+    #[frb(sync)]
+    pub fn decisions(
+        &self,
+        computer_id: String,
+    ) -> Result<super::decisions::DecisionsService, CoreFailure> {
+        self.inner
+            .decisions(computer_id)
+            .map(super::decisions::DecisionsService::new)
+            .map_err(Into::into)
+    }
+    #[frb(sync)]
+    pub fn preview(
+        &self,
+        computer_id: String,
+    ) -> Result<super::preview::PreviewService, CoreFailure> {
+        self.inner
+            .preview(computer_id)
+            .map(super::preview::PreviewService::new)
+            .map_err(Into::into)
+    }
     #[frb(sync)]
     pub fn voice(&self, computer_id: String) -> Result<super::voice::VoiceService, CoreFailure> {
         self.inner
@@ -412,8 +360,6 @@ impl AccountService {
             .map(super::voice::VoiceService::new)
             .map_err(Into::into)
     }
-    /// The computer's worktree creation and archive (P8). Lives until its
-    /// `WorktreesIntent.close`.
     #[frb(sync)]
     pub fn worktrees(
         &self,
@@ -424,8 +370,6 @@ impl AccountService {
             .map(super::worktrees::WorktreesService::new)
             .map_err(Into::into)
     }
-    /// The computer's project clones (P8). Lives until its
-    /// `ProjectsIntent.close`.
     #[frb(sync)]
     pub fn projects(
         &self,
@@ -436,8 +380,6 @@ impl AccountService {
             .map(super::projects::ProjectsService::new)
             .map_err(Into::into)
     }
-    /// The computer's Home: launcher options, choices and drafts (P8).
-    /// Lives until its `HomeIntent.close`.
     #[frb(sync)]
     pub fn home(&self, computer_id: String) -> Result<super::home::HomeService, CoreFailure> {
         self.inner
@@ -445,9 +387,6 @@ impl AccountService {
             .map(super::home::HomeService::new)
             .map_err(Into::into)
     }
-    /// The computer's Orchestrator and its chat on the `app-advisor`
-    /// surface (P9). Lives until its `OrchestratorIntent.close` (and the
-    /// chat's `ChatIntent.close`).
     #[frb(sync)]
     pub fn orchestrator(
         &self,
@@ -458,7 +397,6 @@ impl AccountService {
             .map(super::orchestrator::OrchestratorService::new)
             .map_err(Into::into)
     }
-    /// A fresh overview of the computer (P4), replacing an earlier one.
     #[frb(sync)]
     pub fn overview(
         &self,
@@ -470,7 +408,6 @@ impl AccountService {
             .map(super::overview::OverviewService::new)
             .map_err(Into::into)
     }
-    /// The computer's connection for the account `binding` restored.
     #[frb(sync)]
     pub fn connection(&self, computer_id: String, binding: u64) -> ConnectionService {
         ConnectionService {
@@ -479,9 +416,6 @@ impl AccountService {
     }
 }
 
-/// One computer's connection for one account binding. Once the account
-/// scope the binding was restored in ended, its intents fail with
-/// `account_changed` before any effect.
 #[frb(opaque)]
 #[derive(Clone)]
 pub struct ConnectionService {
@@ -489,39 +423,21 @@ pub struct ConnectionService {
 }
 
 impl ConnectionService {
-    /// Connects, pairing if the computer has no pin.
-    ///
-    /// Resolves when applied; the outcome follows on the account stream.
     pub async fn connect(&self) -> Viewed {
         viewed(self.inner.connect().await)
     }
-    /// Cancels an attempt or ends the session; recovery stops.
-    ///
-    /// Resolves when applied.
     pub async fn cancel(&self) -> Viewed {
         viewed(self.inner.cancel().await)
     }
-    /// Retries a recovering connection now.
-    ///
-    /// Resolves when applied; the outcome follows on the account stream.
     pub async fn retry_now(&self) -> Viewed {
         viewed(self.inner.retry_now().await)
     }
-    /// Reconnects to the computer last connected.
-    ///
-    /// Resolves when applied; the outcome follows on the account stream.
     pub async fn reconnect(&self) -> Viewed {
         viewed(self.inner.reconnect().await)
     }
-    /// [`ConnectionService::cancel`], and forgets the computer to reconnect to.
-    ///
-    /// Resolves when applied.
     pub async fn disconnect_and_clear(&self) -> Viewed {
         viewed(self.inner.disconnect_and_clear().await)
     }
-    /// [`ConnectionService::cancel`], then forgets the computer's pairing.
-    ///
-    /// Resolves when applied.
     pub async fn forget(&self) -> Viewed {
         viewed(self.inner.forget().await)
     }

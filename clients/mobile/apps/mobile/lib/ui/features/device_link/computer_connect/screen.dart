@@ -29,6 +29,7 @@ import 'home_entrance.dart';
 import 'recent_chats.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/workspace_context_label.dart';
+import 'package:mobile/ui/core/navigation/home_decisions_destination.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 import 'package:mobile/ui/core/widgets/top_loading_bar.dart';
 import '../chats_screen.dart';
@@ -36,10 +37,6 @@ import 'package:mobile/device_link/chats/models.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 import 'package:provider/provider.dart';
 
-/// Home: what needs the person and the selected computer's Recent chats,
-/// then its projects and worktrees, with the composer floating in a dock
-/// over them. Switching computers in
-/// the header swaps it in place.
 class ComputerHomeScreen extends StatefulWidget {
   const ComputerHomeScreen({
     super.key,
@@ -132,7 +129,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
 
   Future<void> _waitForDestination() async {
     if (!mounted) return;
-    // Home publishes destination visibility when the shell rebuilds.
     await WidgetsBinding.instance.endOfFrame;
     while (mounted && _switcherDismissed != null) {
       await _switcherDismissed!.future;
@@ -164,7 +160,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
     _openQueue.checkPending(
       controller: widget.controller,
       afterFrame: (run) {
-        // Let the shell apply destination and workspace changes first.
         WidgetsBinding.instance.addPostFrameCallback((_) => run());
         WidgetsBinding.instance.ensureVisualUpdate();
       },
@@ -307,9 +302,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
     await _openResolvedChat(ref);
   }
 
-  /// Opens [ref] now. A Work Entry's chat comes here directly: the refresh
-  /// queue replays opens through the search catalog, which may not hold an
-  /// older entry's chat.
   Future<void> _openResolvedChat(DeviceChatRef ref) async {
     final controller = widget.controller!;
     if (_opening != null || _openQueue.openingChat || !_canOpenFromHere) return;
@@ -333,8 +325,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
     }
   }
 
-  /// Opens a Cowork Work Entry row's chat: the entry's active chat, which
-  /// the desktop resolves as it does for its own sidebar row.
   Future<void> _openWorkEntry(DeviceCoworkEntry entry) async {
     final controller = widget.controller!;
     if (_busy || !_canOpenFromHere) return;
@@ -350,8 +340,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
     String? error;
     try {
       ref = await controller.overview.workEntryChat(entry);
-      // The entry holds no open chat tab: its chats were closed or archived
-      // on the computer since the list was read.
       if (ref == null) error = 'This chat is no longer open on your computer.';
     } catch (cause) {
       error = cause is DeviceLinkException
@@ -360,13 +348,11 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
     } finally {
       if (mounted) setState(() => _opening = null);
     }
-    // A computer selected while the read ran gets no chat of the last one.
     if (!mounted || !identical(widget.controller, controller)) return;
     if (ref != null) return _openResolvedChat(ref);
     setState(() => _openError = error);
   }
 
-  /// Home's Recent for the selected computer, or nothing without one.
   Widget? _recent() {
     final computerId = widget.account.sessions.selectedId;
     if (computerId == null) return null;
@@ -378,6 +364,7 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
           context.watch<WorkspaceContextLabel?>()?.value ??
           WorkspaceContextLabel.fallback(_workspace),
       onOpen: _openRecent,
+      decisions: HomeDecisionsDestination.maybeOf(context),
       bots: switch (HomeOrchestratorDestination.maybeOf(context)?.bots) {
         final bots? when bots.isNotEmpty => HomeBotStrip(
           bots: bots,
@@ -397,8 +384,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
     unawaited(chat.open(context, recentPageHost(Navigator.of(context))));
   }
 
-  /// Every chat on the selected computer with a search; See all opens it
-  /// without the keyboard.
   Future<void> _searchChats({bool autofocus = true}) async {
     final controller = widget.controller;
     final computerId = widget.account.sessions.selectedId;
@@ -480,9 +465,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
     }
   }
 
-  /// Home's composer, which always sends to the Orchestrator: none when the
-  /// account can't use the Orchestrator or the computer has none. A send
-  /// left unconfirmed still shows its notice, so it stays checkable.
   Widget _composer(
     BuildContext context,
     ComputerAccountModel account,
@@ -533,7 +515,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
               account.hasSelectedComputer);
       final hostName = retainingComputer ? connection?.hostName : null;
       final title = hostName ?? account.selectedName ?? 'Computer connect';
-      // A tap waiting on the roster gets feedback without shifting the rows.
       final status =
           _openQueue.pending != null ||
               _openQueue.readingWorktree ||
@@ -543,8 +524,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
           : '';
       return CanopyScaffold(
         appBar: CanopyAppBar(
-          // Hosted in the home shell, the drawer is the way out, as on
-          // Remote control. Standalone hosts keep their back button.
           leading: navigation == null
               ? null
               : CanopyIconButton(
@@ -562,8 +541,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
                   onManage: () => _manageComputers(account),
                   onMenuVisibilityChanged: _switcherVisibilityChanged,
                 )
-              // Setup's own large title names the step; a bar title would
-              // repeat it.
               : const SizedBox.shrink(),
           trailing: retainingComputer
               ? MenuAnchor(
@@ -595,9 +572,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
                 )
               : null,
         ),
-        // The scaffold's insets are only visible below it. The lists run
-        // to the bottom edge, under the dock, which keeps clear of the
-        // system's bottom inset itself.
         body: Builder(
           builder: (context) {
             final insets = CanopyScaffold.contentPaddingOf(context);
@@ -605,10 +579,6 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
                 ? Padding(
                     padding: insets.copyWith(bottom: 0),
                     child: HomeDockLayout(
-                      // Loading shows over the top edge, so nothing moves. It
-                      // marks the initial load, invalidated ownership and a
-                      // reconnect; the refreshes that follow the computer's
-                      // changes run under the list they update.
                       content: TopLoadingBar(
                         loading:
                             controller.error == null &&

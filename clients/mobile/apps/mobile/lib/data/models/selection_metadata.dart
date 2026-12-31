@@ -37,7 +37,6 @@ final class ModelSelectionMetadata {
   final List<String> thinkingLevels;
 }
 
-/// Describes existing state without requiring current admission or availability.
 ModelSelectionMetadata resolveModelSelectionMetadata({
   required List<ModelOption> catalog,
   required String? selection,

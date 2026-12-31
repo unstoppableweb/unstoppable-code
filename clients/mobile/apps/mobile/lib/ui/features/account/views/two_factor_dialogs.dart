@@ -7,25 +7,15 @@ import 'package:mobile/data/services/two_factor_api_service.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/account/view_models/two_factor_view_model.dart';
 
-// The two-factor enrollment, backup-code, re-authentication and password
-// dialogs, unchanged from the former inline Account section.
-
-/// Maps a [TwoFactorFailure] to a user-facing message.
 String twoFactorFailureMessage(TwoFactorFailure? failure) => switch (failure) {
   TwoFactorFailure.invalidCode => 'That code was not valid. Please try again.',
   TwoFactorFailure.rateLimited =>
     'Too many attempts. Please wait a moment and try again.',
-  // A 2FA enrolled in this session leaves the app without a session-bound
-  // proof, so the server rejects management until the user re-authenticates.
   TwoFactorFailure.needsReauth =>
     'Please sign out and sign in again to manage two-factor authentication.',
   TwoFactorFailure.unknown || null => 'Something went wrong. Please try again.',
 };
 
-/// Shows the provisioned secret/URI and collects the first TOTP code, verifying
-/// it against [vm]. Pops with `true` once accepted, or `null`/`false` if the
-/// user cancels. No QR image: the otpauth URI and secret are shown as
-/// selectable text (a QR image is a possible follow-up).
 Future<bool?> showEnrollDialog(
   BuildContext context,
   TwoFactorViewModel vm,
@@ -143,7 +133,6 @@ class _EnrollDialogState extends State<_EnrollDialog> {
   }
 }
 
-/// A read-only value with a copy affordance, used for the setup key and URL.
 class _CopyableField extends StatelessWidget {
   const _CopyableField({required this.label, required this.value});
 
@@ -181,7 +170,6 @@ class _CopyableField extends StatelessWidget {
   }
 }
 
-/// Shows the one-time backup codes with a copy affordance.
 Future<void> showBackupCodes(BuildContext context, List<String> codes) {
   return showDialog<void>(
     context: context,

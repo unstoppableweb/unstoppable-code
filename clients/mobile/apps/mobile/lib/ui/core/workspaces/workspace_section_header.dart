@@ -9,9 +9,6 @@ import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/workspaces/project_tint.dart';
 
-/// A project's header, the top of its card in mobile computer navigation:
-/// its glyph on its color, its name over what it holds, a new chat button
-/// and a chevron that turns as it opens. A tap opens or closes it in place.
 class WorkspaceSectionHeader extends StatelessWidget {
   const WorkspaceSectionHeader({
     super.key,
@@ -28,14 +25,11 @@ class WorkspaceSectionHeader extends StatelessWidget {
   final String id, name, itemLabel;
   final CanopyGlyph icon;
 
-  /// The project's color; null draws it in the secondary ink, as temporary
-  /// projects are.
   final Color? accent;
   final bool collapsed, createTaskEnabled;
   final VoidCallback onToggle;
   final VoidCallback? onCreateTask;
 
-  /// The glyph tile's size; a card's rail runs under its center.
   static const double tileSize = 36;
 
   @override
@@ -120,7 +114,6 @@ class WorkspaceSectionHeader extends StatelessWidget {
 Color? workspaceColor(String? hex) {
   if (hex == null) return null;
   var value = hex.replaceFirst('#', '').trim();
-  // Expand 3-digit shorthand (`abc` -> `aabbcc`) before adding the alpha byte.
   if (value.length == 3) {
     value = value.split('').map((c) => '$c$c').join();
   }

@@ -4611,7 +4611,7 @@ extension FeedRowPatterns on FeedRow {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( FeedRow_Message value)?  message,TResult Function( FeedRow_Run value)?  run,TResult Function( FeedRow_Steps value)?  steps,TResult Function( FeedRow_Timer value)?  timer,TResult Function( FeedRow_TurnFooter value)?  turnFooter,TResult Function( FeedRow_ResponseActions value)?  responseActions,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( FeedRow_Message value)?  message,TResult Function( FeedRow_Run value)?  run,TResult Function( FeedRow_Steps value)?  steps,TResult Function( FeedRow_Timer value)?  timer,TResult Function( FeedRow_TurnFooter value)?  turnFooter,TResult Function( FeedRow_ResponseActions value)?  responseActions,TResult Function( FeedRow_Visual value)?  visual,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case FeedRow_Message() when message != null:
@@ -4620,7 +4620,8 @@ return run(_that);case FeedRow_Steps() when steps != null:
 return steps(_that);case FeedRow_Timer() when timer != null:
 return timer(_that);case FeedRow_TurnFooter() when turnFooter != null:
 return turnFooter(_that);case FeedRow_ResponseActions() when responseActions != null:
-return responseActions(_that);case _:
+return responseActions(_that);case FeedRow_Visual() when visual != null:
+return visual(_that);case _:
   return orElse();
 
 }
@@ -4638,7 +4639,7 @@ return responseActions(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( FeedRow_Message value)  message,required TResult Function( FeedRow_Run value)  run,required TResult Function( FeedRow_Steps value)  steps,required TResult Function( FeedRow_Timer value)  timer,required TResult Function( FeedRow_TurnFooter value)  turnFooter,required TResult Function( FeedRow_ResponseActions value)  responseActions,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( FeedRow_Message value)  message,required TResult Function( FeedRow_Run value)  run,required TResult Function( FeedRow_Steps value)  steps,required TResult Function( FeedRow_Timer value)  timer,required TResult Function( FeedRow_TurnFooter value)  turnFooter,required TResult Function( FeedRow_ResponseActions value)  responseActions,required TResult Function( FeedRow_Visual value)  visual,}){
 final _that = this;
 switch (_that) {
 case FeedRow_Message():
@@ -4647,7 +4648,8 @@ return run(_that);case FeedRow_Steps():
 return steps(_that);case FeedRow_Timer():
 return timer(_that);case FeedRow_TurnFooter():
 return turnFooter(_that);case FeedRow_ResponseActions():
-return responseActions(_that);}
+return responseActions(_that);case FeedRow_Visual():
+return visual(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -4661,7 +4663,7 @@ return responseActions(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( FeedRow_Message value)?  message,TResult? Function( FeedRow_Run value)?  run,TResult? Function( FeedRow_Steps value)?  steps,TResult? Function( FeedRow_Timer value)?  timer,TResult? Function( FeedRow_TurnFooter value)?  turnFooter,TResult? Function( FeedRow_ResponseActions value)?  responseActions,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( FeedRow_Message value)?  message,TResult? Function( FeedRow_Run value)?  run,TResult? Function( FeedRow_Steps value)?  steps,TResult? Function( FeedRow_Timer value)?  timer,TResult? Function( FeedRow_TurnFooter value)?  turnFooter,TResult? Function( FeedRow_ResponseActions value)?  responseActions,TResult? Function( FeedRow_Visual value)?  visual,}){
 final _that = this;
 switch (_that) {
 case FeedRow_Message() when message != null:
@@ -4670,7 +4672,8 @@ return run(_that);case FeedRow_Steps() when steps != null:
 return steps(_that);case FeedRow_Timer() when timer != null:
 return timer(_that);case FeedRow_TurnFooter() when turnFooter != null:
 return turnFooter(_that);case FeedRow_ResponseActions() when responseActions != null:
-return responseActions(_that);case _:
+return responseActions(_that);case FeedRow_Visual() when visual != null:
+return visual(_that);case _:
   return null;
 
 }
@@ -4687,15 +4690,16 @@ return responseActions(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( int uid,  ResultsRef? results,  bool streamingSpinner,  bool parts)?  message,TResult Function( String runKey,  List<StepRef> steps,  int shownFrom,  bool expanded,  ResultsRef results,  String? anchorMessageId)?  run,TResult Function( String turnKey,  List<StepCountView> counts,  bool expanded,  TimerView? timer)?  steps,TResult Function( String? turnKey,  TimerView? timer)?  timer,TResult Function( String turnKey)?  turnFooter,TResult Function( int uid,  String turnKey,  String atMessageId)?  responseActions,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( int uid,  ResultsRef? results,  bool streamingSpinner,  bool parts,  bool words)?  message,TResult Function( String runKey,  List<StepRef> steps,  int shownFrom,  bool expanded,  ResultsRef results,  String? anchorMessageId)?  run,TResult Function( String turnKey,  List<StepCountView> counts,  bool expanded,  TimerView? timer)?  steps,TResult Function( String? turnKey,  TimerView? timer)?  timer,TResult Function( String turnKey)?  turnFooter,TResult Function( int uid,  String turnKey,  String atMessageId)?  responseActions,TResult Function( String messageId,  String toolUseId,  VisualRefView visual)?  visual,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case FeedRow_Message() when message != null:
-return message(_that.uid,_that.results,_that.streamingSpinner,_that.parts);case FeedRow_Run() when run != null:
+return message(_that.uid,_that.results,_that.streamingSpinner,_that.parts,_that.words);case FeedRow_Run() when run != null:
 return run(_that.runKey,_that.steps,_that.shownFrom,_that.expanded,_that.results,_that.anchorMessageId);case FeedRow_Steps() when steps != null:
 return steps(_that.turnKey,_that.counts,_that.expanded,_that.timer);case FeedRow_Timer() when timer != null:
 return timer(_that.turnKey,_that.timer);case FeedRow_TurnFooter() when turnFooter != null:
 return turnFooter(_that.turnKey);case FeedRow_ResponseActions() when responseActions != null:
-return responseActions(_that.uid,_that.turnKey,_that.atMessageId);case _:
+return responseActions(_that.uid,_that.turnKey,_that.atMessageId);case FeedRow_Visual() when visual != null:
+return visual(_that.messageId,_that.toolUseId,_that.visual);case _:
   return orElse();
 
 }
@@ -4713,15 +4717,16 @@ return responseActions(_that.uid,_that.turnKey,_that.atMessageId);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( int uid,  ResultsRef? results,  bool streamingSpinner,  bool parts)  message,required TResult Function( String runKey,  List<StepRef> steps,  int shownFrom,  bool expanded,  ResultsRef results,  String? anchorMessageId)  run,required TResult Function( String turnKey,  List<StepCountView> counts,  bool expanded,  TimerView? timer)  steps,required TResult Function( String? turnKey,  TimerView? timer)  timer,required TResult Function( String turnKey)  turnFooter,required TResult Function( int uid,  String turnKey,  String atMessageId)  responseActions,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( int uid,  ResultsRef? results,  bool streamingSpinner,  bool parts,  bool words)  message,required TResult Function( String runKey,  List<StepRef> steps,  int shownFrom,  bool expanded,  ResultsRef results,  String? anchorMessageId)  run,required TResult Function( String turnKey,  List<StepCountView> counts,  bool expanded,  TimerView? timer)  steps,required TResult Function( String? turnKey,  TimerView? timer)  timer,required TResult Function( String turnKey)  turnFooter,required TResult Function( int uid,  String turnKey,  String atMessageId)  responseActions,required TResult Function( String messageId,  String toolUseId,  VisualRefView visual)  visual,}) {final _that = this;
 switch (_that) {
 case FeedRow_Message():
-return message(_that.uid,_that.results,_that.streamingSpinner,_that.parts);case FeedRow_Run():
+return message(_that.uid,_that.results,_that.streamingSpinner,_that.parts,_that.words);case FeedRow_Run():
 return run(_that.runKey,_that.steps,_that.shownFrom,_that.expanded,_that.results,_that.anchorMessageId);case FeedRow_Steps():
 return steps(_that.turnKey,_that.counts,_that.expanded,_that.timer);case FeedRow_Timer():
 return timer(_that.turnKey,_that.timer);case FeedRow_TurnFooter():
 return turnFooter(_that.turnKey);case FeedRow_ResponseActions():
-return responseActions(_that.uid,_that.turnKey,_that.atMessageId);}
+return responseActions(_that.uid,_that.turnKey,_that.atMessageId);case FeedRow_Visual():
+return visual(_that.messageId,_that.toolUseId,_that.visual);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -4735,15 +4740,16 @@ return responseActions(_that.uid,_that.turnKey,_that.atMessageId);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( int uid,  ResultsRef? results,  bool streamingSpinner,  bool parts)?  message,TResult? Function( String runKey,  List<StepRef> steps,  int shownFrom,  bool expanded,  ResultsRef results,  String? anchorMessageId)?  run,TResult? Function( String turnKey,  List<StepCountView> counts,  bool expanded,  TimerView? timer)?  steps,TResult? Function( String? turnKey,  TimerView? timer)?  timer,TResult? Function( String turnKey)?  turnFooter,TResult? Function( int uid,  String turnKey,  String atMessageId)?  responseActions,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( int uid,  ResultsRef? results,  bool streamingSpinner,  bool parts,  bool words)?  message,TResult? Function( String runKey,  List<StepRef> steps,  int shownFrom,  bool expanded,  ResultsRef results,  String? anchorMessageId)?  run,TResult? Function( String turnKey,  List<StepCountView> counts,  bool expanded,  TimerView? timer)?  steps,TResult? Function( String? turnKey,  TimerView? timer)?  timer,TResult? Function( String turnKey)?  turnFooter,TResult? Function( int uid,  String turnKey,  String atMessageId)?  responseActions,TResult? Function( String messageId,  String toolUseId,  VisualRefView visual)?  visual,}) {final _that = this;
 switch (_that) {
 case FeedRow_Message() when message != null:
-return message(_that.uid,_that.results,_that.streamingSpinner,_that.parts);case FeedRow_Run() when run != null:
+return message(_that.uid,_that.results,_that.streamingSpinner,_that.parts,_that.words);case FeedRow_Run() when run != null:
 return run(_that.runKey,_that.steps,_that.shownFrom,_that.expanded,_that.results,_that.anchorMessageId);case FeedRow_Steps() when steps != null:
 return steps(_that.turnKey,_that.counts,_that.expanded,_that.timer);case FeedRow_Timer() when timer != null:
 return timer(_that.turnKey,_that.timer);case FeedRow_TurnFooter() when turnFooter != null:
 return turnFooter(_that.turnKey);case FeedRow_ResponseActions() when responseActions != null:
-return responseActions(_that.uid,_that.turnKey,_that.atMessageId);case _:
+return responseActions(_that.uid,_that.turnKey,_that.atMessageId);case FeedRow_Visual() when visual != null:
+return visual(_that.messageId,_that.toolUseId,_that.visual);case _:
   return null;
 
 }
@@ -4755,13 +4761,14 @@ return responseActions(_that.uid,_that.turnKey,_that.atMessageId);case _:
 
 
 class FeedRow_Message extends FeedRow {
-  const FeedRow_Message({required this.uid, this.results, required this.streamingSpinner, required this.parts}): super._();
+  const FeedRow_Message({required this.uid, this.results, required this.streamingSpinner, required this.parts, required this.words}): super._();
   
 
  final  int uid;
  final  ResultsRef? results;
  final  bool streamingSpinner;
  final  bool parts;
+ final  bool words;
 
 /// Create a copy of FeedRow
 /// with the given fields replaced by the non-null parameter values.
@@ -4773,16 +4780,16 @@ $FeedRow_MessageCopyWith<FeedRow_Message> get copyWith => _$FeedRow_MessageCopyW
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is FeedRow_Message&&(identical(other.uid, uid) || other.uid == uid)&&(identical(other.results, results) || other.results == results)&&(identical(other.streamingSpinner, streamingSpinner) || other.streamingSpinner == streamingSpinner)&&(identical(other.parts, parts) || other.parts == parts));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is FeedRow_Message&&(identical(other.uid, uid) || other.uid == uid)&&(identical(other.results, results) || other.results == results)&&(identical(other.streamingSpinner, streamingSpinner) || other.streamingSpinner == streamingSpinner)&&(identical(other.parts, parts) || other.parts == parts)&&(identical(other.words, words) || other.words == words));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,uid,results,streamingSpinner,parts);
+int get hashCode => Object.hash(runtimeType,uid,results,streamingSpinner,parts,words);
 
 @override
 String toString() {
-  return 'FeedRow.message(uid: $uid, results: $results, streamingSpinner: $streamingSpinner, parts: $parts)';
+  return 'FeedRow.message(uid: $uid, results: $results, streamingSpinner: $streamingSpinner, parts: $parts, words: $words)';
 }
 
 
@@ -4793,7 +4800,7 @@ abstract mixin class $FeedRow_MessageCopyWith<$Res> implements $FeedRowCopyWith<
   factory $FeedRow_MessageCopyWith(FeedRow_Message value, $Res Function(FeedRow_Message) _then) = _$FeedRow_MessageCopyWithImpl;
 @useResult
 $Res call({
- int uid, ResultsRef? results, bool streamingSpinner, bool parts
+ int uid, ResultsRef? results, bool streamingSpinner, bool parts, bool words
 });
 
 
@@ -4810,12 +4817,13 @@ class _$FeedRow_MessageCopyWithImpl<$Res>
 
 /// Create a copy of FeedRow
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? uid = null,Object? results = freezed,Object? streamingSpinner = null,Object? parts = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? uid = null,Object? results = freezed,Object? streamingSpinner = null,Object? parts = null,Object? words = null,}) {
   return _then(FeedRow_Message(
 uid: null == uid ? _self.uid : uid // ignore: cast_nullable_to_non_nullable
 as int,results: freezed == results ? _self.results : results // ignore: cast_nullable_to_non_nullable
 as ResultsRef?,streamingSpinner: null == streamingSpinner ? _self.streamingSpinner : streamingSpinner // ignore: cast_nullable_to_non_nullable
 as bool,parts: null == parts ? _self.parts : parts // ignore: cast_nullable_to_non_nullable
+as bool,words: null == words ? _self.words : words // ignore: cast_nullable_to_non_nullable
 as bool,
   ));
 }
@@ -5181,6 +5189,76 @@ uid: null == uid ? _self.uid : uid // ignore: cast_nullable_to_non_nullable
 as int,turnKey: null == turnKey ? _self.turnKey : turnKey // ignore: cast_nullable_to_non_nullable
 as String,atMessageId: null == atMessageId ? _self.atMessageId : atMessageId // ignore: cast_nullable_to_non_nullable
 as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class FeedRow_Visual extends FeedRow {
+  const FeedRow_Visual({required this.messageId, required this.toolUseId, required this.visual}): super._();
+  
+
+ final  String messageId;
+ final  String toolUseId;
+ final  VisualRefView visual;
+
+/// Create a copy of FeedRow
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$FeedRow_VisualCopyWith<FeedRow_Visual> get copyWith => _$FeedRow_VisualCopyWithImpl<FeedRow_Visual>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is FeedRow_Visual&&(identical(other.messageId, messageId) || other.messageId == messageId)&&(identical(other.toolUseId, toolUseId) || other.toolUseId == toolUseId)&&(identical(other.visual, visual) || other.visual == visual));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,messageId,toolUseId,visual);
+
+@override
+String toString() {
+  return 'FeedRow.visual(messageId: $messageId, toolUseId: $toolUseId, visual: $visual)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $FeedRow_VisualCopyWith<$Res> implements $FeedRowCopyWith<$Res> {
+  factory $FeedRow_VisualCopyWith(FeedRow_Visual value, $Res Function(FeedRow_Visual) _then) = _$FeedRow_VisualCopyWithImpl;
+@useResult
+$Res call({
+ String messageId, String toolUseId, VisualRefView visual
+});
+
+
+
+
+}
+/// @nodoc
+class _$FeedRow_VisualCopyWithImpl<$Res>
+    implements $FeedRow_VisualCopyWith<$Res> {
+  _$FeedRow_VisualCopyWithImpl(this._self, this._then);
+
+  final FeedRow_Visual _self;
+  final $Res Function(FeedRow_Visual) _then;
+
+/// Create a copy of FeedRow
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? messageId = null,Object? toolUseId = null,Object? visual = null,}) {
+  return _then(FeedRow_Visual(
+messageId: null == messageId ? _self.messageId : messageId // ignore: cast_nullable_to_non_nullable
+as String,toolUseId: null == toolUseId ? _self.toolUseId : toolUseId // ignore: cast_nullable_to_non_nullable
+as String,visual: null == visual ? _self.visual : visual // ignore: cast_nullable_to_non_nullable
+as VisualRefView,
   ));
 }
 

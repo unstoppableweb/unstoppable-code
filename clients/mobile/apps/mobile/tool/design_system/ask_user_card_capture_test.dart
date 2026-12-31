@@ -1,14 +1,3 @@
-// Agent input card on a Computer connect chat: ASK_USER_STAGE=after
-// flutter test tool/design_system/ask_user_card_capture_test.dart --update-goldens
-//
-// The awaiting AskUserQuestion card is a transcript row below the agent's
-// last message, so it scrolls with the conversation. It mirrors the shared
-// desktop/web card: radio rows with wrapping labels, "Other" as a selectable
-// choice whose field only appears once picked, and Submit/Dismiss buttons.
-//
-// The question arrives in the computer's `tabsFile.pendingQuestions`. Both
-// color modes are captured on each run; `after` is the default stage. Bundled
-// fonts, no network, and reduce-motion, so every frame is deterministic.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -117,7 +106,6 @@ void main() {
       expect(find.byType(PendingQuestionCard), findsOneWidget);
       await capture('at-rest');
 
-      // Pick "Other" to show the conditional multi-line field.
       final other = find.text('Other');
       expect(other, findsOneWidget);
       await tester.tap(other);
@@ -133,7 +121,6 @@ void main() {
       await tester.tap(other);
       await harness.settle(tester);
 
-      // The card travels with the conversation when the transcript scrolls.
       await tester.drag(
         find.byKey(const ValueKey('remote-chat-transcript')),
         const Offset(0, 220),

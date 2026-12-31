@@ -1,9 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:mobile/brand/brand.g.dart';
 
-/// Desktop semantic colors from the generated brand palette. Token names match
-/// `packages/ui-shared/src/styles/generated-theme-tokens.css` exactly.
-/// Prefer semantic roles to primitive colors when styling application widgets.
 @immutable
 class AppColors extends ThemeExtension<AppColors> {
   AppColors(Map<String, Color> values) : values = Map.unmodifiable(values);
@@ -20,9 +17,6 @@ class AppColors extends ThemeExtension<AppColors> {
     _withInfoRoles(Brand.darkSemanticColors, Brand.darkPrimitives['blue-300']!),
   );
 
-  // These roles are derived in canopy-tokens-core.css rather than emitted by
-  // the color engine: fg-info aliases fg-blue, and bg-info-subtle uses 16% ink.
-  // Keep that platform projection here so feature widgets consume role names.
   static Map<String, Color> _withInfoRoles(
     Map<String, Color> generated,
     Color info,
@@ -53,7 +47,6 @@ class AppColors extends ThemeExtension<AppColors> {
   Color get foregroundSecondary => this['fg-secondary'];
   Color get foregroundMuted => this['fg-tertiary'];
 
-  /// Disabled controls retain the normal tint at half opacity.
   Color get disabledTint => foregroundSecondary.withValues(alpha: 0.5);
 
   Color get border => this['line-primary'];
@@ -75,9 +68,6 @@ class AppColors extends ThemeExtension<AppColors> {
   }
 }
 
-/// Desktop radius tokens in Flutter logical pixels (one CSS px per logical px).
-/// Source: `packages/ui-shared/src/styles/canopy-tokens.css`, @theme block.
-/// The fixed scale is separate from the brand's configurable default radius.
 abstract final class AppRadii {
   static const double none = 0;
   static const double sm = 4;

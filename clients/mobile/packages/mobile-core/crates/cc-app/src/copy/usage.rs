@@ -1,13 +1,8 @@
-//! Provider usage copy, from `lib/device_link/provider_usage/projection.dart`
-//! (curated error headlines, window and plan labels) and
-//! `computer_connect/provider_usage_source.dart` (the refresh failure).
-//! Provider and plan names are the providers' own.
 use super::render;
 use cc_domain::usage::{ErrorCause, PlanLabel, Provider, Span, UsageError, WindowLabel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CopyKey {
-    /// A refresh did not deliver newer usage.
     RefreshFailed,
 }
 
@@ -25,7 +20,6 @@ fn provider_name(provider: Provider) -> &'static str {
     }
 }
 
-/// A failed read's headline; raw provider errors can contain secrets.
 pub(crate) fn error_message(error: UsageError) -> String {
     let template = match error.cause {
         ErrorCause::Auth => "Sign in to {label} again to see live usage.",
@@ -48,7 +42,6 @@ fn span(span: &Span) -> String {
     }
 }
 
-/// A window's label; an unlimited window drops a trailing ` · Unlimited`.
 pub(crate) fn window_label(label: &WindowLabel, unlimited: bool) -> String {
     let text = match label {
         WindowLabel::Desktop(text) => text.clone(),
@@ -70,7 +63,6 @@ pub(crate) fn window_label(label: &WindowLabel, unlimited: bool) -> String {
     }
 }
 
-/// A proxy account's plan, for example `Claude Max 20x` or `API key`.
 pub(crate) fn plan_label(plan: &PlanLabel) -> String {
     let (chat_gpt, name) = match plan {
         PlanLabel::ApiKey => return "API key".into(),

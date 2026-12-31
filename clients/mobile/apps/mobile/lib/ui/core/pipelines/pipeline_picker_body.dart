@@ -111,8 +111,6 @@ class _PipelinePickerBodyState extends State<PipelinePickerBody> {
   }
 }
 
-/// One startable pipeline as a raised, pressable card: its name over its
-/// description, with where it comes from in a pill.
 class _PipelineRow extends StatelessWidget {
   const _PipelineRow({super.key, required this.pipeline, required this.onTap});
 

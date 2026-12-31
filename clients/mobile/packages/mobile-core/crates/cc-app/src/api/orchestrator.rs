@@ -1,8 +1,3 @@
-//! `OrchestratorService` (P9): one computer's Orchestrator. Its work
-//! entries, the tool requests it shows as questions, the window state the
-//! desktop sees, and its chat, which runs on [`ChatsService`] over the
-//! `app-advisor` surface. Intents queue in call order; `request` returns a
-//! ticket whose outcome `settled` reports.
 use super::{
     CatalogView, CatalogWorkspaceView, ChatFailure, ChatRefView, ChatsService, CoreFailure,
     QuestionAnswerView, QuestionView,
@@ -18,26 +13,21 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-/// A work entry as the list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrchestratorEntryView {
     pub id: String,
     pub title: String,
-    /// The entry's live chats from the search index: identities only,
-    /// never permission to create a tab.
     pub chats: Vec<ChatRefView>,
     pub running: bool,
     pub unread: bool,
 }
 
-/// The Orchestrator's Primary chat, which the list pins above its Tasks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrchestratorPrimaryView {
     pub chat_id: String,
     pub title: String,
 }
 
-/// A tool request the desktop asks the user to answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolQuestionView {
     pub chat_id: String,
@@ -47,74 +37,40 @@ pub struct ToolQuestionView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrchestratorView {
     pub revision: u64,
-    /// In the desktop's registry order.
     pub entries: Vec<OrchestratorEntryView>,
-    /// Pending questions in arrival order.
     pub questions: Vec<ToolQuestionView>,
-    /// Bumped when pushes call for a fresh list; the host refreshes then.
     pub refreshes: u64,
-    /// The Primary chat while the desktop names one (the Bots experiment
-    /// is on) and its scope holds it open, as of the last list read.
     pub primary: Option<OrchestratorPrimaryView>,
 }
 
-/// An Orchestrator intent. Each variant's doc ends with when it resolves.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OrchestratorIntent {
-    /// The host's chat model went online or offline. Online acknowledges
-    /// the renderer (so the desktop redelivers pending requests), sends the
-    /// window state and claims the entries' scopes; offline forgets the
-    /// questions and the claimed list.
-    ///
-    /// Resolves when applied.
-    SetOnline { online: bool },
-    /// Whether the Orchestrator shows; the desktop sees it as its window
-    /// state.
-    ///
-    /// Resolves when applied: `Visible{refresh}`, whether the host
-    /// refreshes the list now.
-    SetVisible { visible: bool },
-    /// Reads the work entries and the chat catalog (the chat model's
-    /// catalog reader).
-    ///
-    /// Resolves when settled: `Catalog`, or `Failed` with what Dart threw.
+    SetOnline {
+        online: bool,
+    },
+    SetVisible {
+        visible: bool,
+    },
     ReadCatalog,
-    /// The host's catalog is not loading: a new list claims its scopes.
-    ///
-    /// Resolves when applied.
     CatalogShown,
-    /// Claims the listed entries' scopes, unless a chat is open.
-    ///
-    /// Resolves when settled: the write finished.
     WatchEntries,
-    /// Opens the entry's active tab or creates one. With no entry, starts a new chat.
-    Enter { entry_id: Option<String> },
-    /// Opens the Orchestrator's Primary chat while the desktop names one
-    /// (the Bots experiment is on), else starts a new chat.
+    Enter {
+        entry_id: Option<String>,
+    },
     EnterPrimary,
-    /// The chat was left.
-    ///
-    /// Resolves when applied.
     Leave,
-    /// Answers a pending question with exactly one answer.
-    ///
-    /// Resolves when settled: `Done` once the desktop took it, or `Failed`.
     Answer {
         chat_id: String,
         request_id: String,
         answers: Vec<QuestionAnswerView>,
     },
-    /// Dismisses a pending question.
-    ///
-    /// Resolves when settled: `Done` once the desktop took it, or `Failed`.
-    Dismiss { chat_id: String, request_id: String },
-    /// Stops the service.
-    ///
-    /// Resolves when applied.
+    Dismiss {
+        chat_id: String,
+        request_id: String,
+    },
     Close,
 }
 
-/// A requested intent's outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrchestratorOutcome {
     Visible {
@@ -144,7 +100,6 @@ type Tickets = (
     HashMap<u64, oneshot::Receiver<crate::orchestrator::Settled>>,
 );
 
-/// One computer's Orchestrator. Built by `AccountService::orchestrator`.
 #[derive(Clone)]
 pub struct OrchestratorService {
     inner: Arc<CoreInner>,
@@ -204,23 +159,18 @@ impl OrchestratorService {
             tickets: Arc::default(),
         }
     }
-    /// The Orchestrator chat's read path, writes and composer, on the
-    /// `app-advisor` surface. It lives until its `ChatIntent::Close`.
     pub fn chats(&self) -> ChatsService {
         self.chats.clone()
     }
-    /// The view now, then every change (latest wins).
     pub fn watch(&self) -> OrchestratorViews {
         OrchestratorViews {
             view: self.handle.view(),
             first: true,
         }
     }
-    /// Queues `intent`; its outcome is not reported.
     pub fn send(&self, intent: OrchestratorIntent) {
         let _ = self.handle.send(self::intent(intent), None);
     }
-    /// Queues `intent` and returns the ticket [`Self::settled`] takes.
     pub fn request(&self, intent: OrchestratorIntent) -> u64 {
         let (tx, rx) = oneshot::channel();
         let mut tickets = self.tickets.lock().unwrap_or_else(|p| p.into_inner());
@@ -231,10 +181,6 @@ impl OrchestratorService {
         }
         ticket
     }
-    /// The outcome of a [`Self::request`]ed intent. Fails when the core
-    /// shut down (or the ticket is unknown), and `account_changed` once
-    /// the account the service was opened in was left, also while the
-    /// intent ran.
     pub async fn settled(&self, ticket: u64) -> Result<OrchestratorSettled, CoreFailure> {
         let rx = self
             .tickets
@@ -308,14 +254,12 @@ fn intent(i: OrchestratorIntent) -> Intent {
     }
 }
 
-/// An [`OrchestratorService::watch`] stream.
 pub struct OrchestratorViews {
     view: View<Published>,
     first: bool,
 }
 
 impl OrchestratorViews {
-    /// The next view; `None` once the service stopped.
     pub async fn next(&mut self) -> Option<OrchestratorView> {
         if !self.first {
             self.view.changed().await.ok()?;

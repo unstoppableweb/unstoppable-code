@@ -1,11 +1,3 @@
-//! Saved computers per (origin, account), with the validation of the Dart
-//! `SavedComputerConnection` (`lib/device_link/desktop/saved_connection.dart`):
-//! `{version:1, accountId, origin, credential:{id,token}|null,
-//!   creatingCredential:bool, selectedId:string|null,
-//!   computers:[{id, name, reconnect:bool}]}`.
-//!
-//! An unreadable record is preserved: reads fail `saved_unreadable` and writes
-//! refuse to replace it unless `force` is set.
 use super::Store;
 use crate::error::{Error, Result};
 use cc_domain::computers::{valid_computer_id, valid_link_string};
@@ -18,7 +10,6 @@ fn loc(origin: &str, account: &str) -> String {
 fn unreadable() -> Error {
     Error::new("saved_unreadable")
 }
-/// `deviceLinkString`.
 fn link_string(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| valid_link_string(s))
 }
@@ -29,8 +20,6 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
-/// Validates and normalizes a record exactly as `SavedComputerConnection.restore`
-/// does; returns the record as `encode()` would write it.
 pub(crate) fn validate(data: &Value, account: &str, origin: &str) -> Option<Value> {
     let data = data.as_object()?;
     if data.get("version")? != 1
@@ -39,7 +28,6 @@ pub(crate) fn validate(data: &Value, account: &str, origin: &str) -> Option<Valu
     {
         return None;
     }
-    // Dart keeps first-insertion order with the last value for a repeated id.
     let mut order: Vec<String> = Vec::new();
     let mut computers: Map<String, Value> = Map::new();
     for row in data.get("computers")?.as_array()? {
@@ -82,7 +70,6 @@ pub(crate) fn validate(data: &Value, account: &str, origin: &str) -> Option<Valu
 }
 
 impl Store {
-    /// The saved-computers record for `account` at this origin, validated.
     pub fn saved_computers(&self, account: &str) -> Result<Option<Value>> {
         let db = self.conn()?;
         match self.raw_get(&db, &loc(self.scope(), account))? {
@@ -92,9 +79,6 @@ impl Store {
                 .ok_or_else(unreadable),
         }
     }
-    /// Runs `update` on the current validated record inside one write
-    /// transaction, so no other save lands between its read and its write.
-    /// `saved_unreadable` when an unreadable record exists.
     fn update_saved<T>(
         &self,
         account: &str,
@@ -113,9 +97,6 @@ impl Store {
         tx.commit().map_err(|_| Error::new("storage_write"))?;
         Ok(result)
     }
-    /// Validates and saves; returns the normalized record. `invalid_input`
-    /// for an invalid record, `saved_unreadable` when an unreadable record
-    /// exists and `force` is false.
     pub fn put_saved_computers(&self, account: &str, record: &Value, force: bool) -> Result<Value> {
         let record =
             validate(record, account, self.scope()).ok_or_else(|| Error::new("invalid_input"))?;
@@ -127,9 +108,6 @@ impl Store {
         }
         Ok(record)
     }
-    /// [`Self::put_saved_computers`] without `force`, except that the stored
-    /// `credential` and `creatingCredential` win over the record's: only the
-    /// legacy key cleanup changes them once a record exists.
     pub fn put_saved_computers_keeping_credential(
         &self,
         account: &str,
@@ -146,9 +124,6 @@ impl Store {
         })?;
         Ok(record)
     }
-    /// Clears `credential` and `creatingCredential` if the record still names
-    /// the `expected` key id, keeping its computers and selection. Returns
-    /// whether it cleared them.
     pub(crate) fn clear_saved_credential(
         &self,
         account: &str,
@@ -167,9 +142,6 @@ impl Store {
             Ok(true)
         })
     }
-    /// Imports the Dart `computer_connect.v1.<...>` secure-storage string.
-    /// Any existing record, including an empty list after a forget, takes
-    /// precedence unless `force` is set.
     pub fn import_saved_computers_dart(
         &self,
         account: &str,

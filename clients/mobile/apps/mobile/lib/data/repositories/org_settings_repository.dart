@@ -1,22 +1,14 @@
 import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/data/services/org_settings_api_service.dart';
 
-/// Contract for reading and editing organization-wide settings: the enforced
-/// telemetry-sync scopes and the org-level GitHub App connection.
 abstract interface class OrgSettingsRepository {
-  /// Loads the org detail (enforced sync + GitHub status + viewer role).
   Future<OrganizationDetail> fetchOrganization();
 
-  /// Replaces the enforced-sync [scopes] (full replacement). Returns the
-  /// updated scopes parsed from the config detail.
   Future<EnforcedSyncScopes> setEnforcedSync(EnforcedSyncScopes scopes);
 
-  /// Disconnects the org-level GitHub App.
   Future<void> disconnectGitHub();
 }
 
-/// In-memory [OrgSettingsRepository] used in mock mode (no API config) and in
-/// tests. Mutations are reflected in subsequent [fetchOrganization] calls.
 final class MockOrgSettingsRepository implements OrgSettingsRepository {
   MockOrgSettingsRepository({
     this.latency = const Duration(milliseconds: 400),
@@ -36,8 +28,6 @@ final class MockOrgSettingsRepository implements OrgSettingsRepository {
   final Duration latency;
   final OrganizationRole viewerRole;
 
-  /// Seed values for the initial fetch; live state is tracked in the private
-  /// fields below so mutations are reflected on the next [fetchOrganization].
   final EnforcedSyncScopes enforcedSync;
   final OrganizationGitHubConnectionDetail githubConnection;
 
@@ -77,7 +67,6 @@ final class MockOrgSettingsRepository implements OrgSettingsRepository {
   }
 }
 
-/// Live [OrgSettingsRepository] backed by [OrgSettingsApiService].
 final class HttpOrgSettingsRepository implements OrgSettingsRepository {
   const HttpOrgSettingsRepository({required this.service, required this.orgId});
 

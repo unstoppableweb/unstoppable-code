@@ -1,9 +1,3 @@
-// Markdown tables in the Computer connect chat feed: TABLE_STAGE=after
-// flutter test tool/design_system/markdown_table_capture_test.dart --update-goldens
-// Seeds a two-column GFM table plus a five-column table that cannot wrap,
-// through the fake computer at a 390-wide phone viewport with bundled fonts
-// and no network. Both color modes are captured on each run; `after` is the
-// default stage.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -92,10 +86,8 @@ void main() {
 
       final validate = find.textContaining('Validate', findRichText: true);
       expect(validate, findsWidgets);
-      // The feed opens scrolled to the newest message.
       await capture('feed');
 
-      // The wide table pans in place, through its own scroll view.
       final wideTable = find.ancestor(
         of: validate,
         matching: find.byType(SingleChildScrollView),
@@ -105,8 +97,6 @@ void main() {
       await harness.settle(tester);
       await capture('feed-scrolled');
 
-      // Scroll the feed up so the reply's opening line and the header row of
-      // the first table are visible.
       await tester.drag(find.byType(ListView).last, const Offset(0, 260));
       await harness.settle(tester);
       expect(

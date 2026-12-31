@@ -1,11 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
-/// Chat transcript glyphs ported 1:1 from the desktop app's shared icon set
-/// (`packages/ui-shared/src/icons/*.tsx`): the collapsed-turn summary chips
-/// and the turn feedback thumbs. These are NOT CanopyGlyph catalog glyphs (see
-/// `CanopyGlyph` for those), so they live in their own asset folder and are
-/// hand-synced with the desktop sources rather than generated.
 enum ChatGlyph {
   message('assets/icons/chat/message.svg'),
   thinking('assets/icons/chat/thinking.svg'),
@@ -37,12 +32,9 @@ enum ChatGlyph {
 
   const ChatGlyph(this.assetPath);
 
-  /// The Flutter asset path for this glyph.
   final String assetPath;
 }
 
-/// Renders a [ChatGlyph] tinted to [color] (the SVGs are monochrome
-/// `currentColor` line art, like their desktop sources).
 class ChatIcon extends StatelessWidget {
   const ChatIcon({super.key, required this.glyph, this.size = 14, this.color});
 

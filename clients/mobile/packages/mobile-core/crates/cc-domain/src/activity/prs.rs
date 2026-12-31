@@ -1,8 +1,3 @@
-//! Pull requests: the saved and pushed observations of a worktree's PRs
-//! (`pr_repository.dart` `_observe`, `_actionRepo`, `_parseRepo`), the
-//! models they parse into (`RemotePrRepo`, `RemoteWorktreePr`,
-//! `RemotePrCheck`, `RemotePrMergeQueue`) and the creation and merge
-//! progress feeds (`pr_progress.dart`).
 use super::{Thrown, cast_int, cast_string, cast_string_or};
 use crate::{
     chat::link_string,
@@ -10,17 +5,14 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// `RemotePrCheck`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     pub name: String,
     pub status: Option<String>,
     pub execution_state: Option<String>,
-    /// An absolute http(s) URL with a host, trimmed.
     pub details_url: Option<String>,
 }
 
-/// `RemotePrMergeQueuePhase`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeQueuePhase {
     Queued,
@@ -31,7 +23,6 @@ pub enum MergeQueuePhase {
     Unknown,
 }
 
-/// `RemotePrMergeQueue`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeQueue {
     pub in_queue: bool,
@@ -39,7 +30,6 @@ pub struct MergeQueue {
     pub phase: Option<MergeQueuePhase>,
 }
 
-/// `RemoteWorktreePr` as `fromPortal` reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrStatus {
     pub repo_id: Option<String>,
@@ -50,7 +40,6 @@ pub struct PrStatus {
     pub base_ref_name: Option<String>,
     pub check_status: Option<String>,
     pub checks: Vec<Check>,
-    /// `none` reads as absent; `changes_requested` as `changes-requested`.
     pub review_status: Option<String>,
     pub merge_ready: Option<bool>,
     pub has_conflicts: Option<bool>,
@@ -60,13 +49,11 @@ pub struct PrStatus {
 }
 
 impl PrStatus {
-    /// `isInMergeQueue`.
     pub fn in_merge_queue(&self) -> bool {
         self.state == "open" && self.merge_queue.as_ref().is_some_and(|q| q.in_queue)
     }
 }
 
-/// `RemotePrRepo`: eligibility is computed by the desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrRepo {
     pub repo_id: String,
@@ -82,8 +69,6 @@ pub struct PrRepo {
     pub merge_blocked_reason: Option<String>,
 }
 
-/// `RemotePrCheck._webUri`: `Uri.tryParse(value.trim())` with a host and
-/// an http(s) scheme.
 fn web_url(value: &Dv) -> Option<String> {
     let trimmed = value.as_str()?.trim_matches(crate::dart::is_space);
     let (scheme, rest) = trimmed.split_once(':')?;
@@ -104,7 +89,6 @@ fn web_url(value: &Dv) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// `RemotePrCheck.listFromJson`: malformed entries are skipped.
 fn checks(value: &Dv) -> Vec<Check> {
     let Dv::List(items) = value else {
         return Vec::new();
@@ -126,7 +110,6 @@ fn checks(value: &Dv) -> Vec<Check> {
         .collect()
 }
 
-/// `RemotePrMergeQueuePhase.fromWire`.
 fn queue_phase(value: &Dv) -> Option<MergeQueuePhase> {
     Some(match value.as_str()? {
         "queued" => MergeQueuePhase::Queued,
@@ -138,7 +121,6 @@ fn queue_phase(value: &Dv) -> Option<MergeQueuePhase> {
     })
 }
 
-/// `RemotePrMergeQueue.tryParse`; `position.toInt()` of NaN throws.
 fn merge_queue(raw: &Dv) -> Result<Option<MergeQueue>, Thrown> {
     let Dv::Map(raw) = raw else {
         return Ok(None);
@@ -161,7 +143,6 @@ fn merge_queue(raw: &Dv) -> Result<Option<MergeQueue>, Thrown> {
     }))
 }
 
-/// `RemoteWorktreePr.fromPortal`.
 fn status(json: &DvMap, repo_id: Option<String>) -> Result<PrStatus, Thrown> {
     let number = cast_int(json.get("number"))?;
     let url = cast_string(json.get("url"))?;
@@ -194,7 +175,6 @@ fn status(json: &DvMap, repo_id: Option<String>) -> Result<PrStatus, Thrown> {
     })
 }
 
-/// `_parseRepo`: `RemotePrRepo.fromJson` with the status's merge queue.
 pub fn parse_repo(row: &DvMap, repository: &str) -> Result<PrRepo, Thrown> {
     link_string(row, "repoId")?;
     let repo_id = cast_string_or(row.get("repoId"), "")?;
@@ -223,9 +203,6 @@ pub fn parse_repo(row: &DvMap, repository: &str) -> Result<PrRepo, Thrown> {
     })
 }
 
-/// `_actionRepo`: a saved or pushed repository row in `get_actions`
-/// shape (`prNumber`/`prUrl` as `number`/`url`, check statuses in the
-/// detailed vocabulary), with the action's branches when given.
 pub fn action_repo(raw: &DvMap, branches: Option<(Dv, Dv)>) -> Result<DvMap, Thrown> {
     let mut out = raw.clone();
     if let Some((base, head)) = branches {
@@ -260,9 +237,6 @@ pub fn action_repo(raw: &DvMap, branches: Option<(Dv, Dv)>) -> Result<DvMap, Thr
     Ok(out)
 }
 
-/// One worktree's PR observations and their ordering (`_observations`,
-/// `_liveClears`). The desktop broadcasts before persistence, so a
-/// projects read can carry an older sample than a push.
 #[derive(Debug, Clone, Default)]
 pub struct Observations {
     samples: HashMap<String, DvMap>,
@@ -277,13 +251,10 @@ impl Observations {
         self.samples.clear();
         self.live_clears.clear();
     }
-    /// `_forgetPr`'s part.
     pub fn forget(&mut self, key: &str) {
         self.samples.remove(key);
         self.live_clears.remove(key);
     }
-    /// A pushed `null` status: a confirmed clear. Keeps the previous
-    /// sample's ordering marker so a later read cannot restore that PR.
     pub fn confirm_clear(&mut self, key: &str) -> DvMap {
         self.live_clears.insert(key.to_owned());
         let mut sample = DvMap::new();
@@ -299,9 +270,6 @@ impl Observations {
         sample
     }
 
-    /// `_observe(key, value, fromPush:)`: the newer of the kept sample and
-    /// `value`; repositories whose lookup was unavailable keep their
-    /// previous row.
     pub fn observe(
         &mut self,
         key: &str,
@@ -370,7 +338,6 @@ impl Observations {
     }
 }
 
-/// `RemotePrCreationPhase`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreationPhase {
     GatheringChanges,
@@ -400,7 +367,6 @@ impl CreationPhase {
     }
 }
 
-/// `RemoteMergePrPhase`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergePhase {
     Queued,
@@ -460,12 +426,10 @@ pub struct MergeProgress {
     pub steps: Vec<MergeStep>,
 }
 
-/// `_stringOrNull` of `pr_progress.dart`: a non-empty string.
 fn text(value: &Dv) -> Option<String> {
     value.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// `_intOrNull` of `pr_progress.dart`: a Dart `int` only.
 fn int(value: &Dv) -> Option<i64> {
     match value {
         Dv::Int(n) => Some(*n),
@@ -473,7 +437,6 @@ fn int(value: &Dv) -> Option<i64> {
     }
 }
 
-/// `RemotePrCreationProgress.fromJson({'currentPhase': phase, 'steps': steps})`.
 pub fn parse_creation(phase: &Dv, steps: &[DvMap]) -> Option<CreationProgress> {
     Some(CreationProgress {
         current: CreationPhase::from_wire(phase)?,
@@ -490,7 +453,6 @@ pub fn parse_creation(phase: &Dv, steps: &[DvMap]) -> Option<CreationProgress> {
     })
 }
 
-/// `RemoteMergePrProgress.fromJson({'currentPhase': phase, 'steps': steps})`.
 pub fn parse_merge(phase: &Dv, steps: &[DvMap]) -> Option<MergeProgress> {
     Some(MergeProgress {
         current: MergePhase::from_wire(phase)?,

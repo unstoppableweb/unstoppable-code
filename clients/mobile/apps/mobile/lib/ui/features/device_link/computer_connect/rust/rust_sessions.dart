@@ -4,6 +4,7 @@ import 'package:computer_connect_core/computer_connect_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:mobile/data/models/chat_drafts.dart';
 import 'package:mobile/device_link/chats/repository.dart';
+import 'package:mobile/ui/core/proxied_page/proxied_page_storage.dart';
 
 import '../../chats_view_model.dart';
 import '../../computer_link_model.dart';
@@ -19,15 +20,17 @@ import 'rust_composer.dart';
 import 'rust_orchestrator.dart';
 import 'rust_overview.dart';
 import 'rust_pipelines.dart';
+import 'rust_preview.dart';
 import 'rust_sends.dart';
 import 'rust_writes.dart';
 
-/// Composes the Flutter controllers for each computer in the account view.
 final class RustComputerSessions extends ChangeNotifier
     implements ComputerSessions {
-  RustComputerSessions({required this.apply});
+  RustComputerSessions({required this.apply, required this.pages});
 
   final void Function(AccountView view) apply;
+
+  final ProxiedPageStorage pages;
 
   final _homes = <String, RustHome>{};
 
@@ -49,8 +52,6 @@ final class RustComputerSessions extends ChangeNotifier
     if (!_disposed) notifyListeners();
   }
 
-  /// [binding] is the account binding of the view that first listed [id];
-  /// the connection's intents carry it.
   ComputerConnectController _create(
     AccountService service,
     String id,
@@ -78,6 +79,10 @@ final class RustComputerSessions extends ChangeNotifier
       createFiles: () =>
           RustComputerFiles(service.files(computerId: id), reader),
       composer: RustComputerChatComposer(reader),
+      preview: RustComputerPreview(
+        () => service.preview(computerId: id),
+        pages,
+      ),
     );
     final home = _home(id);
     home.service.bindChats(chats: reader.service);
@@ -98,7 +103,6 @@ final class RustComputerSessions extends ChangeNotifier
       ..addListener(_changed);
   }
 
-  /// Follows the core's remembered computers and selection.
   void sync(AccountService service, AccountView view) {
     if (_disposed) return;
     _service = service;
@@ -151,13 +155,17 @@ final class RustComputerSessions extends ChangeNotifier
   }
 
   @override
+  DecisionsService? decisionsFor(String computerId) =>
+      _sessions.containsKey(computerId)
+      ? _service?.decisions(computerId: computerId)
+      : null;
+
+  @override
   ComputerHomeLauncher get homeLauncher {
     final id = _selectedId;
     if (id == null) throw StateError('Choose a computer first.');
     return _homeLaunchers.putIfAbsent(id, () {
       final home = _home(id);
-      // Home's drafts are the core's; text typed before they are read is
-      // kept and joined to the stored draft (the binding adopts it).
       final launcher = RustComputerHomeLauncher(
         home,
         selected!,

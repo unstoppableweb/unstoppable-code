@@ -4,9 +4,6 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// One of a new chat's selectors above its composer, as on web (CAN-2932):
-/// an outlined pill with an icon, the current choice, and a chevron that
-/// opens its options.
 class NewChatDraftPill extends StatelessWidget {
   const NewChatDraftPill({
     super.key,
@@ -19,11 +16,8 @@ class NewChatDraftPill extends StatelessWidget {
   final Widget icon;
   final String label;
 
-  /// What the pill chooses and its current choice, for screen readers, such
-  /// as "Project, canopy".
   final String semanticLabel;
 
-  /// Opens the options. Null disables the pill.
   final VoidCallback? onPressed;
 
   @override

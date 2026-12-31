@@ -3,17 +3,9 @@ import 'dart:convert';
 import 'package:mobile/services/satisfaction/satisfaction_policy.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Persists [SatisfactionState] across launches.
-///
-/// Mirrors `ThemePreferenceStore`: an interface with a real
-/// (`shared_preferences`-backed) implementation and an in-memory one for
-/// tests. The state holds counters and dates only, never user content.
 abstract interface class SatisfactionPromptStore {
-  /// Never throws: missing, corrupt, or unknown-version values read as
-  /// [SatisfactionState.initial].
   Future<SatisfactionState> read();
 
-  /// May throw; callers treat a failed write as best-effort.
   Future<void> write(SatisfactionState state);
 }
 
@@ -48,7 +40,6 @@ final class InMemorySatisfactionPromptStore implements SatisfactionPromptStore {
 
   SatisfactionState _state;
 
-  /// When non-null, [write] throws this instead of storing.
   Object? failWritesWith;
 
   SatisfactionState get current => _state;

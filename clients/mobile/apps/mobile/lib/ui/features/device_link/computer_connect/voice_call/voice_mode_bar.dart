@@ -14,10 +14,6 @@ import 'voice_mode_focal.dart';
 import 'voice_mode_state.dart';
 import 'voice_mode_turn_line.dart';
 
-/// Voice mode in the composer's place while minimized, and the
-/// presentation on wide screens: who is talking, the words being heard or
-/// spoken (or whose turn it is), the timer, a proposed handoff to answer,
-/// and Mute, Audio, Expand and End.
 class VoiceModeBar extends StatelessWidget {
   const VoiceModeBar({
     super.key,
@@ -29,10 +25,8 @@ class VoiceModeBar extends StatelessWidget {
 
   final VoiceModeController controller;
 
-  /// The chat's glyph, small.
   final Widget identity;
 
-  /// Who the phone calls, named while the call is placed.
   final String agentName;
   final VoidCallback onExpand;
 
@@ -78,7 +72,6 @@ class VoiceModeBar extends StatelessWidget {
                   child: VoiceModeFocal(
                     controller: controller,
                     identity: identity,
-                    // The composer's surface.
                     backdrop: colors.surfaceRaised,
                     size: 26,
                   ),
@@ -115,7 +108,6 @@ class VoiceModeBar extends StatelessWidget {
                     ? CanopyGlyph.microphoneOff
                     : CanopyGlyph.microphone,
                 tooltip: muted ? 'Unmute' : 'Mute',
-                // Filled while on, as in the view.
                 tint: muted ? colors.background : null,
                 background: muted ? colors.foreground : null,
                 onPressed: state.live
@@ -157,7 +149,6 @@ class VoiceModeBar extends StatelessWidget {
   );
 }
 
-/// Ends voice mode, in Send's place: "End", as on desktop and web.
 class _EndButton extends StatelessWidget {
   const _EndButton({required this.onPressed});
 
@@ -175,7 +166,6 @@ class _EndButton extends StatelessWidget {
           onTap: onPressed,
           customBorder: const StadiumBorder(),
           child: ConstrainedBox(
-            // A 48px touch target around the 40px capsule.
             constraints: const BoxConstraints(minHeight: 48),
             child: Center(
               widthFactor: 1,

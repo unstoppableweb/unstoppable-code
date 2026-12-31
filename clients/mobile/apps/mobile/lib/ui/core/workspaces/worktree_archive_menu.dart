@@ -3,7 +3,6 @@ import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/action_dialogs.dart';
 
-/// Archive confirmation shared by Remote Control and Computer connect rows.
 Future<bool> confirmWorktreeArchive(
   BuildContext context,
   String title,
@@ -15,7 +14,6 @@ Future<bool> confirmWorktreeArchive(
   confirmLabel: 'Archive',
 );
 
-/// The worktree context menu's archive entry.
 PopupMenuItem<String> worktreeArchiveMenuItem(
   BuildContext context, {
   required Key key,

@@ -3,6 +3,7 @@ import 'package:mobile/config/app_config.dart';
 import 'package:mobile/data/models/apple_native_result.dart';
 import 'package:mobile/data/models/auth_session.dart';
 import 'package:mobile/data/models/auth_user.dart';
+import 'package:mobile/data/models/session_failure.dart';
 import 'package:mobile/data/models/sign_in_options.dart';
 import 'package:mobile/data/models/social_provider.dart';
 import 'package:mobile/data/models/social_sign_in_result.dart';
@@ -12,12 +13,11 @@ import 'package:mobile/data/services/auth_api_service.dart';
 import 'package:mobile/data/services/browser_capabilities.dart';
 import 'package:mobile/data/services/oauth_authenticator.dart';
 import 'package:mobile/data/services/pkce.dart';
+import 'package:mobile/data/services/session_failure_classifier.dart';
 import 'package:mobile/data/services/session_store.dart';
 import 'package:mobile/data/services/email_auth_api_service.dart';
 import 'package:mobile/data/repositories/email_auth_repository.dart';
 
-/// Thrown by [AuthRepository.signIn] when authentication fails
-/// (bad credentials, network error, etc.).
 class AuthException implements Exception {
   const AuthException(this.message);
 
@@ -27,43 +27,29 @@ class AuthException implements Exception {
   String toString() => 'AuthException: $message';
 }
 
-/// Credentials exist, but validation could not finish. Retry restoration;
-/// never repeat the consumed OAuth exchange or enter the authenticated app.
 class SessionValidationException extends AuthException {
-  const SessionValidationException()
-    : super('Couldn’t verify your session. Please try again.');
+  const SessionValidationException([
+    this.failure = const SessionFailure(SessionFailureStage.interrupted),
+  ]) : super('Couldn’t verify your session. Please try again.');
+
+  final SessionFailure failure;
 }
 
-/// Abstraction over the authentication backend.
-///
-/// [MockAuthRepository] backs the walking-skeleton UI today; a real
-/// Better-Auth-backed implementation (hitting `POST /api/auth/sign-in/email`
-/// and persisting the bearer token) will implement this same interface once
-/// the server enables the `bearer()` plugin.
 abstract interface class AuthRepository {
-  /// Returns a previously persisted session, or `null` when there is none.
   Future<AuthSession?> restoreSession();
 
-  /// Authenticates with email + password.  Throws [AuthException] on failure.
   Future<AuthSession> signIn({required String email, required String password});
 
-  /// Clears the current session.
   Future<void> signOut();
 
-  /// Runs the OAuth flow for [provider].  Returns a [SocialSignInResult]
-  /// (a completed session or a 2FA challenge), or `null` if the user cancelled.
-  /// Throws [AuthException] on failure.
+  Future<void> discardSession();
+
+  Future<void> resetSecureStorage();
+
   Future<SocialSignInResult?> signInWithSocial(SocialProvider provider);
 
-  /// Runs the native "Sign in with Apple" flow (on-device authorization
-  /// sheet, no browser redirect). Returns a [SocialSignInResult] (a completed
-  /// session or a 2FA challenge), or `null` if the user cancelled. Throws
-  /// [AuthException] on failure.
   Future<SocialSignInResult?> signInWithApple();
 
-  /// Completes a [SocialSignInTwoFactorRequired] flow by verifying a TOTP or
-  /// backup [code] and exchanging the resulting one-time code for a session.
-  /// Throws [AuthException] on an invalid code or failure.
   Future<AuthSession> completeTwoFactor({
     required String challenge,
     required String verifier,
@@ -71,12 +57,6 @@ abstract interface class AuthRepository {
   });
 }
 
-/// In-memory [AuthRepository] used until the real backend is wired.
-///
-/// Accepts any non-empty email whose password equals [validPassword]; every
-/// other attempt throws [AuthException] so the error path stays exercisable.
-/// The session lives only in memory, so a cold start always begins signed out
-/// ([restoreSession] returns `null` until a successful [signIn]).
 final class MockAuthRepository implements AuthRepository {
   MockAuthRepository({
     this.validPassword = 'password',
@@ -130,6 +110,12 @@ final class MockAuthRepository implements AuthRepository {
   }
 
   @override
+  Future<void> discardSession() => signOut();
+
+  @override
+  Future<void> resetSecureStorage() => signOut();
+
+  @override
   Future<SocialSignInResult?> signInWithSocial(SocialProvider provider) async {
     await Future<void>.delayed(latency);
     final session = AuthSession(
@@ -179,8 +165,6 @@ final class MockAuthRepository implements AuthRepository {
     required String verifier,
     required String code,
   }) async {
-    // The mock backend has no 2FA accounts, so this is never reached from the
-    // mock sign-in flow; return the current session if one exists.
     await Future<void>.delayed(latency);
     final session = _session;
     if (session == null) {
@@ -196,19 +180,21 @@ final class MockAuthRepository implements AuthRepository {
   }
 }
 
-/// Live [AuthRepository] backed by Better Auth via [AuthApiService], persisting
-/// the bearer token in [SessionStore].
 final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
   HttpAuthRepository({
     required this.service,
     required this.sessionStore,
     this.oauthAuthenticator,
     this.validationTimeout = const Duration(seconds: 30),
+    this.serverSignOutTimeout = const Duration(seconds: 5),
+    this.onSessionFailure,
     this.appleCredentialProvider = const SignInWithAppleCredentialProvider(),
     this.browserCapabilities = const PlatformBrowserCapabilities(),
   });
 
   final Duration validationTimeout;
+  final Duration serverSignOutTimeout;
+  final SessionFailureReporter? onSessionFailure;
   int _generation = 0;
 
   final AuthApiService service;
@@ -221,8 +207,6 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
     apiClient: service.apiClient,
   );
 
-  @override
-  Future<bool> emailAuthAvailable() => _emailAuth.available();
   @override
   Future<SignInOptions> signInOptions() => _emailAuth.signInOptions();
   @override
@@ -272,11 +256,31 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
   @override
   Future<AuthSession?> restoreSession() async {
     final generation = ++_generation;
-    final token = await sessionStore.read();
+    final token = await _stored(
+      SessionFailureStage.storageRead,
+      sessionStore.read,
+    );
     if (generation != _generation) throw const SessionValidationException();
     if (token == null || token.isEmpty) return null;
     return _validate(token, generation);
   }
+
+  Future<T> _stored<T>(
+    SessionFailureStage stage,
+    Future<T> Function() operation,
+  ) async {
+    try {
+      return await operation();
+    } catch (error, stack) {
+      Error.throwWithStackTrace(
+        SessionValidationException(classifySessionFailure(error, stage: stage)),
+        stack,
+      );
+    }
+  }
+
+  Future<void> _clearStore() =>
+      _stored(SessionFailureStage.storageClear, sessionStore.clear);
 
   Future<AuthSession?> _validate(String token, int generation) async {
     bool isCurrent() =>
@@ -293,24 +297,25 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
         if (!isCurrent()) throw const SessionValidationException();
         if (user != null) break;
 
-        // A single edge/proxy anomaly must not erase the only persisted copy
-        // of a mobile bearer token. Confirm an apparently missing/unauthorized
-        // session once; a failed confirmation is inconclusive and preserves
-        // the credentials for Session Recovery.
         if (attempt == 0) continue;
-        await sessionStore.clear();
+        await _clearStore();
         return null;
       }
       if (user == null) {
         throw const SessionValidationException();
       }
       if (user.twoFactorEnabled && sessionStore.currentTwoFactorProof == null) {
-        await sessionStore.clear();
+        await _clearStore();
         return null;
       }
       return AuthSession(token: token, user: user);
-    } catch (_) {
-      throw const SessionValidationException();
+    } on SessionValidationException {
+      rethrow;
+    } catch (error, stack) {
+      Error.throwWithStackTrace(
+        SessionValidationException(classifySessionFailure(error)),
+        stack,
+      );
     }
   }
 
@@ -335,14 +340,34 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
   }
 
   @override
-  Future<void> signOut() async {
+  Future<void> signOut() => _signOut();
+
+  @override
+  Future<void> discardSession() => _signOut(limit: serverSignOutTimeout);
+
+  Future<void> _signOut({Duration? limit}) async {
     ++_generation;
-    try {
-      await service.signOut();
-    } catch (_) {
-      // Best-effort server sign-out; always clear the local token below.
+    if (sessionStore.currentToken != null) {
+      try {
+        final request = service.signOut();
+        await (limit == null ? request : request.timeout(limit));
+      } catch (error, stack) {
+        onSessionFailure?.call(
+          classifySessionFailure(
+            error,
+            stage: SessionFailureStage.serverSignOut,
+          ),
+          stack,
+        );
+      }
     }
-    await sessionStore.clear();
+    await _clearStore();
+  }
+
+  @override
+  Future<void> resetSecureStorage() {
+    ++_generation;
+    return _stored(SessionFailureStage.storageReset, sessionStore.reset);
   }
 
   @override
@@ -354,9 +379,6 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
     }
     final verifier = Pkce.generateCodeVerifier();
     final challenge = Pkce.deriveCodeChallenge(verifier);
-    // Resolved once per attempt: the redirect registered with the server and the
-    // callback the browser session intercepts must be the same URL, and the
-    // answer depends on a browser the user can update between attempts.
     final callbackUrl = await AppConfig.resolveOauthCallbackUrl(
       browserCapabilities,
     );
@@ -367,30 +389,14 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
         callbackUrl: callbackUrl,
       );
     } on PlatformException catch (e) {
-      // The browser could not hand the callback back. Without this the raw
-      // platform error escaped and the sign-in screen showed nothing
-      // actionable, which is how an unsupported browser looked like a hang.
       throw AuthException(_messageForBrowserFailure(e));
     }
     try {
-      if (callback == null) return null; // user cancelled the browser flow
+      if (callback == null) return null;
       final params = Uri.parse(callback).queryParameters;
       final error = params['error'];
       if (error != null) {
-        // The user backed out at the provider's consent screen. That is the
-        // same intent as dismissing the browser tab, which returns null above,
-        // so it must not surface as an error the way a real failure does.
-        //
-        // Caveat for triage: OAuth spells this "the resource owner *or
-        // authorization server* denied the request", and the second case is not
-        // a cancellation — Google returns it for an app in Testing status when
-        // the signer is not a listed tester, GitHub for org-restricted OAuth
-        // apps. Those users get a silent no-op here, so a "the button does
-        // nothing" report is most likely this. Telling them apart needs the
-        // server to forward a sanitized `error_description`, which it does not.
         if (error == 'access_denied') return null;
-        // A 2FA-enabled account is not a failure: the server issues a challenge
-        // token so the user can submit a TOTP/backup code via completeTwoFactor.
         if (error == 'two_factor_required') {
           final challengeToken = params['challenge'];
           if (challengeToken != null && challengeToken.isNotEmpty) {
@@ -408,8 +414,6 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
           'Sign-in did not complete. Please try again.',
         );
       }
-      // Exchange the one-time code (bound to our PKCE verifier) for the bearer
-      // token. An intercepted deep-link code is useless without the verifier.
       final session = await _exchangeAndPersist(code, verifier, generation);
       return SocialSignInSuccess(session);
     } on ApiException catch (e) {
@@ -422,20 +426,13 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
     final generation = ++_generation;
     final verifier = Pkce.generateCodeVerifier();
     final challenge = Pkce.deriveCodeChallenge(verifier);
-    // Replay protection binds the Apple identity token to a nonce we keep
-    // secret. Apple echoes whatever we pass as its `nonce` into the token's
-    // readable `nonce` claim verbatim, so we send it the SHA-256 HASH of a
-    // random raw nonce and forward the RAW nonce to the backend, which re-hashes
-    // it before Better Auth's direct claim compare. Because only the hash rides
-    // inside the token, an attacker who captures the identity token cannot
-    // recover the raw nonce to replay it. (See design.md nonce note.)
     final rawNonce = Pkce.generateCodeVerifier();
     final hashedNonce = Pkce.sha256Hex(rawNonce);
     try {
       final credential = await appleCredentialProvider.getCredential(
         nonce: hashedNonce,
       );
-      if (credential == null) return null; // user cancelled the native sheet
+      if (credential == null) return null;
       final result = await service.appleNativeSignIn(
         identityToken: credential.identityToken,
         nonce: rawNonce,
@@ -464,8 +461,6 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
   }) async {
     final generation = ++_generation;
     try {
-      // Verify the TOTP/backup code (bound to our PKCE verifier), then feed the
-      // returned one-time code into the same exchange path as a direct sign-in.
       final exchangeCode = await service.verifyTwoFactor(
         challenge: challenge,
         verifier: verifier,
@@ -477,11 +472,6 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
     }
   }
 
-  /// Exchanges the one-time [code] (bound to the PKCE [verifier]) for the bearer
-  /// token, persists it (plus any 2FA proof) so the [ApiClient]'s bearer
-  /// provider can authenticate [AuthApiService.currentUser], and validates the
-  /// session. Temporary validation failures retain credentials for restoration;
-  /// only a validated session may be returned to the caller.
   Future<AuthSession> _exchangeAndPersist(
     String code,
     String verifier,
@@ -493,9 +483,12 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
       codeVerifier: verifier,
     );
     if (generation != _generation) throw const SessionValidationException();
-    await sessionStore.save(
-      exchange.token,
-      twoFactorProof: exchange.twoFactorProof,
+    await _stored(
+      SessionFailureStage.storageWrite,
+      () => sessionStore.save(
+        exchange.token,
+        twoFactorProof: exchange.twoFactorProof,
+      ),
     );
     final session = await _validate(exchange.token, generation);
     if (session == null) {
@@ -504,9 +497,6 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
     return session;
   }
 
-  /// The server route that starts the OAuth flow inside the in-app browser, so
-  /// the CSRF state cookie is set in the same session that completes it. The
-  /// PKCE [codeChallenge] binds the resulting exchange code to this app.
   static String _oauthStartUrl(
     SocialProvider provider,
     String codeChallenge,
@@ -526,20 +516,9 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
         'up to date, then try again.';
   }
 
-  /// Turns the server's `?error=<code>` deep-link result into something the
-  /// user can act on.
-  ///
-  /// Every code used to collapse into "Could not sign in", which is the least
-  /// useful thing to tell someone whose sign-in was simply too slow — they had
-  /// no way to know retrying would work. The server deliberately keeps
-  /// `invalid_flow` opaque about *which* check rejected the flow (expired,
-  /// already completed, nonce mismatch), so this message names the causes a
-  /// user can do something about rather than claiming a specific one.
   static String _messageForOAuthError(String error) {
     switch (error.toLowerCase()) {
       case 'two_factor_required':
-        // Reached only if the server omitted a challenge token (older backend);
-        // the interactive TOTP flow handles the normal case upstream.
         return 'Two-factor authentication is not yet supported in the app. '
             'Please sign in on the web for now.';
       case 'provider_unavailable':
@@ -548,20 +527,8 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
         return 'Sign-in timed out or was interrupted. Please try again.';
       case 'no_session':
         return 'Sign-in did not complete. Please try again.';
-      // Closed sign-up refused a new account (CAN-8123).
       case 'sign_up_closed':
         return signUpClosedMessage;
-      // `access_denied` never reaches here — signInWithSocial returns null for
-      // it, because a deliberate cancellation is not a failure.
-      //
-      // `invalid_redirect` is also server-originated, but it means the callback
-      // target failed re-validation — misconfiguration or tampering, not
-      // something the user can act on — so it deliberately falls through.
-      //
-      // This default is load-bearing and must stay: the server passes through
-      // any `[a-z0-9_]{1,64}` provider slug, so the switch can never be
-      // exhaustive over `server_error`, `temporarily_unavailable`,
-      // `consent_required`, and friends.
       default:
         return 'Could not sign in. Please try again.';
     }

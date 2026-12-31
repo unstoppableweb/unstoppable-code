@@ -1,17 +1,5 @@
-/// Identity-first slash search and the capped first view, ported from
-/// `packages/ui-rich/src/plugins/commandSearch.ts`,
-/// `commandSearchIdentity.ts` and `commandPresentation.ts`.
-///
-/// Both implementations assert `test/fixtures/slash-search-vectors.json`, so
-/// a rule change updates the TypeScript contract, those vectors and this port
-/// together.
-///
-/// Shared with Remote Control. Computer Connect also has the Rust port in
-/// cc-domain::composer (search), checked against the same vectors; keep
-/// both in step until cleanup C5.
 library;
 
-/// The searchable fields of one row.
 typedef ComposerSearchFields = ({
   String name,
   String? displayName,
@@ -22,10 +10,8 @@ typedef ComposerSearchFields = ({
   bool available,
 });
 
-/// Command rows shown before Show all for a typed search.
 const int kSlashResultLimit = 8;
 
-/// Command rows shown per presentation group before Show all.
 const int kSlashGroupLimit = 5;
 
 const int _memberStrength = 3;
@@ -61,7 +47,6 @@ const Set<String> _stopwords = {
   'please',
 };
 
-/// Trims, lowercases and strips at most one leading `/` or `$`.
 String normalizeSearchText(String? value) {
   if (value == null) return '';
   final lowered = value.trim().toLowerCase();
@@ -133,8 +118,6 @@ List<_Identity> _identities(ComposerSearchFields fields) {
   ];
 }
 
-/// Whether [a] and [b] differ by one insertion, deletion, substitution or
-/// adjacent transposition.
 bool isOneEditApart(String a, String b) {
   if (a == b) return false;
   final delta = a.length - b.length;
@@ -157,7 +140,6 @@ bool isOneEditApart(String a, String b) {
   return rest(longer, start + 1) == rest(shorter, start);
 }
 
-/// Shortest span holding [query] as an ordered subsequence of [text].
 int? _subsequenceSpan(String text, String query) {
   if (query.isEmpty) return null;
   int? best;
@@ -255,12 +237,6 @@ _Match? _matchRow(ComposerSearchFields fields, _Query query) {
   return best;
 }
 
-/// Identity-first ranking across [items]. An empty query keeps every item in
-/// order. Five primary tiers match identity exact, prefix, substring/tokens,
-/// one-edit typos and whole description words. Typos prefer fewer unmatched
-/// identity tokens before enablement. Single-word description matches are
-/// fallback only. Multi-token identity subsequences are a last resort only
-/// when all five primary tiers miss (the `ecom-debbuger` golden).
 List<T> searchComposerItems<T>(
   List<T> items,
   String query,
@@ -302,9 +278,6 @@ List<T> searchComposerItems<T>(
   ];
 }
 
-/// Admits at most [total] rows and at most [perGroup] rows per group key,
-/// counted across repeated runs of a group, in ranked order. Later groups
-/// fill slots skipped by a full group.
 ({List<T> visible, int hiddenCount}) limitSlashResults<T>(
   List<T> rows,
   String Function(T row) groupKey, {
@@ -328,7 +301,6 @@ List<T> searchComposerItems<T>(
   return (visible: visible, hiddenCount: rows.length - visible.length);
 }
 
-/// Splits rows into contiguous same-group runs without reordering them.
 List<({String key, int occurrence, List<T> rows})> groupContiguousRuns<T>(
   List<T> rows,
   String Function(T row) groupKey,

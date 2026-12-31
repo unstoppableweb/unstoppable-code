@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 import 'app_route_scope.dart';
 
-/// One navigator for the selected content, retained across compact and split
-/// layouts. The outer shell owns navigation chrome, not the detail routes.
 class HomeDetailPane extends StatefulWidget {
   const HomeDetailPane({
     super.key,
@@ -26,12 +24,8 @@ class HomeDetailPaneState extends State<HomeDetailPane> {
     });
   });
 
-  /// Replace nested detail without an exit animation. Wait only for widget
-  /// disposal so outgoing visibility cleanup cannot hide the new chat.
   Future<void> reset() async {
     final pending = _routes.pendingDisposals;
-    // Selecting another destination replaces detail, rather than animating
-    // through the screens underneath its outgoing routes.
     for (final route in _routes.activeDetails.reversed) {
       navigator.currentState?.removeRoute(route);
     }
@@ -67,7 +61,6 @@ class _RootContent extends InheritedWidget {
       content != oldWidget.content;
 }
 
-/// Keeps retiring routes until their overlays have finished disposing too.
 class _DetailRoutes extends RouteObserver<ModalRoute<Object?>> {
   _DetailRoutes(this.onChanged);
   final VoidCallback onChanged;

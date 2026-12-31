@@ -11,34 +11,8 @@ import 'package:mobile/ui/features/home/home_tab.dart';
 import 'package:mobile/ui/core/navigation/home_computers.dart';
 import 'package:mobile/ui/core/widgets/computer_status_dot.dart';
 import 'package:mobile/ui/core/orchestrator_name.dart';
+import 'home_waiting_count.dart';
 
-/// Chat-style side navigation panel for the authenticated mobile app.
-///
-/// The brand title is the list's first row and scrolls with it. The optional
-/// [contextRow] follows it, above the destination rows (CAN-4429). The list runs
-/// edge to edge, under the status and navigation bars; a short scrim dims the
-/// status bar strip so rows passing beneath it stay out of the way.
-///
-/// Rendered by [HomeShell] as the base layer of its slide-behind menu: the
-/// panel is pinned underneath the main content, which slides aside to reveal
-/// it. Closing happens by tapping or dragging the content card, so the panel
-/// itself carries no close affordance.
-///
-/// [HomeTab.chat] and [HomeTab.account] never get a row. Their entry points
-/// are pinned along the bottom edge above the list and stay put while the rows
-/// scroll underneath: the Settings button, which opens Settings, on the right,
-/// and, only for a host without [computers], the Chat button on the left
-/// (CAN-2930); with computers, a computer row opens Home. Members, the only
-/// one of the [settingsHomeTabs], gets no row either; Settings lists it
-/// (CAN-3558).
-///
-/// The menu switches computers and organizations (CAN-10067): the
-/// [contextHomeTabs] (Timeline and Statistics) sit directly under the context
-/// row they are scoped to; then a Computers section lists [computers] with
-/// their connection, and a tap shows that computer on Home. Everything about
-/// one computer lives on its Home: its Orchestrator is Home's composer and
-/// its custom Bots are Home's Bot strip, so the menu has no row for either.
-/// Recent chats live on Home.
 class HomeNavigationDrawer extends StatelessWidget {
   const HomeNavigationDrawer({
     required this.tabs,
@@ -50,46 +24,35 @@ class HomeNavigationDrawer extends StatelessWidget {
     this.onConnectComputer,
     this.onNewChat,
     this.onOpenSettings,
+    this.decisionsWaiting = 0,
     super.key,
   });
 
   final List<HomeTab> tabs;
 
-  /// The workspace context control, between the wordmark and the destination
-  /// rows (CAN-4429); null omits it.
   final Widget? contextRow;
 
-  /// The highlighted tab; null while a recent chat is showing instead.
   final HomeTab? selectedTab;
   final ValueChanged<HomeTab> onSelected;
 
-  /// Saved computers; null leaves the Computers section out.
   final List<HomeComputer>? computers;
 
-  /// Shows the tapped computer on Home.
   final ValueChanged<String>? onSelectComputer;
 
-  /// Opens Home to connect a computer, offered while none is saved.
   final VoidCallback? onConnectComputer;
 
-  /// Opens a new chat from the pinned Chat button; null hides the button.
   final VoidCallback? onNewChat;
 
-  /// Opens Settings from the pinned Settings button; null hides the button.
   final VoidCallback? onOpenSettings;
 
-  /// Gap between the pinned buttons and the drawer's side and bottom safe
-  /// edges.
+  final int decisionsWaiting;
+
   static const double _pinnedInset = 32;
 
-  /// Height of the pinned button row; both buttons clear the 44px touch-target
-  /// floor, like `CanopyButton`.
   static const double _pinnedHeight = 48;
 
   bool get _hasPinnedRow => onNewChat != null || onOpenSettings != null;
 
-  /// Shared with the shell behind the rounded content card, so its exposed
-  /// corners blend into the menu even beyond the panel's bounds.
   static Color backgroundColorOf(BuildContext context) {
     final theme = Theme.of(context);
     return theme.brightness == Brightness.dark
@@ -97,8 +60,6 @@ class HomeNavigationDrawer extends StatelessWidget {
         : theme.colorScheme.surface;
   }
 
-  /// How far the top scrim reaches past the status bar, just enough to ease
-  /// rows into the dimmed strip instead of cutting them off at its edge.
   static const double _topScrimOverhang = 16;
 
   @override
@@ -107,11 +68,7 @@ class HomeNavigationDrawer extends StatelessWidget {
     final insets = MediaQuery.paddingOf(context);
     return Material(
       key: const ValueKey('home-navigation-drawer'),
-      // Pure black in dark mode, like the reference, so the panel reads as
-      // the lowest layer under the tinted content card.
       color: background,
-      // Rows scroll edge to edge, under the status and navigation bars; the
-      // list pads its content by those insets instead.
       child: SafeArea(
         top: false,
         right: false,
@@ -119,8 +76,6 @@ class HomeNavigationDrawer extends StatelessWidget {
         child: Stack(
           children: [
             Positioned.fill(
-              // Ink from the selected row paints on the nearest Material,
-              // so this one keeps it clipped to the scrolling list.
               child: Material(
                 type: MaterialType.transparency,
                 clipBehavior: Clip.hardEdge,
@@ -128,7 +83,6 @@ class HomeNavigationDrawer extends StatelessWidget {
               ),
             ),
             if (insets.top > 0)
-              // Dims rows as they scroll under the status bar.
               Positioned(
                 key: const ValueKey('home-navigation-drawer-top-scrim'),
                 left: 0,
@@ -148,8 +102,6 @@ class HomeNavigationDrawer extends StatelessWidget {
                 ),
               ),
             if (_hasPinnedRow) ...[
-              // Fades rows out as they scroll under the pinned buttons and
-              // the navigation bar below them.
               Positioned(
                 left: 0,
                 right: 0,
@@ -192,8 +144,6 @@ class HomeNavigationDrawer extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     return ListView(
-      // Starts below the status bar, and leaves room for the last row to
-      // scroll clear of the pinned buttons and the navigation bar.
       padding: EdgeInsets.fromLTRB(
         8,
         insets.top,
@@ -201,7 +151,6 @@ class HomeNavigationDrawer extends StatelessWidget {
         insets.bottom + (_hasPinnedRow ? _pinnedHeight + _pinnedInset * 2 : 16),
       ),
       children: [
-        // The brand title is the first row, so it scrolls away with the list.
         Padding(
           key: const ValueKey('home-navigation-brand'),
           padding: const EdgeInsets.fromLTRB(12, 16, 12, 24),
@@ -230,7 +179,7 @@ class HomeNavigationDrawer extends StatelessWidget {
           },
         ),
         ?contextRow,
-        for (final tab in contextHomeTabs)
+        for (final tab in [...contextHomeTabs, ...accountHomeTabs])
           if (tabs.contains(tab)) _tabRow(context, tab),
         if (computers case final computers?) ...[
           _SectionHeader(
@@ -268,28 +217,28 @@ class HomeNavigationDrawer extends StatelessWidget {
       glyph: glyphFor(tab),
       label: labelFor(tab),
       selected: tab == selectedTab,
+      count: tab == HomeTab.decisions ? decisionsWaiting : 0,
       onTap: () => onSelected(tab),
     ),
   );
 
-  /// The destination's name, shared with Settings' rows for the
-  /// [settingsHomeTabs]. The Orchestrator's is the selected computer's name
-  /// for it, when known (CAN-10102).
   static String labelFor(HomeTab tab, {String? orchestratorName}) =>
       switch (tab) {
         HomeTab.activity => 'Timeline',
         HomeTab.usage => 'Statistics',
+        HomeTab.decisions => 'Decisions',
+        HomeTab.artifacts => 'Artifacts',
         HomeTab.members => 'Members',
         HomeTab.advisor => orchestratorDisplayName(orchestratorName),
         HomeTab.account => 'Settings',
         HomeTab.chat => 'Chat',
       };
 
-  /// The destination's glyph, shared with Settings' rows for the
-  /// [settingsHomeTabs].
   static CanopyGlyph glyphFor(HomeTab tab) => switch (tab) {
     HomeTab.activity => CanopyGlyph.electrocardiogram,
     HomeTab.usage => CanopyGlyph.stackedBarChart,
+    HomeTab.decisions => CanopyGlyph.squareChecklist,
+    HomeTab.artifacts => CanopyGlyph.files,
     HomeTab.members => CanopyGlyph.userGroup,
     HomeTab.advisor => CanopyGlyph.orbit,
     HomeTab.account => CanopyGlyph.settingsGear2,
@@ -297,21 +246,20 @@ class HomeNavigationDrawer extends StatelessWidget {
   };
 }
 
-/// One destination row in the drawer: a design-system glyph on a tile and
-/// an emphasized label. The current destination sits on an accent wash with
-/// an accent tile.
 class HomeNavigationDrawerRow extends StatelessWidget {
   const HomeNavigationDrawerRow({
     required this.glyph,
     required this.label,
     required this.selected,
     required this.onTap,
+    this.count = 0,
     super.key,
   });
 
   final CanopyGlyph glyph;
   final String label;
   final bool selected;
+  final int count;
   final VoidCallback onTap;
 
   @override
@@ -324,13 +272,11 @@ class HomeNavigationDrawerRow extends StatelessWidget {
       onTap: onTap,
       leading: _DrawerGlyphTile(selected: selected, child: icon),
       title: label,
+      trailing: count > 0 ? HomeWaitingCount(count: count) : null,
     );
   }
 }
 
-/// The drawer's row surface: a pressable rounded row with a 32px leading
-/// tile, a title and an optional subtitle. Selection paints the accent wash
-/// and is announced.
 class _DrawerRowSurface extends StatelessWidget {
   const _DrawerRowSurface({
     required this.selected,
@@ -338,6 +284,7 @@ class _DrawerRowSurface extends StatelessWidget {
     required this.leading,
     required this.title,
     this.subtitle,
+    this.trailing,
   });
 
   final bool selected;
@@ -345,6 +292,7 @@ class _DrawerRowSurface extends StatelessWidget {
   final Widget leading;
   final String title;
   final String? subtitle;
+  final Widget? trailing;
 
   static const double _radius = 14;
 
@@ -404,6 +352,10 @@ class _DrawerRowSurface extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (trailing case final trailing?) ...[
+                    const SizedBox(width: 8),
+                    trailing,
+                  ],
                 ],
               ),
             ),
@@ -414,7 +366,6 @@ class _DrawerRowSurface extends StatelessWidget {
   }
 }
 
-/// A row's 32px leading tile: neutral at rest, accent when selected.
 class _DrawerGlyphTile extends StatelessWidget {
   const _DrawerGlyphTile({required this.selected, required this.child});
 
@@ -439,7 +390,6 @@ class _DrawerGlyphTile extends StatelessWidget {
   }
 }
 
-/// A section heading above a group of menu rows.
 class _SectionHeader extends StatelessWidget {
   const _SectionHeader({super.key, required this.label});
   final String label;
@@ -459,8 +409,6 @@ class _SectionHeader extends StatelessWidget {
   );
 }
 
-/// One saved computer: its status dot, name and what it is doing. The
-/// computer Home shows is highlighted.
 class _ComputerRow extends StatelessWidget {
   const _ComputerRow({super.key, required this.computer, this.onTap});
   final HomeComputer computer;
@@ -472,7 +420,6 @@ class _ComputerRow extends StatelessWidget {
     onTap: onTap,
     leading: _DrawerGlyphTile(
       selected: computer.selected,
-      // The dot reserves a gap after itself; balance it to center the dot.
       child: Padding(
         padding: const EdgeInsetsDirectional.only(start: ComputerStatusDot.gap),
         child: ComputerStatusDot.ringed(status: computer.status),
@@ -483,7 +430,6 @@ class _ComputerRow extends StatelessWidget {
   );
 }
 
-/// The drawer's pinned new-chat action, using the shared primary-action colors.
 class _NewChatButton extends StatelessWidget {
   const _NewChatButton({required this.onPressed});
 
@@ -493,8 +439,6 @@ class _NewChatButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     final label = HomeNavigationDrawer.labelFor(HomeTab.chat);
-    // One node named for the action; it carries the tap itself because
-    // excluding the children also drops the InkWell's semantic action.
     return Semantics(
       button: true,
       label: 'New chat',
@@ -535,7 +479,6 @@ class _NewChatButton extends StatelessWidget {
   }
 }
 
-/// The drawer's pinned Settings button opens [HomeTab.account].
 class _SettingsButton extends StatelessWidget {
   const _SettingsButton({required this.onPressed});
 

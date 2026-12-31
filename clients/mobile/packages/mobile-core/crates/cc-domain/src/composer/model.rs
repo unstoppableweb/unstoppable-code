@@ -1,16 +1,9 @@
-//! One model catalog row (`ModelOption`, `data/models/chat_message.dart`),
-//! an Agent's supported models (`AgentCatalogSelection`,
-//! `agent_catalog_selection.dart`) and the host's provider availability
-//! (`ProviderAvailability`). Parsed from desktop values with Dart's
-//! lenient `fromJson` rules: a field of the wrong type reads as absent.
 use crate::chat::trim;
 use crate::dart::{Dv, DvMap};
 
-/// `kThinkingLevelOrder`: canonical effort levels, weakest first.
 pub const THINKING_LEVEL_ORDER: [&str; 7] =
     ["off", "low", "medium", "high", "xhigh", "max", "ultra"];
 
-/// Execution harnesses an Agent's supported model may name.
 const AGENT_HARNESSES: [&str; 6] = [
     "claude",
     "codex",
@@ -20,8 +13,6 @@ const AGENT_HARNESSES: [&str; 6] = [
     "antigravity",
 ];
 
-/// An ordered `Map<String, V>` with Dart's literal semantics: a repeated
-/// key keeps its first position and takes the last value.
 pub fn put<V>(pairs: &mut Vec<(String, V)>, key: &str, value: V) {
     match pairs.iter_mut().find(|(k, _)| k == key) {
         Some(entry) => entry.1 = value,
@@ -29,28 +20,22 @@ pub fn put<V>(pairs: &mut Vec<(String, V)>, key: &str, value: V) {
     }
 }
 
-/// `map[key]` of an ordered map.
 pub fn lookup<'a, V>(pairs: &'a [(String, V)], key: Option<&str>) -> Option<&'a V> {
     let key = key?;
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-/// `AgentCatalogSelection`: absent is an older host; empty is a checked,
-/// unsupported combination.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentSelection {
     pub preferred_model: Option<String>,
-    /// Model id -> the harnesses that run it, in the host's order.
     pub supported_models: Vec<(String, Vec<String>)>,
 }
 
 impl AgentSelection {
-    /// `AgentCatalogSelection.concrete`.
     pub fn concrete(value: &Dv) -> bool {
         value.as_str().is_some_and(concrete_str)
     }
 
-    /// `AgentCatalogSelection.read`.
     pub fn read(value: &Dv) -> Self {
         let empty = Self::default();
         let Dv::Map(map) = value else {
@@ -96,13 +81,11 @@ impl AgentSelection {
         }
     }
 
-    /// `supportedModels[model]`.
     pub fn supports(&self, model: Option<&str>) -> Option<&Vec<String>> {
         lookup(&self.supported_models, model)
     }
 }
 
-/// `AgentCatalogSelection.concrete` of a string.
 pub fn concrete_str(value: &str) -> bool {
     !trim(value).is_empty()
         && value != "auto"
@@ -111,14 +94,11 @@ pub fn concrete_str(value: &str) -> bool {
         && !value.starts_with('$')
 }
 
-/// `ModelOption`: one row of the composer's model catalog.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelOption {
     pub id: String,
     pub label: String,
-    /// The owning provider (`claude`, `codex`, `ollama`, `cursor`, ...).
     pub provider: String,
-    /// `model` or `agent`.
     pub kind: String,
     pub available: bool,
     pub description: Option<String>,
@@ -126,9 +106,7 @@ pub struct ModelOption {
     pub vendor: Option<String>,
     pub extra_charge_only: bool,
     pub extra_charge_message: Option<String>,
-    /// Declared levels, exactly as sent; `None` when omitted.
     pub supported_thinking_levels: Option<Vec<String>>,
-    /// Legacy levels; `None` when omitted.
     pub thinking_levels: Option<Vec<String>>,
     pub harness_thinking_levels: Vec<(String, Vec<String>)>,
     pub harness_providers: Vec<(String, String)>,
@@ -157,7 +135,6 @@ fn bool_or_null(value: &Dv) -> Option<bool> {
     }
 }
 
-/// `_thinkingLevelsFromJson`: known levels of a list; `None` otherwise.
 fn levels_from(value: &Dv) -> Option<Vec<String>> {
     let items = value.elements()?;
     Some(
@@ -170,7 +147,6 @@ fn levels_from(value: &Dv) -> Option<Vec<String>> {
     )
 }
 
-/// The `harnessChoices` maps (`whereType<Map>`).
 fn choices(json: &DvMap) -> Vec<&DvMap> {
     match json.get("harnessChoices") {
         Dv::List(items) => items
@@ -185,7 +161,6 @@ fn choices(json: &DvMap) -> Vec<&DvMap> {
 }
 
 impl ModelOption {
-    /// A row with every optional field empty (Dart's constructor defaults).
     pub fn new(id: &str, label: &str, provider: &str, kind: &str, available: bool) -> Self {
         Self {
             id: id.to_owned(),
@@ -217,7 +192,6 @@ impl ModelOption {
         }
     }
 
-    /// `ModelOption.fromJson`.
     pub fn from_json(json: &DvMap) -> Self {
         let id = string_or_null(json.get("id")).unwrap_or_default();
         let mut harness_thinking_levels = Vec::new();
@@ -281,7 +255,6 @@ impl ModelOption {
             harness: string_or_null(json.get("harness")),
             family: string_or_null(json.get("family")),
             family_label: string_or_null(json.get("familyLabel")),
-            // `num value when value.isFinite && value > 0 => value.toInt()`.
             #[allow(clippy::cast_possible_truncation)]
             context_window: json
                 .get("contextWindow")
@@ -297,13 +270,10 @@ impl ModelOption {
         }
     }
 
-    /// `harness ?? provider`.
     fn own_harness(&self) -> &str {
         self.harness.as_deref().unwrap_or(&self.provider)
     }
 
-    /// `forExecution`: keeps source identity and display facts while
-    /// choosing a compatible runtime.
     pub fn for_execution(&self, selection: &str, execution_harness: Option<&str>) -> Self {
         let native = execution_harness.is_none_or(|h| h == self.own_harness());
         Self {
@@ -353,8 +323,6 @@ impl ModelOption {
     }
 }
 
-/// `ProviderAvailability`: what the host projects of its providers'
-/// sign-in; `None` is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProviderAvailability {
     pub claude: Option<bool>,
@@ -365,7 +333,6 @@ pub struct ProviderAvailability {
 }
 
 impl ProviderAvailability {
-    /// `ProviderAvailability.fromJson`.
     pub fn from_json(json: &DvMap) -> Self {
         Self {
             claude: bool_or_null(json.get("claude")),
@@ -376,8 +343,6 @@ impl ProviderAvailability {
         }
     }
 
-    /// `isAvailable`: Claude, Codex and Ollama are optimistic when
-    /// unknown; Cursor and Copilot fail closed.
     pub fn is_available(&self, provider: &str) -> bool {
         match provider {
             "claude" => self.claude.unwrap_or(true),

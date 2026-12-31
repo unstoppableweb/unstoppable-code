@@ -5,20 +5,12 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// One action on an [InlineNotice].
 typedef InlineNoticeAction = ({
   String label,
   CanopyGlyph glyph,
   VoidCallback onPressed,
 });
 
-/// A compact inline notice above a list: a state the user should know about
-/// while they keep working (DESIGN.md, inline notices).
-///
-/// One neutral surface for every intent; the leading glyph carries the
-/// meaning. The [state] leads at the heavier weight, then the [explanation]
-/// in the tertiary ink on the same line, with optional actions below so long
-/// copy and larger text never squeeze them.
 class InlineNotice extends StatelessWidget {
   const InlineNotice({
     super.key,

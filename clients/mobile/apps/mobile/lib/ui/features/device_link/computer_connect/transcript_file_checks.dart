@@ -7,21 +7,6 @@ import 'package:mobile/ui/core/file_viewer/file_viewer_source.dart';
 import 'package:mobile/ui/core/widgets/transcript_file_links.dart';
 import 'files_model.dart';
 
-/// Asks the computer whether the paths a computer chat's transcript shows as
-/// inline code name files in its worktree, so only real files become links.
-///
-/// Answers are kept per worktree: a found file for the session, a missing
-/// one for [missingFor] (an agent may create it later), and a failed check
-/// for [failedFor]. A computer too old to resolve links is not asked again
-/// until the phone reconnects. At most [maxInFlight] checks run at once and
-/// [maxWaiting] wait; more answer false at once.
-///
-/// Listeners hear when unanswered paths are worth asking about again: when
-/// the computer comes back online, and when an overflowed queue drains after
-/// the computer answered at least one of its checks.
-///
-/// A found file stays linked for the session. If the agent deletes it later,
-/// tapping the link says the file wasn't found.
 class DeviceTranscriptFileChecks extends ChangeNotifier
     implements TranscriptFileCheck {
   DeviceTranscriptFileChecks({
@@ -42,10 +27,8 @@ class DeviceTranscriptFileChecks extends ChangeNotifier
 
   final ComputerFiles files;
 
-  /// The selected chat's worktree, read when a path is checked.
   final DeviceWorktreeRef? Function() ref;
 
-  /// Notifies when [online] may have changed.
   final Listenable connection;
   final bool Function() online;
   final DateTime Function() _now;
@@ -55,26 +38,18 @@ class DeviceTranscriptFileChecks extends ChangeNotifier
   final int maxWaiting;
   final int maxKept;
 
-  /// Insertion-ordered, oldest first. A found file maps to null; a missing
-  /// or failed one to when its answer expires.
   final _kept = <String, DateTime?>{};
   final _pending = <String, Future<bool>>{};
   final _waiting = Queue<void Function()>();
   int _inFlight = 0;
   bool _wasOnline = false;
 
-  /// The computer refused the resolve channel (an older desktop app).
   bool _outdatedHost = false;
 
-  /// A check answered false because the queue was full.
   bool _overflowed = false;
 
-  /// A check since the overflow got a real answer (found or missing), so
-  /// the computer is answering and the turned-away paths are worth asking.
   bool _answeredSinceOverflow = false;
 
-  /// Bumped by every reconnect; an answer from an earlier connection is
-  /// neither kept nor shared.
   int _connection = 0;
   bool _disposed = false;
 
@@ -83,9 +58,6 @@ class DeviceTranscriptFileChecks extends ChangeNotifier
     final returned = nowOnline && !_wasOnline;
     _wasOnline = nowOnline;
     if (!returned) return;
-    // The computer may have been updated, and nothing that failed while it
-    // was away is worth keeping, nor any check still waiting on the old
-    // connection.
     _connection++;
     _outdatedHost = false;
     _kept.removeWhere((_, expiresAt) => expiresAt != null);
@@ -140,14 +112,12 @@ class DeviceTranscriptFileChecks extends ChangeNotifier
     int connection,
   ) async {
     if (_inFlight >= maxInFlight) {
-      // A finishing check hands its slot straight to this one.
       final turn = Completer<void>();
       _waiting.add(turn.complete);
       await turn.future;
     } else {
       _inFlight++;
     }
-    // Only an answer from the current connection is kept.
     bool current() => connection == _connection;
     try {
       final found = await files.hasLinkedFile(worktree, path);
@@ -172,12 +142,9 @@ class DeviceTranscriptFileChecks extends ChangeNotifier
         _waiting.removeFirst()();
       } else {
         _inFlight--;
-        // Asking the turned-away paths again only helps while the computer
-        // answers; a computer that only fails would refill the queue.
         if (_inFlight == 0 && _overflowed && _answeredSinceOverflow) {
           _overflowed = false;
           _answeredSinceOverflow = false;
-          // Paths turned away while the queue was full can be asked now.
           scheduleMicrotask(() {
             if (!_disposed) notifyListeners();
           });

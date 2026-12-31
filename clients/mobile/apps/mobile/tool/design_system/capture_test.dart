@@ -1,9 +1,3 @@
-// Design system font references: deterministic before/after visual evidence.
-// From apps/mobile:
-// DESIGN_SYSTEM_STAGE=before flutter test tool/design_system/capture_test.dart --update-goldens
-// DESIGN_SYSTEM_STAGE=after flutter test tool/design_system/capture_test.dart --update-goldens
-// Run before production edits, then after. Default is after. Uses bundled fonts,
-// real navigation and widgets, no account or network. Captures light and dark.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -54,13 +48,6 @@ void main() {
       if (stage == 'before') return;
 
       for (final key in ['fonts', 'typography', 'code-markdown', 'progress']) {
-        // `progress` shows an `active` checklist step, which renders an
-        // indeterminate CircularProgressIndicator. That animation never
-        // settles, so `pumpAndSettle` would throw on its timeout. Pump a
-        // fixed frame budget on the test's fake clock instead: long enough
-        // to finish the route transition, and deterministic because the
-        // spinner lands on the same phase every run. The spinner is the
-        // interesting state to review, so it stays in the capture.
         final settles = key != 'progress';
         Future<void> advance() async {
           if (settles) {

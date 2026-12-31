@@ -6,8 +6,6 @@ import 'package:mobile/data/repositories/members_repository.dart';
 import 'package:mobile/data/services/api_client.dart';
 import 'package:mobile/ui/core/dispose_safe_notifier.dart';
 
-/// Manages state for the Members screen: the org member list, the viewer's
-/// permissions, the pending outgoing invites, and the invite action.
 final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
   MembersViewModel({required this.repository});
 
@@ -28,35 +26,25 @@ final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
       List.unmodifiable(_incomingInvitations);
   Object? get error => _error;
 
-  /// User-presentable copy for the most recent load failure, or null when
-  /// only generic copy is honest (5xx, transport). Never a raw exception dump.
   String? get errorMessage => presentableErrorMessage(_error);
 
   bool get isBusy => _isBusy;
   Object? get actionError => _actionError;
 
-  /// User-presentable copy for the most recent mutation failure, or null when
-  /// only generic copy is honest (5xx, transport). Never a raw exception dump.
   String? get actionErrorMessage => presentableErrorMessage(_actionError);
 
-  /// Whether the viewer may invite/manage members (ADMIN or OWNER).
   bool get canManageMembers {
     final role = _organization?.viewerRole;
     return role == OrganizationRole.admin || role == OrganizationRole.owner;
   }
 
-  /// Whether the viewer may grant the ADMIN role (OWNER only).
   bool get canGrantAdmin => _organization?.viewerRole == OrganizationRole.owner;
 
-  /// Whether the viewer may change member roles (OWNER only).
   bool get canChangeRoles =>
       _organization?.viewerRole == OrganizationRole.owner;
 
-  /// Whether the viewer may edit the usage-stats config (ADMIN+).
   bool get canEditUsageStatsConfig => canManageMembers;
 
-  /// Whether the viewer may remove [member]: they can manage members and
-  /// strictly outrank the target (excludes self and equal-rank owners).
   bool canRemove(OrganizationMember member) {
     final viewerRole = _organization?.viewerRole;
     if (viewerRole == null || !canManageMembers) return false;
@@ -69,16 +57,11 @@ final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
     OrganizationRole.member => 1,
   };
 
-  /// Loads the organization detail and pending invites together.
   Future<void> load() async {
     _isLoading = true;
     _error = null;
     notifyListenersSafe();
     try {
-      // Await all requests together so no future is orphaned: if one request
-      // throws, the others are still awaited rather than failing as an
-      // unhandled async error. `.wait` preserves each result's type, so no
-      // casts are needed.
       final (organization, invites, incoming) = await (
         repository.fetchOrganization(),
         repository.fetchPendingInvites(),
@@ -98,8 +81,6 @@ final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
     }
   }
 
-  /// Sends an invite and prepends it to [pendingInvites].  Rethrows on failure
-  /// so the caller can surface an error.
   Future<OutgoingInvite> submitInvite({
     required String email,
     required OrganizationRole role,
@@ -110,8 +91,6 @@ final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
     return invite;
   }
 
-  /// Runs [action] with busy + error bookkeeping, notifying on each edge.
-  /// Rethrows so callers can react (e.g. surface a snackbar) if needed.
   Future<void> _runAction(Future<void> Function() action) async {
     _isBusy = true;
     _actionError = null;
@@ -127,7 +106,6 @@ final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
     }
   }
 
-  /// Changes [memberId]'s role, replacing the org from the returned detail.
   Future<void> changeMemberRole(String memberId, OrganizationRole role) =>
       _runAction(() async {
         _organization = await repository.changeMemberRole(
@@ -136,12 +114,10 @@ final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
         );
       });
 
-  /// Removes [memberId], replacing the org from the returned detail.
   Future<void> removeMember(String memberId) => _runAction(() async {
     _organization = await repository.removeMember(memberId);
   });
 
-  /// Revokes an outgoing invite and drops it from [pendingInvites].
   Future<void> revokeInvite(String inviteId) => _runAction(() async {
     await repository.revokeInvite(inviteId);
     _pendingInvites = _pendingInvites
@@ -149,7 +125,6 @@ final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
         .toList(growable: false);
   });
 
-  /// Accepts an incoming invitation and drops it from [incomingInvitations].
   Future<void> acceptInvitation(String inviteId) => _runAction(() async {
     await repository.respondToInvitation(inviteId: inviteId, accept: true);
     _incomingInvitations = _incomingInvitations
@@ -157,7 +132,6 @@ final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
         .toList(growable: false);
   });
 
-  /// Declines an incoming invitation and drops it from [incomingInvitations].
   Future<void> declineInvitation(String inviteId) => _runAction(() async {
     await repository.respondToInvitation(inviteId: inviteId, accept: false);
     _incomingInvitations = _incomingInvitations
@@ -165,8 +139,6 @@ final class MembersViewModel extends ChangeNotifier with DisposeSafeNotifier {
         .toList(growable: false);
   });
 
-  /// Sets the usage-stats min role, then refetches the org detail so the new
-  /// value and `canViewUsageStats` are reflected (generated detail is immutable).
   Future<void> setUsageStatsMinRole(OrganizationRole role) =>
       _runAction(() async {
         await repository.setUsageStatsMinRole(role);

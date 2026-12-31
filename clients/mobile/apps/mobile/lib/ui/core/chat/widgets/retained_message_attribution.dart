@@ -3,8 +3,6 @@ import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Authorship retained on Portal child text parts. Ordinary messages have no
-/// such metadata and keep their existing presentation.
 class RetainedMessageAttribution extends StatelessWidget {
   const RetainedMessageAttribution({super.key, required this.message});
   final ChatMessage message;

@@ -1,6 +1,3 @@
-//! Computer Connect use cases. The public surface is [`api`]; [`ports`] is
-//! for the adapters in `cc-infra` and the composition root in `cc-core`.
-//! Everything else is crate-private.
 mod account;
 mod activity;
 pub mod api;
@@ -25,6 +22,7 @@ mod projects;
 mod push;
 mod saved;
 mod usage;
+mod visuals;
 mod worktrees;
 
 #[cfg(cc_scratch)]

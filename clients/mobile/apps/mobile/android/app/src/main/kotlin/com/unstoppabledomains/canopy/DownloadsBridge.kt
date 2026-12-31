@@ -19,18 +19,8 @@ import java.util.concurrent.RejectedExecutionException
 
 private const val DOWNLOADS_CHANNEL = "com.unstoppabledomains.canopy/downloads"
 
-/** Serves the files [DownloadsBridge] saves before Android 10 to other apps. */
 class DownloadsFileProvider : FileProvider()
 
-/**
- * `com.unstoppabledomains.canopy/downloads`: saves a file the phone
- * downloaded from a computer to the shared Downloads folder, and opens it in
- * the app the phone uses for its type.
- *
- * Android 10 and later save through MediaStore, which needs no storage
- * permission. Earlier releases keep the file in this app's own Downloads
- * folder and share it through [DownloadsFileProvider].
- */
 internal class DownloadsBridge(private val activity: Activity) {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -56,7 +46,6 @@ internal class DownloadsBridge(private val activity: Activity) {
                             }
                         }
                     } catch (_: RejectedExecutionException) {
-                        // The engine is being torn down.
                         result.error("SAVE_FAILED", "The app is closing", null)
                     }
                 }
@@ -68,6 +57,35 @@ internal class DownloadsBridge(private val activity: Activity) {
                         return@setMethodCallHandler
                     }
                     result.success(open(Uri.parse(saved), mimeType))
+                }
+                "openFile" -> {
+                    val path = call.argument<String>("path")
+                    val mimeType = call.argument<String>("mimeType")
+                    if (path == null || mimeType == null) {
+                        result.error("BAD_ARGS", "openFile needs path and mimeType", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        result.success(open(shared(File(path)), mimeType))
+                    } catch (error: IllegalArgumentException) {
+                        result.error("OPEN_FAILED", error.message, null)
+                    }
+                }
+                "closeFile" -> {
+                    val path = call.argument<String>("path")
+                    if (path == null) {
+                        result.error("BAD_ARGS", "closeFile needs path", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        activity.revokeUriPermission(
+                            shared(File(path)),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                        result.success(null)
+                    } catch (error: IllegalArgumentException) {
+                        result.error("CLOSE_FAILED", error.message, null)
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -85,7 +103,6 @@ internal class DownloadsBridge(private val activity: Activity) {
             saveToAppFolder(file, name)
         }
 
-    /** MediaStore renames the file when [name] is taken. */
     private fun saveToMediaStore(file: File, name: String, mimeType: String): Uri {
         val resolver = activity.contentResolver
         val values = ContentValues().apply {
@@ -118,18 +135,15 @@ internal class DownloadsBridge(private val activity: Activity) {
         try {
             file.copyTo(target)
         } catch (error: Exception) {
-            // A partial copy would take the name from the next attempt.
             target.delete()
             throw error
         }
-        return FileProvider.getUriForFile(
-            activity,
-            "${activity.packageName}.downloads",
-            target,
-        )
+        return shared(target)
     }
 
-    /** `name`, or `name (1).ext` and so on when it is taken. */
+    private fun shared(file: File): Uri =
+        FileProvider.getUriForFile(activity, "${activity.packageName}.downloads", file)
+
     private fun uniqueFile(folder: File, name: String): File {
         val dot = name.lastIndexOf('.')
         val stem = if (dot > 0) name.substring(0, dot) else name
@@ -143,7 +157,6 @@ internal class DownloadsBridge(private val activity: Activity) {
         return candidate
     }
 
-    /** False when no app on the phone opens [mimeType]. */
     private fun open(uri: Uri, mimeType: String): Boolean {
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, mimeType)

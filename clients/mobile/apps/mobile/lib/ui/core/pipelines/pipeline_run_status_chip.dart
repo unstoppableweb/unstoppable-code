@@ -2,8 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/activity/pipeline_run_display.dart';
 
-/// A run's status as a tinted pill: the run screen's header and the chat's
-/// Agent activity cards share it, so a status reads the same on both.
 class PipelineRunStatusChip extends StatelessWidget {
   const PipelineRunStatusChip({super.key, required this.status});
 

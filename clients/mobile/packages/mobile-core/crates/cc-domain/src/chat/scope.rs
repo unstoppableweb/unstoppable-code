@@ -1,5 +1,3 @@
-//! The tab list and decisions of one subscribed desktop scope
-//! (`DeviceChatScopeState`, `chats/scope_state.dart`).
 use super::bot::{BotIdentity, bot_identity};
 use super::{Thrown, cast_list, is_running, link_string, object, spread};
 use crate::dart::{Dv, DvMap};
@@ -7,14 +5,9 @@ use crate::dart::{Dv, DvMap};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScopeState {
     pub tabs: Vec<DvMap>,
-    /// `chatId` -> runtime, in Dart's insertion order.
     pub runtime: DvMap,
     pub questions: Vec<DvMap>,
     pub approvals: Vec<DvMap>,
-    /// The scope's Bot as the computer's Remote Control host projects it on
-    /// `chat:get-state` for a phone (display only); `None` for a chat
-    /// outside a Bot, an invalid value, or a computer that predates it.
-    /// Only a snapshot sets it; changes keep the last one.
     pub bot: Option<BotIdentity>,
 }
 
@@ -25,7 +18,6 @@ fn objects(value: &Dv) -> Result<Vec<DvMap>, Thrown> {
         .collect()
 }
 
-/// `(value as List? ?? []).map(deviceLinkObject)`.
 fn optional_objects(value: &Dv) -> Result<Vec<DvMap>, Thrown> {
     if value.is_null() {
         Ok(Vec::new())
@@ -51,12 +43,10 @@ impl ScopeState {
         Ok(())
     }
 
-    /// `tab(id)`; `None` is Dart's `{}`.
     pub fn tab(&self, id: &str) -> Option<&DvMap> {
         self.tabs.iter().find(|t| t.get("id").is_str(id))
     }
 
-    /// `pendingQuestions(id).length`.
     pub fn pending_questions(&self, id: &str) -> usize {
         self.questions
             .iter()

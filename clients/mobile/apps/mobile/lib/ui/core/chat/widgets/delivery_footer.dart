@@ -4,7 +4,6 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Delivery state and recovery actions for a local message awaiting the host.
 class DeliveryFooter extends StatelessWidget {
   const DeliveryFooter({
     super.key,

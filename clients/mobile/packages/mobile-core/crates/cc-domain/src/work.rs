@@ -1,14 +1,7 @@
-//! The composer's work drawer (architecture §3.6, P7): background tasks,
-//! queued messages, delegates, watchers, pull requests, GitHub runs and
-//! linked pipeline runs of one chat, ported from
-//! `device_link/work_drawer/projection.dart` and the observation rules of
-//! `DeviceWorkDrawerRepository.state`. Every word comes from the host's
-//! [`Words`] (`cc-app::copy::work`).
 use crate::chat::{ChatRef, ChatState};
 use crate::dart::{Dv, DvMap, is_space};
 use crate::pipelines::{Run, receipt_ids_of};
 
-/// `WorkGroup`, in the drawer's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkGroup {
     NeedsYou,
@@ -28,7 +21,6 @@ impl WorkGroup {
     ];
 }
 
-/// `WorkKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkKind {
     Agent,
@@ -42,7 +34,6 @@ pub enum WorkKind {
     Message,
 }
 
-/// `WorkTone`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkTone {
     Neutral,
@@ -54,7 +45,6 @@ pub enum WorkTone {
     Info,
 }
 
-/// `WorkAction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkAction {
     StopTask,
@@ -66,7 +56,6 @@ pub enum WorkAction {
     SteerQueued,
 }
 
-/// `WorkItem`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkItem {
     pub id: String,
@@ -76,8 +65,6 @@ pub struct WorkItem {
     pub subtitle: Option<String>,
     pub status: Option<String>,
     pub tone: WorkTone,
-    /// Facts in Dart's map order (a repeated label keeps its first place
-    /// and takes the last value).
     pub details: Vec<(String, String)>,
     pub action: Option<WorkAction>,
     pub action_id: Option<String>,
@@ -114,19 +101,17 @@ impl WorkItem {
     }
 }
 
-/// Every word the projection writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Word {
-    // workLabel
     Unknown,
     Succeeded,
     Failed,
     Running,
     Queued,
     NeedsInput,
-    // Queued messages
     QueuedMessage,
     SwitchProvider,
+    TryAgainWithCredits,
     WaitingBackgroundWork,
     WaitingCurrentStep,
     TryAgain,
@@ -139,7 +124,6 @@ pub enum Word {
     WaitingFor,
     BackgroundWorkToFinish,
     Attachments,
-    // Tasks
     BackgroundTask,
     Paused,
     Progress,
@@ -147,22 +131,17 @@ pub enum Word {
     Tokens,
     ToolCalls,
     Duration,
-    /// `{seconds}s`.
     Seconds,
-    // Delegates
     Delegate,
     NeedsApproval,
     Prompt,
     Model,
-    /// `{count} more delegate`, `{count} delegate` and the plurals.
     MoreDelegate,
     MoreDelegates,
     OneDelegate,
     Delegates,
-    /// `{count} running`, `{count} queued`.
     CountRunning,
     CountQueued,
-    // Watchers
     Watching,
     Trigger,
     Status,
@@ -172,7 +151,6 @@ pub enum Word {
     Resumes,
     SourceUnavailable,
     DeliveryFailed,
-    /// `Attempt {attempts}` and `Attempt {attempts}, next {next}`.
     Attempt,
     AttemptNext,
     ScheduledWakeup,
@@ -192,44 +170,34 @@ pub enum Word {
     Repository,
     ScheduledFor,
     Delay,
-    /// `{count} seconds`.
     CountSeconds,
     CheckInterval,
     AttemptLimit,
     Directory,
-    // Pull requests
     InMergeQueue,
-    /// `In merge queue · {position}`.
     InMergeQueueAt,
     Queue,
     BaseBranch,
     Added,
     Removed,
-    /// `+{count}`, `-{count}`.
     Plus,
     Minus,
     LastChecked,
-    /// `#{number} {title}`.
     PrTitle,
-    // GitHub runs
     Run,
-    /// `{name} #{number}` and `… · attempt {attempt}`.
     RunTitle,
     RunTitleAttempt,
     Cancelled,
     Completed,
-    // Pipelines
     Output,
 }
 
-/// The host's words: `words(word, args)` fills `{name}` placeholders.
 pub type Words<'a> = &'a dyn Fn(Word, &[(&str, &str)]) -> String;
 
 fn w(words: Words<'_>, word: Word) -> String {
     words(word, &[])
 }
 
-/// Ordered facts with Dart map semantics.
 #[derive(Default)]
 struct Details(Vec<(String, String)>);
 
@@ -255,7 +223,6 @@ impl Details {
 
 static EMPTY: std::sync::LazyLock<DvMap> = std::sync::LazyLock::new(DvMap::new);
 
-/// `workObject(value)`.
 pub fn object(value: &Dv) -> &DvMap {
     match value {
         Dv::Map(map) => map,
@@ -263,7 +230,6 @@ pub fn object(value: &Dv) -> &DvMap {
     }
 }
 
-/// `workRows(value)`.
 pub fn rows(value: &Dv) -> Vec<DvMap> {
     value
         .elements()
@@ -283,7 +249,6 @@ fn trim(text: &str) -> &str {
     text.trim_matches(is_space)
 }
 
-/// `workText(value)`: a string with something besides whitespace.
 pub fn text(value: &Dv) -> Option<String> {
     value
         .as_str()
@@ -291,7 +256,6 @@ pub fn text(value: &Dv) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `workLabel(value)`: a wire status in words.
 pub fn label(value: &Dv, words: Words<'_>) -> String {
     let raw = text(value).unwrap_or_else(|| w(words, Word::Unknown));
     let spaced = raw.replace(['_', '-'], " ");
@@ -305,9 +269,6 @@ pub fn label(value: &Dv, words: Words<'_>) -> String {
     }
 }
 
-/// `'${text[0].toUpperCase()}${text.substring(1)}'` over UTF-16 units with
-/// Dart's simple (one-to-one) case mapping: a character outside the BMP,
-/// or one whose uppercase is several characters (`ß`), is left as it is.
 fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -325,13 +286,11 @@ fn capitalize(text: &str) -> String {
     }
 }
 
-/// `watcherMatches(row, chat)`.
 pub fn watcher_matches(row: &DvMap, chat: &ChatRef) -> bool {
     let destination = object(row.get("destination"));
     chat.matches_scope(destination) && destination.get("chatId").is_str(&chat.id)
 }
 
-/// `followingWatcher(row)`.
 fn following(row: &DvMap) -> bool {
     row.get("status").is_str("active")
         || (row.get("status").is_str("firing")
@@ -339,10 +298,6 @@ fn following(row: &DvMap) -> bool {
                 || row.get("trigger").is_str("github_pull_requests_changed")))
 }
 
-/// `workGithubUrl(value)`: an `https://github.com` URL without user info
-/// or an explicit non-default port, as `Uri.parse(..).toString()` prints it
-/// (lowercased scheme and host, the default port dropped, dot segments
-/// removed, percent-encoding normalized); anything else is dropped.
 pub fn github_url(value: &Dv) -> Option<String> {
     let text = value.as_str()?;
     let colon = text.find(':')?;
@@ -356,7 +311,6 @@ pub fn github_url(value: &Dv) -> Option<String> {
         return None;
     }
     let host = match authority.split_once(':') {
-        // `Uri` drops the scheme's default port; any other is explicit.
         Some((host, port)) if port.is_empty() || port.trim_start_matches('0') == "443" => host,
         Some(_) => return None,
         None => authority,
@@ -374,7 +328,6 @@ pub fn github_url(value: &Dv) -> Option<String> {
         None => (before_fragment, None),
     };
     let mut out = String::from("https://github.com");
-    // `Uri` reads a backslash in the path as a slash.
     let path = path.replace('\\', "/");
     out.push_str(&remove_dot_segments(&normalize_component(&path, b"/:@")));
     if let Some(query) = query {
@@ -392,10 +345,6 @@ fn unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
-/// `Uri`'s component normalization: an escape of an unreserved byte is
-/// decoded, other escapes get uppercase hex, and bytes outside the
-/// component's characters (unreserved, sub-delims and `extra`) are
-/// percent-encoded as UTF-8.
 fn normalize_component(text: &str, extra: &[u8]) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -431,7 +380,6 @@ fn normalize_component(text: &str, extra: &[u8]) -> String {
     out
 }
 
-/// RFC 3986 `remove_dot_segments` (`Uri._removeDotSegments`).
 fn remove_dot_segments(path: &str) -> String {
     if !path.contains('.') {
         return path.to_owned();
@@ -461,19 +409,16 @@ fn remove_dot_segments(path: &str) -> String {
     out
 }
 
-/// What one chat's drawer reads.
 pub struct Inputs<'a> {
     pub chat: &'a ChatState,
     pub tasks: &'a [DvMap],
     pub watchers: &'a [DvMap],
     pub delegations: &'a [DvMap],
-    /// `pipelines.runs(chat.ref)`: listed runs, newest first.
     pub pipelines: &'a [&'a Run],
     pub agents: &'a [DvMap],
     pub queue: &'a [DvMap],
 }
 
-/// `projectWork(...)`.
 #[allow(clippy::too_many_lines)]
 pub fn project(input: &Inputs<'_>, words: Words<'_>) -> Vec<WorkItem> {
     let chat = &input.chat.chat;
@@ -482,9 +427,11 @@ pub fn project(input: &Inputs<'_>, words: Words<'_>) -> Vec<WorkItem> {
         let Some(id) = text(row.get("id")) else {
             continue;
         };
+        let held_until_retry =
+            row.get("heldUntilRetry").is_true() && !row.get("waitingReason").is_str("remote_held");
         let unlocked = !row.get("editLocked").is_true()
             && !row.get("forceLocked").is_true()
-            && row.get("retryBlockedReason").is_null();
+            && (held_until_retry || row.get("retryBlockedReason").is_null());
         let mut item = WorkItem::new(
             format!("message:{id}"),
             WorkGroup::Queued,
@@ -492,7 +439,14 @@ pub fn project(input: &Inputs<'_>, words: Words<'_>) -> Vec<WorkItem> {
             text(row.get("text")).unwrap_or_else(|| w(words, Word::QueuedMessage)),
         );
         item.status = if row.get("retryBlockedReason").is_str("insufficient_credits") {
-            Some(w(words, Word::SwitchProvider))
+            Some(w(
+                words,
+                if held_until_retry {
+                    Word::TryAgainWithCredits
+                } else {
+                    Word::SwitchProvider
+                },
+            ))
         } else {
             match row.get("waitingReason") {
                 Dv::Str(s) if s == "background_work" => Some(w(words, Word::WaitingBackgroundWork)),
@@ -516,7 +470,9 @@ pub fn project(input: &Inputs<'_>, words: Words<'_>) -> Vec<WorkItem> {
             WorkAction::ForceQueued,
             w(
                 words,
-                if row.get("retryable").is_true() {
+                if row.get("retryable").is_true()
+                    && !(held_until_retry && row.get("turnPhase").is_str("foreground"))
+                {
                     Word::TryAgain
                 } else if row.get("turnPhase").is_str("foreground") {
                     Word::Interrupt
@@ -736,7 +692,6 @@ pub fn project(input: &Inputs<'_>, words: Words<'_>) -> Vec<WorkItem> {
         result.push(item);
     }
 
-    // `scoped`: the last row per id among this chat's watchers.
     let mut scoped: Vec<(String, &DvMap)> = Vec::new();
     for watcher in input.watchers {
         if !watcher_matches(watcher, chat) {
@@ -1130,7 +1085,6 @@ pub fn project(input: &Inputs<'_>, words: Words<'_>) -> Vec<WorkItem> {
     result
 }
 
-/// `DeviceChatMessage.text`.
 fn message_text(raw: &DvMap) -> String {
     let blocks = rows(raw.get("blocks"));
     blocks
@@ -1142,8 +1096,6 @@ fn message_text(raw: &DvMap) -> String {
         .join("\n\n")
 }
 
-/// `(value as num?)?.toInt() ?? 0` (a non-number reads as zero; Dart's
-/// cast would have thrown).
 fn to_int(value: &Dv) -> i64 {
     match value {
         Dv::Int(n) => *n,
@@ -1153,7 +1105,6 @@ fn to_int(value: &Dv) -> i64 {
     }
 }
 
-/// `(x).round()` printed: half away from zero.
 fn dart_round(value: f64) -> String {
     if !value.is_finite() {
         return crate::dart::double_to_string(value);
@@ -1171,7 +1122,6 @@ fn terminal_tone(status: &str) -> WorkTone {
     }
 }
 
-/// `_jobStatus(job)`.
 fn job_status(job: &DvMap, words: Words<'_>) -> String {
     let state = object(job.get("state"));
     let value = [
@@ -1186,7 +1136,6 @@ fn job_status(job: &DvMap, words: Words<'_>) -> String {
     label(value, words)
 }
 
-/// `_targetLabel(target)`.
 fn target_label(target: &DvMap, words: Words<'_>) -> String {
     let or = |key: &str, word: Word| text(target.get(key)).unwrap_or_else(|| w(words, word));
     match target.get("kind").as_str() {
@@ -1204,7 +1153,6 @@ fn target_label(target: &DvMap, words: Words<'_>) -> String {
     }
 }
 
-/// `_targetDetails(target)`.
 fn target_details(target: &DvMap, words: Words<'_>) -> Vec<(String, String)> {
     let mut d = Details::default();
     d.put_some(
@@ -1251,9 +1199,6 @@ fn target_details(target: &DvMap, words: Words<'_>) -> Vec<(String, String)> {
     d.0
 }
 
-/// What `DeviceWorkDrawerRepository.state` remembers between reads: runs
-/// seen unfinished, and the last pull request and finished run
-/// observations.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Observations {
     seen: Vec<String>,
@@ -1261,8 +1206,6 @@ pub struct Observations {
 }
 
 impl Observations {
-    /// `state`'s item list from a fresh projection, updating what it
-    /// remembers.
     pub fn items(&mut self, projected: Vec<WorkItem>) -> Vec<WorkItem> {
         for item in &projected {
             if item.group == WorkGroup::PullRequests {
@@ -1302,7 +1245,6 @@ impl Observations {
     }
 }
 
-/// `WorkDrawerState.count(group)`: unfinished items' counts.
 pub fn count(items: &[WorkItem], group: WorkGroup) -> i64 {
     items
         .iter()
@@ -1311,7 +1253,6 @@ pub fn count(items: &[WorkItem], group: WorkGroup) -> i64 {
         .sum()
 }
 
-/// `WorkDrawerState.visible`.
 pub fn visible(items: &[WorkItem]) -> bool {
     items.iter().any(|i| !i.finished)
 }

@@ -9,13 +9,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/auth/view_models/sign_in_method_order.dart';
 import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
-/// One sign-in button: a provider (Unstoppable, Google, GitHub, Sign in with
-/// Apple) or email. Shared by the sign-in screen and the screen a guest signs
-/// in from (CAN-2872), so both offer the same methods the same way.
-///
-/// The [prominent] method is the screen's one filled action, drawn in the
-/// inverse of the page (foreground on background) like the system's own
-/// Sign in with Apple button; the others are raised outlines.
 class SignInMethodButton extends StatelessWidget {
   const SignInMethodButton({
     super.key,
@@ -27,7 +20,6 @@ class SignInMethodButton extends StatelessWidget {
   final SignInMethod method;
   final bool prominent;
 
-  /// Null while a sign-in is in flight.
   final VoidCallback? onPressed;
 
   static const double height = 52;
@@ -54,17 +46,7 @@ class SignInMethodButton extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 16),
     );
 
-    // Provider marks follow each provider's rules: Google's "G" stays full
-    // color, GitHub's and Apple's monochrome marks take the label color.
     final (Key? key, String text, Widget logo) = switch (method.provider) {
-      SocialProvider.unstoppable => (
-        const Key('signInUnstoppable'),
-        'Continue with Unstoppable',
-        SvgPicture.asset(
-          'assets/logos/unstoppable-domains.svg',
-          height: _logoSize,
-        ),
-      ),
       SocialProvider.google => (
         null,
         'Continue with Google',
@@ -79,13 +61,11 @@ class SignInMethodButton extends StatelessWidget {
           colorFilter: ColorFilter.mode(label, BlendMode.srcIn),
         ),
       ),
-      // A custom Sign in with Apple button is permitted by Apple's HIG with
-      // the Apple logo, approved wording and adequate size, all met here.
       SocialProvider.apple => (
         const Key('signInApple'),
         'Sign in with Apple',
         SizedBox(
-          width: _logoSize * (25 / 31), // Apple logo aspect ratio
+          width: _logoSize * (25 / 31),
           height: _logoSize,
           child: CustomPaint(painter: AppleLogoPainter(color: label)),
         ),

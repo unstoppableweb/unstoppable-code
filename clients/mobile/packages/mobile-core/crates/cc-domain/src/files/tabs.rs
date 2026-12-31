@@ -1,15 +1,10 @@
-//! `tabs.dart` `deviceFileTabs`: the files the computer has open in a
-//! worktree, usually from an agent's ShowFiles call.
 use crate::dart::{Dv, DvMap, is_space};
 
-/// A file tab (`DeviceFileTab`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTab {
     pub id: String,
-    /// The computer's absolute path.
     pub path: String,
     pub title: String,
-    /// The folder holding the file, to tell same-named files apart.
     pub folder: Option<String>,
 }
 
@@ -17,7 +12,6 @@ fn segments(path: &str) -> Vec<&str> {
     path.split(['\\', '/']).collect()
 }
 
-/// `DeviceFileTab.displayFolder`.
 pub fn file_folder(path: &str) -> Option<String> {
     let parts = segments(path);
     match parts.len() {
@@ -27,8 +21,6 @@ pub fn file_folder(path: &str) -> Option<String> {
     }
 }
 
-/// The worktree's open file tabs, in tab order; archived tabs and tabs
-/// without a file are skipped.
 pub fn file_tabs(tabs: &[DvMap]) -> Vec<FileTab> {
     tabs.iter()
         .filter_map(|tab| {

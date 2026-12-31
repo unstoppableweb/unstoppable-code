@@ -1,7 +1,5 @@
 import 'package:flutter/foundation.dart';
 
-/// Chat surface a satisfaction prompt was shown from. [wire] is the
-/// `trigger_surface` analytics value, so it must never change.
 enum SatisfactionSurface {
   remoteChat('remote_chat');
 
@@ -10,7 +8,6 @@ enum SatisfactionSurface {
   final String wire;
 }
 
-/// Terminal answer to the prompt. [none] means the user may be asked again.
 enum SatisfactionOutcome {
   none('none'),
   rated('rated'),
@@ -28,7 +25,6 @@ enum SatisfactionOutcome {
   }
 }
 
-/// Everything the prompt policy remembers across launches.
 @immutable
 final class SatisfactionState {
   const SatisfactionState({
@@ -44,8 +40,6 @@ final class SatisfactionState {
 
   final int successfulTurnCount;
 
-  /// Local calendar dates (`yyyy-MM-dd`) with a successful turn. Only the
-  /// first [SatisfactionThresholds.minDistinctDays] are retained.
   final List<String> successDays;
   final DateTime? snoozedUntil;
   final SatisfactionOutcome outcome;
@@ -70,8 +64,6 @@ final class SatisfactionState {
     'outcome': outcome.wire,
   };
 
-  /// Null for anything that is not a well-formed version-1 value, so callers
-  /// can fall back to [initial] instead of throwing.
   static SatisfactionState? fromJson(Object? json) {
     if (json is! Map) return null;
     if (json['version'] != _version) return null;
@@ -110,7 +102,6 @@ final class SatisfactionState {
   );
 }
 
-/// The numbers the policy runs on. Centralized so no UI code hard-codes them.
 @immutable
 final class SatisfactionThresholds {
   const SatisfactionThresholds({
@@ -119,16 +110,12 @@ final class SatisfactionThresholds {
     required this.snoozeDuration,
   });
 
-  /// What every production user gets.
   static const SatisfactionThresholds production = SatisfactionThresholds(
     minSuccessfulTurns: 5,
     minDistinctDays: 2,
     snoozeDuration: Duration(days: 30),
   );
 
-  /// Used only while the app talks to the staging API, which is reachable by
-  /// internal testers alone, so the native review flow can be checked on
-  /// TestFlight / Play internal builds without waiting two days.
   static const SatisfactionThresholds verification = SatisfactionThresholds(
     minSuccessfulTurns: 1,
     minDistinctDays: 1,
@@ -140,7 +127,6 @@ final class SatisfactionThresholds {
   final Duration snoozeDuration;
 }
 
-/// Pure eligibility and transition rules for the satisfaction prompt.
 final class SatisfactionPolicy {
   const SatisfactionPolicy(this.thresholds);
 
@@ -178,7 +164,6 @@ final class SatisfactionPolicy {
       state.copyWith(snoozedUntil: now.add(thresholds.snoozeDuration));
 }
 
-/// Local calendar date as `yyyy-MM-dd`.
 String localDayKey(DateTime at) {
   final local = at.toLocal();
   String two(int value) => value.toString().padLeft(2, '0');

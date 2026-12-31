@@ -10,7 +10,6 @@ use rand::{RngCore, rngs::OsRng};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
-/// Unpadded base64url.
 pub fn encode(bytes: &[u8]) -> String {
     B64.encode(bytes)
 }
@@ -29,18 +28,16 @@ pub fn device_id(key: &str) -> Result<String> {
     Ok(encode(&Sha256::digest(decode::<32>(key)?)[..16]))
 }
 const PROTOCOL: &str = "canopy-remote-control/1";
-/// The random inputs of one initiator handshake.
 pub struct HandshakeSecrets {
-    /// X25519 ephemeral secret.
     pub ephemeral: [u8; 32],
     pub nonce: [u8; 32],
     pub session: [u8; 16],
 }
-/// The initiator side of the desktop handshake
-/// (`apps/desktop-app/src/main/remote-control/crypto/handshake.ts`).
 pub struct Handshake {
     identity: SigningKey,
     peer: [u8; 32],
+    peer_id: String,
+    pinned: bool,
     secret: StaticSecret,
     public: [u8; 32],
     nonce: [u8; 32],
@@ -52,8 +49,6 @@ pub struct Handshake {
     stage: u8,
 }
 impl Handshake {
-    /// Starts an initiator handshake for `purpose` (`pair` or `control`)
-    /// with fresh random ephemeral key, nonce and session id.
     pub fn new(seed: [u8; 32], peer_id: &str, key: &str, purpose: &str) -> Result<Self> {
         Self::with_secrets(
             seed,
@@ -67,8 +62,6 @@ impl Handshake {
             },
         )
     }
-    /// [`Handshake::new`] with the random inputs given, so a recorded
-    /// transcript can be replayed.
     pub fn with_secrets(
         seed: [u8; 32],
         peer_id: &str,
@@ -76,7 +69,33 @@ impl Handshake {
         purpose: &str,
         secrets: HandshakeSecrets,
     ) -> Result<Self> {
-        if device_id(key)? != peer_id || !matches!(purpose, "pair" | "control") {
+        if device_id(key)? != peer_id {
+            return Err(Error::new("peer_identity"));
+        }
+        let mut handshake = Self::unpinned_with_secrets(seed, peer_id, purpose, secrets)?;
+        handshake.peer = decode(key)?;
+        handshake.pinned = true;
+        Ok(handshake)
+    }
+    pub fn unpinned(seed: [u8; 32], peer_id: &str, purpose: &str) -> Result<Self> {
+        Self::unpinned_with_secrets(
+            seed,
+            peer_id,
+            purpose,
+            HandshakeSecrets {
+                ephemeral: random(),
+                nonce: random(),
+                session: random(),
+            },
+        )
+    }
+    pub fn unpinned_with_secrets(
+        seed: [u8; 32],
+        peer_id: &str,
+        purpose: &str,
+        secrets: HandshakeSecrets,
+    ) -> Result<Self> {
+        if !matches!(purpose, "pair" | "control") || peer_id.is_empty() {
             return Err(Error::new("peer_identity"));
         }
         let secret = StaticSecret::from(secrets.ephemeral);
@@ -85,7 +104,9 @@ impl Handshake {
         let commitment = Sha256::digest([b"commit".as_slice(), &public, &nonce].concat()).into();
         Ok(Self {
             identity: SigningKey::from_bytes(&seed),
-            peer: decode(key)?,
+            peer: [0; 32],
+            peer_id: peer_id.into(),
+            pinned: false,
             secret,
             public,
             nonce,
@@ -107,8 +128,19 @@ impl Handshake {
         )
     }
     pub fn hello2(&mut self, v: Value) -> Result<Value> {
-        if self.stage != 1 || field(&v, "responderKey")? != encode(&self.peer) {
+        if self.stage != 1 {
             return Err(Error::new("peer_identity"));
+        }
+        let responder = field(&v, "responderKey")?;
+        if self.pinned {
+            if responder != encode(&self.peer) {
+                return Err(Error::new("peer_identity"));
+            }
+        } else {
+            if device_id(responder)? != self.peer_id {
+                return Err(Error::new("peer_identity"));
+            }
+            self.peer = decode(responder)?;
         }
         self.stage = 2;
         let remote = decode::<32>(field(&v, "ephemeral")?)?;

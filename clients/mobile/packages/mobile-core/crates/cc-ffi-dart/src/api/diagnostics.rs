@@ -1,5 +1,3 @@
-//! Developer-console operations. Without the `diagnostics` cargo feature
-//! every call fails `unknown_operation`.
 use super::core::CoreFailure;
 use flutter_rust_bridge::frb;
 

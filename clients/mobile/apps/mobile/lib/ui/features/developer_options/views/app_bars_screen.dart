@@ -4,7 +4,6 @@ import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 
-/// Scrollable reference for floating app chrome and its three content slots.
 class AppBarsScreen extends StatelessWidget {
   const AppBarsScreen({super.key});
 

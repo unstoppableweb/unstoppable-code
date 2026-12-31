@@ -10,7 +10,6 @@ class ChatTranscriptLoading extends StatelessWidget {
 
   final String label;
 
-  /// Automation hook for the label, when a caller needs to find this state.
   final Key? labelKey;
 
   @override
@@ -80,14 +79,11 @@ class ChatEmptyTranscript extends StatelessWidget {
 
   final bool isNewChat;
 
-  /// True when the user explicitly started a new conversation from the
-  /// new-chat chip (as opposed to a worktree that has no chats at all).
   final bool composingNew;
 
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    // A quiet glyph over one line saying what to do next.
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),

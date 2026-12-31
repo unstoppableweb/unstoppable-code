@@ -1,10 +1,5 @@
 import 'package:flutter/material.dart';
 
-/// Shows a single-field text dialog for creating or renaming a sub-team.
-///
-/// Returns the trimmed, non-empty name the user confirmed, or `null` when the
-/// dialog is dismissed or the field is left empty. [initialValue] pre-fills the
-/// field (used by the rename flow) and is pre-selected for quick replacement.
 Future<String?> showSubTeamNameDialog(
   BuildContext context, {
   required String title,

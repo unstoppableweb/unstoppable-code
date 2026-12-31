@@ -1,6 +1,5 @@
 import 'package:flutter/services.dart';
 
-/// Geometry is in logical points relative to the owning Flutter view.
 class IosFoldRegions {
   const IosFoldRegions({
     required this.size,

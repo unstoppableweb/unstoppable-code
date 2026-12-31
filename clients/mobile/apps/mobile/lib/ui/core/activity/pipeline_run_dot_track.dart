@@ -2,15 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/activity/pipeline_run_display.dart';
 
-/// A run's jobs as a horizontal track of status dots, grouped by dependency
-/// tier, mirroring the desktop's `DagProgressBar`
-/// (`packages/ui-shared/src/components/DagProgressBar.tsx`): one dot per
-/// job, a quiet chip per tier with a separator between tiers, running dots
-/// pulsing, and the track scrolled so the first running job is centered.
-///
-/// Overflow scrolls horizontally with a swipe. The overflowing edges fade
-/// out and carry a chevron that steps the track, as on the desktop. The dots
-/// themselves are not buttons: a tap falls through to the enclosing row.
 class PipelineRunDotTrack extends StatefulWidget {
   const PipelineRunDotTrack({
     super.key,
@@ -19,17 +10,14 @@ class PipelineRunDotTrack extends StatefulWidget {
     this.muted = false,
   });
 
-  /// Scopes the dot keys, so two runs' tracks never share one.
   final String executionId;
   final List<List<PipelineRunDot>> tiers;
 
-  /// Finished runs read quieter than the active one.
   final bool muted;
 
   static const double dotSize = 10;
   static const double dotGap = 5;
 
-  /// How far one chevron tap scrolls, matching the desktop's `SCROLL_STEP`.
   static const double scrollStep = 80;
 
   @override
@@ -52,8 +40,6 @@ class _PipelineRunDotTrackState extends State<PipelineRunDotTrack>
   bool _overflowLeft = false;
   bool _overflowRight = false;
 
-  /// The running job the track last centered, so it re-centers only when
-  /// the work moves on rather than fighting the user's own scrolling.
   String? _centeredJobId;
 
   String? get _firstRunningJobId {
@@ -90,8 +76,6 @@ class _PipelineRunDotTrackState extends State<PipelineRunDotTrack>
       !MediaQuery.disableAnimationsOf(context) &&
       TickerMode.valuesOf(context).enabled;
 
-  /// The pulse runs only while a job is running, so a finished run's track
-  /// costs nothing, and never when the platform asks for reduced motion.
   void _syncPulse() {
     final pulsing = _firstRunningJobId != null && _animationsEnabled;
     if (pulsing && !_pulse.isAnimating) {
@@ -120,8 +104,6 @@ class _PipelineRunDotTrackState extends State<PipelineRunDotTrack>
         position.minScrollExtent,
         position.maxScrollExtent,
       );
-      // Scrolls only this track: `Scrollable.ensureVisible` would also move
-      // the sidebar list that contains it.
       if (_animationsEnabled) {
         _scroll.animateTo(
           target,
@@ -233,8 +215,6 @@ class _PipelineRunDotTrackState extends State<PipelineRunDotTrack>
       child: Stack(
         alignment: Alignment.center,
         children: [
-          // A mask rather than a painted gradient, so the fade works on
-          // whatever surface the track sits on.
           ShaderMask(
             blendMode: BlendMode.dstIn,
             shaderCallback: (bounds) {
@@ -281,10 +261,6 @@ class _PipelineRunDotTrackState extends State<PipelineRunDotTrack>
   }
 }
 
-/// The same dots inline, for a background tray row, mirroring the desktop's
-/// `DagProgressDots`: no tier chips, a hairline between tiers, and no
-/// scrolling. Overflow is clipped, and the strip is hidden from semantics
-/// because the row names the run's state and its inspector holds the track.
 class PipelineRunDotStrip extends StatelessWidget {
   const PipelineRunDotStrip({
     super.key,
@@ -354,8 +330,6 @@ class _Dot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = StatusColors.of(context);
-    // The desktop's `getDotColorClass`: waiting, paused and stopped jobs
-    // share the secondary ink, told apart by how faint they are.
     final color = switch (status) {
       PipelineRunDotStatus.running => colors.active,
       PipelineRunDotStatus.success => colors.success,
@@ -375,7 +349,6 @@ class _Dot extends StatelessWidget {
     return FadeTransition(opacity: pulse.drive(_pulseOpacity), child: dot);
   }
 
-  /// Tailwind's `animate-pulse`: full opacity, down to half, and back.
   static final Animatable<double> _pulseOpacity = TweenSequence<double>([
     TweenSequenceItem(
       tween: Tween<double>(

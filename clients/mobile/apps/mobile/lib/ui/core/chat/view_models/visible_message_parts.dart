@@ -1,5 +1,3 @@
-/// Dart port of the shared visible-message-parts contract. Provider-only
-/// instructions stay hidden; known host notifications keep their display text.
 library;
 
 import 'dart:convert';
@@ -134,9 +132,6 @@ String? _label(Map<String, dynamic>? payload) {
   return label is String && label.trim().isNotEmpty ? label.trim() : null;
 }
 
-/// Automatic notices and historical delegate watches use the main chat's
-/// wording; other watchers carry no kind in their payload, so they are named
-/// by their label.
 String _kind(Map<String, dynamic>? payload) {
   if (payload?['kind'] == 'delegation_finished') return 'Delegate finished';
   final target = payload?['target'];

@@ -1,7 +1,3 @@
-// CAN-2823: deterministic mobile merge progress before/after evidence.
-// From apps/mobile, run CAN2823_STAGE=before (then after production edits, after)
-// flutter test tool/pr_merge/capture_test.dart --update-goldens.
-// Both themes use bundled fonts, fixed JSON fixtures and fixed animation time.
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';

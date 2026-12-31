@@ -1,9 +1,3 @@
-/// Display mapping for chat tool calls — a Dart port of the shared
-/// desktop/web registry (`packages/ui-shared/src/components/chat/
-/// tool-display-info.tsx` and the per-tool label renderers in
-/// `tool-display.tsx`): each wire `toolFamily` gets an icon and friendly
-/// label, and common tools get a `verb + parameter` one-line summary instead
-/// of the raw tool name.
 library;
 
 import 'dart:convert';
@@ -11,16 +5,12 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:mobile/data/models/chat_message.dart';
 
-/// Exact recognizer for the two tools exposed by the Computer Use REPL MCP.
 bool isComputerUseToolName(String? name) =>
     name == 'mcp__cua_repl__js' || name == 'mcp__cua_repl__js_reset';
 
-/// Recognizes canonical family hints and older/partial raw-name-only parts.
 bool isComputerUseTool(ChatPart part) =>
     part.toolFamily == 'computer-use' || isComputerUseToolName(part.toolName);
 
-/// Icon for a wire tool family, wrench fallback for unknown/missing —
-/// Material equivalents of the shared `TOOL_FAMILY_REGISTRY` glyphs.
 IconData toolFamilyIcon(String? family) => switch (family) {
   'read' => Icons.description_outlined,
   'edit' || 'write' => Icons.edit_outlined,
@@ -44,7 +34,6 @@ IconData toolFamilyIcon(String? family) => switch (family) {
   _ => Icons.build_outlined,
 };
 
-/// Default label for a wire tool family (`getToolFamilyLabel` port).
 String toolFamilyLabel(String? family) => switch (family) {
   'read' => 'Read',
   'edit' => 'Edit',
@@ -70,10 +59,8 @@ String toolFamilyLabel(String? family) => switch (family) {
   _ => 'Tool',
 };
 
-/// `mcp__server__tool` parse result.
 typedef McpToolName = ({String server, String tool});
 
-/// Splits an MCP-namespaced tool name (`mcp__linear__list_issues`).
 McpToolName? parseMcpToolName(String name) {
   if (!name.startsWith('mcp__')) return null;
   final rest = name.substring(5);
@@ -82,10 +69,6 @@ McpToolName? parseMcpToolName(String name) {
   return (server: rest.substring(0, split), tool: rest.substring(split + 2));
 }
 
-/// Strips a `/bin/<shell> -<flags> '<payload>'` or Windows
-/// `"...\pwsh.exe" -Command <payload>` wrapper off a shell command so the row
-/// shows the payload the agent actually ran (`unwrapShellWrappedCommand` port
-/// from `tool-display.tsx`, all three branches).
 String unwrapShellWrappedCommand(String command) {
   final singleQuoted = RegExp(
     r"^/bin/\S+\s+-\S+\s+'((?:[^'\\]|\\.)*)'$",
@@ -106,8 +89,6 @@ String unwrapShellWrappedCommand(String command) {
   return command;
 }
 
-/// `unwrapWholeQuotedPayload` port: strips one pair of quotes only when they
-/// wrap the entire payload.
 String? _unwrapWholeQuotedPayload(String payload) {
   if (payload.isEmpty) return null;
   final quote = payload[0];
@@ -117,9 +98,6 @@ String? _unwrapWholeQuotedPayload(String payload) {
   return inner.contains(quote) ? payload : inner;
 }
 
-/// Humanizes a raw tool name (`prettifyToolName` port): `mcp` segments and
-/// snake/kebab words are capitalized, and a dotted name becomes
-/// `Prefix - Rest`.
 String prettifyToolName(String name) {
   String capitalizeWords(String segment) => segment
       .split(RegExp(r'[_-]+'))
@@ -135,16 +113,10 @@ String prettifyToolName(String name) {
   return '$prefix - $rest';
 }
 
-/// One-line row label for a tool call: a [title] (verb + friendly target)
-/// plus an optional monospace [detail] suffix (e.g. the shell command).
 typedef ToolCallLabel = ({String title, String? detail});
 
-/// The resolved outcome attached to a tool call.
 typedef ToolCallResult = ({String content, bool isError});
 
-/// Reads a result embedded directly on a `tool_use` part (`data.result`),
-/// the shape the persisted projection can carry — the live runtime projects
-/// results as separate `tool_result` parts instead.
 ToolCallResult? embeddedToolResult(ChatPart part) {
   final result = part.data?['result'];
   if (result is! Map<String, dynamic>) return null;
@@ -168,8 +140,6 @@ Map<String, Object?> _parsedInput(ChatPart part) {
     final decoded = jsonDecode(input);
     return decoded is Map<String, Object?> ? decoded : const {};
   } on FormatException {
-    // Producer-side truncation can cut the JSON mid-token; the raw input is
-    // still shown in the expanded panel.
     return const {};
   }
 }
@@ -179,15 +149,10 @@ String? _stringField(Map<String, Object?> parsed, String key) {
   return value is String && value.trim().isNotEmpty ? value : null;
 }
 
-/// An `Agent`/`Task` call that spawns a helper agent, as hosts that carry
-/// raw tool blocks (Computer Connect) send it instead of an `agent` part.
 bool isAgentSpawn(ChatPart part) =>
     part.kind == 'tool_use' &&
     (part.toolName == 'Agent' || part.toolName == 'Task');
 
-/// The `agent` part an [isAgentSpawn] call stands for, so it draws as the
-/// same helper agent row desktop folds the call into: its type, description,
-/// prompt and background flag from the input, and its outcome from [result].
 ChatPart agentPartOfSpawn(
   ChatPart part, {
   required ToolCallResult? result,
@@ -209,10 +174,6 @@ ChatPart agentPartOfSpawn(
   );
 }
 
-/// Builds the friendly one-line label for a `tool_use` part, mirroring the
-/// desktop `getToolDisplayInfo` verb+parameter grammar for the common tools
-/// and falling back to `Server › Tool` for MCP names and a prettified name
-/// otherwise.
 ToolCallLabel toolCallLabel(ChatPart part) {
   final family = part.toolFamily;
   final toolName = part.toolName;
@@ -240,12 +201,6 @@ ToolCallLabel toolCallLabel(ChatPart part) {
         detail: filePath == null ? null : _baseName(filePath),
       );
     case 'bash':
-      // Codex `command_execution` projects the input as a RAW command
-      // string (`toolName: 'command'` in runtime-chat-projection.ts), not
-      // JSON — dispatch on the name like desktop's `renderCommand` so Codex
-      // shell rows keep their one-line command summary (with the same
-      // shell-wrapper unwrap). Claude Bash/PowerShell stays JSON-only so a
-      // truncated JSON input never leaks into the detail.
       final rawInput = part.toolInput?.trim();
       final command =
           _stringField(parsed, 'command') ??

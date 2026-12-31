@@ -12,8 +12,6 @@ import 'package:mobile/ui/core/action_dialogs.dart';
 import 'package:mobile/ui/core/widgets/state_message_view.dart';
 import 'package:mobile/ui/features/organizations/view_models/org_settings_view_model.dart';
 
-/// Display metadata for each enforced telemetry-sync scope. Labels + copy mirror
-/// the web `team-usage-settings-section` so the two surfaces stay consistent.
 class _ScopeMeta {
   const _ScopeMeta({
     required this.scope,
@@ -32,9 +30,6 @@ const List<_ScopeMeta> _scopeMeta = [
     label: 'Transcripts',
     description: 'Full chat and agent conversation text.',
   ),
-  // Split out of Usage details with the AI-summary split. The description names
-  // the derivation on purpose: an org that blocks transcripts must be able to
-  // see that summaries are still LLM prose about those same conversations.
   _ScopeMeta(
     scope: EnforcedSyncScope.summaries,
     label: 'Session summaries',
@@ -54,15 +49,6 @@ const List<_ScopeMeta> _scopeMeta = [
   ),
 ];
 
-/// Organization-wide settings: which telemetry-sync scopes are enforced on
-/// members, and the org-level GitHub App connection status + disconnect.
-///
-/// Editing is an ADMIN+/OWNER action; the screen renders a read-only "no
-/// access" state for lower-ranked viewers as defense in depth even though the
-/// entry point is already gated.
-///
-/// The [OrgSettingsViewModel] is provided lazily (it is not needed until this
-/// screen is pushed), so this screen kicks off its initial [load] on mount.
 class OrgSettingsScreen extends StatefulWidget {
   const OrgSettingsScreen({super.key});
 
@@ -74,10 +60,6 @@ class _OrgSettingsScreenState extends State<OrgSettingsScreen> {
   @override
   void initState() {
     super.initState();
-    // Defer the initial load to after the first frame: load() synchronously
-    // flips isLoading and notifies, which would otherwise mark the provider
-    // dirty during the initial build. A completed load (e.g. re-entering the
-    // screen) simply re-fetches.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final viewModel = context.read<OrgSettingsViewModel>();
@@ -280,11 +262,6 @@ class _DisconnectedRow extends StatelessWidget {
       contentPadding: EdgeInsets.zero,
       leading: Icon(Icons.link_off, color: theme.colorScheme.onSurfaceVariant),
       title: const Text('Not connected'),
-      // Connect is an OAuth GitHub App install that redirects back to the web
-      // app's fixed Setup URL and completes via an HttpOnly state cookie in that
-      // web session; it cannot cleanly return to a mobile deep-link scheme, so
-      // connecting is deferred to the web app for now (status + disconnect work
-      // here). See the PR notes / CAN-925 for the deferral rationale.
       subtitle: const Text('Connect the GitHub App from the web dashboard.'),
     );
   }

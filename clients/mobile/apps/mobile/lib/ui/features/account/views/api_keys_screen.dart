@@ -17,11 +17,9 @@ import 'package:mobile/ui/features/account/view_models/api_keys_view_model.dart'
 import 'package:mobile/ui/features/account/views/account_dialogs.dart';
 import 'package:provider/provider.dart';
 
-/// API key management: create a key, see its one-time token, and revoke keys.
 class ApiKeysScreen extends StatelessWidget {
   const ApiKeysScreen({super.key});
 
-  /// Pushes the screen, re-providing the borrowed shell-local view model.
   static void open(BuildContext context) {
     final vm = context.read<ApiKeysViewModel>();
     unawaited(
@@ -94,10 +92,6 @@ class ApiKeysScreen extends StatelessWidget {
     BuildContext routeContext,
     ApiKeysViewModel vm,
   ) async {
-    // Run on the root navigator's context: the user can leave this route
-    // while the key is created, and its one-time token must still be shown.
-    // A sign-out or another account's sign-in disposes [vm] instead, and
-    // then the old account's token and messages must not be shown.
     final context = Navigator.of(routeContext).context;
     final name = await promptForName(context);
     if (name == null || name.trim().isEmpty) return;
@@ -135,7 +129,6 @@ class _ApiKeyRow extends StatelessWidget {
         lastUsed,
       ].join(' · '),
       trailing: CanopyIconButton.custom(
-        // The tooltip names the action; the glyph is not an image.
         iconBuilder: (tint, size) => ExcludeSemantics(
           child: CanopyIcon(
             glyph: CanopyGlyph.trashCan,
@@ -157,8 +150,6 @@ class _ApiKeyRow extends StatelessWidget {
           'Revoke "${apiKey.name}"? Any client using it will stop working.',
       confirmLabel: 'Revoke',
     );
-    // This route can outlive the account scope; a disposed [vm] belongs to
-    // a signed-out account, so its revoke and messages must not happen.
     if (!confirmed || vm.isDisposed || !context.mounted) return;
     final revoked = await vm.revoke(apiKey.id);
     if (vm.isDisposed || !context.mounted || revoked) return;

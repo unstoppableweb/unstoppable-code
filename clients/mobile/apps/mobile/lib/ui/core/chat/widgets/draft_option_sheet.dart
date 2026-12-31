@@ -4,19 +4,12 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// One choice in a new chat's option sheet, such as a project or the
-/// worktree to start from. [subtitle] tells apart choices that share a
-/// name.
 typedef DraftOption = ({String id, String name, Widget icon, String? subtitle});
 
 const double _edgeInset = 16;
 const double _iconSize = 14;
 const double _iconSlot = _iconSize + 10;
 
-/// Asks for one of [options] under [title], marking [selectedId]. Returns
-/// the chosen option's id, or null when the sheet is dismissed. Keys start
-/// with [keyPrefix]: the sheet is `<prefix>-picker` and each row
-/// `<prefix>-option-<id>`. [footer] explains the choice under the options.
 Future<String?> showDraftOptionSheet(
   BuildContext context, {
   required String title,

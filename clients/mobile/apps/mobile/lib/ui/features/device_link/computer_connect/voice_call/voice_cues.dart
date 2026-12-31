@@ -1,24 +1,10 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-/// The short sounds voice mode plays, the same tones as desktop voice mode
-/// (`voice-mode-cues.ts`). A phone's call opens with a ringback
-/// ([voiceRingbackWav]) and its greeting instead of desktop's connecting and
-/// connected notes.
-enum VoiceCue {
-  /// A soft falling pair of notes: voice mode ended.
-  ended,
+enum VoiceCue { ended, thinking }
 
-  /// One slow, quiet low swell, repeated while the voice agent works on a
-  /// reply ([thinkingPulseDelay], then every [thinkingPulsePeriod]).
-  thinking,
-}
-
-/// How long a reply may take before the first thinking pulse: most quick
-/// replies play none. As `THINKING_PULSE_DELAY_MS` in `voice-mode-cues.ts`.
 const thinkingPulseDelay = Duration(milliseconds: 700);
 
-/// From one thinking pulse's start to the next.
 const thinkingPulsePeriod = Duration(milliseconds: 1500);
 
 typedef _Note = ({
@@ -55,9 +41,6 @@ const Map<VoiceCue, List<_Note>> _notes = {
   ],
 };
 
-/// [cue] as a 16-bit mono PCM WAV file: each note a sine with a quiet octave
-/// above it, a linear attack and an exponential fade, gliding exponentially
-/// from its start pitch to its end pitch, as desktop's Web Audio graph does.
 Uint8List voiceCueWav(VoiceCue cue) {
   final notes = _notes[cue]!;
   final seconds = notes.map((n) => n.at + n.length).reduce(math.max) + 0.02;
@@ -68,8 +51,6 @@ Uint8List voiceCueWav(VoiceCue cue) {
     final length = (note.length * _sampleRate).round();
     final attack = math.max(1, (note.attack * _sampleRate).round());
     final peak = _peakGain * note.level;
-    // Exponential decay from the peak to 0.0001 between the attack's end
-    // and the note's end.
     final decay = math.log(0.0001 / peak) / math.max(1, length - attack);
     var phase = 0.0;
     for (var i = 0; i < length && begin + i < count; i++) {
@@ -86,11 +67,6 @@ Uint8List voiceCueWav(VoiceCue cue) {
   return _wav(mix);
 }
 
-/// One cycle of a telephone's ringback, the sound a caller hears while the
-/// other end rings: the North American cadence, 440 Hz and 480 Hz together
-/// for 2 seconds, then 4 seconds of silence. Played on a loop while a call
-/// rings ([ringbackCycle] per loop), quietly, with soft edges so neither the
-/// loop nor a stop mid-tone clicks.
 Uint8List voiceRingbackWav() {
   const tone = 2.0;
   const fade = 0.03;
@@ -111,10 +87,8 @@ Uint8List voiceRingbackWav() {
   return _wav(mix);
 }
 
-/// One ringback loop: 2 s of tone and 4 s of silence.
 const ringbackCycle = Duration(seconds: 6);
 
-/// [mix] as a 16-bit mono PCM WAV file at [_sampleRate].
 Uint8List _wav(Float64List mix) {
   final count = mix.length;
   final bytes = ByteData(44 + count * 2);

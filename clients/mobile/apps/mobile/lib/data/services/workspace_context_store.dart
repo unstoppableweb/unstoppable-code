@@ -1,17 +1,9 @@
 import 'package:mobile/data/models/workspace_context.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Persists each account's chosen [WorkspaceContext] (CAN-4429), so the choice
-/// survives restarts and one account never inherits another's.
-///
-/// Mirrors `ThemePreferenceStore`: an interface with a `shared_preferences`
-/// implementation and an in-memory one for tests and the mock path. The choice
-/// is a non-sensitive navigation preference, so plain preferences suffice.
 abstract interface class WorkspaceContextStore {
-  /// The saved context for [accountId], or null when nothing usable is saved.
   Future<WorkspaceContext?> read(String accountId);
 
-  /// Saves [context] for [accountId].
   Future<void> write(String accountId, WorkspaceContext context);
 }
 
@@ -23,8 +15,6 @@ String _encode(WorkspaceContext context) => switch (context.organizationId) {
   final organizationId => '$_organizationPrefix$organizationId',
 };
 
-/// Unknown or malformed values read as nothing saved, so a corrupt or future
-/// value never throws.
 WorkspaceContext? _decode(String? value) {
   if (value == _personal) return const WorkspaceContext.personal();
   if (value == null || !value.startsWith(_organizationPrefix)) return null;
@@ -34,9 +24,6 @@ WorkspaceContext? _decode(String? value) {
       : WorkspaceContext.organization(organizationId);
 }
 
-/// [WorkspaceContextStore] backed by `shared_preferences`, keyed by account
-/// within [namespace] (the API environment), since user ids are only unique
-/// per server.
 final class SharedPrefsWorkspaceContextStore implements WorkspaceContextStore {
   const SharedPrefsWorkspaceContextStore({required this.namespace});
 
@@ -60,7 +47,6 @@ final class SharedPrefsWorkspaceContextStore implements WorkspaceContextStore {
   }
 }
 
-/// In-memory [WorkspaceContextStore] for tests and the mock path.
 final class InMemoryWorkspaceContextStore implements WorkspaceContextStore {
   final Map<String, WorkspaceContext> _saved = {};
 

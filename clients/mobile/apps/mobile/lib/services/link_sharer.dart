@@ -2,9 +2,7 @@ import 'dart:ui';
 
 import 'package:share_plus/share_plus.dart';
 
-/// Opens the platform share sheet with a short message.
 abstract interface class LinkSharer {
-  /// [origin] anchors the share popover on iPad, in global coordinates.
   Future<void> share({required String text, String? subject, Rect? origin});
 }
 

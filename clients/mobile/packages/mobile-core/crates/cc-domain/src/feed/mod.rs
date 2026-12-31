@@ -1,36 +1,27 @@
-//! The Computer Connect chat feed (architecture §3.4, §4.2, D8, P5a): the
-//! desktop messages presented for the phone, grouped into turns, steps and
-//! runs, and projected into the rows the feed draws.
-//!
-//! Ported from `lib/device_link/chats/presentation.dart` (here),
-//! `ui/core/chat/view_models/{turn_grouping,step_runs,transcript_projection}.dart`
-//! and `data/models/{chat_turn_liveness,turn_timer}.dart` ([`turns`],
-//! [`rows`]). Remote Control keeps the Dart grouping; a behavior change goes
-//! to both until cleanup C5. Words the leaf widgets draw from these facts
-//! (run words, tool labels, turn durations) stay in the shared Dart widgets.
 mod ask_user;
 pub mod rows;
+mod silence;
 mod turn_ends;
 pub mod turns;
+pub mod visual;
 
 pub use ask_user::is_ask_user_tool;
 pub use rows::{Projection, Row, ToolResult, project};
+pub use silence::{ReplyContext, reply_contexts};
 pub use turn_ends::end_reasons;
 pub use turns::{StepCategory, TurnTimer};
+pub use visual::VisualRef;
 
 use std::collections::BTreeMap;
 
 use crate::chat::{Message, trim};
 use crate::dart::{Dv, DvMap};
 
-/// The words presentation puts into messages (`cc-app::copy::chats`).
 #[derive(Debug, Clone)]
 pub struct FeedText {
-    /// "Additional content is available on your computer."
     pub additional: String,
 }
 
-/// `ChatRole`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     User,
@@ -38,7 +29,6 @@ pub enum Role {
     System,
 }
 
-/// `ChatMessageStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Status {
     Streaming,
@@ -47,15 +37,12 @@ pub enum Status {
     Cancelled,
 }
 
-/// `ChatWatcherFiredInfo`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatcherFired {
     pub kind: String,
-    /// `(kind, text)` of each merged watcher message.
     pub combined: Option<Vec<(String, String)>>,
 }
 
-/// `ChatMessageAttachment` of a computer path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Attachment {
     pub id: String,
@@ -63,12 +50,12 @@ pub struct Attachment {
     pub media_type: String,
 }
 
-/// `ChatPart`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Part {
     pub kind: String,
     pub tool_family: Option<String>,
     pub data: Option<DvMap>,
+    pub visual: Option<VisualRef>,
 }
 
 impl Part {
@@ -77,12 +64,12 @@ impl Part {
             kind: kind.to_owned(),
             tool_family: tool_family.map(str::to_owned),
             data,
+            visual: None,
         }
     }
     fn field(&self, key: &str) -> &Dv {
         self.data.as_ref().map_or(&Dv::Null, |d| d.get(key))
     }
-    /// `toolName`.
     pub fn tool_name(&self) -> Option<&str> {
         let name = self
             .field("toolName")
@@ -90,7 +77,6 @@ impl Part {
             .or_else(|| self.field("name").as_str());
         name.filter(|n| !n.is_empty())
     }
-    /// `thinkingText`.
     pub fn thinking_text(&self) -> Option<&str> {
         let text = self
             .field("text")
@@ -101,7 +87,6 @@ impl Part {
     pub fn tool_use_id(&self) -> Option<&str> {
         self.field("toolUseId").as_str()
     }
-    /// `toolOutput`.
     pub fn tool_output(&self) -> Option<&str> {
         self.field("output")
             .as_str()
@@ -112,10 +97,8 @@ impl Part {
     }
 }
 
-/// `ChatMessage` as `deviceChatPresentation` builds it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Presented {
-    /// The desktop message entry it presents.
     pub uid: u64,
     pub id: String,
     pub role: Option<Role>,
@@ -125,6 +108,8 @@ pub struct Presented {
     pub attachments: Vec<Attachment>,
     pub occurred_at_ms: Option<i64>,
     pub continues_turn: bool,
+    pub may_become_silent: bool,
+    pub silenced: bool,
     pub parts: Vec<Part>,
 }
 
@@ -135,9 +120,19 @@ impl Presented {
     pub fn has_text(&self) -> bool {
         !trim(&self.text).is_empty()
     }
+    pub fn without_visuals(mut self) -> Self {
+        for part in &mut self.parts {
+            part.visual = None;
+        }
+        self
+    }
+    pub fn has_visual(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| p.visual.is_some() && p.tool_use_id().is_some_and(|id| !id.is_empty()))
+    }
 }
 
-/// `DeviceChatMessage.hidden`.
 pub fn hidden(raw: &DvMap) -> bool {
     raw.get("hidden").is_true()
         || raw.get("parentBlockId").as_str().is_some()
@@ -157,7 +152,6 @@ fn blocks(raw: &DvMap) -> Vec<&DvMap> {
     }
 }
 
-/// `DeviceChatMessage.text`.
 fn message_text(blocks: &[&DvMap]) -> String {
     blocks
         .iter()
@@ -185,7 +179,6 @@ fn has_reference(block: &DvMap) -> bool {
         || !block.get("fullOutputRef").is_null()
 }
 
-/// `_toolFamily`.
 fn tool_family(name: &Dv) -> Option<&'static str> {
     let name = name.as_str()?;
     if is_ask_user_tool(name) {
@@ -207,7 +200,6 @@ fn tool_family(name: &Dv) -> Option<&'static str> {
     })
 }
 
-/// Dart `a ?? b` for desktop values.
 fn or<'a>(a: &'a Dv, b: &'a Dv) -> &'a Dv {
     if a.is_null() { b } else { a }
 }
@@ -220,7 +212,6 @@ fn map(entries: Vec<(&str, Dv)>) -> DvMap {
     out
 }
 
-/// `_parts`.
 fn parts(
     block: &DvMap,
     text: &FeedText,
@@ -256,15 +247,18 @@ fn parts(
                 ])),
             ));
         }
-        Some("tool_result") => out.push(Part::new(
-            "tool_result",
-            None,
-            Some(map(vec![
-                ("toolUseId", block.get("toolUseId").clone()),
-                ("output", block.get("output").clone()),
-                ("isError", Dv::Bool(block.get("isError").is_true())),
-            ])),
-        )),
+        Some("tool_result") => out.push(Part {
+            visual: VisualRef::of_tool_result(block),
+            ..Part::new(
+                "tool_result",
+                None,
+                Some(map(vec![
+                    ("toolUseId", block.get("toolUseId").clone()),
+                    ("output", block.get("output").clone()),
+                    ("isError", Dv::Bool(block.get("isError").is_true())),
+                ])),
+            )
+        }),
         Some("turn_timer") => {
             let mut data = DvMap::new();
             for key in [
@@ -296,11 +290,7 @@ fn parts(
             None,
             Some(map(vec![("references", block.get("references").clone())])),
         )),
-        // Host filesystem paths cannot be loaded by the phone.
         Some("image") => out.push(Part::new("image", None, None)),
-        // One side of a voice mode turn, as Remote Control projects it
-        // (CAN-8619): who spoke and what was said. A turn without its words
-        // or speaker shows nothing.
         Some("voice_turn") => {
             let speaker = block.get("speaker").as_str();
             let words = block.get("text").as_str().map(trim).unwrap_or_default();
@@ -334,18 +324,16 @@ fn parts(
     }
 }
 
-/// `_visibleText`.
-fn visible_text(blocks: &[&DvMap], text: &FeedText) -> String {
+fn visible_text(blocks: &[&DvMap], words: &str, text: &FeedText) -> String {
     let additional = blocks.iter().any(|b| {
         !b.get("type")
             .as_str()
             .is_some_and(|t| RENDERED.contains(&t))
             || has_reference(b)
     });
-    let words = message_text(blocks);
     let mut out = Vec::new();
     if !words.is_empty() {
-        out.push(words.as_str());
+        out.push(words);
     }
     if additional {
         out.push(text.additional.as_str());
@@ -353,7 +341,6 @@ fn visible_text(blocks: &[&DvMap], text: &FeedText) -> String {
     out.join("\n\n")
 }
 
-/// `ChatWatcherFiredInfo.fromJsonOrNull`.
 fn watcher_fired(value: &Dv) -> Option<WatcherFired> {
     let Dv::Map(value) = value else { return None };
     let kind = value.get("kind").as_str()?.to_owned();
@@ -380,7 +367,6 @@ fn watcher_fired(value: &Dv) -> Option<WatcherFired> {
     })
 }
 
-/// `chatAttachmentMediaTypeForFilename`.
 fn media_type(filename: &str) -> Option<&'static str> {
     let dot = filename.rfind('.')?;
     if dot == 0 || dot == filename.len() - 1 {
@@ -403,8 +389,6 @@ fn media_type(filename: &str) -> Option<&'static str> {
     })
 }
 
-/// `_attachments`: each named by its path on the computer. Dart's
-/// `as List?` threw for another value; none show then.
 fn attachments(raw: &DvMap) -> Vec<Attachment> {
     let Dv::List(paths) = raw.get("attachmentPaths") else {
         return Vec::new();
@@ -425,7 +409,6 @@ fn attachments(raw: &DvMap) -> Vec<Attachment> {
         .collect()
 }
 
-/// `continuesTurn`.
 fn continues_turn(role: &str, blocks: &[&DvMap]) -> bool {
     let starts_false = |b: &DvMap, key: &str| match b.get(key) {
         Dv::Map(m) => matches!(m.get("startsTurn"), Dv::Bool(false)),
@@ -439,14 +422,11 @@ fn continues_turn(role: &str, blocks: &[&DvMap]) -> bool {
             }))
 }
 
-/// One message as `deviceChatPresentation` shows it; `None` when it is
-/// hidden. A message without a valid id is left out (Dart threw while
-/// building the feed). [`end_reasons`] marks the completed timer of each
-/// turn that failed, was stopped or was interrupted.
 pub fn present(
     message: &Message,
     text: &FeedText,
     end_reasons: &BTreeMap<String, String>,
+    context: ReplyContext,
 ) -> Option<Presented> {
     let raw = &*message.raw;
     if hidden(raw) {
@@ -469,6 +449,12 @@ pub fn present(
     for block in &blocks {
         parts(block, text, end_reasons, &mut out);
     }
+    let words = message_text(&blocks);
+    let silenced = silence::silences(raw, &words, context);
+    let shown = if silenced { "" } else { words.as_str() };
+    if silenced {
+        out.extend(silence::part(raw, context));
+    }
     Some(Presented {
         uid: message.uid,
         id,
@@ -479,10 +465,9 @@ pub fn present(
             _ => None,
         },
         status,
-        text: visible_text(&blocks, text),
+        text: visible_text(&blocks, shown, text),
         watcher_fired: watcher_fired(raw.get("watcherFired")),
         attachments: attachments(raw),
-        // `DateTime.fromMillisecondsSinceEpoch(timestamp.toInt())`.
         #[allow(clippy::cast_possible_truncation)]
         occurred_at_ms: match raw.get("timestamp") {
             Dv::Int(n) => Some(*n),
@@ -490,6 +475,8 @@ pub fn present(
             _ => None,
         },
         continues_turn: continues_turn(role, &blocks),
+        may_become_silent: silence::may_become_silent(raw, &words, context.bot_chat),
+        silenced,
         parts: out,
     })
 }

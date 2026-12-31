@@ -1,9 +1,5 @@
-//! Display rules of a pull request's checks and merge queue
-//! (`pr_check_display.dart`, `pr_merge_queue_display.dart`). The words
-//! are in `cc-app::copy::activity`.
 use super::{Check, MergeQueue, MergeQueuePhase, PrStatus};
 
-/// `PrCheckDisplayState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckState {
     Queued,
@@ -15,12 +11,9 @@ pub enum CheckState {
     Skipped,
     ActionRequired,
     Neutral,
-    /// Only from an older desktop's four-value status.
     Pending,
 }
 
-/// `prCheckDisplayState`: the detailed state wins; any value this build
-/// does not know reads as Neutral.
 pub fn check_state(check: &Check) -> CheckState {
     match check.execution_state.as_deref() {
         Some("queued") => CheckState::Queued,
@@ -42,7 +35,6 @@ pub fn check_state(check: &Check) -> CheckState {
     }
 }
 
-/// `prChecksHeaderLabel`'s X: the checks that succeeded.
 pub fn checks_passed(checks: &[Check]) -> usize {
     checks
         .iter()
@@ -50,13 +42,10 @@ pub fn checks_passed(checks: &[Check]) -> usize {
         .count()
 }
 
-/// `prChecksExpandedByDefault`: open while the summary CI status needs
-/// attention.
 pub fn checks_expanded_by_default(check_status: Option<&str>) -> bool {
     matches!(check_status, Some("failing" | "pending"))
 }
 
-/// `mergeQueuePhaseLabel`'s keys; none for an unknown or absent phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeQueuePhaseKey {
     Queued,
@@ -79,7 +68,6 @@ impl MergeQueuePhaseKey {
     }
 }
 
-/// `isSameRemotePr`: the same URL, or the same number when `pr` has none.
 fn same_pr(pr: &PrStatus, candidate: &PrStatus) -> bool {
     match pr.url.as_deref() {
         Some(url) if !url.is_empty() => candidate.url.as_deref() == Some(url),
@@ -87,8 +75,6 @@ fn same_pr(pr: &PrStatus, candidate: &PrStatus) -> bool {
     }
 }
 
-/// `mergeQueueForActionPr`: an action's open PR reads its queue state
-/// from the worktree row's matching PR.
 pub fn merge_queue_for_action_pr<'a>(
     pr: &PrStatus,
     row: impl IntoIterator<Item = &'a PrStatus>,

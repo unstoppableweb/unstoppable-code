@@ -1,12 +1,7 @@
-//! `List.sort`: the Dart VM's `Sort` (`dart:_internal`, `sort.dart`), an
-//! insertion sort up to 33 elements and a dual-pivot quicksort above. It is
-//! not stable, so elements that compare equal end where Dart puts them only
-//! when the same algorithm moves them (pipeline runs without a start time).
 use std::cmp::Ordering;
 
 const INSERTION_SORT_THRESHOLD: isize = 32;
 
-/// Sorts `a` in place exactly as Dart's `a.sort(compare)` does.
 pub fn sort<T: Clone>(a: &mut [T], compare: &impl Fn(&T, &T) -> Ordering) {
     if a.is_empty() {
         return;

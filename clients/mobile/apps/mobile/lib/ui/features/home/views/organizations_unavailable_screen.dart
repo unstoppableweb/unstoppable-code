@@ -12,22 +12,6 @@ import 'package:provider/provider.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
 
-/// The Members tab when the organization list could not be loaded, so the app
-/// cannot tell whether this account belongs to an organization.
-///
-/// Deliberately distinct from the no-organization state: membership here is
-/// unknown, not known-empty. Offering "create an organization" would invite a
-/// user whose existing org merely failed to fetch — a request timeout, or the
-/// teams API gated off for their account — to create a duplicate of one they
-/// already own. So this state only retries.
-///
-/// It is a tab rather than a full-screen wall for the same reason the
-/// no-organization state is (CAN-2576): the teams API can be flag-gated off
-/// for an account, in which case retrying never succeeds, and blocking the
-/// whole app would lock that user out of Remote Control and Account
-/// permanently — neither of which needs an organization.
-///
-/// Sign-out lives on the Account tab, which is reachable from here.
 class OrganizationsUnavailableScreen extends StatelessWidget {
   const OrganizationsUnavailableScreen({super.key});
 
@@ -82,12 +66,6 @@ class OrganizationsUnavailableScreen extends StatelessWidget {
   }
 }
 
-/// Retry, showing progress while the reload is in flight.
-///
-/// Without visible feedback users tap repeatedly, and `AuthViewModel` would
-/// then have several org loads racing. It resolves them last-started-wins, so
-/// the result stays correct either way, but the wasted requests and the
-/// dead-feeling button are worth avoiding.
 class _RetryButton extends StatelessWidget {
   const _RetryButton();
 
@@ -104,10 +82,6 @@ class _RetryButton extends StatelessWidget {
     );
   }
 
-  /// Retries, and says so when it fails again.
-  ///
-  /// Without this a failed retry re-renders a byte-identical screen, which is
-  /// indistinguishable from the button not having worked at all.
   Future<void> _retry(BuildContext context) async {
     final auth = context.read<AuthViewModel>();
     final messenger = ScaffoldMessenger.of(context);

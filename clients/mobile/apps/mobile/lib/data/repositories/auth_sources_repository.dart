@@ -1,15 +1,11 @@
 import 'package:mobile/data/models/auth_source.dart';
 import 'package:mobile/data/services/auth_sources_api_service.dart';
 
-/// Contract for listing and unlinking the current user's authentication
-/// sources (linked login methods). Linking a new provider is out of scope.
 abstract interface class AuthSourcesRepository {
   Future<AuthSourcesResponse> list();
   Future<void> unlink({required String providerId, required String accountId});
 }
 
-/// In-memory [AuthSourcesRepository] used in mock mode (no API config) and in
-/// tests. Mutations are reflected in subsequent [list] calls.
 final class MockAuthSourcesRepository implements AuthSourcesRepository {
   MockAuthSourcesRepository({this.latency = const Duration(milliseconds: 400)});
 
@@ -67,7 +63,6 @@ final class MockAuthSourcesRepository implements AuthSourcesRepository {
   }
 }
 
-/// Live [AuthSourcesRepository] backed by [AuthSourcesApiService].
 final class HttpAuthSourcesRepository implements AuthSourcesRepository {
   const HttpAuthSourcesRepository({required this.service});
 

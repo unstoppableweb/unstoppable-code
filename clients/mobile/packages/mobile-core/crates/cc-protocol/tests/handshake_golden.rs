@@ -1,14 +1,3 @@
-//! Golden: Computer Connect wire contract (Rust), secure session.
-//!
-//! Replays desktop handshakes recorded with the desktop's own initiator and
-//! responder (`apps/desktop-app/src/main/remote-control/crypto`): the phone
-//! sends the same hello1 and hello3 (commitment, transcript signature),
-//! derives the same pairing code and traffic keys, opens the frames the
-//! desktop sealed and seals frames byte for byte as the desktop expects
-//! (AES-GCM counters as nonces). A responder signature verifies only over its
-//! own transcript, also against another signed by the same desktop key.
-//! Broken peers fail with the pinned codes.
-//! Fixture: `tests/fixtures/handshake_transcripts.json`.
 use cc_protocol::secure::{self, Handshake, HandshakeSecrets};
 use serde_json::{Value, json};
 
@@ -93,9 +82,6 @@ fn desktop_handshakes_replay_with_the_same_keys_and_pairing_code() {
 
 #[test]
 fn a_responder_signature_binds_its_own_transcript() {
-    // Two handshakes the same desktop identity signed for the same phone, so
-    // the responder key cannot tell their signatures apart; only the
-    // transcript can.
     let fixture: Value = serde_json::from_str(include_str!("fixtures/handshake_transcripts.json"))
         .expect("fixture parses");
     let pair = fixture["sameResponder"].as_array().expect("sameResponder");
@@ -140,14 +126,12 @@ fn broken_peers_and_frames_fail_closed() {
     let t = &transcripts[1];
     let code = |r: Result<Value, cc_protocol::RpcFailure>| r.expect_err("fails").code;
 
-    // A responder key other than the addressed computer's.
     let mut h = initiator(t);
     h.start().unwrap();
     let mut other = t["hello2"].clone();
     other["responderKey"] = t["mobilePublicKey"].clone();
     assert_eq!(code(h.hello2(other)), "peer_identity");
 
-    // Messages out of order.
     let mut h = initiator(t);
     assert_eq!(code(h.hello2(t["hello2"].clone())), "peer_identity");
     let mut h = initiator(t);
@@ -156,8 +140,6 @@ fn broken_peers_and_frames_fail_closed() {
         Some("handshake_order".into())
     );
 
-    // Another desktop's signature (`a_responder_signature_binds_its_own_transcript`
-    // covers the same desktop's signature over another transcript).
     let mut h = initiator(t);
     h.start().unwrap();
     h.hello2(t["hello2"].clone()).unwrap();
@@ -167,7 +149,6 @@ fn broken_peers_and_frames_fail_closed() {
         Some("peer_signature".into())
     );
 
-    // A peer id that is not the key's hash.
     assert!(
         Handshake::with_secrets(
             [1; 32],
@@ -183,7 +164,6 @@ fn broken_peers_and_frames_fail_closed() {
         .is_err()
     );
 
-    // A replayed or tampered frame ends the channel.
     let mut h = initiator(t);
     h.start().unwrap();
     h.hello2(t["hello2"].clone()).unwrap();

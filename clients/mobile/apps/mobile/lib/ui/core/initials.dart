@@ -1,5 +1,3 @@
-/// Up to two uppercase initials for [name]: the first letters of its first and
-/// last words, or `null` when the name is blank.
 String? initialsOf(String name) {
   final parts = name.trim().split(RegExp(r'\s+')).where((p) => p.isNotEmpty);
   if (parts.isEmpty) return null;

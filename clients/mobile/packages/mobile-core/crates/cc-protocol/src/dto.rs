@@ -1,20 +1,13 @@
-//! The Dart DTO view of a desktop value: the bridge form ([`crate::v8`])
-//! read back into the object graph Dart's V8 reader returns, after
-//! `deviceChatDto` drops `undefined` map entries. Rules that inspect loosely
-//! shaped desktop payloads read this ([`Dv`]).
 use base64::Engine;
 use cc_domain::dart::{Dv, DvMap};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// `deviceChatDto(decode(value))`. Shared references resolve to copies; a
-/// reference to an enclosing object (a cycle) reads as `null`.
 pub fn desktop_value(value: &Value) -> Dv {
     let mut refs = HashMap::new();
     read(value, &mut refs).unwrap_or(Dv::Null)
 }
 
-/// `None` is `undefined`.
 fn read(value: &Value, refs: &mut HashMap<u64, Dv>) -> Option<Dv> {
     Some(match value {
         Value::Null => Dv::Null,
@@ -42,7 +35,6 @@ fn read(value: &Value, refs: &mut HashMap<u64, Dv>) -> Option<Dv> {
                         .decode(tagged.as_str().unwrap_or_default())
                         .unwrap_or_default(),
                 ),
-                // `DateTime.fromMillisecondsSinceEpoch(ms.toInt())`.
                 #[allow(clippy::cast_possible_truncation)]
                 "$date" => Dv::Date(tagged.as_f64().unwrap_or(0.0).trunc() as i64),
                 "$number" => Dv::Float(match tagged.as_str() {
@@ -107,9 +99,6 @@ fn utf16(units: &Value) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// The bridge form of `value`, which Dart's `decodeRustValue` reads back
-/// into the same object graph (dates, bytes and non-finite numbers tagged;
-/// a map whose keys look like a tag goes as `$object` pairs).
 pub fn bridge_value(value: &Dv) -> Value {
     use serde_json::Number;
     match value {
@@ -136,7 +125,6 @@ pub fn bridge_value(value: &Dv) -> Value {
     }
 }
 
-/// [`bridge_value`] of a map.
 pub fn bridge_map(map: &DvMap) -> Value {
     let keys: Vec<String> = map.iter().map(|(k, _)| k.to_owned()).collect();
     if crate::v8::is_tag(keys.iter()) {
@@ -153,8 +141,6 @@ pub fn bridge_map(map: &DvMap) -> Value {
     Value::Object(out)
 }
 
-/// Dart's `base64.decode`: the standard or the URL-safe alphabet, padding
-/// optional. `None` for anything else.
 pub fn base64_bytes(text: &str) -> Option<Vec<u8>> {
     use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
     const LENIENT: GeneralPurpose = GeneralPurpose::new(

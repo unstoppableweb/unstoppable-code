@@ -7,14 +7,6 @@ import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/ui/core/action_dialogs.dart';
 import 'package:mobile/ui/features/members/views/widgets/role_badge.dart';
 
-/// A pending incoming-invitation card with Accept / Decline actions, shared by
-/// the Members screen and the no-organization screen so the accept flow — and
-/// in particular the enforced-settings consent disclosure — lives in one place
-/// and cannot diverge between surfaces.
-///
-/// Accepting an invite that carries enforced settings shows the consent
-/// disclosure first; [onAccept] only runs once the user consents. [onDecline]
-/// runs after a confirmation. Both are guarded so failures surface a SnackBar.
 class IncomingInvitationCard extends StatelessWidget {
   const IncomingInvitationCard({
     super.key,
@@ -26,14 +18,10 @@ class IncomingInvitationCard extends StatelessWidget {
 
   final IncomingInvitation invite;
 
-  /// Whether an action is in flight; disables both buttons while true.
   final bool busy;
 
-  /// Performs the accept (after any required consent). Should surface its own
-  /// result; thrown errors are caught and shown as a SnackBar.
   final Future<void> Function() onAccept;
 
-  /// Performs the decline (after confirmation).
   final Future<void> Function() onDecline;
 
   @override
@@ -117,16 +105,6 @@ class IncomingInvitationCard extends StatelessWidget {
   }
 }
 
-/// Shows the enforced-settings consent disclosure for [invite] before joining
-/// an organization. Returns true when the user consents, or immediately when
-/// the invitation carries no enforced settings.
-///
-/// Discloses BOTH dispositions, mirroring `describeEnforcedPolicies` in
-/// `packages/ui-shared/src/lib/org-enforced-consent.ts`: what joining requires
-/// the member to start sharing, and what it blocks them from sharing anywhere.
-/// A prohibition is global — it also silences that scope for the member's own
-/// private account and for every other org they belong to — so listing only
-/// the requirements would be an incomplete consent screen.
 Future<bool> confirmEnforcedSettings(
   BuildContext context,
   IncomingInvitation invite,
@@ -204,25 +182,11 @@ Future<bool> confirmEnforcedSettings(
   return confirmed ?? false;
 }
 
-/// User-facing scope labels, listed below in the canonical least-invasive →
-/// most-invasive order used by every other data-sharing surface.
-///
-/// The wording tracks `DATA_SHARING_SCOPE_LABELS` in `packages/ui-shared`,
-/// except that metadata keeps this app's existing "Usage details" label so the
-/// invite disclosure and the org settings screen agree with each other.
 const String _metadataLabel = 'Usage details';
 const String _plansLabel = 'Plans';
 const String _summariesLabel = 'Session summaries';
 const String _transcriptsLabel = 'Transcripts';
 
-/// Human-readable labels for the telemetry-sync scopes the org REQUIRES, or
-/// empty when none are required.
-///
-/// Read with `== true` on purpose: the scopes are three-state, so `false`
-/// (prohibited) and `null` (unset) are both "not required" and neither belongs
-/// under this heading. Any scope named in [prohibited] is dropped, because a
-/// prohibition beats a requirement and the two lists must not contradict
-/// each other.
 List<String> enforcedSyncLabels(
   EnforcedSyncScopes? scopes, {
   EnforcedSyncScopes? prohibited,
@@ -239,11 +203,6 @@ List<String> enforcedSyncLabels(
   ];
 }
 
-/// Human-readable labels for the telemetry-sync scopes the org PROHIBITS, or
-/// empty when none are prohibited.
-///
-/// [scopes] is the prohibition map, where `true` means "this scope is blocked"
-/// and `null` means "no prohibition" — so this too reads with `== true`.
 List<String> prohibitedSyncLabels(EnforcedSyncScopes? scopes) {
   if (scopes == null) return const [];
   return [

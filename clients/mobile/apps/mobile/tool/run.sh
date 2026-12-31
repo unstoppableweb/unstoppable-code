@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Launch the Unstoppable Code mobile app (apps/mobile) on a physical phone or a
-# virtual device (iOS Simulator / Android emulator).
-#
-# The target device is auto-detected from `flutter devices` so no per-machine
-# device name has to be committed to canopy.json. Called by Canopy's
-# "Launch UD Mobile (*)" scripts.
-#
-# Usage: tool/run.sh <ios|android> <device|simulator|emulator>
-#   device                -> connected physical phone (profile build, prod + staging)
-#   simulator | emulator  -> booted virtual device (debug build, prod + staging)
 set -uo pipefail
 
 usage() {
@@ -40,13 +30,11 @@ command -v python3 >/dev/null 2>&1 || {
   exit 1
 }
 
-# Run from apps/mobile regardless of the caller's working directory.
 cd "$(dirname "$0")/.."
 
 PROD_URL="https://app.unstoppable.ai"
 STAGING_URL="https://code.ud-staging.com"
 
-# Print the id of the first flutter device matching the platform + emulator flag.
 resolve_device() {
   flutter devices --machine 2>/dev/null | python3 -c '
 import json, sys
@@ -63,14 +51,11 @@ for d in devices:
 ' "$platform" "$want_emulator"
 }
 
-# Best-effort boot of a virtual device when none is already running.
 boot_virtual() {
   if [[ "$platform" == "ios" ]]; then
     open -a Simulator
     return
   fi
-  # Android: launch the first available AVD. `flutter emulators` has no
-  # machine-readable mode, so AVD names come from the SDK's emulator binary.
   local emulator_bin avd
   emulator_bin="$(command -v emulator 2>/dev/null)"
   for candidate in \
@@ -89,7 +74,6 @@ if [[ "$want_emulator" == true ]]; then
   device_id="$(resolve_device || true)"
   if [[ -z "$device_id" ]]; then
     boot_virtual
-    # Cold boots can be slow; poll until the virtual device appears.
     for _ in $(seq 1 60); do
       device_id="$(resolve_device || true)"
       [[ -n "$device_id" ]] && break
@@ -102,15 +86,11 @@ if [[ "$want_emulator" == true ]]; then
     flutter emulators >&2 || true
     exit 1
   fi
-  # Debug builds receive both fixed origins so the hidden sign-in environment
-  # picker can exercise production without rebuilding. AppConfig keeps staging
-  # as the first-run debug default; a persisted choice still wins thereafter.
   exec flutter run -d "$device_id" \
     --dart-define=UNSTOPPABLE_CODE_API_BASE_URL_PRODUCTION="$PROD_URL" \
     --dart-define=UNSTOPPABLE_CODE_API_BASE_URL_STAGING="$STAGING_URL"
 fi
 
-# Physical device (profile build, canonical prod + staging dart-defines).
 device_id="$(resolve_device || true)"
 if [[ -z "$device_id" ]]; then
   echo "No connected physical $platform device found. Plug in & trust a phone, then retry." >&2

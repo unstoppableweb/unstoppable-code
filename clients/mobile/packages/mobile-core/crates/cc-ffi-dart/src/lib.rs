@@ -1,5 +1,3 @@
-//! The Dart binding of the Computer Connect core. The only crate that
-//! names a binding generator or exports C symbols.
 #![allow(unsafe_code)]
 
 pub mod api;
@@ -9,8 +7,6 @@ mod frb_generated;
 #[cfg(feature = "legacy-json")]
 pub mod legacy_json;
 
-/// Called once by the Android host (Kotlin `ComputerConnectTls.init(context)`,
-/// JNI `nativeInit`) before the first core call. Safe to call again.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_unstoppabledomains_canopy_ComputerConnectTls_nativeInit<'caller>(

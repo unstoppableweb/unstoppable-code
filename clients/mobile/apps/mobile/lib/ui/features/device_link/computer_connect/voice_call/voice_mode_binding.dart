@@ -20,32 +20,16 @@ import 'voice_mode_focal.dart';
 import 'voice_mode_presentation.dart';
 import 'voice_mode_view.dart';
 
-/// What voice mode puts on a chat screen; each null where it doesn't show.
 typedef VoiceModeParts = ({
-  /// The composer control that starts voice mode.
   Widget? button,
 
-  /// Replaces the draft while voice mode runs, also under the view so the
-  /// composer doesn't change when it minimizes.
   Widget? bar,
 
-  /// Covers the chat while voice mode runs on a narrow screen.
   Widget? view,
 
-  /// Why voice mode last stopped, above the composer.
   Widget? notice,
 });
 
-/// Voice mode for one computer chat. Owns the chat's [VoiceModeController]:
-/// offered while the computer serves voice mode to this phone and the chat
-/// takes messages, ended when the chat changes or the screen goes away, and
-/// kept through backgrounding and screen lock.
-///
-/// Below [viewBreakpoint] a running call shows full screen; at or above it,
-/// as the composer's bar. Expand and Minimize override that until the call
-/// ends, also across rotation. While the view shows, Back minimizes it, and
-/// so does a new [attention] (a question or decision the chat waits on),
-/// which renders in the chat under the view.
 class VoiceModeBinding extends StatefulWidget {
   const VoiceModeBinding({
     super.key,
@@ -61,27 +45,18 @@ class VoiceModeBinding extends StatefulWidget {
 
   static const double viewBreakpoint = 640;
 
-  /// The computer's connection: whether it serves voice mode, and its name.
   final ComputerLinkModel connection;
 
-  /// The chat voice mode talks to; null while none is selected.
   final DeviceChatRef? chat;
 
-  /// The chat's title, for the view's header.
   final String? title;
 
-  /// The chat's Bot, for its glyph.
   final BotIdentityView? bot;
 
-  /// Identifies the prompts the chat waits on the person for; null when
-  /// none. A change to a non-null value minimizes the view.
   final Object? attention;
 
-  /// The chat takes messages now (online, not closed or read-only).
   final bool writable;
 
-  /// Starts voice mode as soon as it can, once: a call placed from the
-  /// computer screen.
   final bool autoStart;
   final Widget Function(BuildContext context, VoiceModeParts voice) builder;
 
@@ -99,10 +74,8 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
   late bool _autoStart = widget.autoStart;
   bool _autoStartQueued = false;
 
-  /// Expand or Minimize, until the call ends.
   _Presentation? _override;
 
-  /// Whether the last build showed the view.
   bool _viewShown = false;
   HomeBackHandlers? _backHandlers;
 
@@ -132,7 +105,6 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
       _backHandlers = handlers;
       handlers?.add(_consumeBack);
     }
-    // Another route covering this one keeps the call; only leaving ends it.
     _sync();
   }
 
@@ -143,7 +115,6 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
       old.connection.removeListener(_connectionChanged);
       widget.connection.addListener(_connectionChanged);
     }
-    // A question or decision renders in the chat: don't hide it.
     if (widget.attention != null && widget.attention != old.attention) {
       _minimize();
     }
@@ -153,8 +124,6 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
   bool get _offered =>
       widget.connection.voiceCall && widget.writable && widget.chat != null;
 
-  /// Builds the controller for the selected chat, ending voice mode in any
-  /// other chat, and starts a call placed from the computer screen.
   void _sync() {
     final chat = widget.chat;
     if (chat?.key != _chatKey) {
@@ -180,25 +149,19 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
         controller.setForeground(
           lifecycle == null || lifecycle == AppLifecycleState.resumed,
         );
-        // Opened from the call's notification: show the call.
         _shows = controller.showRequests.listen((_) {
           if (mounted) setState(() => _override = _Presentation.view);
         });
       }
     }
     final controller = _controller;
-    // A chat that stopped taking messages, or a computer that stopped
-    // serving voice mode, ends it; a disconnect ends the call on its own.
     if (controller != null && controller.state.active && !_offered) {
-      // Outside the build that noticed it.
       scheduleMicrotask(() => unawaited(controller.end()));
     }
     if (_autoStart && !_autoStartQueued && controller != null && _offered) {
       _autoStartQueued = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _autoStartQueued = false;
-        // A route that isn't current yet starts once it is: becoming
-        // current runs this sync again.
         if (!mounted || !_autoStart || !AppRouteScope.isCurrentOf(context)) {
           return;
         }
@@ -213,15 +176,12 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
       ?.sessions
       .voiceFor(widget.connection);
 
-  /// What the parts depend on; the bar and view follow the controller
-  /// themselves, so a caption doesn't rebuild the whole chat.
   (bool, Object?)? _built;
 
   void _changed() {
     final controller = _controller;
     if (controller == null || !mounted) return;
     final state = controller.state;
-    // Expand and Minimize last for one call.
     if (!state.active) _override = null;
     final built = (state.active, state.issue);
     if (built == _built) return;
@@ -236,7 +196,6 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
 
   void _expand() => setState(() => _override = _Presentation.view);
 
-  /// Back minimizes the view in the home shell, which handles Back itself.
   bool _consumeBack() {
     if (!_viewShown || ModalRoute.of(context)?.isCurrent == false) {
       return false;
@@ -271,8 +230,6 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
   }
 
   @override
-  // Always under the same LayoutBuilder, so voice mode becoming available
-  // never remounts the chat it wraps.
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
       final controller = _controller;
@@ -295,7 +252,6 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
                       : _Presentation.bar)) ==
               _Presentation.view;
       if (expanded && !_viewShown) {
-        // The keyboard goes down: the view covers the draft.
         WidgetsBinding.instance.addPostFrameCallback(
           (_) => FocusManager.instance.primaryFocus?.unfocus(),
         );

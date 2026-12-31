@@ -2,11 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/data/protocol/generated/organization.dart';
 
-/// Bottom-sheet membership picker for a sub-team: a checkbox list of every org
-/// [members] entry, pre-checked for the current [selectedMemberIds].
-///
-/// On "Save" it pops the selected member ids (a full set-replacement, matching
-/// the backend PUT contract); on "Cancel"/dismiss it pops `null`.
 class SubTeamMembersSheet extends StatefulWidget {
   const SubTeamMembersSheet({
     super.key,

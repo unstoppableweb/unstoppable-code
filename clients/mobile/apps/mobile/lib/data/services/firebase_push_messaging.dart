@@ -1,13 +1,6 @@
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:mobile/data/services/push_messaging.dart';
 
-/// [PushMessaging] backed by the `firebase_messaging` plugin
-/// (`FirebaseMessaging.instance`).
-///
-/// Thin wrapper around the plugin — not unit-tested directly, since doing so
-/// would require platform channels. [FakePushMessaging] is used in tests
-/// instead. Requires [Firebase.initializeApp] to have already run
-/// successfully; see the guarded call in `main.dart`.
 final class FirebasePushMessaging implements PushMessaging {
   const FirebasePushMessaging();
 
@@ -15,9 +8,6 @@ final class FirebasePushMessaging implements PushMessaging {
   Future<PushPermissionStatus> requestPermission() async {
     final NotificationSettings settings = await FirebaseMessaging.instance
         .requestPermission();
-    // AuthorizationStatus is a closed enum (authorized, denied,
-    // notDetermined, provisional) — this switch is already exhaustive, so
-    // there is no reachable "any other" case to fall back to notDetermined.
     return switch (settings.authorizationStatus) {
       AuthorizationStatus.authorized => PushPermissionStatus.granted,
       AuthorizationStatus.provisional => PushPermissionStatus.granted,

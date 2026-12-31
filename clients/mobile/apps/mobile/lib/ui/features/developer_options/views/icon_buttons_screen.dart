@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 
-/// Interactive reference for the shared icon-button sizes and states.
 class IconButtonsScreen extends StatefulWidget {
   const IconButtonsScreen({super.key});
 

@@ -16,10 +16,6 @@ import 'package:mobile/ui/features/account/views/widgets/usage_limit_window_card
 import 'package:mobile/ui/features/account/views/widgets/opencode_accounts_section.dart';
 import 'package:provider/provider.dart';
 
-/// Provider plan usage from the paired desktop (CAN-3636), mirroring
-/// the desktop Usage page: per provider, the plan and account, one card per
-/// limit window, and a refresh. Reads [ProviderUsageSource], which the
-/// pushing route re-provides.
 class UsageLimitsScreen extends StatefulWidget {
   const UsageLimitsScreen({
     super.key,
@@ -28,10 +24,8 @@ class UsageLimitsScreen extends StatefulWidget {
     this.computerPicker,
   });
 
-  /// Borrowed app-bar content supplied by the account's computer connection.
   final Widget? computerPicker;
 
-  /// Injected by tests; the real clock and timers otherwise.
   final DateTime Function()? clock;
   final Timer Function(Duration, void Function())? timer;
 
@@ -64,8 +58,6 @@ class _UsageLimitsScreenState extends State<UsageLimitsScreen> {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Pinned under the bar, so it is in view wherever the list is
-              // scrolled; the list keeps its offset and starts below it.
               if (note != null)
                 Container(
                   padding: EdgeInsets.fromLTRB(
@@ -113,7 +105,6 @@ class _UsageLimitsScreenState extends State<UsageLimitsScreen> {
   }
 }
 
-/// Why the values on screen stopped updating; null while they are live.
 Widget? _staleNote(UsageLimitsViewModel viewModel) {
   if (!viewModel.isDesktopAvailable) {
     return const _StaleNote(
@@ -130,8 +121,6 @@ Widget? _staleNote(UsageLimitsViewModel viewModel) {
   };
 }
 
-/// At large text scales the title wraps instead of truncating, and the bar
-/// grows to fit it, moving the body down with it.
 CanopyAppBar _appBar(BuildContext context, Widget? computerPicker) {
   if (computerPicker != null) {
     return CanopyAppBar(
@@ -165,15 +154,12 @@ CanopyAppBar _appBar(BuildContext context, Widget? computerPicker) {
   );
 }
 
-/// Why nothing new can arrive while this phone is not delivering updates;
-/// null while it is.
 String? _deliveryReason(ProviderUsageDelivery delivery) => switch (delivery) {
   ProviderUsageDelivery.live => null,
   ProviderUsageDelivery.reconnecting => 'Reconnecting',
   ProviderUsageDelivery.unreachable => "Can't reach the server",
 };
 
-/// Says the values on screen are the last received, and why.
 class _StaleNote extends StatelessWidget {
   const _StaleNote({super.key, required this.reason});
 
@@ -183,7 +169,6 @@ class _StaleNote extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = AppColors.of(context);
-    // Announced when it appears or its reason changes.
     return Semantics(
       liveRegion: true,
       child: Text.rich(

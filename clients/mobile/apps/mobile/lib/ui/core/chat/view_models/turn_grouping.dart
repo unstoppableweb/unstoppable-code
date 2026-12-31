@@ -1,6 +1,3 @@
-/// Categories of the collapsed steps card, in the desktop chip order
-/// (`CollapsedTurnSummary` in `TurnGroupRenderer.tsx`). Enum declaration
-/// order IS the display order.
 enum TurnStepCategory {
   messages('messages'),
   thinking('thinking'),
@@ -33,11 +30,9 @@ enum TurnStepCategory {
 
   const TurnStepCategory(this.label);
 
-  /// Accessibility/aria label fragment, matching the desktop chip labels.
   final String label;
 }
 
-/// One chip of the collapsed steps card.
 typedef TurnStepCount = ({TurnStepCategory category, int count});
 
 String describeTurnStepCounts(List<TurnStepCount> counts) =>

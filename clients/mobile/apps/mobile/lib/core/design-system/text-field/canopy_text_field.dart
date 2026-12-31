@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// Shared filled input for forms and search. The caller owns the controller;
-/// this component owns field geometry, focus, and supporting text.
 class CanopyTextField extends StatefulWidget {
   const CanopyTextField({
     super.key,
@@ -21,6 +19,9 @@ class CanopyTextField extends StatefulWidget {
     this.prefixIcon,
     this.suffixIcon,
     this.focusNode,
+    this.minLines,
+    this.maxLines = 1,
+    this.maxLength,
   });
 
   final TextEditingController controller;
@@ -38,6 +39,9 @@ class CanopyTextField extends StatefulWidget {
   final Widget? prefixIcon;
   final Widget? suffixIcon;
   final FocusNode? focusNode;
+  final int? minLines;
+  final int? maxLines;
+  final int? maxLength;
 
   @override
   State<CanopyTextField> createState() => _CanopyTextFieldState();
@@ -92,6 +96,9 @@ class _CanopyTextFieldState extends State<CanopyTextField> {
       enabled: widget.enabled,
       autofocus: widget.autofocus,
       obscureText: widget.obscureText,
+      minLines: widget.minLines,
+      maxLines: widget.maxLines,
+      maxLength: widget.maxLength,
       autocorrect: !widget.obscureText,
       enableSuggestions: !widget.obscureText,
       enableIMEPersonalizedLearning: !widget.obscureText,

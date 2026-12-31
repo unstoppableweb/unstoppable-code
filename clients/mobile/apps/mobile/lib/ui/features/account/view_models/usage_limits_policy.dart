@@ -1,6 +1,3 @@
-/// Pure presentation rules for Account's Usage limits row and detail screen
-/// (CAN-3636). The desktop normalizes every value; these rules only choose,
-/// order and label them.
 library;
 
 import 'package:flutter/foundation.dart';
@@ -8,28 +5,22 @@ import 'package:mobile/data/protocol/generated/provider_usage.dart';
 import 'package:mobile/ui/core/format.dart';
 import 'package:mobile/ui/features/account/view_models/opencode_usage_policy.dart';
 
-/// Desktop thresholds (`USAGE_ALERT_WARNING_THRESHOLD` and
-/// `USAGE_ALERT_CRITICAL_THRESHOLD` in
-/// `packages/desktop-shared/src/lib/usage-alert.ts`).
 const double kUsageWarningPercent = 80;
 const double kUsageCriticalPercent = 98;
 
 enum UsageTone { normal, warning, critical }
 
-/// Tone of a used percentage, compared on the unrounded value.
 UsageTone usageToneFor(num usedPercent) {
   if (usedPercent >= kUsageCriticalPercent) return UsageTone.critical;
   if (usedPercent >= kUsageWarningPercent) return UsageTone.warning;
   return UsageTone.normal;
 }
 
-/// Providers supported by every desktop version that supplies usage.
 const List<RemoteControlProviderUsageProvider> kUsageProviderOrder = [
   RemoteControlProviderUsageProvider.claude,
   RemoteControlProviderUsageProvider.codex,
 ];
 
-/// Copilot appears only when the paired desktop publishes its gated entry.
 List<RemoteControlProviderUsageProvider> usageProviders(
   RemoteControlProviderUsageProjection? projection,
 ) => [
@@ -57,8 +48,6 @@ RemoteControlProviderUsageEntry? usageEntryFor(
   return null;
 }
 
-/// The window closest to its limit: the highest finite used percentage, the
-/// first in desktop order on a tie. Null when no window reports one.
 RemoteControlProviderUsageWindow? mostUsedWindow(
   RemoteControlProviderUsageEntry entry,
 ) {
@@ -73,7 +62,6 @@ RemoteControlProviderUsageWindow? mostUsedWindow(
   return best;
 }
 
-/// One provider line of the Account row.
 @immutable
 final class UsageSummaryLine {
   const UsageSummaryLine({
@@ -85,12 +73,10 @@ final class UsageSummaryLine {
 
   final RemoteControlProviderUsageProvider provider;
 
-  /// The most-used window's percentage; null when no window reports one.
   final num? usedPercent;
   final String? windowLabel;
   final bool unlimited;
 
-  /// `72% · 7-day`, or `Usage unavailable` without a percentage.
   String get valueLabel {
     final percent = usedPercent;
     if (unlimited) return 'Unlimited';
@@ -113,11 +99,6 @@ final class UsageSummaryLine {
       Object.hash(provider, usedPercent, windowLabel, unlimited);
 }
 
-/// The Account row's lines, one per signed-in provider in
-/// [kUsageProviderOrder]. A provider whose usage fetch failed is still signed
-/// in: its line reads unavailable, so the detail screen's error and refresh
-/// stay reachable. Null hides the row: the desktop is unavailable or no
-/// provider is signed in and no OpenCode account metadata is projected.
 List<UsageSummaryLine>? usageSummaryLines({
   required bool desktopAvailable,
   required RemoteControlProviderUsageProjection? projection,
@@ -148,21 +129,16 @@ UsageSummaryLine _lineFor(RemoteControlProviderUsageEntry entry) {
   );
 }
 
-/// The reset instant of [window], or null when absent or unparseable.
 DateTime? usageResetAt(RemoteControlProviderUsageWindow window) {
   final raw = window.resetsAt;
   return raw == null ? null : DateTime.tryParse(raw);
 }
 
-/// Whether [window]'s reset time is at or before [now]; the desktop's
-/// `isResetPassed`.
 bool isUsageResetPassed(RemoteControlProviderUsageWindow window, DateTime now) {
   final resetAt = usageResetAt(window);
   return resetAt != null && !resetAt.isAfter(now);
 }
 
-/// The earliest reset in [projection] still after [now], so an open screen
-/// can show the passed-reset overlay when it arrives.
 DateTime? nextUsageResetAfter(
   RemoteControlProviderUsageProjection? projection,
   DateTime now,
@@ -186,16 +162,12 @@ DateTime? nextUsageResetAfter(
   return next;
 }
 
-/// One decimal, like the desktop Usage page.
 String formatUsedPercent(num usedPercent) =>
     '${usedPercent.toStringAsFixed(1)}%';
 
-/// Bar fill for [usedPercent], clamped to the track.
 double usageBarFraction(num usedPercent) =>
     (usedPercent / 100).clamp(0, 1).toDouble();
 
-/// Credit lines for a window, only for amounts the desktop reported. USD
-/// amounts are money; `credits` are a count and never take a dollar sign.
 List<String> usageCreditLines(RemoteControlProviderUsageCredits? credits) {
   if (credits == null) return const [];
   final usd = credits.unit == RemoteControlProviderUsageCreditUnit.usd;

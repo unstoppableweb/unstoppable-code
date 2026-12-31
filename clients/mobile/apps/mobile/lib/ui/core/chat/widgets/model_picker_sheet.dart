@@ -19,11 +19,6 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/chat/view_models/model_picker_catalog.dart';
 import 'package:mobile/ui/core/chat/widgets/composer_controls.dart';
 
-/// Tall model picker sheet shared by computer chat and draft composers.
-///
-/// The search field, Auto row and harness tabs stay fixed while the list
-/// scrolls.
-/// [data] is observed so a catalog refresh or Retry updates the open sheet.
 class ModelPickerSheet extends StatefulWidget {
   const ModelPickerSheet({
     super.key,
@@ -34,7 +29,6 @@ class ModelPickerSheet extends StatefulWidget {
 
   final ValueListenable<ComposerControlsData> data;
 
-  /// The device's remembered tab. A locked chat opens on its harness instead.
   final ModelPickerTab? initialTab;
   final ValueChanged<ModelPickerTab>? onTabChanged;
 
@@ -42,7 +36,6 @@ class ModelPickerSheet extends StatefulWidget {
   State<ModelPickerSheet> createState() => _ModelPickerSheetState();
 }
 
-/// Fits the fixed header and a few rows at 2x text.
 const _minContentHeight = 320.0;
 
 class _ModelPickerSheetState extends State<ModelPickerSheet> {
@@ -185,9 +178,6 @@ class _ModelPickerSheetState extends State<ModelPickerSheet> {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    // A fixed height keeps the sheet top still while the keyboard moves; the
-    // keyboard only shortens the list. When a landscape keyboard leaves no room
-    // for the fixed header and a few rows, the whole content scrolls instead.
     final height = media.size.height * 0.85;
     return SizedBox(
       height: height,
@@ -366,8 +356,6 @@ class _ModelPickerSheetState extends State<ModelPickerSheet> {
       label: row.label,
       selected: !data.autoSelected && row.id == data.pickerSelectionId,
       enabled: reason == null,
-      // A sign-in lock names its remedy in place of the credits tag, like the
-      // web picker (CAN-2872).
       tag:
           modelLibraryUnlockLabel(row.unavailableReason) ??
           (modelUsesAiCredits(row) ? CanopyModelRow.aiCreditsTag : null),
@@ -486,7 +474,6 @@ class _Message extends StatelessWidget {
   }
 }
 
-/// Placeholder rows while a hosted catalog downloads.
 class _Loading extends StatelessWidget {
   const _Loading();
 

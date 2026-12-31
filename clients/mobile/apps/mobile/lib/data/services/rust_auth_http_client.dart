@@ -5,9 +5,8 @@ import 'package:computer_connect_core/computer_connect_core.dart' as core;
 import 'package:http/http.dart' as http;
 
 import 'api_client.dart';
+import 'auth_transport_exception.dart';
 
-/// Transport for the main app's auth repository. The repository continues to
-/// interpret status codes and own the session lifecycle.
 final class RustAuthHttpClient extends http.BaseClient {
   Future<core.AppAuthHttp>? _transport;
   bool _closed = false;
@@ -37,9 +36,18 @@ final class RustAuthHttpClient extends http.BaseClient {
       final core.AppAuthHttp transport;
       try {
         transport = await opening;
-      } catch (_) {
+      } catch (error, stack) {
         if (identical(_transport, opening)) _transport = null;
-        rethrow;
+        Error.throwWithStackTrace(
+          AuthTransportException(
+            'Authentication transport unavailable.',
+            uri,
+            reachedNetwork: false,
+            errorType: '${error.runtimeType}',
+            code: error is core.CoreFailure ? error.code : null,
+          ),
+          stack,
+        );
       }
       _checkOpen(uri);
       final result = await transport.request(
@@ -65,7 +73,13 @@ final class RustAuthHttpClient extends http.BaseClient {
       if (error.kind == core.FailureKind.timeout) {
         throw TimeoutException('Authentication request timed out.');
       }
-      throw http.ClientException('Authentication request failed.', uri);
+      throw AuthTransportException(
+        'Authentication request failed.',
+        uri,
+        reachedNetwork: error.kind == core.FailureKind.http,
+        errorType: '${error.runtimeType}',
+        code: error.code,
+      );
     }
   }
 

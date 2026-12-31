@@ -1,7 +1,6 @@
 import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/ui/core/chat/view_models/tool_call_display.dart';
 
-/// The kinds of agent step a run's words count (desktop `StepKind`).
 enum StepKind {
   thinking,
   search,
@@ -17,7 +16,6 @@ enum StepKind {
   other,
 }
 
-/// One step of a run: the part at [index] of [message].
 final class RunStep {
   const RunStep(this.message, this.index);
 
@@ -36,7 +34,6 @@ final class RunStep {
   int get hashCode => Object.hash(identityHashCode(message), index);
 }
 
-/// The kind of step one part counts as (desktop `stepKindOfToolCall`).
 StepKind stepKindOf(ChatPart part) {
   if (part.kind == 'thinking') return StepKind.thinking;
   if (part.kind == 'agent') return StepKind.agent;
@@ -55,12 +52,9 @@ StepKind stepKindOf(ChatPart part) {
   };
 }
 
-/// Steps the run's line stands for. A line never stands for fewer than two
-/// calls; thinking does not count toward that.
 int countedSteps(Iterable<RunStep> steps) =>
     steps.where((step) => step.part.kind != 'thinking').length;
 
-/// The result a step's call settled with, or null while it runs.
 ToolCallResult? stepResult(RunStep step, Map<String, ToolCallResult> results) {
   final part = step.part;
   final id = part.toolUseId;
@@ -95,11 +89,6 @@ String _phrase(StepKind kind, int count) => switch (kind) {
   StepKind.other => 'used ${_plural(count, 'tool', 'tools')}',
 };
 
-/// A run's line (desktop `describeCleanRun`): what it did, counted, kinds
-/// in the order they first appear ("Ran 4 commands, read 2 files"), how many
-/// steps failed, and the kind the words lead with. Thinking only shows when
-/// the run did nothing else ("Thought"). A plan write never reads as done
-/// before its result says so.
 ({String label, int failed, StepKind? kind}) describeRun(
   List<RunStep> steps,
   Map<String, ToolCallResult> results,

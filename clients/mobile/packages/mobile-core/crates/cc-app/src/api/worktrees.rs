@@ -1,6 +1,3 @@
-//! `WorktreesService` (P8): one computer's worktree creation attempts and
-//! archives. Intents queue in call order; `request` returns a ticket whose
-//! outcome `settled` reports.
 use super::CoreFailure;
 use crate::{
     account::View,
@@ -16,32 +13,24 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-/// One creation attempt as the new task screen reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttemptView {
     pub id: u64,
     pub project_id: String,
-    /// The created worktree, once the desktop answered.
     pub worktree_id: Option<String>,
-    /// Its branch name (`New task` when the desktop sent none).
     pub name: Option<String>,
-    /// A create left the phone (and may have reached the desktop).
     pub mutation_sent: bool,
     pub ready: bool,
-    /// A worktree exists to check, or no create left the phone.
     pub can_retry: bool,
 }
 
-/// Every attempt and the rows being archived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreesView {
     pub revision: u64,
     pub attempts: Vec<AttemptView>,
-    /// `<project>/<worktree>` keys, in the order archives started.
     pub archiving: Vec<String>,
 }
 
-/// A created worktree, ready for its first chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedWorktreeView {
     pub project_id: String,
@@ -49,16 +38,11 @@ pub struct CreatedWorktreeView {
     pub name: String,
 }
 
-/// The exception the Dart creator, archiver or clone repository threw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteFailureKind {
-    /// A `DeviceLinkException`: show the message.
     Link,
-    /// A `DesktopIpcRefusal`: the desktop answered.
     Refused,
-    /// A `DesktopIpcNotSent`: nothing reached the desktop.
     NotSent,
-    /// Another error; the caller words it.
     Other,
 }
 
@@ -66,7 +50,6 @@ pub enum WriteFailureKind {
 pub struct WriteFailure {
     pub message: String,
     pub kind: WriteFailureKind,
-    /// A refusal's desktop code.
     pub code: Option<String>,
 }
 
@@ -85,52 +68,31 @@ impl From<worktrees::Failure> for WriteFailure {
     }
 }
 
-/// A worktree intent. Each variant's doc ends with when it resolves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreesIntent {
-    /// Sends at most one create for `attempt` (`DeviceWorktreeCreator.create`):
-    /// reads the project, creates the worktree, then waits for its setup
-    /// (a fresh project read, else the `worktree:git-ready` push, at most
-    /// 45 s). A second call while one runs shares its outcome; after a
-    /// success it answers the same worktree.
-    ///
-    /// Resolves when settled: created, or failed with the creator's
-    /// exception.
-    Create { attempt: u64 },
-    /// The attempt's owner left: forget it.
-    ///
-    /// Resolves when applied.
-    Release { attempt: u64 },
-    /// Archives a worktree through the desktop's own archive call, then
-    /// re-reads the overview's roster. The row stays archiving until then;
-    /// a second call for the same row does nothing.
-    ///
-    /// Resolves when settled: archived (and the roster re-read), or failed.
+    Create {
+        attempt: u64,
+    },
+    Release {
+        attempt: u64,
+    },
     Archive {
         project_id: String,
         worktree_id: String,
     },
-    /// Stops the service; waiting creations fail.
-    ///
-    /// Resolves when applied.
     Close,
 }
 
-/// A requested intent's outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreesSettled {
-    /// The view revision that shows the outcome.
     pub revision: u64,
     pub failure: Option<WriteFailure>,
     pub created: Option<CreatedWorktreeView>,
-    /// The attempt as it was when the outcome settled.
     pub attempt: Option<AttemptView>,
 }
 
 type Tickets = (u64, HashMap<u64, oneshot::Receiver<worktrees::Settled>>);
 
-/// One computer's worktree creation and archive. Built by
-/// `AccountService::worktrees`.
 #[derive(Clone)]
 pub struct WorktreesService {
     inner: Arc<CoreInner>,
@@ -148,15 +110,12 @@ impl WorktreesService {
             tickets: Arc::default(),
         }
     }
-    /// The view now, then every change (latest wins).
     pub fn watch(&self) -> WorktreesViews {
         WorktreesViews {
             view: self.handle.view(),
             first: true,
         }
     }
-    /// A new creation attempt in `project_id` (one UI attempt owns it).
-    /// Applied before any intent queued after it.
     pub fn begin(&self, project_id: String, base_branch: Option<String>) -> u64 {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.handle.send(
@@ -169,8 +128,6 @@ impl WorktreesService {
         );
         attempt
     }
-    /// Queues `intent`; its outcome is not reported.
-    /// [`Self::begin`] for a new task (`cc-app::home`), sharing the ids.
     pub(crate) fn begin_attempt(&self, project_id: String, base_branch: Option<String>) -> u64 {
         self.begin(project_id, base_branch)
     }
@@ -183,7 +140,6 @@ impl WorktreesService {
     pub fn send(&self, intent: WorktreesIntent) {
         let _ = self.handle.send(self::intent(intent), None);
     }
-    /// Queues `intent` and returns the ticket [`Self::settled`] takes.
     pub fn request(&self, intent: WorktreesIntent) -> u64 {
         let (tx, rx) = oneshot::channel();
         let mut tickets = self.tickets.lock().unwrap_or_else(|p| p.into_inner());
@@ -194,10 +150,6 @@ impl WorktreesService {
         }
         ticket
     }
-    /// The outcome of a [`Self::request`]ed intent. Fails when the core
-    /// shut down (or the ticket is unknown), and `account_changed` once
-    /// the account the service was opened in was left, also while the
-    /// intent ran.
     pub async fn settled(&self, ticket: u64) -> Result<WorktreesSettled, CoreFailure> {
         let rx = self
             .tickets
@@ -230,14 +182,12 @@ fn intent(intent: WorktreesIntent) -> Intent {
     }
 }
 
-/// A [`WorktreesService::watch`] stream.
 pub struct WorktreesViews {
     view: View<WorktreesView>,
     first: bool,
 }
 
 impl WorktreesViews {
-    /// The next view; `None` once the service stopped.
     pub async fn next(&mut self) -> Option<WorktreesView> {
         if !self.first {
             self.view.changed().await.ok()?;

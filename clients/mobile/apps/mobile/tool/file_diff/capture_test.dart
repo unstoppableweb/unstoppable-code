@@ -1,13 +1,3 @@
-// Worktree file diff viewer on a Computer connect chat: deterministic
-// light/dark evidence for the Activity drawer's Files tab, a row tap, and
-// DeviceFileDiffScreen.
-//
-// FILE_DIFF_STAGE=after flutter test tool/file_diff/capture_test.dart
-// --update-goldens, from apps/mobile. Writes to .playwright/mobile-file-diff/
-// at the repo root.
-//
-// Deterministic: the fake computer serves a fixed changed-file roster and a
-// fixed before/after file, bundled fonts, no network or live agents.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -141,7 +131,6 @@ void main() {
             ...fakeInventoryAnswers(branch: 'gvoltr/mobile-file-diff'),
             'worktree:get-path': (_) => '/Users/sam/acme-app',
             'github:request-fast-refresh': (_) => null,
-            // Nothing else to show in the Activity tab.
             'worktree-summary:load': (_) => null,
             'tracked-plans:list': (_) => null,
             'script:load-worktree-runs': (_) => null,
@@ -167,7 +156,6 @@ void main() {
         screen: (model) => DeviceChatScreen(
           model: model,
           attachmentPicker: FakeAttachmentPicker(),
-          // The Activity drawer opens only for a chat in a worktree.
           worktree: const WorktreeActivityContext(
             workspaceLocalId: fakeProjectId,
             localId: fakeWorktreeId,
@@ -199,7 +187,6 @@ void main() {
       );
       await capture('files-tab');
 
-      // The committed rows start below the fold.
       final row = find.byKey(const ValueKey('changed-file::$_diffPath'));
       await tester.scrollUntilVisible(
         row,

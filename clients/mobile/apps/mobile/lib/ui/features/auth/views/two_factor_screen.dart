@@ -7,13 +7,6 @@ import 'package:provider/provider.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:mobile/ui/features/auth/views/auth_header.dart';
 
-/// Collects a second factor for an [AuthStatus.twoFactorPending] sign-in.
-///
-/// The single field accepts either a 6-digit authenticator (TOTP) code or a
-/// backup code — the server decides which. Submitting drives
-/// [AuthViewModel.verifyTwoFactor]; the root auth gate swaps this screen out on
-/// success. Cancelling calls [AuthViewModel.cancelTwoFactor] and returns to the
-/// sign-in screen.
 class TwoFactorScreen extends StatefulWidget {
   const TwoFactorScreen({super.key});
 
@@ -34,8 +27,6 @@ class _TwoFactorScreenState extends State<TwoFactorScreen> {
   Future<void> _submit() async {
     final code = _codeController.text.trim();
     if (code.isEmpty) return;
-    // Capture the view model before the await so we never touch BuildContext
-    // across the async gap.
     final viewModel = context.read<AuthViewModel>();
     setState(() => _submitting = true);
     await viewModel.verifyTwoFactor(code);

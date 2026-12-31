@@ -11,11 +11,9 @@ final class MemoryDeviceLinkStore implements DeviceLinkStore {
   Future<void> write(String value) async => this.value = value;
 }
 
-/// The project and worktree every fake chat lives in.
 const fakeProjectId = 'ws-app';
 const fakeWorktreeId = 'wt-feature-auth';
 
-/// One canonical transcript message as `chat:get-transcript-page` returns it.
 Map<String, dynamic> fakeMessage(
   String id,
   String role,
@@ -33,8 +31,6 @@ Map<String, dynamic> fakeMessage(
 
 Map<String, dynamic> fakeText(String text) => {'type': 'text', 'text': text};
 
-/// One tab in `tabsFile.tabs`. The per-turn records are keyed by the user
-/// message id that started each turn, as the desktop persists them.
 Map<String, dynamic> fakeTab(
   String id,
   String title, {
@@ -114,9 +110,6 @@ const _defaultModelRegistry = {
   'aliases': <String, Object?>{},
 };
 
-/// Answers for screens that read the computer's inventory: one single-repo
-/// project, owned by Personal, holding the fake worktree on [branch]. Spread
-/// into [FakeDesktopComputer.answers].
 Map<String, Object? Function(List<Object?> args)> fakeInventoryAnswers({
   String branch = 'feature/auth',
   String? label,
@@ -150,8 +143,6 @@ Map<String, Object? Function(List<Object?> args)> fakeInventoryAnswers({
   },
 };
 
-/// Channels the chat screen and its repositories poll in the background.
-/// Null reads as "nothing to show", which is what an idle computer answers.
 const _quietChannels = {
   'activity:list-live-bg-tasks',
   'app-advisor:watchers-completed-list',
@@ -170,8 +161,6 @@ const _quietChannels = {
   'worktree:get-path',
 };
 
-/// Thrown, and recorded in [FakeDesktopComputer.unanswered], for a channel
-/// the fake has no answer for.
 final class UnansweredChannel implements Exception {
   const UnansweredChannel(this.channel);
   final String channel;
@@ -179,13 +168,6 @@ final class UnansweredChannel implements Exception {
   String toString() => 'FakeDesktopComputer has no answer for $channel';
 }
 
-/// A connected computer behind the tunneled IPC boundary. It answers the
-/// desktop channels the chat reads, and answers a sent message with the
-/// change pushes the desktop sends while its agent replies.
-///
-/// Every fixture is optional; the defaults are two idle Codex chats in one
-/// worktree. [answers] answers further channels and takes precedence over the
-/// built-in answers.
 final class FakeDesktopComputer implements DesktopIpc {
   FakeDesktopComputer({
     List<Map<String, dynamic>>? tabs,
@@ -194,6 +176,7 @@ final class FakeDesktopComputer implements DesktopIpc {
     Map<String, List<Map<String, dynamic>>>? transcripts,
     this.heldSend,
     this.answers = const {},
+    this.features = const {},
     Map<String, Object?>? modelRegistry,
   }) : tabs = tabs ?? [..._defaultTabs],
        transcripts = transcripts ?? _defaultTranscripts,
@@ -213,21 +196,17 @@ final class FakeDesktopComputer implements DesktopIpc {
   Completer<void>? heldReply;
   var _revision = 1;
 
-  /// The scope's tabs; a test that pushes `tab.upserted` adds the tab here
-  /// too, so a later `chat:get-state` agrees with the push.
   final List<Map<String, dynamic>> tabs;
   final Map<String, Map<String, dynamic>> runtimeByChatId;
   final List<Map<String, dynamic>> pendingQuestions;
   final Map<String, List<Map<String, dynamic>>> transcripts;
   final Map<String, Object?> modelRegistry;
 
-  /// The scope's Bot as a phone's `chat:get-state` names it; null for none.
   Map<String, Object?>? bot;
 
-  /// When set, `chat:send-message` waits for it before the computer accepts
-  /// the message and replies.
   final Completer<void>? heldSend;
   final Map<String, Object? Function(List<Object?> args)> answers;
+  final Map<String, Object?> features;
 
   Map<String, dynamic> get _snapshot => {
     'schemaVersion': 1,
@@ -254,8 +233,6 @@ final class FakeDesktopComputer implements DesktopIpc {
     calls.add((channel: channel, args: args));
     if (answers[channel] case final answer?) return answer(args);
     switch (channel) {
-      // Read after every hello for the Orchestrator's name and avatar
-      // (CAN-10020): Bots off, the default label and mark.
       case 'bots:list':
         return {
           'bots': [
@@ -312,8 +289,6 @@ final class FakeDesktopComputer implements DesktopIpc {
     throw UnansweredChannel(channel);
   }
 
-  /// Applies a tab settings patch or a new tab the way the desktop does: the
-  /// change is pushed, then the receipt names the revision that carries it.
   Map<String, dynamic> _command(Map<String, dynamic> command) {
     final id = command['tabId'];
     switch (command['type']) {
@@ -332,12 +307,8 @@ final class FakeDesktopComputer implements DesktopIpc {
     return {'outcome': 'applied', 'entityId': 'chat-pkce', 'revision': 1};
   }
 
-  /// Pushes one `chat:state-changed` change for the fake worktree, such as
-  /// `tab.upserted` or `tab.metadata_patched`.
   void push(Map<String, dynamic> change) => _change([change]);
 
-  /// Pushes [channel] with [args], as the desktop's main does toward its
-  /// windows.
   void pushChannel(String channel, [List<Object?> args = const []]) =>
       _pushes.add({
         'kind': 'event',
@@ -362,9 +333,6 @@ final class FakeDesktopComputer implements DesktopIpc {
     },
   });
 
-  /// The pushes a desktop sends while its agent answers: the accepted user
-  /// message and a running turn, a partial reply, then the finished reply and
-  /// an idle turn.
   void _reply(Map<String, dynamic> request) async {
     final chatId = request['chatId'] as String;
     final userId = request['userMessageId'] as String;

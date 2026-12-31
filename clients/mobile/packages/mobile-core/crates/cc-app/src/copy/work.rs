@@ -1,24 +1,14 @@
-//! Work drawer copy (P7), from `device_link/work_drawer/{projection,
-//! repository}.dart` and the group labels of `data/models/composer_work.dart`.
 use cc_domain::work::{Word, WorkGroup};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CopyKey {
-    /// Some reads failed after their retries.
     LoadFailed,
-    /// A read the desktop does not have.
     UpdateComputer,
-    /// Offline with work listed.
     Reconnect,
-    /// `{ok: false}` without an error.
     Refused,
-    /// A stop answered with something else.
     TaskStopUnconfirmed,
-    /// A delegate stop without `ok`.
     DelegatesStopUnconfirmed,
-    /// A watcher deletion without `ok`.
     WatcherDeleteUnconfirmed,
-    /// Any other failure.
     ActionUnconfirmed,
 }
 
@@ -41,7 +31,6 @@ pub(crate) fn text(key: CopyKey) -> &'static str {
     }
 }
 
-/// `WorkGroup.label`.
 pub(crate) fn group_label(group: WorkGroup) -> &'static str {
     match group {
         WorkGroup::NeedsYou => "Needs you",
@@ -62,6 +51,7 @@ fn template(word: Word) -> &'static str {
         Word::NeedsInput => "Needs input",
         Word::QueuedMessage => "Queued message",
         Word::SwitchProvider => "Switch provider to send this",
+        Word::TryAgainWithCredits => "Once you have credits, choose Try again to send it",
         Word::WaitingBackgroundWork => "Waiting for background work",
         Word::WaitingCurrentStep => "Waiting for current step",
         Word::TryAgain => "Try again",
@@ -145,7 +135,6 @@ fn template(word: Word) -> &'static str {
     }
 }
 
-/// The projection's words with their arguments filled.
 pub(crate) fn words(word: Word, args: &[(&str, &str)]) -> String {
     super::render(template(word), args)
 }

@@ -1,20 +1,3 @@
-//! One computer's Orchestrator (architecture §3.7, P9), ported from
-//! `computer_connect/orchestrator/controller.dart`
-//! (`ComputerOrchestratorController`) and `device_link/orchestrator/
-//! {catalog,questions}.dart` (`OrchestratorCatalog`,
-//! `OrchestratorQuestions`); comments cite the Dart rule they keep.
-//!
-//! One actor task owns the work entries, the pending tool requests, the
-//! window visibility the desktop sees, the renderer-ready handshake, the
-//! entries' chat interest on the `app-advisor` surface and the bounded
-//! refresh after desktop pushes. The Orchestrator chat itself runs on a
-//! chats actor over the same surface (`chats::Peer::orchestrator`), which
-//! the host's chat view model drives as for any chat; the host tells this
-//! actor where that model is (online, catalog shown, in a chat), in the
-//! order its listeners saw it, so the desktop sees Dart's sequence.
-//!
-//! Requests the phone cannot show are refused at once with
-//! `unsupported_action`; Dart never sees them.
 use crate::{
     account::{Inbox, Scope, View},
     api::{QuestionAnswerView, QuestionView},
@@ -48,18 +31,13 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-/// `orchestratorProjectId`.
 pub(crate) const PROJECT: &str = "app-advisor";
-/// The Bot-level scope that holds the Orchestrator's Primary chat.
 const PRIMARY_SCOPE: &str = cc_domain::chat::bot::BOT_PRIMARY_SCOPE_ID;
-/// `_event`'s single delay: one bounded refresh, not a debounce that busy
-/// chats can starve.
 const REFRESH: Duration = Duration::from_millis(500);
 const LIMIT: Duration = Duration::from_millis(15_000);
 const TOOL_REQUEST: &str = "app-advisor:tool-request";
 const TOOL_CANCELLED: &str = "app-advisor:tool-request-cancelled";
 const TOOL_RESPONSE: &str = "app-advisor:tool-response";
-/// The pushes that refresh the list (`_event`).
 const REFRESHING: [&str; 5] = [
     "chat:state-changed",
     "chat-search:updated",
@@ -76,12 +54,9 @@ const OBSERVED: [&str; 7] = [
     TOOL_REQUEST,
     TOOL_CANCELLED,
 ];
-/// The refusal a presentation request gets. Wire text the desktop shows its
-/// agent, not the phone's copy.
 const UNSUPPORTED: &str = "This view is unavailable on mobile. Open it on your computer.";
 const DISMISSED: &str = "User dismissed the question.";
 
-/// A work entry as the list shows it (`OrchestratorEntry`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) id: String,
@@ -91,29 +66,22 @@ pub(crate) struct Entry {
     pub(crate) unread: bool,
 }
 
-/// One pending `ask_user_question` (`_pending`'s value).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pending {
     pub(crate) chat: String,
     pub(crate) question: QuestionView,
-    /// Identity: a removed and re-delivered request is another object.
     serial: u64,
 }
 
-/// What the Orchestrator shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Published {
     pub(crate) revision: u64,
     pub(crate) entries: Arc<Vec<Entry>>,
-    /// In arrival order (Dart's map order).
     pub(crate) questions: Vec<Pending>,
-    /// Bumped when the delayed refresh fires; the host refreshes then.
     pub(crate) refreshes: u64,
-    /// The Primary chat as `(id, title)` as of the last list read.
     pub(crate) primary: Option<(String, String)>,
 }
 
-/// What the host asks.
 pub(crate) enum Intent {
     Online(bool),
     Visible(bool),
@@ -121,7 +89,6 @@ pub(crate) enum Intent {
     Shown,
     Watch,
     Enter(Option<String>),
-    /// The Orchestrator's Primary chat, else a new chat.
     EnterPrimary,
     Leave,
     Answer {
@@ -177,8 +144,6 @@ type Done = Vec<(Waiter, Outcome)>;
 enum Msg {
     Intent(Intent, Option<Waiter>),
     Push(push::Push),
-    /// `app-advisor:window-renderer-ready` of the connection `generation`
-    /// answered.
     Ready {
         generation: u64,
         ok: bool,
@@ -186,18 +151,14 @@ enum Msg {
     Read {
         generation: u64,
         result: std::result::Result<(Vec<cc_domain::overview::ChatRef>, Vec<WorkEntry>), Failure>,
-        /// The Primary read beside it; `Err` keeps the last one shown.
         primary: std::result::Result<Option<(String, String)>, ()>,
         waiter: Option<Waiter>,
     },
-    /// The Primary-chat read of the open `enter_primary`: `(id, title)`,
-    /// `None` when there is none to open, or `Err` when a read failed.
     Primary {
         attempt: OpenAttempt,
         result: std::result::Result<Option<(String, String)>, ()>,
         waiter: Option<Waiter>,
     },
-    /// The active-chat read of the open `enter`.
     Active {
         attempt: OpenAttempt,
         entry: String,
@@ -246,8 +207,6 @@ impl Handle {
             },
             Box::new(move |delivery| match delivery {
                 Delivery::Push(push) => pushes.send(Msg::Push(push)).is_ok(),
-                // Dart has no bound; a dropped request times out on the
-                // desktop.
                 Delivery::Lagged { .. } | Delivery::Opened => !pushes.is_closed(),
             }),
         );
@@ -301,34 +260,24 @@ impl Handle {
 struct Actor {
     inner: Weak<Inner>,
     inbox: mpsc::UnboundedSender<Msg>,
-    /// The computer's Orchestrator surface in the service's account scope:
-    /// its requests reach only a session of that scope.
     computer: Peer,
     _pushes: push::Subscription,
     chats: chats::Handle,
     disposed: bool,
-    // `ComputerOrchestratorController`.
     online: bool,
     visible: bool,
     in_chat: bool,
     enters: u64,
-    /// The open that owns the route until the chat has hydrated.
     entering: Option<u64>,
     generation: u64,
-    // `OrchestratorCatalog`.
     entries: Arc<Vec<Entry>>,
-    /// Bumped whenever `entries` is replaced (Dart: a new list identity).
     entries_rev: u64,
-    /// The Primary chat the list pins, as `(id, title)`.
     primary: Option<(String, String)>,
     catalog_generation: u64,
-    /// `_watchedEntries`: the entries whose scopes were claimed.
     watched: Option<u64>,
-    /// The pending refresh delay's token (`_refresh`).
     timer: Option<u64>,
     timers: u64,
     refreshes: u64,
-    // `OrchestratorQuestions`.
     questions: Vec<Pending>,
     question_generation: u64,
     serials: u64,
@@ -374,7 +323,6 @@ impl Actor {
         }
     }
 
-    /// Publishes when the view changed.
     fn publish(&mut self, publish: &watch::Sender<Arc<Published>>) {
         let current = publish.borrow().clone();
         if self.revision > 0
@@ -582,7 +530,6 @@ impl Actor {
             }
             Intent::Read => self.read(waiter),
             Intent::Shown => {
-                // `_changed`: the host's catalog is not loading.
                 if !self.in_chat && self.watched != Some(self.entries_rev) {
                     self.watched = Some(self.entries_rev);
                     self.watch(None);
@@ -621,8 +568,6 @@ impl Actor {
         }
     }
 
-    // ---- The controller (`_connectionChanged`, `setVisible`, `_ready`) ----
-
     fn set_online(&mut self, online: bool) {
         if self.online == online {
             return;
@@ -636,8 +581,6 @@ impl Actor {
         }
         self.timer = None;
         if online {
-            // Creating the app-advisor sender before this acknowledgement
-            // lets the desktop redeliver pending questions after reconnect.
             let (inbox, generation) = (self.inbox.clone(), self.generation);
             self.call("app-advisor:window-renderer-ready", vec![], move |result| {
                 let _ = inbox.send(Msg::Ready {
@@ -648,9 +591,6 @@ impl Actor {
         }
     }
 
-    /// `_ready` after the acknowledgement: the window state, then the
-    /// entries' scopes. A failure ends it (the list keeps its retry), as
-    /// does a newer connection, whose own acknowledgement continues.
     fn ready(&mut self, generation: u64, ok: bool) {
         if !ok || self.disposed || generation != self.generation {
             return;
@@ -663,7 +603,6 @@ impl Actor {
         }
     }
 
-    /// Whether the host refreshes the list now.
     fn set_visible(&mut self, visible: bool) -> bool {
         if self.visible == visible || self.disposed {
             return false;
@@ -678,7 +617,6 @@ impl Actor {
         visible && self.online
     }
 
-    /// `_watchOverview`: every entry's scope on the Orchestrator surface.
     fn watch(&mut self, waiter: Option<Waiter>) {
         let inbox = self.inbox.clone();
         if !self.online || self.in_chat || self.disposed {
@@ -697,7 +635,6 @@ impl Actor {
         match sent {
             Some(Ok(rx)) => {
                 tokio::spawn(async move {
-                    // Errors are swallowed, as Dart's callers did.
                     let _ = rx.await;
                     let _ = inbox.send(Msg::Watched(waiter));
                 });
@@ -707,8 +644,6 @@ impl Actor {
             }
         }
     }
-
-    // ---- The catalog (`OrchestratorCatalog.read`) ----
 
     fn read(&mut self, waiter: Option<Waiter>) {
         self.catalog_generation += 1;
@@ -733,8 +668,6 @@ impl Actor {
             });
         });
     }
-
-    // ---- Opening (`open`, `activeChat`) ----
 
     fn current_open(&self, attempt: OpenAttempt) -> bool {
         !self.disposed
@@ -804,7 +737,6 @@ impl Actor {
         );
     }
 
-    /// Claims the route for a new open, or `None` when nothing may open now.
     fn begin_open(&mut self) -> Option<OpenAttempt> {
         let chat = self.chats.view().current().filter(|chat| chat.connected)?;
         if !self.online || self.in_chat {
@@ -870,12 +802,6 @@ impl Actor {
         });
     }
 
-    /// Opens the Orchestrator's Primary chat in its Bot-level scope
-    /// `(app-advisor, home)`, as the desktop's Orchestrator page lands there
-    /// (BOTS-20): only while `bots:list` names it and that scope still holds
-    /// it. Bots off, a missing tab, or an older desktop that refuses
-    /// `bots:list` to a phone starts a new chat, as before; a failed read
-    /// fails the open, so a slow link never makes a second chat.
     fn enter_primary(&mut self, waiter: Option<Waiter>, done: &mut Done) {
         let Some(attempt) = self.begin_open() else {
             return settle(done, waiter, Outcome::Done);
@@ -897,8 +823,6 @@ impl Actor {
         });
     }
 
-    // ---- Questions (`OrchestratorQuestions`) ----
-
     fn invalidate_questions(&mut self) {
         self.question_generation += 1;
         self.questions.clear();
@@ -917,8 +841,6 @@ impl Actor {
             return;
         };
         let surface = payload.get("surface");
-        // The Orchestrator's sender sees pushes for its surface and those
-        // without one; the main sender's own pushes reach the questions too.
         let sender = if surface.is_null() || surface.is_str(APP_ADVISOR) {
             APP_ADVISOR
         } else if surface.is_str(MAIN) {
@@ -933,7 +855,6 @@ impl Actor {
         self.question_push(payload, channel, sender);
     }
 
-    /// `_event`: one bounded refresh while the list shows.
     fn schedule_refresh(&mut self) {
         if !self.visible || self.in_chat || !self.online || self.timer.is_some() {
             return;
@@ -948,7 +869,6 @@ impl Actor {
         });
     }
 
-    /// `_receive`.
     fn question_push(&mut self, payload: &DvMap, channel: &str, sender: &'static str) {
         let first = match payload.get("args") {
             Dv::List(args) => match args.first() {
@@ -1005,8 +925,6 @@ impl Actor {
         if let Some(origin) = origin.as_str() {
             response["originChatId"] = json!(origin);
         }
-        // Answered at once rather than left to time out; the outcome is
-        // ignored.
         self.call_on(sender, TOOL_RESPONSE, vec![response], |_| {});
     }
 
@@ -1050,8 +968,6 @@ impl Actor {
         );
     }
 
-    /// `_respond`: one `app-advisor:tool-response`; the request leaves the
-    /// list once the desktop took it, unless it changed meanwhile.
     fn respond(
         &mut self,
         chat: String,
@@ -1090,8 +1006,6 @@ impl Actor {
         });
     }
 
-    /// One request on the Orchestrator surface; `on_reply` gets its reply
-    /// in wire order, or why no session took it.
     fn call(
         &self,
         channel: &str,
@@ -1150,9 +1064,6 @@ async fn call(inner: &Inner, computer: &Peer, channel: &str, args: Vec<Value>) -
         .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
 }
 
-/// The Orchestrator's Primary chat as `(id, title)` when `bots:list` names
-/// one and its scope still holds it. An older desktop refuses `bots:list` to
-/// a phone, which reads as none; any other failure is `Err`.
 async fn read_primary(
     inner: &Inner,
     computer: &Peer,
@@ -1174,13 +1085,9 @@ async fn read_primary(
     )
     .await
     .map_err(|_| ())?;
-    // A Primary replaced or archived between the two reads is no longer open:
-    // that reads as none, a new chat, as with Bots off.
     desktop::open_tab(&state, &id, &fallbacks()).map_err(|_| ())
 }
 
-/// `OrchestratorCatalog.read`: the work entries, then the search catalog,
-/// with what Dart would throw.
 async fn read_catalog(
     inner: &Inner,
     computer: &Peer,
@@ -1200,8 +1107,6 @@ async fn read_catalog(
     desktop::orchestrator_catalog(&entries, &catalog, PROJECT, &fallbacks()).map_err(unreadable)
 }
 
-/// What a reply Dart could not read throws: `deviceLinkObject`'s
-/// exception, or a cast's `TypeError`.
 fn unreadable(error: desktop::Unreadable) -> Failure {
     match error {
         desktop::Unreadable::Invalid => {

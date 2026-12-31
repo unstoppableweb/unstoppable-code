@@ -2,23 +2,15 @@ import 'package:mobile/data/models/incoming_invitation.dart';
 import 'package:mobile/data/protocol/generated/organization.dart';
 import 'package:mobile/data/services/members_api_service.dart';
 
-/// Read/respond access to the current user's pending incoming team invitations.
-///
-/// These operations are user-scoped — they do not require an active
-/// organization — so they can back the no-organization screen, where a
-/// first-time invitee who has no org yet can still see and accept an invite.
 abstract interface class IncomingInvitationsRepository {
-  /// Loads the pending team invitations addressed to the current user.
   Future<List<IncomingInvitation>> fetchIncomingInvitations();
 
-  /// Accepts ([accept] true) or declines an incoming invitation.
   Future<void> respondToInvitation({
     required String inviteId,
     required bool accept,
   });
 }
 
-/// In-memory [IncomingInvitationsRepository] returning representative data.
 final class MockIncomingInvitationsRepository
     implements IncomingInvitationsRepository {
   MockIncomingInvitationsRepository({
@@ -45,8 +37,6 @@ final class MockIncomingInvitationsRepository
   }
 }
 
-/// Live [IncomingInvitationsRepository] backed by the user-scoped invitation
-/// endpoints on [MembersApiService].
 final class HttpIncomingInvitationsRepository
     implements IncomingInvitationsRepository {
   const HttpIncomingInvitationsRepository({required this.service});
@@ -64,9 +54,6 @@ final class HttpIncomingInvitationsRepository
   }) => service.respondToIncomingInvitation(inviteId: inviteId, accept: accept);
 }
 
-/// A single enforcing-org invitation so the consent disclosure is exercised in
-/// mock/dev runs and tests. It carries both dispositions (required scopes and
-/// a prohibition) so the two-heading disclosure is visible in mock runs.
 const List<IncomingInvitation> _sampleIncoming = [
   IncomingInvitation(
     id: 'incoming-1',
@@ -74,9 +61,7 @@ const List<IncomingInvitation> _sampleIncoming = [
     organizationTeamName: 'Platform',
     role: OrganizationRole.member,
     inviterName: 'Dana Cruz',
-    // Required: `true` where required, `null` (not `false`) elsewhere.
     enforcedSettings: EnforcedSyncScopes(metadata: true, transcripts: true),
-    // Prohibited: `true` marks the blocked scope.
     prohibitedSettings: EnforcedSyncScopes(summaries: true),
     expiresAt: '2026-07-20T10:00:00.000Z',
   ),

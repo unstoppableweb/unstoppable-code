@@ -1,36 +1,19 @@
-//! Provider usage: the projection of the desktop's usage overview, account
-//! proxy status and preferences into what Account shows, the proxy routing
-//! rule, and the timing policy of the usage reads. Ported from
-//! `lib/device_link/provider_usage/projection.dart` (window semantics follow
-//! `desktop-shared/lib/account-proxy-usage-projection.ts`) and
-//! `computer_connect/provider_usage_source.dart`.
-//!
-//! The projection reads [`Dv`] values with Dart's checks, so a payload that
-//! made the Dart code throw fails here too ([`Malformed`]). Labels and
-//! messages are returned as keys ([`WindowLabel`], [`PlanLabel`],
-//! [`UsageError`]); the app layer words them.
 use crate::dart::{
     self, Micros,
     value::{CastError, Dv, DvMap, or, parse_list},
 };
 use std::time::Duration;
 
-/// Timing rules, citing their Dart source.
 pub mod policy {
     use super::Duration;
-    /// `provider_usage_source.dart` `_load`: 1, 2 and 4 s, three retries.
     pub const MAX_RETRIES: u32 = 3;
     pub fn retry_delay(attempt: u32) -> Duration {
         Duration::from_secs(1 << attempt)
     }
-    /// `repository.dart` `refresh`: provider reads can take 45 s, proxy
-    /// reads queue behind other accounts.
     pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
-    /// The session's default request timeout.
     pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 }
 
-/// A usage payload the Dart projection could not read (it threw).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
 
@@ -77,7 +60,6 @@ pub enum ErrorKind {
     Unknown,
 }
 
-/// Which curated headline an error shows; never raw provider text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCause {
     Auth,
@@ -95,7 +77,6 @@ pub struct UsageError {
     pub cause: ErrorCause,
 }
 
-/// `_error(provider, kind)`.
 fn error(provider: Provider, kind: &str) -> UsageError {
     let cause = match kind {
         "auth" => ErrorCause::Auth,
@@ -123,12 +104,10 @@ fn error(provider: Provider, kind: &str) -> UsageError {
     }
 }
 
-/// The leading part of a Codex window label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Span {
     Days(i64),
     Hours(i64),
-    /// The minutes as Dart prints the number.
     Minutes(String),
     Primary,
     Secondary,
@@ -136,15 +115,10 @@ pub enum Span {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowLabel {
-    /// Text from the desktop (a limit name or id).
     Desktop(String),
     CurrentWindow,
     Credits,
-    /// `'<span> <suffix>'`; no suffix reads `window`.
-    Slot {
-        span: Span,
-        suffix: Option<String>,
-    },
+    Slot { span: Span, suffix: Option<String> },
     FiveHourLimit,
     WeeklyLimit,
 }
@@ -202,12 +176,7 @@ pub enum AccountSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanLabel {
     ApiKey,
-    /// `ChatGPT <name>` for Codex, `Claude <name>` otherwise; `name` is the
-    /// normalized plan slug in title case, as the desktop names the plan.
-    Plan {
-        chat_gpt: bool,
-        name: String,
-    },
+    Plan { chat_gpt: bool, name: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -230,12 +199,10 @@ pub struct Entry {
     pub auth_state: AuthState,
     pub account_email: Option<String>,
     pub account_label: Option<String>,
-    /// The desktop's subscription label, shown as is.
     pub plan_label: Option<String>,
     pub last_updated_at: Option<Micros>,
     pub error: Option<UsageError>,
     pub windows: Vec<Window>,
-    /// Present while the account proxy serves the provider.
     pub accounts: Option<Vec<Account>>,
 }
 
@@ -278,8 +245,6 @@ pub struct OpenCodeProvider {
     pub name: String,
 }
 
-/// OpenCode account metadata, passed through as the generated
-/// `OpenCodeAccountSnapshot.fromJson` reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenCodeAccounts {
     pub providers: Vec<OpenCodeProvider>,
@@ -287,19 +252,13 @@ pub struct OpenCodeAccounts {
     pub updated_at: String,
 }
 
-/// The selected computer's usage, as Account shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projection {
-    /// The desktop's overview timestamp, as sent.
     pub updated_at: String,
     pub open_code: Option<OpenCodeAccounts>,
     pub providers: Vec<Entry>,
 }
 
-// ---- Reading the payloads ----
-
-/// `_iso(value)`: a finite number as epoch milliseconds or a parseable
-/// string; `Err` where Dart's `DateTime` throws (out of range).
 fn iso(value: &Dv) -> Result<Option<Micros>> {
     match value {
         Dv::Int(_) | Dv::Float(_) => match value.finite() {
@@ -367,7 +326,6 @@ fn open_code(value: &DvMap) -> Result<OpenCodeAccounts> {
     })
 }
 
-/// `projectDesktopUsage(overview, proxy, preferences)`.
 pub fn project(overview: &Dv, proxy: &Dv, preferences: &Dv) -> Result<Projection> {
     let overview = overview.object();
     let updated_at = overview.get("updatedAt").cast_required_str()?.to_owned();
@@ -408,8 +366,6 @@ pub fn project(overview: &Dv, proxy: &Dv, preferences: &Dv) -> Result<Projection
     })
 }
 
-/// `servesUsageProxy`: the desktop's device-wide account-source rule,
-/// including local runtime readiness and the global AI Credits override.
 pub fn serves_usage_proxy(provider: Provider, proxy: &Dv, preferences: &Dv) -> Result<bool> {
     let route = if provider == Provider::Claude {
         "routeClaude"
@@ -438,14 +394,12 @@ pub fn serves_usage_proxy(provider: Provider, proxy: &Dv, preferences: &Dv) -> R
     Ok(local.get("phase").is_str("running")
         && !port.is_null()
         && dart::uri_port(url).is_some_and(|p| {
-            // Exact: ports are small.
             #[allow(clippy::cast_precision_loss)]
             let p = p as f64;
             Dv::Float(p).loosely_equals(port)
         }))
 }
 
-/// `_entry(provider, row, accounts)`.
 fn entry(provider: Provider, row: &DvMap, accounts: Option<Vec<Account>>) -> Result<Entry> {
     let unauthenticated = row.get("authState").is_str("unauthenticated");
     let windows = if unauthenticated {
@@ -498,8 +452,6 @@ fn entry(provider: Provider, row: &DvMap, accounts: Option<Vec<Account>>) -> Res
     })
 }
 
-/// `_windows(provider, raw)`: Codex-named limits first, provider order kept
-/// within each group (the desktop's stable sort).
 fn windows(provider: Provider, raw: &Dv) -> Result<Vec<Window>> {
     let rows = raw.maps();
     let mut counts: Vec<(String, u32)> = Vec::new();
@@ -525,7 +477,6 @@ fn sort_key(row: &DvMap) -> u8 {
     u8::from(name.to_lowercase() != "codex")
 }
 
-/// `_limitWindows`.
 fn limit_windows(
     provider: Provider,
     row: &DvMap,
@@ -652,10 +603,8 @@ fn limit_windows(
     Ok(out)
 }
 
-/// `_durationLabel(mins)`.
 fn duration_span(mins: Option<f64>) -> Option<Span> {
     let mins = mins.filter(|m| *m > 0.0)?;
-    // `~/` on whole multiples: exact for the durations a window has.
     #[allow(clippy::cast_possible_truncation)]
     if mins % 1440.0 == 0.0 {
         return Some(Span::Days((mins / 1440.0) as i64));
@@ -664,14 +613,12 @@ fn duration_span(mins: Option<f64>) -> Option<Span> {
     if mins % 60.0 == 0.0 {
         return Some(Span::Hours((mins / 60.0) as i64));
     }
-    // `mins % 1 == 0 ? mins.toInt() : mins`.
     Some(Span::Minutes(dart::num_to_string(
         mins,
         mins.fract() == 0.0,
     )))
 }
 
-/// `_account(provider, row)`.
 fn account(provider: Provider, row: &DvMap) -> Result<Account> {
     let usage_value = row.get("usage");
     let usage = usage_value.object();
@@ -743,7 +690,6 @@ fn account(provider: Provider, row: &DvMap) -> Result<Account> {
     })
 }
 
-/// `(?:^|\D)<n>x?(?:\D|$)`: the digits stand alone.
 fn standalone(slug: &str, digits: &str) -> bool {
     slug.match_indices(digits).any(|(at, _)| {
         let before = slug[..at].chars().next_back();
@@ -752,7 +698,6 @@ fn standalone(slug: &str, digits: &str) -> bool {
     })
 }
 
-/// `_planLabel(provider, raw)`.
 fn plan_label(provider: Provider, raw: Option<&str>) -> Option<PlanLabel> {
     let lower = raw
         .unwrap_or("")
@@ -784,8 +729,6 @@ fn plan_label(provider: Provider, raw: Option<&str>) -> Option<PlanLabel> {
     if provider == Provider::Codex && slug == "team" {
         slug = "business".into();
     }
-    // Dart spells out `Max 5x`, `Max 20x` and `Team Premium`; each is also
-    // the title case of its slug.
     let name = slug
         .split('-')
         .map(|part| {
@@ -803,8 +746,6 @@ fn plan_label(provider: Provider, raw: Option<&str>) -> Option<PlanLabel> {
     })
 }
 
-/// `_hasNewerUsage(before, after, provider)`: `after` carries a successful
-/// read of `provider` newer than `before`'s.
 pub fn has_newer_usage(
     before: Option<&Projection>,
     after: Option<&Projection>,

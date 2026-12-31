@@ -24,16 +24,10 @@ import 'package:mobile/ui/core/chat/widgets/composer_plan_chip.dart';
 import 'package:mobile/ui/core/chat/widgets/prompt_suggestion_hint.dart';
 import 'package:mobile/ui/core/chat/widgets/voice_dictation_button.dart';
 
-/// Why the attachment source rows are disabled once a message holds the most
-/// attachments it can carry.
 const String kComposerAttachmentLimitReason = 'Up to 8 attachments per message';
 
-/// Where the next staged attachment should be picked from.
 enum ChatAttachmentSource { camera, photoLibrary, files }
 
-/// Transport-neutral attachment presentation supplied by an owning chat
-/// feature. The shared composer observes state and renders the supplied strip
-/// without importing that feature's controller, models, or data access.
 class ChatInputAttachments {
   const ChatInputAttachments({
     required this.listenable,
@@ -48,20 +42,14 @@ class ChatInputAttachments {
   final Listenable listenable;
   final Widget strip;
 
-  /// Whether the strip has files to display.
   final bool Function() hasAttachments;
 
-  /// Whether files alone make the draft sendable. Defaults to [hasAttachments];
-  /// hosts that require text can keep the strip visible without enabling Send.
   final bool Function()? hasSendableAttachments;
   final bool Function() canAdd;
   final bool Function() canSend;
   final ValueChanged<ChatAttachmentSource> onAttach;
 }
 
-/// Transport-neutral chat composer presentation. The owning route supplies
-/// its draft and resolved control callbacks; this widget has no repository
-/// access.
 class ChatInput extends StatelessWidget {
   const ChatInput({
     super.key,
@@ -90,101 +78,53 @@ class ChatInput extends StatelessWidget {
 
   static const double _inset = 4;
   static const double _borderWidth = 1;
-  // Align the outer corner center with the inset circular action's center.
   static const double _cornerRadius =
       CanopyComposerAction.touchTarget / 2 + _inset + _borderWidth;
 
-  /// How far an [attachedHeader] runs behind the composer's top edge, so the
-  /// composer's rounded corners sit on top of it. A drawer pads its content
-  /// by this much to keep it clear of the composer.
   static const double attachedHeaderOverlap = _cornerRadius;
 
   final TextEditingController controller;
   final bool sending;
   final VoidCallback onSend;
 
-  /// When false the send action is held, used while the worktree's chat tabs
-  /// are still hydrating and the target chat id is not yet known.
   final bool enabled;
 
-  /// Whether voice dictation can start. Defaults to [enabled] so unresolved
-  /// chat targets keep every action held, while routes may independently hold
-  /// Send without blocking draft dictation.
   final bool? voiceEnabled;
 
-  /// Whether the `+` sheet can open. Defaults to [enabled]; like
-  /// [voiceEnabled], a route may hold Send while files can still be staged.
   final bool? actionsEnabled;
 
-  /// Model/plan/thinking/fast/stop controls for the resolved chat, or null
-  /// while no chat is resolved yet.
   final ComposerControlsData? controls;
 
-  /// Dictation for the draft; the mic renders only when supplied, so this
-  /// widget stays stateless and repository-free.
   final VoiceDictationController? voice;
 
-  /// The control that starts voice mode, beside the dictation microphone;
-  /// null where voice mode isn't offered. It shows only in Send's slot, when
-  /// there is nothing to send, no turn runs and nothing is sending, and reads
-  /// [CanopyComposerPrimarySlot] to take Send's solid look there.
   final Widget? voiceModeButton;
 
-  /// While voice mode runs, its bar replaces the draft and the toolbar, and
-  /// its own End takes Send's place (the shared `VoiceModeBar` on desktop
-  /// and web).
   final Widget? voiceModeRow;
 
-  /// Optional feature-owned attachment presentation. The `+` sheet's
-  /// attachment source rows and the strip render only when supplied.
   final ChatInputAttachments? attachments;
 
-  /// Why attachments are unavailable on this surface. When set, the
-  /// attachment source rows render disabled with this text instead of
-  /// disappearing; files already in [attachments] stay on the strip.
   final String? attachmentsUnavailableReason;
 
-  /// The chat's plugin selection; null hides the Plugins row and `/plugins`.
   final ComposerPluginsSource? plugins;
 
-  /// Plan mode where [controls] has none yet, such as a worktree before its
-  /// first chat. The plan mode of [controls] wins.
   final PlanModeControl? planMode;
 
   PlanModeControl? get _planMode => controls?.planMode ?? planMode;
 
-  /// Host suggestions for `/` and `$`. Built-in actions come from [controls]
-  /// and [attachments]; null turns suggestions off.
   final ComposerCommandSource? commands;
 
-  /// Optional route-specific composer prompt. Sending can remain disabled
-  /// while a target resolves without making the draft field look unavailable.
   final String? hintText;
 
-  /// The next prompt suggestion the empty draft offers in place of its
-  /// prompt; a space typed into the empty draft fills it in.
   final String? promptSuggestion;
 
-  /// Focuses the draft when the composer first appears, for routes that
-  /// open ready to type.
   final bool autofocus;
 
-  /// A row above the composer box, such as a new chat's destination control
-  /// (CAN-2932); null renders nothing there.
   final Widget? header;
 
-  /// An alternative header joined to the input: as wide as the composer and
-  /// running [attachedHeaderOverlap] behind its top edge, for a drawer that
-  /// pads its content by that much; [header] keeps the separated
-  /// destination-control layout.
   final Widget? attachedHeader;
 
-  /// The chat's watchers control, after the model and effort controls like
-  /// desktop's `watchersSlot`; null renders nothing there.
   final Widget? watchers;
 
-  /// The built-in `/` actions this composer can run, in desktop order.
-  /// [live] feeds the Effort sheet the host's latest controls.
   List<ComposerAction> _actions(
     BuildContext context,
     ValueListenable<ComposerControlsData?> live,
@@ -214,8 +154,6 @@ class ChatInput extends StatelessWidget {
                   : 'This message has the most attachments it can hold.'),
         ),
       if (controls != null) ...[
-        // Matches the model chip, which is disabled while the host holds the
-        // selection.
         if (controls.onSelectModel != null)
           ComposerAction(
             name: 'model',
@@ -251,8 +189,6 @@ class ChatInput extends StatelessWidget {
     ];
   }
 
-  /// The `+` sheet's attachment source rows, in order: source, row id,
-  /// glyph, and label.
   static const _attachSources = [
     (
       ChatAttachmentSource.camera,
@@ -274,7 +210,6 @@ class ChatInput extends StatelessWidget {
     ),
   ];
 
-  /// The `+` sheet's rows that apply to this chat, in their fixed order.
   List<CanopyComposerSheetAction> _sheetActions(BuildContext context) {
     final attachments = this.attachments;
     final unavailableReason = attachmentsUnavailableReason;
@@ -293,7 +228,6 @@ class ChatInput extends StatelessWidget {
             glyph: glyph,
             label: label,
             enabled: canAdd,
-            // One reason under the first source covers all three.
             detail: source == _attachSources.first.$1
                 ? attachDisabledReason
                 : null,
@@ -319,8 +253,6 @@ class ChatInput extends StatelessWidget {
     ];
   }
 
-  /// Closes the keyboard, then opens the `+` sheet. The draft's text and
-  /// selection stay as they are.
   void _openActions(BuildContext context) {
     FocusManager.instance.primaryFocus?.unfocus();
     unawaited(
@@ -343,8 +275,6 @@ class ChatInput extends StatelessWidget {
     final header = attachedHeader ?? this.header;
     final composer = LayoutBuilder(
       builder: (context, constraints) => Padding(
-        // Reclaim the outer gutters when the keyboard leaves a shallow pane.
-        // The effort control keeps its 48-point touch target.
         padding: EdgeInsets.fromLTRB(
           8,
           attached || constraints.maxHeight < 112 ? 0 : 8,
@@ -354,9 +284,6 @@ class ChatInput extends StatelessWidget {
         child: Container(
           key: const ValueKey('chat-composer'),
           padding: const EdgeInsets.all(_inset),
-          // The raised dock, like Home's: a lifted surface in light mode and
-          // a hairline in dark. The light border stays transparent so both
-          // appearances keep the same geometry.
           decoration: BoxDecoration(
             color: colors.surfaceRaised,
             border: Border.all(
@@ -402,9 +329,6 @@ class ChatInput extends StatelessWidget {
                             );
                           },
                         ),
-                        // A staged attachment makes the draft no longer
-                        // empty, and dictation under way fills it, so
-                        // either offers no suggestion.
                         ListenableBuilder(
                           listenable: Listenable.merge([
                             ?attachments?.listenable,
@@ -444,8 +368,6 @@ class ChatInput extends StatelessWidget {
                                     : PromptSuggestionHint(
                                         suggestion: suggestion,
                                       ),
-                                // A long suggestion's hint must not keep the
-                                // field tall once typing hides it.
                                 maintainHintSize: suggestion == null,
                                 hintText: suggestion != null
                                     ? null
@@ -469,13 +391,10 @@ class ChatInput extends StatelessWidget {
                     ),
                   ),
                 ),
-              // Buttons and chips share one center line in 48px targets.
               if (voiceModeRow == null)
                 Row(
                   spacing: 4,
                   children: [
-                    // A surface with nothing to add, such as App Advisor, shows
-                    // no `+` rather than a control that can never be used.
                     if (hasActions)
                       CanopyComposerActionsButton(
                         key: const ValueKey('composer-actions'),
@@ -492,8 +411,6 @@ class ChatInput extends StatelessWidget {
                         (final controls?, null) => ComposerToolbar(
                           data: controls,
                         ),
-                        // The toolbar's own layout sees the room the chip
-                        // leaves, so the model label shrinks first.
                         (final controls?, final watchers?) => Row(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           spacing: 4,
@@ -534,9 +451,6 @@ class ChatInput extends StatelessWidget {
         child: composer,
       ),
     );
-    // Keep the header and toolbar touch targets intact. When the keyboard
-    // leaves less than those rows and a draft line, scroll the group from
-    // the bottom so Send and the draft remain visible.
     final minimumHeight =
         48 +
         8 +
@@ -562,14 +476,8 @@ class ChatInput extends StatelessWidget {
                 padding: attached
                     ? const EdgeInsets.fromLTRB(8, 8, 8, 0)
                     : const EdgeInsets.symmetric(horizontal: 8),
-                // Run behind the composer, which paints over the drawer's
-                // lower edge so its rounded corners sit on top. An open
-                // command list leaves that edge clear instead.
                 child: _OverlapBelow(
                   overlap: attached ? _cornerRadius : 0,
-                  // Reserve a draft line, toolbar and transcript touch
-                  // target. A tall header scrolls internally before it can
-                  // displace Send.
                   child: ConstrainedBox(
                     constraints: BoxConstraints(
                       maxHeight:
@@ -592,10 +500,6 @@ class ChatInput extends StatelessWidget {
   }
 }
 
-/// A composer with no toolbar, such as Home's: an optional [leading]
-/// control, the draft, dictation, voice mode and Send on one row in a 56px
-/// pill. The draft starts at one line and grows to six; past one line the
-/// pill's ends become 20px corners.
 class PillChatInput extends StatelessWidget {
   const PillChatInput({
     super.key,
@@ -613,29 +517,21 @@ class PillChatInput extends StatelessWidget {
   static const double _inset = 3;
   static const double _borderWidth = 1;
 
-  /// The draft's vertical padding: one line at the default text size is as
-  /// tall as a button's touch target.
   static const double _draftPadding = 12;
 
   final TextEditingController controller;
   final bool sending;
   final VoidCallback onSend;
 
-  /// As for [ChatInput.enabled].
   final bool enabled;
 
-  /// As for [ChatInput.voiceEnabled].
   final bool? voiceEnabled;
 
-  /// As for [ChatInput.voice].
   final VoiceDictationController? voice;
 
-  /// As for [ChatInput.voiceModeButton].
   final Widget? voiceModeButton;
   final String? hintText;
 
-  /// Sits before the draft, on its last line, as the trailing buttons do;
-  /// Home's is the Orchestrator's face.
   final Widget? leading;
 
   @override
@@ -647,7 +543,6 @@ class PillChatInput extends StatelessWidget {
     ).scale(AppTypography.bodyLarge.fontSize!);
     final draftLine =
         lineHeight * AppTypography.bodyLarge.height! + 2 * _draftPadding;
-    // One draft line or one button, whichever is taller, in the border.
     final oneLine =
         (draftLine > CanopyComposerAction.touchTarget
             ? draftLine
@@ -716,11 +611,6 @@ class PillChatInput extends StatelessWidget {
   }
 }
 
-/// The composer's trailing buttons: dictation, then one action. The action
-/// is voice mode when there is nothing to send, no turn runs and nothing is
-/// sending, Stop while a turn runs with nothing to send, and Send otherwise. While a send is in
-/// flight or Stop shows, the action stands alone; dictation stays only while
-/// it is listening, so it can still be ended.
 class _ComposerTrailing extends StatelessWidget {
   const _ComposerTrailing({
     required this.controller,
@@ -823,11 +713,9 @@ class _ComposerTrailing extends StatelessWidget {
   }
 }
 
-/// A pill while its box is one line tall, 20px corners once it grows.
 class _DraftPillBorder extends OutlinedBorder {
   const _DraftPillBorder({super.side, required this.oneLineHeight});
 
-  /// The box's height with one line of draft.
   final double oneLineHeight;
 
   static const double _grownRadius = 20;
@@ -872,9 +760,6 @@ class _DraftPillBorder extends OutlinedBorder {
   int get hashCode => Object.hash(side, oneLineHeight);
 }
 
-/// Lays its child out at full height but takes [overlap] less space below,
-/// so the next sibling in a column paints over the child's lower edge. That
-/// hidden strip is covered by the sibling, so hit testing ignores it.
 class _OverlapBelow extends SingleChildRenderObjectWidget {
   const _OverlapBelow({required this.overlap, super.child});
 
@@ -910,7 +795,6 @@ class _RenderOverlapBelow extends RenderProxyBox {
     }
     child.layout(constraints, parentUsesSize: true);
     final height = child.size.height;
-    // An empty header, like a hidden work drawer, takes no space at all.
     size = constraints.constrain(
       Size(child.size.width, height > _overlap ? height - _overlap : 0),
     );
@@ -942,8 +826,6 @@ class _RenderOverlapBelow extends RenderProxyBox {
   }
 }
 
-// Caret reveal belongs to the draft's own scroller. Moving this outer group
-// implicitly would push Send below the keyboard; explicit drags still work.
 class _DraftGroupScrollPhysics extends ClampingScrollPhysics {
   const _DraftGroupScrollPhysics({super.parent});
 

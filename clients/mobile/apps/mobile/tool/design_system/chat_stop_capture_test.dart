@@ -1,6 +1,3 @@
-// Running chat stop state on a Computer connect chat: COMPOSER_STAGE=after
-// flutter test tool/design_system/chat_stop_capture_test.dart --update-goldens
-// Fake computer and bundled fonts, no network. Both color modes.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -15,8 +12,6 @@ import '../../test/support/reduced_motion.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  // The running turn puts an always-on spinner on screen; reduce-motion keeps
-  // pumpAndSettle able to settle.
   useReducedMotion();
   final stage = Platform.environment['COMPOSER_STAGE'] ?? 'after';
 

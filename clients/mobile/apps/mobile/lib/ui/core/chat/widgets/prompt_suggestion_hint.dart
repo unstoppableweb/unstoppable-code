@@ -2,9 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// The empty draft's placeholder while it offers a next prompt suggestion:
-/// the suggestion, then how to use it. Phones have no Tab key, so the hint
-/// names the space that fills it in rather than the desktop's Tab cap.
 class PromptSuggestionHint extends StatelessWidget {
   const PromptSuggestionHint({super.key, required this.suggestion});
 
@@ -17,8 +14,6 @@ class PromptSuggestionHint extends StatelessWidget {
       key: const ValueKey('composer-prompt-suggestion'),
       label: '$suggestion. Type a space to use this suggestion.',
       child: ExcludeSemantics(
-        // A short suggestion keeps the instruction on its line; a long one
-        // is cut at three lines and the instruction follows, always shown.
         child: Wrap(
           spacing: 8,
           crossAxisAlignment: WrapCrossAlignment.center,

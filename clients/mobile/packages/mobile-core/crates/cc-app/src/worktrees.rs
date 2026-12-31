@@ -1,20 +1,3 @@
-//! One computer's worktree creation and archive (architecture §3.3, P8).
-//! Ported from `device_link/worktrees/{creation,archive}.dart`
-//! (`DeviceWorktreeCreator`, `DeviceWorktreeArchiver`) and the archive part
-//! of `computer_connect/controller.dart`; comments cite the Dart rule they
-//! keep.
-//!
-//! One actor task owns every attempt. Intents, the computer's connection
-//! changes, `worktree:git-ready` / `worktree:git-failed` pushes, timers and
-//! the replies of the reads and writes it sends arrive on one inbox and
-//! apply in order. Each `_create` step is a message, with Dart's generation
-//! checks between them.
-//!
-//! Creation is not idempotent: an attempt sends at most one create. A reply
-//! the phone did not get, or a refusal after the desktop may have written,
-//! marks the project uncertain and the attempt cannot send again; only a
-//! request that never left (`NotSent`, `remote_channel_unavailable`) can be
-//! retried. The core never resends on its own.
 use crate::{
     account::{Inbox, Scope, View},
     api::{AccountView, AttemptView, CreatedWorktreeView, LinkPhase, WorktreesView},
@@ -42,23 +25,15 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-/// How long a creation waits for its `worktree:git-ready` push.
 const GIT_READY: Duration = Duration::from_secs(45);
-/// Removing the checkout stops its sessions first, so it can outlast the
-/// session's default request timeout.
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(120);
 const PUSHES: [&str; 2] = ["worktree:git-ready", "worktree:git-failed"];
 
-/// What the Dart creator or archiver threw, as the caller sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FailKind {
-    /// A `DeviceLinkException` with the message.
     Link,
-    /// A `DesktopIpcRefusal`.
     Refused,
-    /// A `DesktopIpcNotSent`.
     NotSent,
-    /// Another error (a cast, the 45-second wait); the caller words it.
     Other,
 }
 
@@ -98,7 +73,6 @@ impl Failure {
             Fault::Refused(Refusal::WorktreeGone) => Self::link(CopyKey::WorktreeGone),
         }
     }
-    /// What the Dart transport throws for `error`.
     pub(crate) fn transport(error: &Error) -> Self {
         match (error.kind, failures::read_failure(error)) {
             (FailureKind::Refused, Some(message)) => Self {
@@ -121,7 +95,6 @@ impl Failure {
     }
 }
 
-/// What a settled intent produced.
 #[derive(Debug, Clone)]
 pub(crate) struct Settled {
     pub(crate) revision: u64,
@@ -133,21 +106,17 @@ pub(crate) struct Settled {
 pub(crate) type Waiter = oneshot::Sender<Settled>;
 
 pub(crate) enum Intent {
-    /// A new UI attempt for `project_id` (`DeviceWorktreeCreateAttempt`).
     Begin {
         attempt: u64,
         project_id: String,
         base_branch: Option<String>,
     },
-    /// `create(attempt)`.
     Create {
         attempt: u64,
     },
-    /// The attempt's owner left: forget it once its creation ends.
     Release {
         attempt: u64,
     },
-    /// `archiveWorktree`.
     Archive {
         project_id: String,
         worktree_id: String,
@@ -155,19 +124,14 @@ pub(crate) enum Intent {
     Close,
 }
 
-/// Which `_project` read of a creation returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    /// Before the create.
     Initial,
-    /// After a `git-pending` reply.
     Readiness,
 }
 
-/// What a creation waiting for its push got.
 enum Waited {
     Event(GitEvent),
-    /// The connection dropped (`setConnected(false)`).
     Reconnect,
     Timeout,
 }
@@ -198,7 +162,6 @@ enum Msg {
     },
 }
 
-/// The service's handle: its inbox and published view.
 #[derive(Clone)]
 pub(crate) struct Handle {
     inbox: mpsc::UnboundedSender<Msg>,
@@ -247,7 +210,6 @@ impl Handle {
     pub(crate) fn scope(&self) -> &Scope {
         self.view.scope()
     }
-    /// Queues `intent`; `waiter` gets its outcome.
     pub(crate) fn send(&self, intent: Intent, waiter: Option<Waiter>) -> Result<()> {
         self.view.scope().check()?;
         self.inbox
@@ -256,7 +218,6 @@ impl Handle {
     }
 }
 
-/// One UI attempt (`DeviceWorktreeCreateAttempt`).
 struct Attempt {
     project_id: String,
     base_branch: Option<String>,
@@ -264,16 +225,10 @@ struct Attempt {
     name: Option<String>,
     mutation_sent: bool,
     ready: bool,
-    /// The running `_create`, with the connection generation it started on
-    /// (`pending`).
     flow: Option<(u64, u64)>,
-    /// A finished creation answers later calls (`pending` stays set).
     created: Option<CreatedWorktreeView>,
-    /// How the last creation failed, until its waiters are settled.
     failure: Option<Failure>,
     waiters: Vec<Waiter>,
-    /// Its owner left while it was creating: the creation runs on, holding
-    /// the project, and the attempt is forgotten when it ends.
     released: bool,
 }
 
@@ -297,8 +252,6 @@ impl Attempt {
 struct Actor {
     inner: Weak<Inner>,
     inbox: mpsc::UnboundedSender<Msg>,
-    /// The computer in the service's account scope: its requests reach
-    /// only a session of that scope.
     computer: Peer,
     pushes: Option<push::Subscription>,
     connection: Option<crate::api::ConnectionView>,
@@ -307,15 +260,10 @@ struct Actor {
     generation: u64,
     flows: u64,
     attempts: HashMap<u64, Attempt>,
-    /// `_active`: the attempt creating in each project.
     active: HashMap<String, u64>,
-    /// `_uncertain`: projects whose last create's outcome is unknown.
     uncertain: HashSet<String>,
-    /// `_git`.
     git: GitEvents,
-    /// `_waiters`: creations waiting for a push, by key.
     waiting: HashMap<String, Vec<(u64, u64)>>,
-    /// `_archiving`: worktree keys being archived, in order.
     archiving: Vec<String>,
     archive_waiters: HashMap<String, Vec<Waiter>>,
     revision: u64,
@@ -400,8 +348,6 @@ impl Actor {
         self.pushes = None;
     }
 
-    /// Publishes the view when it changed (a message that leaves it equal
-    /// publishes nothing).
     fn publish(&mut self, publish: &watch::Sender<Arc<WorktreesView>>) {
         let view = self.view();
         if **publish.borrow() == view && self.revision > 0 {
@@ -413,8 +359,6 @@ impl Actor {
             ..view
         }));
     }
-
-    // ---- Connection (`setConnected`) ----
 
     fn account_changed(&mut self, view: &AccountView) {
         let connection = view
@@ -439,7 +383,6 @@ impl Actor {
         self.connected = value;
         self.generation += 1;
         if !value {
-            // Every waiter learns the computer went offline.
             let waiting: Vec<(u64, u64)> = self.waiting.drain().flat_map(|(_, w)| w).collect();
             for (attempt, flow) in waiting {
                 self.waited(attempt, flow, Waited::Reconnect);
@@ -453,8 +396,6 @@ impl Actor {
             Msg::Intent(intent, waiter) => self.intent(intent, waiter, done),
             Msg::Push(push) => self.push(&push.message),
             Msg::SessionOpened => {
-                // A reconnect the account's latest-wins view never showed
-                // as a drop is still a new session.
                 if self.connected {
                     self.set_connected(false);
                     self.set_connected(true);
@@ -521,9 +462,6 @@ impl Actor {
                     for waiter in a.waiters.drain(..) {
                         done.push(waiter, Some(Failure::other()), None, None);
                     }
-                    // Dart's `release` does nothing: a running creation
-                    // keeps `_active` until it ends, and an answer it never
-                    // got still marks the project uncertain.
                     if a.flow.is_some() {
                         a.released = true;
                     } else {
@@ -565,8 +503,6 @@ impl Actor {
         });
     }
 
-    // ---- Creation (`create`, `_create`) ----
-
     fn create(&mut self, id: u64, waiter: Option<Waiter>, done: &mut Done) {
         let (connected, disposed, generation) = (self.connected, self.disposed, self.generation);
         let Some(a) = self.attempts.get_mut(&id).filter(|a| !a.released) else {
@@ -575,7 +511,6 @@ impl Actor {
             }
             return;
         };
-        // `if (attempt.pending case final pending?) return pending;`
         if let Some(created) = &a.created {
             if let Some(waiter) = waiter {
                 done.push(waiter, None, Some(created.clone()), Some(id));
@@ -626,14 +561,12 @@ impl Actor {
         });
     }
 
-    /// The attempt `id` while `flow` is its running creation.
     fn flowing(&mut self, id: u64, flow: u64) -> Option<(&mut Attempt, u64)> {
         let a = self.attempts.get_mut(&id)?;
         let (running, generation) = a.flow?;
         (running == flow).then_some((a, generation))
     }
 
-    /// `_check(generation)`.
     fn current(&self, generation: u64) -> bool {
         !self.disposed && self.connected && generation == self.generation
     }
@@ -752,7 +685,6 @@ impl Actor {
                 a.ready = created.ready;
             }
             Err(failure) => {
-                // The desktop may have created it: never send again.
                 let project = a.project_id.clone();
                 self.uncertain.insert(project);
                 return self.fail(id, failure);
@@ -761,7 +693,6 @@ impl Actor {
         self.after_create(id, flow, generation);
     }
 
-    /// `_create` after the request (or with a worktree already created).
     fn after_create(&mut self, id: u64, flow: u64, generation: u64) {
         if !self.current(generation) {
             return self.fail(id, Failure::link(CopyKey::ConnectionChanged));
@@ -772,7 +703,6 @@ impl Actor {
         self.read_project(id, flow, Stage::Readiness);
     }
 
-    /// Stops waiting `flow`; whether it was waiting.
     fn unwait(&mut self, id: u64, flow: u64) -> bool {
         let mut removed = false;
         self.waiting.retain(|_, w| {
@@ -789,7 +719,6 @@ impl Actor {
             return;
         };
         let event = match waited {
-            // `waiter.future.timeout`: a `TimeoutException`.
             Waited::Timeout => return self.fail(id, Failure::other()),
             Waited::Reconnect | Waited::Event(_) if !self.current(generation) => {
                 return self.fail(id, Failure::link(CopyKey::ConnectionChanged));
@@ -843,7 +772,6 @@ impl Actor {
         let Some(a) = self.attempts.get_mut(&id) else {
             return;
         };
-        // `attempt.pending = null`: a later `create` starts again.
         a.flow = None;
         a.failure = Some(failure);
         let project = a.project_id.clone();
@@ -856,7 +784,6 @@ impl Actor {
         }
     }
 
-    /// Settles the waiters of finished and failed creations into `done`.
     fn settle(&mut self, done: &mut Done) {
         for (id, a) in &mut self.attempts {
             if a.flow.is_some() {
@@ -874,8 +801,6 @@ impl Actor {
             }
         }
     }
-
-    // ---- Pushes (`_event`) ----
 
     fn push(&mut self, message: &Value) {
         if !self.connected || self.disposed {
@@ -906,8 +831,6 @@ impl Actor {
         }
     }
 
-    // ---- Archive (`archiveWorktree`, `DeviceWorktreeArchiver.archive`) ----
-
     fn archive(
         &mut self,
         project_id: String,
@@ -916,7 +839,6 @@ impl Actor {
         done: &mut Done,
     ) {
         let key = format!("{project_id}/{worktree_id}");
-        // `!_archiving.add(worktree.key)`: one archive per row.
         if self.archiving.contains(&key) {
             if let Some(waiter) = waiter {
                 done.push(waiter, None, None, None);
@@ -933,7 +855,6 @@ impl Actor {
                 .await
                 .err();
             if failure.is_none() {
-                // Lifecycle pushes schedule another re-read if this fails.
                 reload_overview(&inner, &computer).await;
             }
             Msg::Archived { key, failure }
@@ -941,11 +862,9 @@ impl Actor {
     }
 }
 
-/// Waiters to settle once the view is published, with what they get.
 #[derive(Default)]
 struct Done(Vec<Pending>);
 
-/// A waiter, its failure or created worktree, and the attempt to report.
 type Pending = (
     Waiter,
     Option<Failure>,
@@ -965,7 +884,6 @@ impl Done {
     }
 }
 
-/// One main-surface request with an optional own reply limit.
 pub(crate) async fn call(
     inner: &Inner,
     computer: &Peer,
@@ -993,8 +911,6 @@ pub(crate) async fn call(
         .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
 }
 
-/// `DeviceWorktreeArchiver.archive`: the project read, the archive and
-/// the snapshot invalidation.
 async fn archive(
     inner: &Inner,
     computer: &Peer,
@@ -1024,8 +940,6 @@ async fn archive(
     if let Some(created_at) = &request.created_at {
         body.insert("expectedCreatedAt".into(), json!(created_at));
     }
-    // Matches Remote Control's `portal.worktree.archive`: the retained
-    // archive stays until it is managed on the desktop.
     body.insert("lockAfterArchive".into(), json!(true));
     let channel = if request.multi {
         "workspace:archive-worktree"
@@ -1053,15 +967,12 @@ async fn archive(
     )
     .await
     {
-        // Older hosts may refuse it; the overview re-reads projects anyway.
         Ok(_) => Ok(()),
         Err(e) if failures::read_failure(&e).is_some() => Ok(()),
         Err(_) => Err(Failure::other()),
     }
 }
 
-/// `overview.reloadWorktrees()` on the computer's current overview, if
-/// one of `computer`'s account scope runs.
 pub(crate) async fn reload_overview(inner: &Inner, computer: &Peer) {
     let Some(overview) = inner.overview_inbox(computer) else {
         return;

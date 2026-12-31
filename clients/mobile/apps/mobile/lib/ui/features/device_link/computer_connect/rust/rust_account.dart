@@ -5,28 +5,21 @@ import 'package:flutter/widgets.dart';
 import 'package:mobile/device_link/desktop/saved_computer.dart';
 import 'package:mobile/device_link/rust_core/account_link.dart';
 import 'package:mobile/device_link/rust_core/failures.dart';
+import 'package:mobile/ui/core/proxied_page/proxied_page_storage.dart';
 
 import '../account_model.dart';
 import 'rust_sessions.dart';
 
-/// One signed-in account's computers over the Rust core's [AccountService].
-/// The core owns saved computers, selection, discovery and its backoff,
-/// recovery, access denial, the background grace and every status and
-/// notice; this model maps the latest [AccountView] to
-/// [ComputerAccountModel] and forwards intents.
-///
-/// The app keeps its own sign-in: before work that may need the relay, the
-/// app's session is adopted through [link] (the same session the Dart
-/// transport's token route uses).
 final class RustComputerAccount extends ChangeNotifier
     implements ComputerAccountModel {
   RustComputerAccount({
     required this.open,
     required this.link,
     required this.accountId,
+    required ProxiedPageStorage pages,
     this.prepare,
   }) {
-    sessions = RustComputerSessions(apply: _apply)
+    sessions = RustComputerSessions(apply: _apply, pages: pages)
       ..addListener(_sessionsChanged);
     _open().ignore();
   }
@@ -34,13 +27,8 @@ final class RustComputerAccount extends ChangeNotifier
   final RustDesktopAccountLink link;
   final String accountId;
 
-  /// Runs before the first restore until it succeeds, for example a
-  /// one-time import. `current` turns false once this account scope is
-  /// disposed.
   final Future<void> Function(bool Function() current)? prepare;
 
-  /// Opens the core's account service; a call after a failed open opens
-  /// the core again.
   final Future<AccountService> Function() open;
   StreamSubscription<AccountView>? _views;
   AccountService? _service;
@@ -51,11 +39,8 @@ final class RustComputerAccount extends ChangeNotifier
   bool _disposed = false;
   Future<void>? _prepared;
 
-  // The last lifecycle state sent, or waiting to be; see [_lifecycle].
   Future<void> _lifecycleSends = Future.value();
 
-  // Set while the core did not open or the account did not restore; setup
-  // shows it and offers a retry.
   String? _failure;
 
   void _setFailure(String? failure) {
@@ -94,9 +79,6 @@ final class RustComputerAccount extends ChangeNotifier
     notifyListeners();
   }
 
-  /// Runs [intent] on the service and applies the view it resolved with, if
-  /// any.
-  /// With [adopt], the app's session is handed over first.
   Future<void> _intent(
     Future<AccountView?> Function(AccountService service) intent, {
     bool adopt = false,
@@ -113,8 +95,6 @@ final class RustComputerAccount extends ChangeNotifier
     }
   }
 
-  /// Hands the app's session to the core. A failure is not thrown: the core
-  /// then reports the missing sign-in as access denied.
   Future<void> _adopt() async {
     if (_disposed) return;
     try {
@@ -124,8 +104,6 @@ final class RustComputerAccount extends ChangeNotifier
     }
   }
 
-  /// [_intent] for the binding this account restored. The core refuses it
-  /// once another account restored; before a restore nothing is sent.
   Future<void> _bound(
     Future<AccountView> Function(AccountService service, int binding) intent, {
     bool adopt = false,
@@ -134,7 +112,6 @@ final class RustComputerAccount extends ChangeNotifier
     return binding == null ? null : intent(service, binding);
   }, adopt: adopt);
 
-  // Before the first view, the account is restoring: setup stays blank.
   @override
   bool get ready => _view?.ready ?? false;
   @override
@@ -185,8 +162,6 @@ final class RustComputerAccount extends ChangeNotifier
     for (final row in _view?.switcher ?? const <SwitcherRow>[]) {
       if (row.computerId == computer.id) return row;
     }
-    // Not yet in a view: the core reports a saved computer as offline
-    // until it has a session.
     return SwitcherRow(
       computerId: computer.id,
       name: computer.name,
@@ -207,7 +182,6 @@ final class RustComputerAccount extends ChangeNotifier
             if (identical(_prepared, prepared)) _prepared = null;
             rethrow;
           }
-          // The core binds whichever account restores last.
           if (_disposed) return null;
         }
         final restored = await service.restore(accountId: accountId);
@@ -226,9 +200,6 @@ final class RustComputerAccount extends ChangeNotifier
     }, adopt: true);
   }
 
-  /// A search follows any lifecycle change already reported, so one started
-  /// on resume reaches the core after the resume itself. Taps while it waits
-  /// join the same search instead of queueing more.
   @override
   Future<void> findComputers() =>
       _finding ??= _findAfterLifecycle().whenComplete(() => _finding = null);
@@ -270,7 +241,6 @@ final class RustComputerAccount extends ChangeNotifier
 
   @override
   Future<void> lifecycleChanged(AppLifecycleState state) => switch (state) {
-    // A core that did not open opens again only on an explicit retry.
     _ when _failure != null => Future.value(),
     AppLifecycleState.resumed => _lifecycle(AppLifecycle.resumed),
     AppLifecycleState.hidden ||
@@ -279,21 +249,12 @@ final class RustComputerAccount extends ChangeNotifier
     AppLifecycleState.detached => _leaving(AppLifecycle.inactive),
   };
 
-  /// Sends [state] after every state reported before it. A resume first
-  /// adopts the app's session; a state reported meanwhile waits for it
-  /// instead of reaching the core first, where the late resume would undo
-  /// it (cancel a hide's background grace, for one). The core so ends on
-  /// the app's latest state.
   Future<void> _lifecycle(AppLifecycle state) =>
       _lifecycleSends = _lifecycleSends.then((_) async {
         if (state == AppLifecycle.resumed) await _adopt();
         await _intent((service) => service.appLifecycle(state: state));
       });
 
-  /// The app leaves the foreground: the core also stores the drafts its
-  /// services hold now instead of after their debounce, as the Dart draft
-  /// store does. Storing them needs no session, so it does not wait behind
-  /// an earlier resume.
   Future<void> _leaving(AppLifecycle state) => Future.wait([
     _lifecycle(state),
     _intent((service) async {
@@ -312,7 +273,6 @@ final class RustComputerAccount extends ChangeNotifier
       ..removeListener(_sessionsChanged)
       ..dispose();
     unawaited(() async {
-      // A newer binding (the next account scope) keeps its sessions.
       if (service != null && binding != null) {
         try {
           await service.close(binding: binding);

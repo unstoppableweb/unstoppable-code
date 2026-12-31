@@ -1,8 +1,5 @@
 import 'account_model.dart';
 
-/// What setup shows, first match wins: a pairing code waiting for approval,
-/// the computers found, a failure, a search in progress, an empty search, or
-/// nothing searched yet.
 enum SetupStage { pairing, found, failed, searching, none, idle }
 
 SetupStage setupStage({
@@ -22,34 +19,21 @@ SetupStage setupStage({
   return busy ? SetupStage.searching : SetupStage.idle;
 }
 
-/// The setup step a stage belongs to: Sign in is behind the person, so it is
-/// Connect until a computer asks for approval.
 enum SetupStep { signIn, connect, approve }
 
 SetupStep setupStepOf(SetupStage stage) =>
     stage == SetupStage.pairing ? SetupStep.approve : SetupStep.connect;
 
-/// Setup searches by itself once the saved computers have been read, unless
-/// something is already in flight (a search, a connection or a pairing).
 bool shouldSearchForComputers({
   required bool ready,
   required bool busy,
   required List<SetupRow> rows,
-}) =>
-    ready &&
-    !busy &&
-    // A code on screen waits for approval on the computer; searching again
-    // could replace the row it belongs to.
-    !rows.any((row) => row.busy || row.pairingCode != null);
+}) => ready && !busy && !rows.any((row) => row.busy || row.pairingCode != null);
 
-/// Notices the moment first setup succeeds: the account had no computers
-/// when setup became ready, and now one is saved and selected. A returning
-/// person, whose computer was saved before, never arms it. Fires once.
 final class SetupCompletion {
   bool _armed = false;
   bool _fired = false;
 
-  /// Feeds the account's state; true exactly once, when setup completes.
   bool observe({
     required bool ready,
     required bool hasComputers,

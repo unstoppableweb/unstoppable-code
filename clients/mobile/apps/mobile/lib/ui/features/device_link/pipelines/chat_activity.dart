@@ -6,7 +6,6 @@ import 'package:mobile/ui/core/pipelines/pipeline_run_agent_activity.dart';
 import '../computer_connect/pipelines_model.dart';
 import 'run_screen.dart';
 
-/// Binds the shared turn panels to one computer's pipelines.
 class DevicePipelineChatActivity extends StatefulWidget {
   const DevicePipelineChatActivity({
     super.key,

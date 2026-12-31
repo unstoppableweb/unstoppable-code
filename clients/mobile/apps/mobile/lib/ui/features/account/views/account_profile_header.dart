@@ -10,8 +10,6 @@ import 'package:mobile/ui/core/initials.dart';
 import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// Settings' identity card: the initials avatar with a pencil badge that
-/// edits the display name, beside the name in a heavy title and the email.
 class AccountProfileHeader extends StatelessWidget {
   const AccountProfileHeader({
     super.key,
@@ -28,8 +26,6 @@ class AccountProfileHeader extends StatelessWidget {
   static const double _badgeSize = 26;
   static const double _badgeGlyphSize = 16;
 
-  /// The person's name leads the screen: heavier and larger than a section
-  /// heading, but short of the large title so long names still fit.
   static final TextStyle _nameStyle = AppTypography.heavy.copyWith(
     fontSize: 22,
     height: 28 / 22,
@@ -44,9 +40,6 @@ class AccountProfileHeader extends StatelessWidget {
         padding: const EdgeInsets.all(AppDimens.padding16),
         child: Row(
           children: [
-            // The avatar and badge form one edit target, larger than 48 dp.
-            // Screen readers announce it as the Edit name button; the
-            // initials and pencil are decoration.
             Semantics(
               container: true,
               button: true,
