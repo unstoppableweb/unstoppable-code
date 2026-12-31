@@ -5,9 +5,11 @@ import type {
 } from '@canopy/core-runtime/node/operations';
 import type { BackgroundServiceStatus } from '@canopy/desktop-shared/lib/background-service-status';
 
+/** How long reading the published daemon may take before it counts as unknown. */
 const PUBLISHED_READ_WITHIN_MS = 1_000;
 
-interface PublishedDaemonPorts {
+/** The published daemon's descriptor and its process, as the host reads them. */
+export interface PublishedDaemonPorts {
   readonly descriptor: { read(signal: AbortSignal): Promise<unknown> };
   readonly supervisor: {
     inspectProcess(
@@ -17,13 +19,14 @@ interface PublishedDaemonPorts {
   };
 }
 
-interface OwnerLivenessSources {
+export interface OwnerLivenessSources {
   readonly status: () => Promise<BackgroundServiceStatus>;
   readonly onStatusChanged: (listener: () => void) => () => void;
+  /** Undefined until a daemon host is set up. */
   readonly published: () => Promise<PublishedDaemonPorts | undefined>;
 }
 
-const SOURCES: OwnerLivenessSources = {
+const DEFAULT_SOURCES: OwnerLivenessSources = {
   status: async () =>
     (await import('./electron-daemon-health'))
       .getElectronDaemonHealth()
@@ -31,6 +34,7 @@ const SOURCES: OwnerLivenessSources = {
   onStatusChanged: (listener) => {
     let stop: (() => void) | undefined;
     let stopped = false;
+    // Without the health module, admissions still read liveness each time.
     void import('./electron-daemon-health')
       .then(({ getElectronDaemonHealth }) => {
         if (!stopped)
@@ -47,9 +51,19 @@ const SOURCES: OwnerLivenessSources = {
       .ports,
 };
 
-async function readOwnerLiveness(): Promise<OwnerLiveness> {
-  if ((await SOURCES.status()).state !== 'unavailable') return 'running';
-  const ports = await SOURCES.published();
+/**
+ * Whether the background service holding the operation ledger runs
+ * (CAN-6986). Not running only when main's health reports it unavailable
+ * and the daemon it published is gone: no descriptor, no process, or another
+ * process under its id. Health unavailable over a published process that
+ * still runs, or that can't be read, is unconfirmed, so its session must
+ * answer. Health ok or reconnecting is running, and never cut short.
+ */
+export async function readOwnerLiveness(
+  sources: OwnerLivenessSources = DEFAULT_SOURCES,
+): Promise<OwnerLiveness> {
+  if ((await sources.status()).state !== 'unavailable') return 'running';
+  const ports = await sources.published();
   if (!ports) return 'unconfirmed';
   const signal = AbortSignal.timeout(PUBLISHED_READ_WITHIN_MS);
   try {
@@ -69,9 +83,12 @@ async function readOwnerLiveness(): Promise<OwnerLiveness> {
   }
 }
 
-export function createOwnerLiveness(): OwnerLivenessSignal {
+/** The daemon-held ledger's liveness signal, for its admissions. */
+export function createOwnerLiveness(
+  sources: OwnerLivenessSources = DEFAULT_SOURCES,
+): OwnerLivenessSignal {
   return {
-    read: readOwnerLiveness,
-    onChange: (listener) => SOURCES.onStatusChanged(listener),
+    read: () => readOwnerLiveness(sources),
+    onChange: (listener) => sources.onStatusChanged(listener),
   };
 }

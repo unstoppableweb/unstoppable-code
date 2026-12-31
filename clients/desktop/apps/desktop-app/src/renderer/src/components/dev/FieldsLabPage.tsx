@@ -47,6 +47,21 @@ import {
 import { SearchIcon, SparkleIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { SpecimenPanel } from './componentsLabParts';
 
+/**
+ * Localhost lab for trying every shared form field by hand
+ * (`fields-lab.vite.mts`, port 5186). It mounts only the real shared
+ * components; nothing here restyles them.
+ *
+ * - `?view=states`: one row per component and size, one column per state.
+ * - default: a playground with a settings form, a dialog form, an inline
+ *   rename, a search row, and a field beside capsule buttons, so tab order,
+ *   focus, Escape, and menus can be tried.
+ *
+ * Only one element can hold focus, so the Focused column focuses one cell at
+ * a time (Focus buttons, or Cycle focus). Hover and pressed can only be
+ * judged live with the pointer.
+ */
+
 type ColorMode = 'light' | 'dark';
 type LabView = 'playground' | 'states';
 type OpenMenu = 'none' | 'select' | 'settings-select';
@@ -76,6 +91,8 @@ const ROLES = [
   { value: 'owner', label: 'Owner' },
 ] as const;
 
+// The effort control's levels, from the one thinking vocabulary (no local
+// copy of the list), without `low` and `ultra`.
 const THINKING_LEVELS: readonly ThinkingLevel[] =
   CANONICAL_THINKING_LEVELS.filter(
     (level) => level !== 'low' && level !== 'ultra',
@@ -93,6 +110,10 @@ function initialColorMode(): ColorMode {
     : 'light';
 }
 
+/**
+ * Focuses (or clicks open) the first control inside it while `active`, so a
+ * state is drawn by the real browser state rather than a fake class.
+ */
 function Drive({
   active,
   action,
@@ -108,6 +129,7 @@ function Drive({
     const target = ref.current?.querySelector<HTMLElement>(
       'input, textarea, select, button[role="combobox"], button, [tabindex]',
     );
+    // preventScroll keeps the grid where it is; the cell is already in view.
     if (action === 'focus') target?.focus({ preventScroll: true });
     else target?.click();
   }, [active, action]);
@@ -117,6 +139,8 @@ function Drive({
     </div>
   );
 }
+
+// ---------------------------------------------------------------- states --
 
 const STATE_COLUMNS = [
   'Empty, placeholder',
@@ -904,11 +928,17 @@ const CHOICE_MATRIX_COLUMNS = [
   'Disabled',
 ] as const;
 
+/**
+ * The reference matrix for the choice marks. Hover and pressed use the
+ * marks' `forceState` prop, which applies the same classes as the live
+ * states (lab and visual tests only); focus is real browser focus.
+ */
 export function ChoiceMatrix({
   kind,
 }: {
   readonly kind?: 'radio' | 'checkbox';
 } = {}): JSX.Element {
+  // A Focus button moves real focus to one mark at a time.
   const [focusRow, setFocusRow] = useState('');
   const rows = kind
     ? CHOICE_MATRIX_ROWS.filter((row) => row.kind === kind)
@@ -924,6 +954,7 @@ export function ChoiceMatrix({
         <div
           className="grid gap-px"
           style={{
+            // 168 + 5 × 110 (and its hairline gaps) fits the lab's 760px sheet.
             gridTemplateColumns: `168px repeat(${CHOICE_MATRIX_COLUMNS.length}, 110px)`,
             width: 'max-content',
           }}
@@ -1086,6 +1117,7 @@ function StatesView({
   );
 }
 
+/** Plain titles for the components library's state sheets. */
 const FIELD_STATE_TITLES: Readonly<Record<string, string>> = {
   'text-default': 'Default, 36px',
   'text-compact': 'Compact, 28px',
@@ -1104,6 +1136,12 @@ const FIELD_STATE_TITLES: Readonly<Record<string, string>> = {
   capsules: 'States',
 };
 
+/**
+ * Where a state's name sits beside its specimen, so the name reads on the
+ * specimen's first line of text: 8px down beside a 36px field, 6px beside a
+ * 32px one, 4px beside a 28px one, and at the top beside a field that has
+ * its own label above it.
+ */
 const STATE_NAME_OFFSET_CLASS: Readonly<Record<string, string>> = {
   'text-compact': 'pt-1',
   'text-settings': 'pt-1',
@@ -1117,15 +1155,27 @@ const STATE_NAME_OFFSET_CLASS: Readonly<Record<string, string>> = {
   'dialog-field': 'pt-0',
 };
 
+/** States drawn inside a `FormField`, whose first line is the field's label. */
 const LABELLED_STATES: ReadonlySet<string> = new Set([
   'Invalid + error',
   'Help text',
   'Error + help',
 ]);
 
+/**
+ * The states of the named fields for the components library: one panel a
+ * field, and inside it a state list, the way a design system page shows
+ * states. Each state is a row: its name in a fixed column on the left, on
+ * the specimen's first line, and the specimen in one column on the right at
+ * a form's width. Every specimen starts on the same left edge, and nothing
+ * scrolls sideways (the fields lab keeps the full matrix). A state a field
+ * does not have is left out. One "Focused" row holds real focus at a time;
+ * the Focus button beside its field moves it there.
+ */
 export function FieldStates({
   rows,
 }: {
+  /** Row ids from the state matrix, in the order to show them. */
   readonly rows: readonly string[];
 }): JSX.Element {
   const [focusRow, setFocusRow] = useState('');
@@ -1254,6 +1304,8 @@ function RowCells({
   );
 }
 
+// ------------------------------------------------------------ playground --
+
 function SettingsFormDemo(): JSX.Element {
   const flags = useContext(LabFlagsContext);
   const [name, setName] = useState('');
@@ -1318,6 +1370,7 @@ function SettingsFormDemo(): JSX.Element {
       </FormField>
       <FormField label="Preview environment" error={environmentError}>
         {(control) => (
+          // 28px fields here, so the 28px dropdown (forms.md, which dropdown).
           <SettingsSelect
             id={control.id}
             aria-describedby={control['aria-describedby']}
@@ -1392,6 +1445,7 @@ function SettingsFormDemo(): JSX.Element {
   );
 }
 
+/** A form of 36px fields: the 36px Select belongs here. */
 function TallFormDemo(): JSX.Element {
   const flags = useContext(LabFlagsContext);
   const [title, setTitle] = useState('');
@@ -1740,6 +1794,7 @@ const FIELD_DEMOS = {
 
 export type FieldsDemoId = keyof typeof FIELD_DEMOS;
 
+/** One of the fields lab's playground forms, for the components library. */
 export function FieldsDemo({
   demo,
 }: {
@@ -1759,6 +1814,7 @@ function PlaygroundCard({
   children,
 }: {
   readonly title: string;
+  /** What to do or notice, under the title (as `SpecimenPanel`'s hint). */
   readonly hint?: string;
   readonly children: ReactNode;
 }): JSX.Element {
@@ -1819,6 +1875,8 @@ function PlaygroundView(): JSX.Element {
     </div>
   );
 }
+
+// ---------------------------------------------------------------- page --
 
 export function FieldsLabPage({
   onColorModeChange,

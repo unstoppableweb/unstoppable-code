@@ -30,6 +30,10 @@ function samePath(left: string, right: string): boolean {
     : a === b;
 }
 
+/**
+ * Resolves the Cowork workspace id that owns `rootDir`, either from the
+ * registered external/managed Cowork root or from `<workspacesRoot>/<id>/home`.
+ */
 function resolveCoworkWorkspaceIdForRoot(rootDir: string): string | null {
   const workspacesRoot = getWorkspacesRootDir();
   useWorkspaceRegistryRoot(workspacesRoot);
@@ -64,6 +68,7 @@ function resolveCoworkWorkspaceIdForRoot(rootDir: string): string | null {
   return null;
 }
 
+/** Read-only, served by core-daemon (`core.workspace.cowork.instructions.load`). */
 export async function loadChatProjectInstructions(
   rootDir: string,
 ): Promise<ChatProjectClaudeMdResponse> {
@@ -77,6 +82,7 @@ export async function loadChatProjectInstructions(
   );
 }
 
+/** Revision-checked write, served by core-daemon (`core.workspace.cowork.instructions.save`). */
 export async function saveChatProjectInstructions(
   rootDir: string,
   request: { content: string; revision: string },

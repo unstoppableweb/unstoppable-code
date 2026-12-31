@@ -11,6 +11,11 @@ import { HoverCard } from '@canopy/ui-shared/components';
 interface DevServerMenuItemProps {
   hit: DevServerHit;
   context: DevServerOpenContext;
+  /**
+   * The row's leading icon. Every URL row opens a dev server, so only the
+   * first row of a group shows it; the rest pass `null` and keep the empty
+   * slot so the labels stay aligned.
+   */
   icon: ReactNode;
   onSelect: () => void;
 }

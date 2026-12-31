@@ -53,12 +53,23 @@ export const CORE_ACTIVITY_TASK_OUTPUT_LINE_BYTES_MAX = 256 * 1024;
 export const CORE_ACTIVITY_LIVE_BG_TASKS_CHATS_MAX = 500;
 export const CORE_ACTIVITY_LIVE_BG_TASKS_PER_CHAT_MAX = 200;
 
+/**
+ * Starts daemon-hosted confined polling of a background task's output file
+ * under the daemon's own temp folders (`activity:start-output-polling`,
+ * CAN-9912). The daemon never accepts caller-supplied output roots.
+ */
 export const CoreActivityOutputPollingStartParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
   chatId: id,
   taskId,
+  /** Absolute path resolved and checked under temp roots. */
   outputFile: z.string().min(1).max(4096),
+  /**
+   * Optional path string echoed in pushed output events (for example, a
+   * relative path named by the requesting window, CAN-10386). Defaults to
+   * `outputFile` when omitted.
+   */
   displayOutputFile: z.string().min(1).max(4096).optional(),
   _meta: CanopyRequestMetadataSchema.optional(),
 });
@@ -73,6 +84,12 @@ export type CoreActivityOutputPollingStartResult = z.output<
   typeof CoreActivityOutputPollingStartResultSchema
 >;
 
+/**
+ * Stops one poller (when `taskId` is set) or every poller for a chat session
+ * (when `taskId` is omitted). With `flush: true`, joins any in-flight read,
+ * drains unread bytes within a bounded timeout, and emits any remaining
+ * partial line before discarding the poller(s).
+ */
 export const CoreActivityOutputPollingStopParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
@@ -124,6 +141,10 @@ export const CoreActivityOutputPollingEventsEndSchema =
     error: CoreActivityQueryErrorSchema.nullable(),
   });
 
+/**
+ * Stops a live background process owned by the daemon's agent session host
+ * (`activity:stop-bg-process`, CAN-9912).
+ */
 export const CoreActivityBgProcessStopParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
@@ -186,6 +207,10 @@ export type CoreActivityLiveBgTasksChatState = z.output<
   typeof CoreActivityLiveBgTasksChatStateSchema
 >;
 
+/**
+ * Lists live background tasks per chat for a worktree
+ * (`activity:list-live-bg-tasks`, CAN-9912).
+ */
 export const CoreActivityLiveBgTasksListParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
@@ -209,37 +234,10 @@ export type CoreActivityLiveBgTasksListResult = z.output<
   typeof CoreActivityLiveBgTasksListResultSchema
 >;
 
-export const CoreActivityLiveBgTasksChangesParamsSchema = z.strictObject({
-  cursor: z.null().optional(),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-export type CoreActivityLiveBgTasksChangesParams = z.output<
-  typeof CoreActivityLiveBgTasksChangesParamsSchema
->;
-
-export const CoreActivityLiveBgTasksChangesOpenResultSchema = z.strictObject({
-  subscriptionId: id,
-  acceptedCursor: z.null(),
-});
-
-export const CoreActivityLiveBgTasksChangesItemSchema = z.strictObject({
-  projectId: id,
-  worktreeId: id,
-  chatId: id,
-  sessionActive: z.boolean(),
-  liveTasks: z
-    .array(CoreActivityLiveBgTaskSchema)
-    .max(CORE_ACTIVITY_LIVE_BG_TASKS_PER_CHAT_MAX),
-});
-export type CoreActivityLiveBgTasksChangesItem = z.output<
-  typeof CoreActivityLiveBgTasksChangesItemSchema
->;
-
-export const CoreActivityLiveBgTasksChangesEndSchema =
-  CanopyStreamEndSchema.extend({
-    error: CoreActivityQueryErrorSchema.nullable(),
-  });
-
+/**
+ * Reads a background task's recorded output by ids alone
+ * (`activity:read-task-output`, CAN-8752 / CAN-9912).
+ */
 export const CoreActivityTaskOutputReadParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
@@ -247,6 +245,10 @@ export const CoreActivityTaskOutputReadParamsSchema = z.strictObject({
   taskId,
   fromOffset: z.number().int().nonnegative().optional(),
   generation: z.string().regex(TASK_OUTPUT_GENERATION_RE).optional(),
+  /**
+   * When true (paired remote window), keeps an unterminated final line back
+   * and returns `not_found` if the page is not bounded by complete lines.
+   */
   requireWholeLines: z.boolean().optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -277,6 +279,16 @@ export type CoreActivityTaskOutputReadResult = z.output<
   typeof CoreActivityTaskOutputReadResultSchema
 >;
 
+/**
+ * Peer-bound reverse host-request bridge for the daemon's live background-task
+ * host (`core.activity.bgTasks.hostRequests` /
+ * `core.activity.bgTasks.hostRequest.respond`, CAN-9912). The daemon serves
+ * `core.activity.{liveBgTasks.list,taskOutput.read,bgProcess.stop}` itself
+ * (admission, ids, confined paging, stop outcomes, in-flight stop coalescing)
+ * and asks the agent session host that runs the provider processes (Electron
+ * main until #12932 moves agent sessions into core-daemon) for the live-task
+ * snapshot, a task's recorded output file, and the stop effect.
+ */
 export const CoreActivityBgTasksHostRequestPayloadSchema = z.discriminatedUnion(
   'action',
   [
@@ -420,6 +432,7 @@ const common = {
   idempotency: 'inherent' as const,
 };
 
+/** Daemon-only activity background-task queries; never in Electron in-process registry. */
 export const CORE_ACTIVITY_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -440,6 +453,7 @@ export const CORE_ACTIVITY_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
+/** Daemon-only activity output-polling and background-process instructions. */
 export const CORE_ACTIVITY_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.activity.outputPolling.start': defineCanopyInstruction({
@@ -472,6 +486,10 @@ export const CORE_ACTIVITY_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/**
+ * Daemon-only streams: polled background output batches to desktop main, and
+ * the live background-task host-request bridge (CAN-9912).
+ */
 export const CORE_ACTIVITY_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   'core',
   {
@@ -482,15 +500,6 @@ export const CORE_ACTIVITY_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
       openResult: CoreActivityOutputPollingEventsOpenResultSchema,
       item: CoreActivityOutputPollingEventsItemSchema,
       end: CoreActivityOutputPollingEventsEndSchema,
-      error: CoreActivityQueryErrorSchema,
-    }),
-    'core.activity.liveBgTasks.changes': defineCanopyStream({
-      ...common,
-      requiredGrants: [CORE_ACTIVITY_GRANTS.read],
-      params: CoreActivityLiveBgTasksChangesParamsSchema,
-      openResult: CoreActivityLiveBgTasksChangesOpenResultSchema,
-      item: CoreActivityLiveBgTasksChangesItemSchema,
-      end: CoreActivityLiveBgTasksChangesEndSchema,
       error: CoreActivityQueryErrorSchema,
     }),
     'core.activity.bgTasks.hostRequests': defineCanopyStream({

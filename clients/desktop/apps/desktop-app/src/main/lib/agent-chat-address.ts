@@ -3,6 +3,10 @@ import type { ProjectChatAddress } from '@canopy/desktop-shared/lib/project-disc
 import { botIdForProjectId } from '@canopy/protocol/chat-targets';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 
+/**
+ * The address the agent actions use for a stored chat: a `botId` for any Bot,
+ * else the canonical project, with legacy Cowork ids resolved.
+ */
 export function agentChatAddress(
   projectId: string,
   worktreeId: string,

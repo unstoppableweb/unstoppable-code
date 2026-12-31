@@ -4,6 +4,7 @@ import { Notice, NoticeButton } from '../primitives/Notice';
 import { SegmentedControl } from '../primitives/SegmentedControl';
 import { formatTokenCount } from '../lib/format-usage';
 
+/** `272k`: a window in the composer's lower-case `k`. */
 export function formatContextWindowTokens(tokens: number): string {
   return `${String(Math.round(tokens / 1000))}k`;
 }
@@ -11,16 +12,28 @@ export function formatContextWindowTokens(tokens: number): string {
 export type CodexContextWindowControlState =
   | {
       kind: 'adjustable';
+      /** Distinct preset windows, smallest first. */
       presets: readonly number[];
+      /** The configured window the chat asks for. */
       selectedTokens: number;
+      /** The chat asks for a value that is not a preset. */
       custom: boolean;
       defaultTokens: number;
       maxTokens: number;
+      /** The smallest custom value. */
       floorTokens: number;
+      /** Requests with more input are billed at long-context rates. */
       thresholdTokens: number;
+      /** The share of the window Codex reports as usable. */
       usablePercent: number;
+      /**
+       * `api` bills at API rates, `plan` uses ChatGPT plan limits, `unknown`
+       * names both.
+       */
       billing: 'api' | 'plan' | 'unknown';
+      /** The window the chat's thread runs with now; absent before a reply. */
       appliedTokens?: number;
+      /** Tokens in the context now, for the reduction check. */
       usedTokens: number;
     }
   | { kind: 'fixed'; tokens: number }
@@ -28,10 +41,12 @@ export type CodexContextWindowControlState =
 
 export interface CodexContextWindowControlProps {
   state: CodexContextWindowControlState;
+  /** A preset or a valid custom window was chosen. */
   onSelect: (tokens: number, source: 'preset' | 'custom') => void;
   disabled?: boolean;
 }
 
+/** Codex compacts at this share of the configured window. */
 const AUTO_COMPACT_SHARE = 0.9;
 
 type Choice = `${number}` | 'custom';
@@ -65,8 +80,11 @@ function AdjustableWindow({
   const [choice, setChoice] = useState<Choice>(initialChoice);
   const [customText, setCustomText] = useState(initialCustomText);
   const [confirmTokens, setConfirmTokens] = useState<number | null>(null);
+  // The error waits for Enter or leaving the field, then follows each edit.
   const [errorShown, setErrorShown] = useState(false);
   const lastCustomCommit = useRef<number | null>(null);
+  // A new selection from the host starts the choice over in place, so the
+  // focused segment or field stays mounted and keeps focus.
   const selection = `${state.selectedTokens}:${String(state.custom)}`;
   const [seenSelection, setSeenSelection] = useState(selection);
   if (seenSelection !== selection) {
@@ -90,11 +108,14 @@ function AdjustableWindow({
       setErrorShown(true);
       return;
     }
+    // Enter then leaving the field would otherwise send the same value twice.
     if (lastCustomCommit.current === customTokens) return;
     lastCustomCommit.current = customTokens;
     commit(customTokens, 'custom');
   };
   const commit = (tokens: number, source: 'preset' | 'custom'): void => {
+    // Past Codex's compaction point for the new window, ask first: the next
+    // message summarizes earlier ones before it runs.
     if (tokens < current && state.usedTokens >= tokens * AUTO_COMPACT_SHARE) {
       setConfirmTokens(tokens);
       return;
@@ -244,6 +265,11 @@ function AdjustableWindow({
   );
 }
 
+/**
+ * The Codex context window choice for one chat, as the usage popover shows
+ * it. Pure display: the host resolves the model's bounds on the chat's route
+ * and stores the choice.
+ */
 export function CodexContextWindowControl({
   state,
   onSelect,
@@ -264,6 +290,7 @@ export function CodexContextWindowControl({
       </div>
     );
   }
+  // New bounds start the control over; a new selection resets it in place.
   return (
     <AdjustableWindow
       key={state.maxTokens}

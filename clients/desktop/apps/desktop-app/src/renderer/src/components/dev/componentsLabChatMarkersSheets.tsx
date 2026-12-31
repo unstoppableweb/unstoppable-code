@@ -8,7 +8,6 @@ import type { DelegationCapabilitySummary } from '@canopy/protocol/delegation';
 import {
   AgentSentMarker,
   ApprovalSafetyDeniedNotice,
-  AutomaticResumesProvider,
   AutoResumeMarker,
   Button,
   ChatAppNameProvider,
@@ -22,7 +21,6 @@ import {
   DelegatedAgentCapabilities,
   FactList,
   ForkContextNotice,
-  SessionRestartNotice,
   TranscriptEventMarker,
   TranscriptEventRow,
   UserBubble,
@@ -159,8 +157,6 @@ export function AgentSentMarkerSheet(): JSX.Element {
   );
 }
 
-const AUTOMATIC_RESUMES: ReadonlySet<string> = new Set(['automatic']);
-
 export function AutoResumeMarkerSheet(): JSX.Element {
   return (
     <ChatAppNameProvider value="Sample app">
@@ -185,21 +181,6 @@ export function AutoResumeMarkerSheet(): JSX.Element {
               text="Fix the build"
             />
           </div>
-        </SpecimenCell>
-        <SpecimenCell label="Automatic message, re-sent and continued" wide>
-          <AutomaticResumesProvider ids={AUTOMATIC_RESUMES}>
-            <div className="w-full">
-              {[true, false].map((resends) => (
-                <AutoResumeMarker
-                  key={String(resends)}
-                  messageId="automatic"
-                  autoResume={resumeMetadata('usage_limit', resends)}
-                  timestamp={RESUMED_AT}
-                  text="Continue"
-                />
-              ))}
-            </div>
-          </AutomaticResumesProvider>
         </SpecimenCell>
         <SpecimenCell label="Settled resend with no response" wide>
           <div className="w-full">
@@ -294,27 +275,6 @@ export function ApprovalSafetyDeniedNoticeSheet(): JSX.Element {
             reason="unverifiable-command"
             command={`bash -c '${'echo a-very-long-argument '.repeat(12)}'\n&& ${'x'.repeat(120)}`}
           />
-        </div>
-      </SpecimenCell>
-    </SpecimenPanel>
-  );
-}
-
-export function SessionRestartNoticeSheet(): JSX.Element {
-  return (
-    <SpecimenPanel title="A Primary chat restarted its session">
-      <SpecimenCell label="Claude" wide>
-        <SessionRestartNotice provider="claude" timestamp={RESUMED_AT} />
-      </SpecimenCell>
-      <SpecimenCell label="Codex" wide>
-        <SessionRestartNotice provider="codex" timestamp={RESUMED_AT} />
-      </SpecimenCell>
-      <SpecimenCell label="Another or unknown provider" wide>
-        <SessionRestartNotice timestamp={RESUMED_AT} />
-      </SpecimenCell>
-      <SpecimenCell label="Narrow column wraps" wide>
-        <div className="w-48">
-          <SessionRestartNotice provider="claude" timestamp={RESUMED_AT} />
         </div>
       </SpecimenCell>
     </SpecimenPanel>

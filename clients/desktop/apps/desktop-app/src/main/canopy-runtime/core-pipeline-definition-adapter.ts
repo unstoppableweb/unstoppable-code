@@ -17,7 +17,7 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { withPipelineScheduleGuard } from '../pipelines/pipeline-schedule-guard';
 import { consumeAgentPlace, type AgentPlace } from './agent-place';
-import type { DesktopDaemonPipelineDefinitionRoute } from './daemon-pipeline-definition-route';
+import type { DaemonPipelineDefinitionRoute } from './daemon-pipeline-definition-route';
 import {
   assertInterfaceDelete,
   sendRuntimeDefinitionWrite,
@@ -32,6 +32,11 @@ let desktopService: Promise<PipelineDefinitionService> | undefined;
 
 type OwnerMetadataRead = 'core.pipeline.definition.metadata.read';
 
+/**
+ * Main's `core.pipeline.definition.*` handlers. Main never serves the
+ * owner's metadata read (CAN-9910 O3a): the daemon does, to main's owner
+ * session, which main uses for standalone metadata reads (O3a-R).
+ */
 export type DesktopPipelineDefinitionHandlers = Omit<
   CorePipelineDefinitionHandlers,
   'queries'
@@ -51,7 +56,9 @@ function withoutOwnerMetadataRead(
   return { ...handlers, queries };
 }
 
-const desktopPipelineDefinitionHost: CorePipelineDefinitionHost = {
+// Loaded on the first call: the sources import the pipeline, cloud and
+// sidebar modules, which import back into the runtime.
+export const desktopPipelineDefinitionHost: CorePipelineDefinitionHost = {
   authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
   beforeAdmitWrite: async (operation): Promise<void> => {
     if (operation === 'core.pipeline.definition.import') {
@@ -69,32 +76,59 @@ const desktopPipelineDefinitionHost: CorePipelineDefinitionHost = {
   },
 };
 
-async function agentHiddenPipelines(
+/**
+ * Which of `definitionIds` an agent calling from `place` may not see
+ * (CAN-4551); without a place, every owned workflow.
+ */
+export type AgentHiddenPipelines = (
   definitionIds: readonly string[],
   place: AgentPlace | undefined,
-): Promise<ReadonlySet<string>> {
+) => Promise<ReadonlySet<string>>;
+
+const desktopAgentHiddenPipelines: AgentHiddenPipelines = async (
+  definitionIds,
+  place,
+) => {
   const { agentHiddenOwnedPipelineIds } =
     await import('../automations/owned-pipeline');
+  // Without the calling chat's place, no project grants access.
   return agentHiddenOwnedPipelineIds(definitionIds, {
     projectId: place?.workspaceId ?? '',
     worktreeId: place?.worktreeId ?? '',
   });
-}
+};
 
+/** Agents call core as `mcp` principals; the window and Portal never do. */
 const isAgentCaller = (caller: CanopyCallerDescriptor): boolean =>
   caller.interfaceKind === 'mcp';
 
+/**
+ * Which ids an agent caller may not see, checked against the place main set
+ * for the dispatch (CAN-6032). The call's `scope` names the sources to read,
+ * never the agent's place; an agent read without a place sees no owned
+ * workflow.
+ */
 async function hiddenForCaller(
+  hiddenFromAgents: AgentHiddenPipelines,
   caller: CanopyCallerDescriptor,
   definitionIds: readonly string[],
 ): Promise<ReadonlySet<string>> {
   if (!isAgentCaller(caller)) return new Set();
-  return agentHiddenPipelines(definitionIds, consumeAgentPlace(caller));
+  return hiddenFromAgents(definitionIds, consumeAgentPlace(caller));
 }
 
-export function createCorePipelineDefinitionAdapter(): DesktopPipelineDefinitionHandlers {
+/**
+ * `core.pipeline.definition.*` handlers over the desktop's sources. Pipelines
+ * an Orchestrator automation owns stay hidden from agent callers as missing,
+ * exactly as from the agent tools before (CAN-4551, CAN-5991); the window
+ * still reads them.
+ */
+export function createCorePipelineDefinitionAdapter(
+  host: CorePipelineDefinitionHost = desktopPipelineDefinitionHost,
+  hiddenFromAgents: AgentHiddenPipelines = desktopAgentHiddenPipelines,
+): DesktopPipelineDefinitionHandlers {
   const handlers = withoutOwnerMetadataRead(
-    createCorePipelineDefinitionHandlers(desktopPipelineDefinitionHost),
+    createCorePipelineDefinitionHandlers(host),
   );
   const list = handlers.queries['core.pipeline.definition.list'];
   const get = handlers.queries['core.pipeline.definition.get'];
@@ -124,9 +158,11 @@ export function createCorePipelineDefinitionAdapter(): DesktopPipelineDefinition
       ...handlers.queries,
       'core.pipeline.definition.get': async (params, context) => {
         if (
-          (await hiddenForCaller(context.caller, [params.definitionId])).has(
-            params.definitionId,
-          )
+          (
+            await hiddenForCaller(hiddenFromAgents, context.caller, [
+              params.definitionId,
+            ])
+          ).has(params.definitionId)
         )
           throw pipelineDefinitionError(
             'core.pipeline.definitionNotFound',
@@ -137,6 +173,7 @@ export function createCorePipelineDefinitionAdapter(): DesktopPipelineDefinition
       'core.pipeline.definition.list': async (params, context) => {
         const result = await list(params, context);
         const hidden = await hiddenForCaller(
+          hiddenFromAgents,
           context.caller,
           result.items.map((item) => item.definitionId),
         );
@@ -250,22 +287,17 @@ function narrowReplayReceipt(
   };
 }
 
-type DaemonPipelineDefinitionHandlers = Omit<
-  DesktopPipelineDefinitionHandlers,
-  'instructions'
-> & {
-  readonly instructions: Pick<
-    DesktopPipelineDefinitionHandlers['instructions'],
-    | 'core.pipeline.definition.metadata.update'
-    | 'core.pipeline.definition.import'
-    | 'core.pipeline.definition.receipt.unpin'
-    | 'core.pipeline.definition.receipt.recordRecovered'
-  >;
-};
-
-function createDaemonCorePipelineDefinitionAdapter(
-  route: DesktopDaemonPipelineDefinitionRoute,
-): DaemonPipelineDefinitionHandlers {
+/**
+ * `core.pipeline.definition.*` handlers backed by `core-daemon` (CAN-9910,
+ * CAN-5092 S1b, CAN-7524). Every read, write and receipt operation runs over
+ * the daemon route with no in-process definitions writer fallback. Agent
+ * visibility filtering (CAN-4551) and schedule guards stay enforced around the
+ * routed calls.
+ */
+export function createDaemonCorePipelineDefinitionAdapter(
+  route: DaemonPipelineDefinitionRoute,
+  hiddenFromAgents: AgentHiddenPipelines = desktopAgentHiddenPipelines,
+): DesktopPipelineDefinitionHandlers {
   const confirmedReceipts = new Set<string>();
   const replays: CorePipelineDefinitionReplayControls = {
     recordRecoveredReceipt: async (input) => {
@@ -320,6 +352,7 @@ function createDaemonCorePipelineDefinitionAdapter(
       }
     },
   };
+  // CAN-9910 O3a: the daemon serves this to main's owner session alone.
   const metadataOwnerOnly = (): never => {
     throw pipelineDefinitionError(
       'core.pipeline.sourceUnavailable',
@@ -329,15 +362,14 @@ function createDaemonCorePipelineDefinitionAdapter(
   return {
     queries: {
       'core.pipeline.definition.list': async (params, context) => {
-        let result: Awaited<
-          ReturnType<DesktopDaemonPipelineDefinitionRoute['list']>
-        >;
+        let result: Awaited<ReturnType<DaemonPipelineDefinitionRoute['list']>>;
         try {
           result = await route.list(params, { signal: context.signal });
         } catch (error) {
           asOperationError(error);
         }
         const hidden = await hiddenForCaller(
+          hiddenFromAgents,
           context.caller,
           result.items.map((item) => item.definitionId),
         );
@@ -352,9 +384,11 @@ function createDaemonCorePipelineDefinitionAdapter(
       },
       'core.pipeline.definition.get': async (params, context) => {
         if (
-          (await hiddenForCaller(context.caller, [params.definitionId])).has(
-            params.definitionId,
-          )
+          (
+            await hiddenForCaller(hiddenFromAgents, context.caller, [
+              params.definitionId,
+            ])
+          ).has(params.definitionId)
         )
           throw pipelineDefinitionError(
             'core.pipeline.definitionNotFound',
@@ -383,9 +417,57 @@ function createDaemonCorePipelineDefinitionAdapter(
     },
     instructions: {
       'core.pipeline.definition.metadata.update': metadataOwnerOnly,
+      'core.pipeline.definition.upsert': (params, context) => {
+        const run = async (): ReturnType<
+          DaemonPipelineDefinitionRoute['upsert']
+        > => {
+          try {
+            const result = await route.upsert(
+              params,
+              writeOptions(context, params),
+            );
+            if (params.ownerReceipt) {
+              confirmedReceipts.add(
+                receiptKey(
+                  'core.pipeline.definition.upsert',
+                  params.ownerReceipt.key,
+                ),
+              );
+            }
+            return result;
+          } catch (error) {
+            asOperationError(error);
+          }
+        };
+        return params.definitionId !== null && params.definitionId !== undefined
+          ? withPipelineScheduleGuard(params.definitionId, run)
+          : run();
+      },
+      'core.pipeline.definition.delete': (params, context) =>
+        guardedDelete(params, async () => {
+          try {
+            return await route.delete(params, writeOptions(context, params));
+          } catch (error) {
+            asOperationError(error);
+          }
+        }),
+      'core.pipeline.definition.duplicate': async (params, context) => {
+        try {
+          return await route.duplicate(params, writeOptions(context, params));
+        } catch (error) {
+          asOperationError(error);
+        }
+      },
+      'core.pipeline.definition.setEnabled': async (params, context) => {
+        try {
+          return await route.setEnabled(params, writeOptions(context, params));
+        } catch (error) {
+          asOperationError(error);
+        }
+      },
       'core.pipeline.definition.import': (params, context) => {
         const run = async (): ReturnType<
-          DesktopDaemonPipelineDefinitionRoute['import']
+          DaemonPipelineDefinitionRoute['import']
         > => {
           try {
             const result = await route.import(
@@ -408,6 +490,30 @@ function createDaemonCorePipelineDefinitionAdapter(
         return params.definitionId !== null && params.definitionId !== undefined
           ? withPipelineScheduleGuard(params.definitionId, run)
           : run();
+      },
+      'core.pipeline.definition.remote.set': async (params, context) => {
+        try {
+          if (!route.remoteSet)
+            throw pipelineDefinitionError(
+              'core.pipeline.sourceUnavailable',
+              'This host cannot record share links.',
+            );
+          return await route.remoteSet(params, writeOptions(context, params));
+        } catch (error) {
+          asOperationError(error);
+        }
+      },
+      'core.pipeline.definition.remote.clear': async (params, context) => {
+        try {
+          if (!route.remoteClear)
+            throw pipelineDefinitionError(
+              'core.pipeline.sourceUnavailable',
+              'This host cannot record share links.',
+            );
+          return await route.remoteClear(params, writeOptions(context, params));
+        } catch (error) {
+          asOperationError(error);
+        }
       },
       'core.pipeline.definition.receipt.unpin': async (params, context) => {
         try {
@@ -439,6 +545,10 @@ function createDaemonCorePipelineDefinitionAdapter(
   };
 }
 
+/**
+ * What main answers a definition read the daemon can't serve (CAN-9910):
+ * main keeps no copy of the definitions to read instead.
+ */
 export const DAEMON_PIPELINE_DEFINITION_READS_UNAVAILABLE =
   "The background service is unavailable, so workflows can't be read.";
 
@@ -450,11 +560,16 @@ function readsUnavailable(cause?: unknown): CanopyOperationError {
   );
 }
 
+/**
+ * A daemon read that fails closed: the daemon's typed refusal keeps its
+ * code, and a daemon that is off here or unreachable is refused by name.
+ */
 function daemonRead<Params, Context, Result>(
-  route: DesktopDaemonPipelineDefinitionRoute,
+  route: DaemonPipelineDefinitionRoute,
   read: (params: Params, context: Context) => Result | Promise<Result>,
 ): (params: Params, context: Context) => Promise<Result> {
   return async (params, context) => {
+    // The route serves every definition operation on a host it serves on.
     if (!route.serves('upsert')) throw readsUnavailable();
     try {
       return await read(params, context);
@@ -469,12 +584,43 @@ function daemonRead<Params, Context, Result>(
   };
 }
 
+/**
+ * Main's `core.pipeline.definition.*` handlers once the daemon owns the
+ * definitions (CAN-7524, CAN-9910): the daemon is their only writer and
+ * serves every list, read and validation, asking main for the sources only
+ * main reads (curated, shared and project) and which stored rows it shows.
+ * Main keeps no copy and fails closed when the daemon can't serve. A run
+ * owner's read stays on main's sources until the import slice moves it. An
+ * import of a remote runs in main, which reads and prepares the remote, and
+ * its one definition write is the prepared import it sends to the daemon.
+ * Every other write, and every receipt, goes to the daemon.
+ */
 export function createRoutedCorePipelineDefinitionAdapter(options: {
-  readonly route: DesktopDaemonPipelineDefinitionRoute;
+  readonly route: DaemonPipelineDefinitionRoute;
+  /** The route main's own writes take, which carries a prepared import. */
   readonly writeRoute: () => PipelineDefinitionWriteRoute | null;
+  readonly hiddenFromAgents?: AgentHiddenPipelines;
+  /** Main's handlers over its own sources; the desktop's by default. */
+  readonly local?: DesktopPipelineDefinitionHandlers;
 }): DesktopPipelineDefinitionHandlers {
-  const local = createCorePipelineDefinitionAdapter();
-  const daemon = createDaemonCorePipelineDefinitionAdapter(options.route);
+  const hiddenFromAgents =
+    options.hiddenFromAgents ?? desktopAgentHiddenPipelines;
+  const local =
+    options.local ??
+    createCorePipelineDefinitionAdapter(
+      desktopPipelineDefinitionHost,
+      hiddenFromAgents,
+    );
+  const daemon = createDaemonCorePipelineDefinitionAdapter(
+    options.route,
+    hiddenFromAgents,
+  );
+  /*
+   * A write main's runtime runs for a caller goes on main's write route,
+   * registered as main's own writes are (CAN-9910). An agent's write is
+   * refused: only main's workflow tools record its author and mark its
+   * content for review, and the route would send it as main.
+   */
   const routedWrite = async <Result>(
     operation: RoutedWriteOperation,
     context: Parameters<ListHandler>[1],
@@ -510,6 +656,8 @@ export function createRoutedCorePipelineDefinitionAdapter(options: {
         options.route,
         daemon.queries['core.pipeline.definition.list'],
       ),
+      // A run owner's read needs the owner read grant, which no daemon
+      // session holds; it stays on main's sources until the import slice.
       'core.pipeline.definition.get': (params, context) =>
         params.owner === undefined
           ? getOnDaemon(params, context)
@@ -555,8 +703,10 @@ export function createRoutedCorePipelineDefinitionAdapter(options: {
           return route.remoteClear(params, callOptions);
         }),
       'core.pipeline.definition.import': async (params, context) => {
+        // Already prepared: only its write is left, which the daemon makes.
         if (params.prepared !== undefined)
           return importOnDaemon(params, context);
+        // Under an install main runs, whose routed import carries the write.
         if (routedRemoteImports.getStore() !== undefined)
           return importLocally(params, context);
         const route = options.writeRoute();
@@ -565,6 +715,7 @@ export function createRoutedCorePipelineDefinitionAdapter(options: {
             'core.pipeline.sourceUnavailable',
             'The background service cannot install workflows yet.',
           );
+        // Nothing is read or staged for a daemon that can't take it.
         await route.preparedImports(context.signal);
         return routedRemoteImports.run(
           { route, params, delivery: context },

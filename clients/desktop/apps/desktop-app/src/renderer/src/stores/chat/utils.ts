@@ -1,3 +1,4 @@
+// Generic small utilities shared across the chat store modules.
 import type { WorktreeSelection } from '@canopy/desktop-shared/types';
 
 export function worktreeKey(sel: WorktreeSelection): string {

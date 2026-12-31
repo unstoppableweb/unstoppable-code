@@ -24,8 +24,21 @@ import {
 } from '@canopy/ui-shared/lib/plugin-companions';
 import { pluginNeedsInstall } from '@canopy/ui-shared/lib/plugin-install-status';
 
+/**
+ * Whether one Add also installs native copies for the harnesses the item
+ * can't serve (CAN-9832), only from verified official marketplaces
+ * (`isCompanionSource`), and leaves those harnesses to the copy instead of
+ * converting the item for them. The item's uninstall removes them again
+ * (`UNINSTALL_REMOVES_COMPANIONS`), except a copy another item links.
+ */
 export const AUTOMATIC_COMPANION_INSTALLS: boolean = true;
 
+/**
+ * The catalog as the companion rule reads it: each listing's harness rows
+ * read the way the renderer's catalog does (`projectDesktopMarketplaceInventory`),
+ * so main and the Works with promise pass the rule the same rows. Pass the
+ * served snapshot (records included).
+ */
 function companionCatalog(
   marketplaces: readonly MarketplaceInfo[],
 ): CompanionCatalogMarketplace[] {
@@ -51,11 +64,20 @@ function companionCatalog(
   }));
 }
 
+/** What one Add of a plugin does about native copies, from one snapshot. */
 export interface CompanionDecision {
+  /** The copies the Add would install or link (`pluginCompanionCandidates`). */
   readonly candidates: readonly ItemHarnessCompanion[];
+  /** The harnesses a copy serves instead of the item (`companionServedHarnesses`). */
   readonly served: ReadonlySet<HarnessCompatibilityHarness>;
 }
 
+/**
+ * Main's reading of the shared rule for one plugin, so every Add installs
+ * the same copies (CAN-9832): the candidates and the harnesses they serve
+ * instead of the item (fix 2), both from the served snapshot and saved
+ * links the Works with promise reads.
+ */
 export function companionDecisionFromCatalog(
   marketplaces: readonly MarketplaceInfo[],
   item: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
@@ -65,10 +87,12 @@ export function companionDecisionFromCatalog(
   const index = companionCatalogIndex(catalog);
   const linkedCopies = companionKeysLinkedElsewhere(
     undefined,
-    Object.entries(records).map(([key, record]): ItemCompanionLinks => [
-      key,
-      companionLinkKeys(record.companions),
-    ]),
+    Object.entries(records).map(
+      ([key, record]): ItemCompanionLinks => [
+        key,
+        companionLinkKeys(record.companions),
+      ],
+    ),
   );
   return {
     candidates: pluginCompanionCandidates(
@@ -87,6 +111,12 @@ export function companionDecisionFromCatalog(
   };
 }
 
+/**
+ * The record keys whose rows the decision for `item` reads: the item's own
+ * and every listing of the same integration (`companionNameKey`). Only
+ * these are served (outside changes read from disk), so one decision never
+ * reads every record's files.
+ */
 export function companionRelatedKeys(
   marketplaces: readonly MarketplaceInfo[],
   item: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,

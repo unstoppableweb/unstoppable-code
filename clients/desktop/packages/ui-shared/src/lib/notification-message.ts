@@ -1,3 +1,8 @@
+/**
+ * How much of a message a notification shows before it is cut short. A longer
+ * message is cut at a word-agnostic boundary; the host then offers the whole
+ * text in a details view.
+ */
 export const NOTIFICATION_PREVIEW_CHARS = 240;
 export const NOTIFICATION_PREVIEW_LINES = 4;
 
@@ -11,6 +16,7 @@ export interface NotificationMessagePreviewOptions {
   readonly maxChars?: number;
 }
 
+/** A notification's view of a message: whole, or cut short with an ellipsis. */
 export function previewNotificationMessage(
   message: string,
   {
@@ -28,18 +34,31 @@ export function previewNotificationMessage(
   return { text: `${text.trimEnd()}…`, truncated: true };
 }
 
+/**
+ * A toast shows at most three lines (`ToastStackDescription` clamps it), so
+ * its preview stops near that length and the host can offer the rest.
+ */
 export const TOAST_PREVIEW_CHARS = 120;
 export const TOAST_PREVIEW_LINES = 3;
 
+/**
+ * A path at least this long is shortened in its middle when a toast shows it
+ * (`ToastMessageText`), so it counts as this many characters of the preview.
+ */
 export const TOAST_PATH_PREVIEW_CHARS = 32;
 
+/** One run of a message: plain text, or a long path shortened on screen. */
 export interface MessagePart {
   readonly text: string;
   readonly path: boolean;
 }
 
+// An absolute path (`/a/b`, `~/a/b`, `C:\a\b`) with at least two parts, at
+// the start of the text or after a space, quote or bracket, so a URL's
+// `//host/…` and a branch such as `user/topic` stay plain text.
 const PATH_PATTERN =
   /(?<=^|[\s"'(\[‘“])(?:~|[A-Za-z]:)?[\\/](?:[^\s"'`<>|\\/]+[\\/])+[^\s"'`<>|\\/]*/g;
+// A sentence's closing punctuation is not part of the path before it.
 const PATH_TRAILING_PUNCTUATION = /[.,;:!?)\]’”]+$/;
 
 interface PathSpan {
@@ -57,6 +76,10 @@ function longPathSpans(text: string): PathSpan[] {
   return spans;
 }
 
+/**
+ * Splits a message into plain runs and the long paths in it, which a toast
+ * shortens in the middle so the folder they end in stays readable.
+ */
 export function splitLongPaths(text: string): readonly MessagePart[] {
   const parts: MessagePart[] = [];
   let at = 0;
@@ -69,6 +92,11 @@ export function splitLongPaths(text: string): readonly MessagePart[] {
   return parts;
 }
 
+/**
+ * A toast's view of a message, cut to fit its three lines. A long path is
+ * shortened on screen, so it spends only {@link TOAST_PATH_PREVIEW_CHARS} of
+ * the budget, and the cut never lands inside one.
+ */
 export function previewToastMessage(
   message: string,
 ): NotificationMessagePreview {
@@ -91,12 +119,19 @@ export function previewToastMessage(
 
 export interface CommandFailureSummary {
   readonly summary: string;
+  /** True when the summary leaves out any line or text of the message. */
   readonly truncated: boolean;
 }
 
 const LINE_BREAK = /\r\n|\r|\n/;
 const CAUSE_PREFIX = /^(?:error|fatal):\s*/i;
 
+/**
+ * A short summary of a failed command's output: its first line plus the last
+ * `error:` / `fatal:` line, which usually names the cause. Progress output
+ * (git overwrites `Updating files:` lines with bare `\r`) is dropped. The
+ * summary is at most two lines and the default preview length.
+ */
 export function summarizeCommandFailure(
   message: string,
 ): CommandFailureSummary {

@@ -14,6 +14,7 @@ export interface MarketplaceSourceAddBinding {
   readonly completionWarning?: string;
 }
 
+/** A fresh session per effect lifetime, including StrictMode's replay. */
 export function useMarketplaceSourceAdd(
   client: MarketplaceSourcesClient,
   onComplete: (
@@ -46,6 +47,8 @@ export function useMarketplaceSourceAdd(
       setBinding({ client, session, snapshot });
       if (snapshot.phase === 'complete' && !completed) {
         completed = true;
+        // Expected transport failures are session state; hosts handle refresh
+        // warnings after completion without turning a confirmed write into failure.
         void Promise.resolve().then(async (): Promise<void> => {
           if (!isCurrent()) return;
           try {

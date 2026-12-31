@@ -115,6 +115,7 @@ function identitiesMatch(
   );
 }
 
+/** Ephemeral billing evidence for one sequential audit-file pass. */
 export class BillingEvidencePass {
   private readonly evidence = new Map<string, BillingEvidence>();
 

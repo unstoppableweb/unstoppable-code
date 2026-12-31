@@ -9,12 +9,10 @@ import type {
   HeapGuardTelemetrySnapshot,
   HeapGuardThresholds,
   HeapPressureLevel,
-  HeapPressureLevelListener,
   HeapShedEvent,
   HeapShedHook,
   HeapShedHookOutcome,
   HeapShedLevel,
-  HeapShedListener,
   HeapShedPriority,
   HeapStatisticsSnapshot,
   RegisteredHeapShedHookInfo,
@@ -94,6 +92,11 @@ function roundRatio(ratio: number): number {
   return Math.round(ratio * 10_000) / 10_000;
 }
 
+/**
+ * Resolves heap guard thresholds from environment variables and explicit
+ * programmatic overrides, enforcing invariants (`warnRatio < criticalRatio` and
+ * `0 <= hysteresisMargin < warnRatio`).
+ */
 export function resolveHeapGuardThresholds(
   env: Readonly<Record<string, string | undefined>> = process.env,
   overrides: Partial<HeapGuardThresholds> = {},
@@ -172,6 +175,7 @@ function nextPressureLevel(
     if (ratio <= warnRecover) return 'normal';
     return 'warn';
   }
+  // current === 'critical'
   if (ratio <= warnRecover) return 'normal';
   if (ratio <= criticalRecover) return 'warn';
   return 'critical';
@@ -234,9 +238,15 @@ function safeLog(
     } else {
       logger.info(message, details);
     }
-  } catch {}
+  } catch {
+    // Telemetry logging must never crash or block the guarded process.
+  }
 }
 
+/**
+ * Creates a shared heap telemetry sampler and pre-OOM cache shedder suitable
+ * for both Electron main and `core-daemon`.
+ */
 export function createHeapGuard(options: CreateHeapGuardOptions): HeapGuard {
   const env = options.env ?? process.env;
   const disabled = env[HEAP_GUARD_ENV_KEYS.disabled] === '1';
@@ -281,13 +291,13 @@ export function createHeapGuard(options: CreateHeapGuardOptions): HeapGuard {
   let peakHeapUsedRatio = 0;
   let peakRssBytes = 0;
   let lastShedMonotonicMs: number | null = null;
+  // Doubles (up to 8x) after a pass that reclaims under 1% of the limit, so a
+  // steady heap that caches cannot relieve is not re-shed every cooldown.
   let shedBackoffFactor = 1;
   let lastTelemetryLogAtMs: number | null = null;
   let intervalHandle: HeapGuardIntervalHandle | null = null;
   let sheddingInProgress = false;
   let installedQuery: HeapGuardPerfQuery | null = null;
-  const levelListeners = new Set<HeapPressureLevelListener>();
-  const shedListeners = new Set<HeapShedListener>();
 
   function registerShedHook(hook: HeapShedHook): () => void {
     const id = hook.id.trim();
@@ -392,6 +402,8 @@ export function createHeapGuard(options: CreateHeapGuardOptions): HeapGuard {
           );
         } catch {
           const durationMs = Math.max(0, monotonicNow() - hookStart);
+          // Never inspect or stringify a hook error: even its accessors may throw,
+          // and its message may contain paths or credentials.
           const errorMessage = 'Heap shed hook failed';
           outcomes.push(
             Object.freeze({
@@ -452,23 +464,7 @@ export function createHeapGuard(options: CreateHeapGuardOptions): HeapGuard {
       hooksFailed: outcomes
         .filter((outcome) => outcome.status === 'error')
         .map((outcome) => outcome.id),
-      hooksFreedMiB: Object.fromEntries(
-        outcomes.flatMap((outcome) =>
-          outcome.bytesEstimated === undefined
-            ? []
-            : [[outcome.id, roundMiB(outcome.bytesEstimated)] as const],
-        ),
-      ),
     });
-    for (const listener of [...shedListeners]) {
-      try {
-        listener(event);
-      } catch {
-        safeLog(logger, 'warn', 'Heap shed listener failed', {
-          host: options.host,
-        });
-      }
-    }
 
     return event;
   }
@@ -479,10 +475,13 @@ export function createHeapGuard(options: CreateHeapGuardOptions): HeapGuard {
     sample: HeapStatisticsSnapshot,
   ): nextLevel is HeapShedLevel {
     if (nextLevel === 'normal') return false;
+    // Recovering from a higher tier never re-sheds.
     if (pressureRank(nextLevel) < pressureRank(previousLevel)) return false;
+    // Escalation into warn or critical always sheds immediately.
     if (pressureRank(nextLevel) > pressureRank(previousLevel)) {
       return true;
     }
+    // Staying in the hysteresis deadband below the active threshold never re-sheds.
     const activeThreshold =
       nextLevel === 'critical'
         ? thresholds.criticalRatio
@@ -490,6 +489,7 @@ export function createHeapGuard(options: CreateHeapGuardOptions): HeapGuard {
     if (sample.heapUsedRatio < activeThreshold) {
       return false;
     }
+    // Still at or above the active threshold: honor cooldown to avoid thrash.
     if (lastShedMonotonicMs === null) {
       return true;
     }
@@ -542,6 +542,8 @@ export function createHeapGuard(options: CreateHeapGuardOptions): HeapGuard {
       });
       lastTelemetryLogAtMs = sample.monotonicMs;
     } else if (lastTelemetryLogAtMs === null) {
+      // Anchor periodic logging to the first sample so short-lived processes
+      // stay quiet unless they cross a pressure threshold or outlive the cadence.
       lastTelemetryLogAtMs = sample.monotonicMs;
     }
 
@@ -553,33 +555,7 @@ export function createHeapGuard(options: CreateHeapGuardOptions): HeapGuard {
       runShedPass(nextLevel, sample);
     }
 
-    if (nextLevel !== previousLevel) {
-      for (const listener of [...levelListeners]) {
-        try {
-          listener(nextLevel, previousLevel);
-        } catch {
-          safeLog(logger, 'warn', 'Heap pressure listener failed', {
-            host: options.host,
-          });
-        }
-      }
-    }
-
     return sample;
-  }
-
-  function onLevelChange(listener: HeapPressureLevelListener): () => void {
-    levelListeners.add(listener);
-    return () => {
-      levelListeners.delete(listener);
-    };
-  }
-
-  function onShed(listener: HeapShedListener): () => void {
-    shedListeners.add(listener);
-    return () => {
-      shedListeners.delete(listener);
-    };
   }
 
   function snapshot(): HeapGuardTelemetrySnapshot {
@@ -663,7 +639,5 @@ export function createHeapGuard(options: CreateHeapGuardOptions): HeapGuard {
     registerShedHook,
     sampleNow,
     snapshot,
-    onLevelChange,
-    onShed,
   });
 }

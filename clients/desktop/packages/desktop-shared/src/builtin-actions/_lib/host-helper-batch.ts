@@ -24,20 +24,31 @@ import {
 } from '@canopy/execution-engine/builtin-actions/_lib/host-helper-model';
 import { getBrandEnv } from '@canopy/execution-engine/brand/env';
 
+/**
+ * How a commit or pull request helper runs (CAN-6702 stage 1b):
+ * - `inline`: the action calls the model itself, as before.
+ * - `prepare`: the action writes one model request per repository and makes
+ *   no commit, push, pull request or model call.
+ * - `apply`: the action uses the host's results and refuses any repository
+ *   whose request no longer matches.
+ */
 export type HostHelperBatchMode =
   | { kind: 'inline' }
   | {
       kind: 'prepare';
       requests: HostHelperBatchRequest[];
+      /** Repositories that need no model turn but will push; see `recordPreparedTarget`. */
       targets: HostHelperPreparedTarget[];
       file: string;
     }
   | {
       kind: 'apply';
       results: ReadonlyMap<string, HostHelperBatchResult>;
+      /** Prepared target digest by repository digest; see `requirePreparedTarget`. */
       targets: ReadonlyMap<string, string>;
     };
 
+/** Only the host sets these; it strips them from every pipeline layer. */
 export function readHostHelperBatchMode(
   env: NodeJS.ProcessEnv,
 ): HostHelperBatchMode {
@@ -63,6 +74,11 @@ export function readHostHelperBatchMode(
   return { kind: 'inline' };
 }
 
+/**
+ * Identifies one repository's request. Apply rebuilds the request from the
+ * repository's current state, so any change to the branch, diff, commit log,
+ * template or instructions changes the digest.
+ */
 export function hostHelperRequestDigest(
   repoPath: string,
   request: Omit<HostHelperBatchRequest, 'digest'>,
@@ -97,6 +113,7 @@ async function git(
   return stdout;
 }
 
+/** Runs git with `input` on stdin. */
 function gitWithInput(
   repoPath: string,
   args: string[],
@@ -116,10 +133,17 @@ function gitWithInput(
   });
 }
 
+/** The commit HEAD points at. */
 export async function headCommit(repoPath: string): Promise<string> {
   return (await git(repoPath, ['rev-parse', 'HEAD'])).trim();
 }
 
+/**
+ * Where a host-run helper's change lands: HEAD, the checked-out branch ('' when
+ * detached) and every effective push URL of `origin`, after `insteadOf`
+ * rewriting. Only ever hashed or compared; never logged, since a URL can hold
+ * a credential.
+ */
 export interface RepoTarget {
   head: string;
   branch: string;
@@ -172,6 +196,14 @@ function preparedTargetDigest(repoPath: string, target: RepoTarget): string {
   );
 }
 
+/**
+ * Records where a repository that needs no model turn would push, so that
+ * apply pushes it only while HEAD, the branch and the push URL are still
+ * what prepare saw. A repository that prepared a model request instead is
+ * covered by that request's digest, and records nothing here: if something
+ * else commits its changes before apply, apply finds no prepared target for
+ * the now-clean worktree and refuses to push it (CAN-6702).
+ */
 export function recordPreparedTarget(
   mode: Extract<HostHelperBatchMode, { kind: 'prepare' }>,
   repoPath: string,
@@ -182,6 +214,7 @@ export function recordPreparedTarget(
   mode.targets.push({ repo, digest: preparedTargetDigest(repoPath, target) });
 }
 
+/** Refuses a push unless prepare saw exactly this target for the repository. */
 export function requirePreparedTarget(
   mode: Extract<HostHelperBatchMode, { kind: 'apply' }>,
   repoPath: string,
@@ -198,6 +231,7 @@ export function requirePreparedTarget(
     );
 }
 
+/** Refuses a target a host-run helper cannot push to unambiguously. */
 export function assertPushableTarget(target: RepoTarget): void {
   if (!target.branch)
     throw new Error(
@@ -236,6 +270,13 @@ async function trackFileMode(repoPath: string): Promise<boolean> {
   return value !== 'false';
 }
 
+/**
+ * What `git add -A` would stage, path by path: the mode and blob id of the
+ * current content (computed without writing objects; symlinks as their link
+ * text, through git so the object format matches), or `deleted`, plus the
+ * repository's target. A submodule or other non-file entry is marked
+ * unsupported, and such a repository is refused before anything is staged.
+ */
 export async function workingTreeIdentity(
   repoPath: string,
 ): Promise<{ identity: string; target: RepoTarget }> {
@@ -290,6 +331,7 @@ export function identityHasUnsupportedEntry(identity: string): boolean {
   return identity.includes(`"${UNSUPPORTED}"`);
 }
 
+/** The same identity, read from an index after staging. */
 async function stagedIdentity(
   repoPath: string,
   env: NodeJS.ProcessEnv,
@@ -313,6 +355,7 @@ async function stagedIdentity(
   );
   const entries = new Map<string, string>();
   for (let index = 0; index + 1 < fields.length; index += 2) {
+    // ":<old mode> <new mode> <old id> <new id> <status>", then the path.
     const [, newMode, , newId, status] = (fields[index] ?? '').split(' ');
     const file = fields[index + 1] ?? '';
     if (status === 'D') {
@@ -339,6 +382,10 @@ async function gitPath(repoPath: string, name: string): Promise<string> {
   ).trim();
 }
 
+/**
+ * Refuses, before anything is staged, a repository whose index or operation
+ * state an isolated index copy cannot carry faithfully into the commit.
+ */
 export async function assertCommittableState(repoPath: string): Promise<void> {
   const refuse = (what: string): never => {
     throw new Error(
@@ -378,6 +425,11 @@ export async function assertCommittableState(repoPath: string): Promise<void> {
     refuse('Some files are marked intent-to-add');
 }
 
+/**
+ * Whether this git can run repository hooks outside `git commit`: `git hook
+ * run` arrived in git 2.36. Decided from the version rather than by probing
+ * with a made-up hook name, which newer gits reject as unknown.
+ */
 async function canRunHooks(repoPath: string): Promise<boolean> {
   const version = /(\d+)\.(\d+)/.exec(
     await git(repoPath, ['--version']).catch(() => ''),
@@ -400,6 +452,7 @@ function hookError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** A commit made on the branch whose index could not be updated. */
 export class CommittedIndexNotUpdatedError extends Error {
   constructor(readonly commitHash: string) {
     super(
@@ -409,6 +462,7 @@ export class CommittedIndexNotUpdatedError extends Error {
   }
 }
 
+/** The pre-commit hook refused; nothing was committed. */
 export class PreCommitRefusedError extends Error {
   constructor(readonly hookOutput: string) {
     super(`The pre-commit hook failed. Nothing was committed.\n${hookOutput}`);
@@ -416,6 +470,21 @@ export class PreCommitRefusedError extends Error {
   }
 }
 
+/**
+ * Commits exactly the checked content on the checked branch (CAN-6702).
+ *
+ * Everything is staged into a private copy of the index; the helper never
+ * replaces the user's index. The staged entries must equal
+ * `identity`. The repository's pre-commit, prepare-commit-msg and commit-msg
+ * hooks run on that copy, as `git commit` would run them; a pre-commit hook
+ * can still change what is committed. The branch moves only by a
+ * compare-and-swap from `target.head`, so a branch that moved is never
+ * overwritten. After the commit, success requires the unchanged real index
+ * to already contain the committed entries. Otherwise the index is preserved
+ * and `CommittedIndexNotUpdatedError` reports the retained local commit for
+ * manual reconciliation. The index lock does not lock refs; avoiding index
+ * replacement removes the destructive ref/index publication race.
+ */
 export async function commitCheckedContent(input: {
   repoPath: string;
   identity: string;
@@ -472,6 +541,8 @@ export async function commitCheckedContent(input: {
     );
     const message = (await readFile(messageFile, 'utf8')).trim();
     if (!message) throw new Error('Commit message must not be empty');
+    // Hooks can change HEAD or origin independently of their private index.
+    // Recheck the destination before constructing or publishing the commit.
     if (!sameTarget(await repoTarget(repoPath), target))
       throw new Error(
         'The branch or its push destination changed while commit hooks ran. Nothing was committed or pushed. Run the step again.',
@@ -487,6 +558,7 @@ export async function commitCheckedContent(input: {
         messageFile,
       ])
     ).trim();
+    // Compare-and-swap: fails if the branch no longer points at target.head.
     await git(repoPath, [
       'update-ref',
       '-m',
@@ -510,6 +582,7 @@ export async function commitCheckedContent(input: {
     }).catch(() => {
       throw new CommittedIndexNotUpdatedError(commit);
     });
+    // As after `git commit`; its outcome does not change the commit.
     await git(repoPath, [
       'hook',
       'run',
@@ -532,6 +605,7 @@ async function assertIndexMatchesCommit(input: {
   commit: string;
 }): Promise<void> {
   const lock = `${input.indexPath}.lock`;
+  // Git's own lock: fails if another git process is writing the index.
   const handle = await open(lock, 'wx', 0o644);
   try {
     const current = await readFile(input.indexPath).catch(() => null);
@@ -549,6 +623,8 @@ async function assertIndexMatchesCommit(input: {
       head !== input.commit
     )
       throw new Error('The index or HEAD changed.');
+    // Compare immutable private copies by their entries, not index metadata.
+    // Never publish either copy: index.lock cannot coordinate ref writers.
     const originalEntries = input.original
       ? await git(input.repoPath, ['ls-files', '--stage', '-z'], {
           ...process.env,
@@ -568,6 +644,13 @@ async function assertIndexMatchesCommit(input: {
   }
 }
 
+/**
+ * Pushes exactly `commit` to the checked branch on origin, after checking
+ * that the branch still points at it and origin still has the one checked
+ * push URL. origin is still resolved from the repository's configuration
+ * when git pushes, so a configuration change in the moment between that
+ * check and the push is not covered.
+ */
 export async function pushCheckedCommit(input: {
   repoPath: string;
   target: RepoTarget;
@@ -591,6 +674,7 @@ export async function pushCheckedCommit(input: {
     'origin',
     `${commit}:refs/heads/${target.branch}`,
   ]);
+  // As `git push -u` would, when the branch has no upstream yet.
   const upstream = (
     await git(repoPath, ['config', `branch.${target.branch}.remote`]).catch(
       () => '',
@@ -605,6 +689,7 @@ export async function pushCheckedCommit(input: {
     ]).catch(() => undefined);
 }
 
+/** The commit origin's branch points at, or '' when it has none. */
 export async function remoteBranchTip(
   repoPath: string,
   branch: string,
@@ -617,6 +702,7 @@ export async function remoteBranchTip(
   return line.split('\t')[0]?.trim() ?? '';
 }
 
+/** Writes the prepared requests; the host reads them after the action exits. */
 export function writeHostHelperBatchRequests(
   mode: Extract<HostHelperBatchMode, { kind: 'prepare' }>,
 ): void {
@@ -627,6 +713,7 @@ export function writeHostHelperBatchRequests(
   );
 }
 
+/** The host result for a request rebuilt at apply time, or a refusal. */
 export function requireHostHelperBatchResult(
   mode: Extract<HostHelperBatchMode, { kind: 'apply' }>,
   digest: string,

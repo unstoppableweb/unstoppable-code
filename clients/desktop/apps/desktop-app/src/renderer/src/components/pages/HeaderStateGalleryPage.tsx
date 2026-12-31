@@ -9,10 +9,32 @@ import {
 import { useSeededHeaderGalleryState } from './headerStateGallerySeed';
 import { Stack, Heading, Surface } from '@canopy/ui-shared/components';
 
+/**
+ * Personal reference page for the worktree header, reachable from the sidebar
+ * More menu when {@link isHeaderStatesPageEnabled} allows it. Same shape as
+ * the Worktree States page: a flag-gated in-app page plus a data module, so
+ * the states can be swept with hot reload while iterating on the real bar.
+ *
+ * Rows render the REAL {@link WorktreeTopBar} — the genuine `Open in` split
+ * control, Launch button and layout `•••` menu — driven by seeded store
+ * state, so what you see is the shipping component, not a mock of it.
+ */
+
+/**
+ * Widths for the responsive strip, straddling every threshold the header
+ * reacts to: 640 (copy shedding), then the priority tiers at 560 (archive),
+ * 480 (Create PR), 420 (badges), 400 (pins), 360 (`Open in`), 200 (launch
+ * cluster).
+ */
 const TIER_WIDTHS = [900, 660, 620, 520, 460, 400, 340, 220] as const;
 
+/**
+ * Pinned-script widths: labels at 760 and above, compact play buttons below,
+ * and no pins under 400.
+ */
 const PIN_WIDTHS = [900, 740, 460, 380] as const;
 
+/** Sample pins; clicking them does nothing on this page. */
 const GALLERY_PINS: readonly WorktreeTopBarPinnedAction[] = [
   {
     id: 'gallery-dev',
@@ -42,6 +64,7 @@ const GALLERY_PINS: readonly WorktreeTopBarPinnedAction[] = [
   },
 ];
 
+/** One row: the real top bar at an optional fixed width. */
 export function HeaderGalleryRow({
   worktreeId,
   width,
@@ -68,6 +91,17 @@ export function HeaderGalleryRow({
   );
 }
 
+/**
+ * Flag gate at the PAGE, not just the menu entry: `header-states` has to stay
+ * in the App Advisor navigation allowlist (an unlisted page is dropped
+ * silently, so the menu item would appear and do nothing), which means a
+ * packaged build could still be navigated here by asking the advisor for the
+ * page by name. With the flag off the page renders a placeholder and — since
+ * the gallery component never mounts — seeds nothing into the stores.
+ *
+ * A wrapper rather than an early return inside the gallery, so the gallery's
+ * hooks run unconditionally whenever it mounts.
+ */
 export function HeaderStateGalleryPage(): JSX.Element {
   if (!isHeaderStatesPageEnabled()) {
     return (
@@ -91,6 +125,10 @@ function HeaderStateGalleryContent(): JSX.Element {
   const ready = useSeededHeaderGalleryState();
 
   return (
+    // Header stays put; ONE constrained scroller owns the overflow. The page
+    // sits inside `<main>`, which already scrolls — a `h-full overflow-auto`
+    // root nested a second scroller inside it and made the wheel fight
+    // between them. Same structure the Worktree States page uses.
     <Surface
       variant="pane"
       extent="parent"
@@ -151,6 +189,14 @@ function HeaderStateGalleryContent(): JSX.Element {
                   space is genuinely gone, base branch first.
                 </p>
               </Stack>
+              {/* These rows are FIXED pixel widths — that is the point — so on
+                  a narrow content region they are wider than the page. Give
+                  the strip its own horizontal scroller: otherwise the page's
+                  vertical scroller inherited the overflow (932px of content
+                  in a 629px box) and scrolled on both axes, since setting one
+                  axis to `auto` computes the other to `auto` too. The
+                  negative margin lets it scroll full-bleed while the rows keep
+                  the section's padding. */}
               <div className="-mx-8 overflow-x-auto px-8">
                 <div className="flex w-max flex-col gap-4">
                   {TIER_WIDTHS.map((width) => (

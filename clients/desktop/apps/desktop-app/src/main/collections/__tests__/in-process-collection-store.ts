@@ -11,6 +11,17 @@ import type {
 import { CatalogCollectionStoreIdSchema } from '@canopy/protocol/canopy-core';
 import type * as CollectionStoreModule from '../collection-store';
 
+/**
+ * Test-only stand-in for `collections/collection-store` (CAN-9911 T02).
+ *
+ * In production that module is a client of the core daemon, which is the
+ * store's one writer. Goldens whose subject is something else (skill secret
+ * refusal, plugin read equivalence) run without a daemon socket or a proven
+ * desktop peer, so they back the same exports with the daemon's own store,
+ * `createCollectionStore`, over the test's data root, in process. Reads,
+ * repairs, legacy conversion and writes therefore behave exactly as the
+ * daemon serves them; main's authorization facts are not exercised here.
+ */
 export function inProcessCollectionStoreModule(
   dataRoot: () => string,
 ): Pick<
@@ -54,6 +65,7 @@ export function inProcessCollectionStoreModule(
     return (await store().readIndex('listed')).index;
   }
 
+  /** The Personal sync view: a config that cannot be read is left out. */
   async function readPersonal(
     id: string,
   ): Promise<CollectionConfigFile | null> {

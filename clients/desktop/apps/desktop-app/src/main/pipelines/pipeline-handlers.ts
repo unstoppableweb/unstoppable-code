@@ -1,7 +1,3 @@
-import { z } from 'zod';
-import { isCanopyOutcomeUnknown } from '@canopy/core-client/outcome';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
-import { listArchiveScheduleImpactInBatches } from '@canopy/protocol/automations';
 import { withWorkflowInstallAuthor } from './workflow-install-provenance';
 import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
 import { withPipelineListMakers } from './workflow-provenance-reads';
@@ -87,7 +83,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import * as path from 'node:path';
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import {
   CANOPY_CLOUD_DISPLAY_NAME,
   CANOPY_CLOUD_SERVER_ID,
@@ -99,11 +95,13 @@ import {
 } from '../canopy-cloud/client';
 import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
 import { registerIpcHandler } from '../ipc/register';
-import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
-import { readTurnOrigin } from '../remote-control/host/remote-turn';
 import { isDaemonPipelineExecutionHandle } from './daemon-pipeline-execution';
-import { PIPELINE_DAEMON_UNAVAILABLE_CODE } from './daemon-pipeline-route-context';
+import {
+  PIPELINE_DAEMON_UNAVAILABLE_CODE,
+  withDaemonPipelineRoute,
+  type DaemonPipelineRouteContext,
+} from './daemon-pipeline-route-context';
 import { isPathInside } from '../lib/path-safety';
 import { isWorkEntryWorkspace } from '../lib/workspace-registry';
 import { isCustomBotProject } from '@canopy/protocol/chat-targets';
@@ -130,39 +128,8 @@ import {
   revokePipelinePublicShare,
   listSharedTeams,
 } from './canopy-server-client';
-import {
-  forgetRefusedRunOrigin,
-  originOfRun,
-  recordRunOrigin,
-  recordStartOrigin,
-  strictestOrigin,
-} from './browser-step-remote-runs';
 import { getProjectPipelinesDirCandidates } from './config-paths';
-import type {
-  PipelineDeleteOptions,
-  PipelineEditorSaveInput,
-} from '@canopy/desktop-shared/types';
-import { normalizePipelineAssets } from '@canopy/pipeline-interop/assets';
-import {
-  carryForwardAssets,
-  discardPipelineInstallAssets,
-} from './pipeline-asset-install';
-import { copyRevisionPreferences } from './revision-preferences';
-import {
-  beginInlineRevisionStaging,
-  endInlineRevisionStaging,
-  forgetStagedAutomationAssets,
-  inlineRevisionRunRefusal,
-  pipelinesRecordedByAutomations,
-  rememberStagedAutomationAssets,
-  stagedAutomationAssetRevision,
-} from './automation-pipeline-install';
-import type { AutomationsService } from '../automations/service';
-import {
-  calledUserPipelineIdsIn,
-  possibleStoredSchedulePipelineId,
-} from '../automations/workflow-schedules';
-import { bindResourceInstallLocalId } from '../lib/resource-install-context';
+import type { PreferencesData } from '@canopy/desktop-shared/types';
 import type {
   RemoteControlPipelineExecutionListResult,
   RemoteControlPipelineListResult,
@@ -170,7 +137,6 @@ import type {
   RemoteControlPipelineRun,
 } from '@canopy/protocol/remote-control/shell';
 import type {
-  ApprovePipelineBrowserStepsRequest,
   ApprovePipelineForSchedulesRequest,
   ApprovePipelineForSchedulesResult,
   ListPipelineCapabilityRefsRequest,
@@ -201,6 +167,7 @@ import type {
   PipelinePackageReadinessRequest,
   PipelinePackageReadiness,
   PipelinePackageInstallRecordV1,
+  PipelineSaveInput,
   ProjectPipelineRequest,
   ResolvePluginCollectionsRequest,
   ResolvePluginCollectionsResponse,
@@ -219,10 +186,7 @@ import type {
   SharedPipelineSummary,
   SharedPipelineWriteRequest,
   StoredPipelineLookupRequest,
-  PipelineAgentAuthor,
-  PipelineAgentChatAddress,
   PipelineExecutionInitiator,
-  PipelineTurnOrigin,
 } from '@canopy/execution-engine/types/pipeline';
 import type { UsageInitiationSource } from '@canopy/desktop-shared/types';
 import {
@@ -268,6 +232,7 @@ import {
   validatePipelineRuntimeIdentifier,
 } from '@canopy/execution-engine/pipelines/normalize-pipeline';
 import { getDefaultShellTypeForCurrentProcess } from '@canopy/execution-engine/node/pipelines/default-shell';
+import { listBuiltinActions, resolveAction } from './action-resolver';
 import {
   beginExecutionPause,
   createPipelineExecutionId,
@@ -338,7 +303,6 @@ import { getObservabilityService } from '../observability';
 import { createDesktopPipelineObservabilityFeed } from '../observability/ingest';
 import { readTrackedPlanData } from '../services/plans-service';
 import { approvePlanForPipelineRun } from '../canopy-runtime/plan-host-writers';
-import { isOtherAppCopyRefusal } from '../canopy-runtime/daemon-owner-refusal';
 import { CURSOR_PLAN_EXECUTION_UNAVAILABLE } from '@canopy/desktop-shared/plan-review';
 import { isCursorPlanExecutionUnavailable } from '@canopy/app-core/client';
 import {
@@ -353,20 +317,12 @@ import {
   normalizePipelinePluginCollectionPreferences,
 } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
 import {
-  inheritUserPipelineState,
-  canInheritUserPipelineState,
-  clearUserPipelineInstallStaging,
-  markUserPipelineInstallStaging,
-  releaseUserPipelineInstallStaging,
-  WORKFLOW_STATE_UNAVAILABLE,
-  authorAfterAgentSave,
   pipelineMarkerRefusalMessage,
   readPipelineLocalMetadata,
   recordUserPipelineOwner,
   clearUserPipelinePersonAuthored,
   personTakeoverHolds,
 } from './pipeline-local-metadata-store';
-import { approvePipelineBrowserSteps } from './pipeline-browser-step-approval';
 import {
   approvePipelineForSchedules,
   stampPersonApproval,
@@ -374,7 +330,7 @@ import {
 } from './pipeline-person-approval';
 import { nativeGrantContentHash } from '../automations/chat-automation-native-grant';
 import {
-  agentRequestedEditorSave,
+  agentRequestedEditorSavePending,
   endAgentRequestedEditorSave,
 } from './agent-editor-save';
 import {
@@ -422,7 +378,6 @@ import {
 import {
   getActiveExecutionHandle,
   hasActiveExecution,
-  hasActivePipelineExecutions,
   isExecutionReservedBy,
   releaseExecutionReservation,
   reserveExecution,
@@ -444,8 +399,12 @@ import {
   noteAutomationPipelineEvent,
   settleAutomationPipelineRun,
 } from '../automations/pipeline-run-chat-sends';
+import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
 import { resumePipelineExecutionFromMain } from './pipeline-resume-service';
-import { isClaudePipelineWorkerTurnedOff } from '../lib/claude-tui-workers';
+import {
+  getEffectiveClaudeWorkerModePreferences,
+  isClaudePipelineWorkerTurnedOff,
+} from '../lib/claude-tui-workers';
 import { guardStoredBotPath } from '../bots/bot-entry-guard';
 import { startedWorkBotModeOrigins } from '../bots/bot-mode-origins';
 import { recordPipelineUsageEvent } from './pipeline-usage-events';
@@ -480,10 +439,7 @@ import {
   cancelPipelineThroughLocalWorker,
   controlPipelineThroughLocalWorker,
   followExecutionHandle,
-  isStoppedPipelineStart,
-  remoteControlBrings,
   startPipelineThroughLocalWorker,
-  type PipelineControlBrings,
 } from './pipeline-worker-dispatch';
 import {
   isSharedPipelineLocalId,
@@ -545,25 +501,38 @@ type ResumePipelineOptions = Partial<
   >
 >;
 
+// A share's link writes (CAN-7524).
 const LINK_NOT_SAVED = 'Failed to store workflow share link.';
 
+/** A link write's answer, as the share handlers get it. */
 interface ShareLinkResult {
   readonly success: boolean;
   readonly error?: string;
 }
 
+/** The link an existing share's change must still be allowed to record. */
 interface ShareLinkCheck {
+  /** The stored user definition the share's link is on, if any. */
   readonly definitionId?: string;
+  /** The share being changed. */
   readonly remoteId: string;
+  /** The definition's link as stored now. */
   readonly currentLink: (
     definitionId: string,
   ) => ShareRemoteMetadata | undefined;
+  /** Records a link on the definition through the daemon's check. */
   readonly setLink: (
     definitionId: string,
     remote: ShareRemoteMetadata,
   ) => Promise<ShareLinkResult>;
 }
 
+/**
+ * Changes an existing share only once its link would still be recorded
+ * (CAN-7524): the definition's current link is recorded again,
+ * which changes nothing but passes the same daemon check as the new link,
+ * so a refused link never changes the share in the cloud.
+ */
 async function changeShareAfterLinkCheck<Result>(
   check: ShareLinkCheck,
   change: () => Promise<Result>,
@@ -579,6 +548,11 @@ async function changeShareAfterLinkCheck<Result>(
   return change();
 }
 
+/**
+ * Deletes a new share whose link was refused, so none is left in the cloud
+ * without it (CAN-7524). A delete that fails is named with the share's id
+ * and the link's refusal, never in its place.
+ */
 async function discardUnlinkedShare(
   remoteId: string,
   linkError: string | undefined,
@@ -596,6 +570,28 @@ async function discardUnlinkedShare(
 const activeRerunSources = new Set<string>();
 const activeMatrixRetryJobs = new Set<string>();
 
+async function shouldUsePipelineAgentTerminalMode(
+  preferredMode: 'canopy' | 'terminal',
+): Promise<boolean> {
+  if (preferredMode !== 'terminal') {
+    return false;
+  }
+  const authStatus = await getCachedClaudeAuthStatusObserved(
+    'pipeline-terminal-mode',
+    { forceRefresh: true },
+  );
+  return authStatus.authenticated;
+}
+
+function getEffectivePipelinesMode(
+  preferences: Pick<
+    PreferencesData,
+    'canopyBackgroundProcessesMode' | 'pipelinesMode'
+  >,
+): 'canopy' | 'terminal' {
+  return getEffectiveClaudeWorkerModePreferences(preferences).pipelinesMode;
+}
+
 async function resolvePipelineRuntimeEnv(workspaceId?: string): Promise<{
   env: Record<string, string>;
 }> {
@@ -609,6 +605,8 @@ async function resolvePipelineRuntimeEnv(workspaceId?: string): Promise<{
       env: resolved.publicApplied,
     };
   } catch {
+    // Refuse like the secret bindings do instead of running without the
+    // user's environment.
     throw executionSecretUnavailableError();
   }
 }
@@ -619,6 +617,8 @@ function projectAdvisorSnapshot(
 ): PipelineAdvisorSnapshot {
   const { executionId } = snapshot;
   validateId(executionId, 'executionId');
+  // Explicit advisor timestamps win. For legacy snapshots the active handle
+  // still takes precedence over the daemon's persisted state.
   const activeStart =
     !snapshot.pipelineStartedAt || startedAtFromState
       ? getActiveExecutionHandle(executionId)?.getState().started_at
@@ -647,6 +647,8 @@ function trackExecutionWithAdvisor(
   reservationId: string = handle.id,
 ): void {
   if (isDaemonPipelineExecutionHandle(handle)) {
+    // A daemon run is mirrored, not tracked: quitting the app never pauses
+    // it, and it settles through its own events (CAN-5086 D12).
     releaseExecutionReservation(reservationId);
     followExecutionHandle(handle);
     getPipelineAdvisorService().watchExecution({ handle, runtime, getWindow });
@@ -657,22 +659,43 @@ function trackExecutionWithAdvisor(
     return;
   }
   trackExecution(handle, onSettled, reservationId);
+  // A started, resumed or replayed execution's subscribers and run record
+  // follow its handle.
   followExecutionHandle(handle);
   getPipelineAdvisorService().watchExecution({ handle, runtime, getWindow });
 }
 
 type MainProcessExecutePipelineRequestOptions =
   ExecutePipelineRequestOptions & {
+    /**
+     * Internal-only preallocated id used by hook-pipeline queue reservations.
+     * Renderer IPC execute requests are sanitized before reaching this type.
+     */
     executionId?: string;
+    /**
+     * Internal package owned by the automation that launched a bundled local
+     * pipeline. Renderer IPC requests never populate this field.
+     */
     automationPipelinePackage?: ExecutionOptions['pipelinePackage'];
+    /** Fresh foreground dispatch marker; never accepted from renderer IPC. */
     allowUnverifiedForegroundChildren?: boolean;
+    /**
+     * CAN-10162: the Bots a trusted main caller (an automation's run)
+     * started the run with; the start unions its own. Never accepted from
+     * renderer IPC.
+     */
     botModeOrigins?: StoredBotModeOrigins;
-    turnOrigin?: PipelineTurnOrigin;
-    sendsPersonsMessage?: (pipeline: Pipeline) => boolean;
+    /**
+     * CAN-7228: the person's takeover an automation run of an agent's
+     * schedule relies on, in place of `agentOrigin`. Checked on the
+     * definition this start admits; never accepted from renderer IPC and
+     * never passed to the executor.
+     */
     personTakeover?: {
       pipelineId: string;
       personAuthoredAt: string;
       agentOrigin: NonNullable<ExecutePipelineRequestOptions['agentOrigin']>;
+      /** The schedule author's Bot mode origins, taken with `agentOrigin` (CAN-10162). */
       botModeOrigins?: StoredBotModeOrigins;
     };
   };
@@ -741,6 +764,12 @@ function getErrorCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
+/**
+ * The data-dir identity of a top-level run: a stored user pipeline's local
+ * id; else the absolute file of a project pipeline; else a stable source key
+ * for curated, shared and bundled pipelines, so their data dir survives
+ * revisions and app updates. Inline runs have none.
+ */
 function pipelineAssetIdentity(input: {
   userPipelineId: string | undefined;
   curatedId: string | undefined;
@@ -780,6 +809,13 @@ type PipelineStartErrorCode = NonNullable<
   Extract<PipelineExecutionStartResult, { success: false }>['errorCode']
 >;
 
+/**
+ * CAN-10252: the start was refused before its run admission was sent, so
+ * the same start may run once the background service answers. Only these
+ * two: the ledger's refusal while no owner session came (sent nothing), and
+ * the daemon route's latched refusal (`daemonPipelineUnavailable('latched')`,
+ * thrown before anything is staged). The route's other reasons come later.
+ */
 function refusedBeforeAdmission(error: unknown): boolean {
   if (isOwnerConnectionLate(error)) return true;
   if (!(error instanceof CanopyOperationError)) return false;
@@ -787,10 +823,11 @@ function refusedBeforeAdmission(error: unknown): boolean {
   return (
     code === PIPELINE_DAEMON_UNAVAILABLE_CODE &&
     isRecord(details) &&
-    (details.reason === 'latched' || details.reason === 'reconnecting')
+    details.reason === 'latched'
   );
 }
 
+/** The typed code a refused start carries, when its cause is known. */
 function pipelineStartErrorCode(
   error: unknown,
   sandboxErrorCode: PipelineSandboxErrorCode | undefined,
@@ -839,6 +876,11 @@ function markerRecoveryRefusal(
     : undefined;
 }
 
+/**
+ * CAN-7308: a run never starts against a definition an interrupted install
+ * is still restoring, or couldn't restore in this process. It waits for the
+ * definition's rollback first, up to its bound.
+ */
 async function installRecoveryRefusal(
   definitionId: string,
 ): Promise<InstallRecoveryRefusal | null> {
@@ -846,6 +888,7 @@ async function installRecoveryRefusal(
   return refusal ? { success: false, ...refusal } : null;
 }
 
+/** CAN-7347: the saved workflow a start names was deleted or undone. */
 class PipelineDefinitionRemovedError extends Error {
   readonly code = 'pipeline_definition_removed' as const;
 
@@ -888,6 +931,13 @@ function isSharedPipelineRequest(
   );
 }
 
+/**
+ * Annotate a local user pipeline read with its saved owner. A store that
+ * can't be read marks the owner unreadable rather than showing the pipeline
+ * unowned; the read itself still serves the editor and other callers. With
+ * organization projects off every run is Personal, so the saved owner is
+ * neither shown nor read.
+ */
 function withLocalRunOwner<
   T extends { success: boolean; data?: PipelineData; error?: string },
 >(result: T): T {
@@ -909,6 +959,11 @@ function withLocalRunOwner<
   }
 }
 
+/**
+ * IPC handler bodies for `pipelines:package-installs-list` and
+ * `pipelines:package-readiness` (CAN-9910 S6). Both route through core-daemon
+ * (`core.pipeline.package.installs.list` and `core.pipeline.package.readiness.get`).
+ */
 async function handlePackageInstallsList(): Promise<
   | { success: true; data: PipelinePackageInstallRecordV1[] }
   | { success: false; error: string }
@@ -990,6 +1045,10 @@ async function cacheSharedPipelineForExecution(args: {
   pipelinePackage?: ExecutionOptions['pipelinePackage'];
 }> {
   const { serverId, remoteId, installPin, runtime, executionId } = args;
+  // Every run of a shared pipeline starts here (the Workflows page, the
+  // Portal, automations, hooks and agent tools): a default the target
+  // project switched off is refused before it is fetched or cached
+  // (CAN-6237, phase 10b).
   await assertOrganizationPipelineAllowed(args.projectId, remoteId);
   let detail: SharedPipelineDetail;
   try {
@@ -1047,6 +1106,10 @@ async function cacheSharedPipelineForExecution(args: {
   };
 }
 
+/**
+ * The definition a lookup names: a store lookup resolves only a user or
+ * bundled id, one with a source only that source.
+ */
 function pipelineLookupDefinition(
   request: PipelineLookupRequest,
 ):
@@ -1080,6 +1143,7 @@ function isStoredDefinitionId(definitionId: string): boolean {
   );
 }
 
+/** The definition a duplicate request copies through core; project files by host path are not one. */
 function duplicateSourceId(request: PipelineLookupRequest): string | undefined {
   if (typeof request === 'string') return request;
   if (isCuratedPipelineLookup(request)) return request.id;
@@ -1137,6 +1201,13 @@ function isYamlPipelinePath(filePath: string): boolean {
   return extension === '.yaml' || extension === '.yml';
 }
 
+/**
+ * Reads a project workflow from another worktree of the run's project once,
+ * and returns it only if those bytes are the expected revision (CAN-7513).
+ * The file is located and authorized as that project's file before it is
+ * read, so a refusal never depends on its contents for a caller without
+ * access; authorization failures throw.
+ */
 async function readCheckedDefinitionFromWorktree(request: {
   projectId: string | undefined;
   worktreeId: string;
@@ -1149,6 +1220,7 @@ async function readCheckedDefinitionFromWorktree(request: {
       pipeline: Pipeline;
       sourceCwd: string;
       filePath: string;
+      /** The authorized project resource, when resource context is on. */
       resource: ResourceContextInput['resource'] | undefined;
     }
   | { error: string }
@@ -1201,6 +1273,7 @@ async function readCheckedDefinitionFromWorktree(request: {
     }
     resource = { owner: authorized.owner };
   }
+  // Only now, authorized, are the bytes read and checked.
   const read = await readPipelineFileWithRevision(validated.data.filePath);
   if (read.revision !== request.expectedRevision)
     return { error: PIPELINE_REVISION_CHANGED_MESSAGE };
@@ -1393,6 +1466,10 @@ async function persistPipelineRemoteMetadata(
     : setPipelineDefinitionRemoteLink(target.definitionId, remote);
 }
 
+/**
+ * The check an existing share's change runs first (CAN-7524): its link is on
+ * the stored user definition the share came from, if any.
+ */
 function shareLinkCheck(
   request: Pick<
     SharedPipelineWriteRequest,
@@ -1418,6 +1495,12 @@ function shareLinkCheck(
   };
 }
 
+/**
+ * Saves a pipeline the editor holds, as the editor's Save button does: core
+ * validates it and refuses a stale revision. The Pipeline Editor's agent
+ * saves run this too (CAN-5822), so they keep its owner rules.
+ */
+/** The renderer's pending schedule inputs, as plain strings only. */
 function pendingScheduleInputsOf(
   value: unknown,
 ): Record<string, Record<string, string>> | undefined {
@@ -1434,22 +1517,7 @@ function pendingScheduleInputsOf(
   return result;
 }
 
-const BROWSER_STEP_APPROVAL_CHECK = z.strictObject({
-  pipelineId: z.string(),
-  revision: z.number().int(),
-  contentDigest: z.string().min(1),
-  packageDigest: z.string().min(1).nullable(),
-});
-
-const ARCHIVE_IMPACT_CHECK = z.strictObject({
-  target: z.strictObject({
-    projectId: z.string().min(1),
-    worktreeId: z.string().min(1),
-    chatIds: z.array(z.string().min(1)).max(100_000).optional(),
-  }),
-  scheduleIds: z.array(z.string().min(1)).min(1).max(10_000),
-});
-
+/** The schedule refusal for saving `next` over the stored pipeline (CAN-5782). */
 async function scheduleSaveRefusalFor(
   pipelineId: string,
   next: Pipeline,
@@ -1458,6 +1526,9 @@ async function scheduleSaveRefusalFor(
 ): Promise<ScheduleSaveRefusal | null> {
   const stored = service.getStoredPipelineBySource('user', pipelineId);
   if (!stored.success || !stored.data) return null;
+  // A save that leaves how schedules run alone (a rename, a step edit)
+  // never reads them, unless it starts Bot tasks in a sidebar group, which
+  // a schedule's custom Bot can't join (CAN-7401).
   if (
     !saveChangesScheduleTriggers(stored.data.content, next) &&
     !pipelineGroupsBotEntries(next)
@@ -1469,6 +1540,8 @@ async function scheduleSaveRefusalFor(
     const { getAutomationsService } = await import('../automations/service');
     const automations = getAutomationsService();
     activities = await automations.allActivities();
+    // A sourceless schedule in a project runs this pipeline only when its
+    // fire finds no project workflow with the same ID first.
     for (const activity of activities) {
       if (
         isSourcelessProjectSchedule(activity, pipelineId) &&
@@ -1494,7 +1567,12 @@ async function scheduleSaveRefusalFor(
   );
 }
 
-type EditorPipelineWriter = 'person' | { readonly agent: PipelineAgentAuthor };
+/**
+ * Who saves from the editor (CAN-7228): the person, the workflow assistant
+ * (CAN-5822) in a turn the person started included, or an agent: App
+ * Advisor pressing the editor's Save.
+ */
+type EditorPipelineWriter = 'person' | 'agent';
 
 function pipelineIpcProvenanceVia(sender: {
   id: number;
@@ -1502,85 +1580,20 @@ function pipelineIpcProvenanceVia(sender: {
   return resolveRemoteBridgeSender(sender) ? 'remote_control' : 'desktop';
 }
 
-export async function discardStagedAutomationWorkflow(
-  id: string,
-  expectedRevision: number | undefined,
-  service?: Pick<AutomationsService, 'allActivities'>,
-  assertCanRemove?: () => void,
-): Promise<IPCResultWithOutcome> {
-  validateId(id, 'workflow id');
-  return withPipelineScheduleGuard(id, async () => {
-    try {
-      await assertStoredPipelineContext(id);
-    } catch (error: unknown) {
-      return { success: false, error: toErrorMessage(error) };
-    }
-    const { getAutomationsService } = await import('../automations/service');
-    const activities = await (
-      service ?? getAutomationsService()
-    ).allActivities();
-    if (
-      pipelinesRecordedByAutomations(activities).has(id) ||
-      activities.some((item) => possibleStoredSchedulePipelineId(item) === id)
-    ) {
-      return {
-        success: false,
-        error: 'Couldn’t remove this workflow.',
-      };
-    }
-    const staged = stagedAutomationAssetRevision(id);
-    const revision = staged ?? expectedRevision;
-    if (revision === undefined)
-      return {
-        success: false,
-        error: 'This workflow may have changed, so it was kept.',
-      };
-    const deleted = await deleteUserPipeline(
-      id,
-      revision,
-      undefined,
-      assertCanRemove,
-    );
-    if (deleted.revisionRefused)
-      return { success: false, error: deleted.error };
-    if (deleted.success && staged !== undefined) {
-      forgetStagedAutomationAssets(id);
-      if (!hasActivePipelineExecutions())
-        await discardPipelineInstallAssets(id);
-    }
-    return deleted;
-  });
-}
-
-const SAVE_REQUEST_UNKNOWN =
-  'The app no longer knows which agent asked for this save, so nothing was saved. Save the workflow yourself.';
-
-function authorForSave(
-  writer: EditorPipelineWriter,
-  pipelineId: string | undefined,
-): ReturnType<typeof authorAfterAgentSave> {
-  if (writer === 'person') return { author: null };
-  const kept =
-    pipelineId === undefined
-      ? { author: null }
-      : authorAfterAgentSave(pipelineId);
-  const { agent } = writer;
-  if ('refusal' in kept || agent.turnOrigin === 'local') return kept;
-  return {
-    author: {
-      ...(kept.author ?? agent),
-      ...(agent.turnOrigin === 'remote' && { turnOrigin: 'remote' }),
-    },
-  };
-}
-
 export async function saveEditorPipeline(
-  input: PipelineEditorSaveInput,
+  input: PipelineSaveInput,
   writer: EditorPipelineWriter = 'person',
   provenance?: WorkflowProvenanceAuthor,
+  /**
+   * CAN-8147: an undo puts the workflow's history back as it was instead
+   * of recording the save.
+   */
   restoreProvenance?: { readonly log?: WorkflowProvenanceLog },
+  /**
+   * The owner a new pipeline is saved for, when the writer was authorized for
+   * one (a Pipeline Editor turn, phase 01f3); otherwise the selected owner.
+   */
   newPipelineOwner?: string,
-  newPipelineId?: string,
 ): Promise<IPCResultWithOutcome<PipelineInfo>> {
   if (input.draftKey !== undefined) {
     return saveDraftEditorPipeline({
@@ -1641,11 +1654,7 @@ export async function saveEditorPipeline(
           await getAutomationsService()
             .syncCloudSchedulesAfterPipelineSave(saved.id, name)
             .catch(() => undefined);
-          await getAutomationsService()
-            .endCreditsHoldsForPipeline(saved.id)
-            .catch(() => undefined);
         },
-        authorOfSave: (pipelineId) => authorForSave(writer, pipelineId),
         withCrudTelemetry: (action, hasPipelineId, run) =>
           withPipelineCrudTelemetry(
             { action, source: 'user', hasPipelineId },
@@ -1661,6 +1670,7 @@ export async function saveEditorPipeline(
       return { success: false, error: toErrorMessage(error) };
     }
   }
+  // An existing pipeline keeps its owner; a new one takes the selected one.
   const existingUserPipelineId =
     input.id && isLocalUserPipeline(input.id) ? input.id : undefined;
   let ownerContext: string;
@@ -1672,30 +1682,18 @@ export async function saveEditorPipeline(
   } catch (error) {
     return { success: false, error: toErrorMessage(error) };
   }
-  const { stateFromPipelineId } = input;
-  if (stateFromPipelineId !== undefined) {
-    try {
-      validateId(stateFromPipelineId, 'previous workflow id');
-      if (
-        writer !== 'person' ||
-        input.id !== undefined ||
-        input.sourceRemoteId !== undefined ||
-        !isLocalUserPipeline(stateFromPipelineId)
-      )
-        return { success: false, error: WORKFLOW_STATE_UNAVAILABLE };
-      await assertStoredPipelineContext(stateFromPipelineId);
-      await getUserPipelineOwner(stateFromPipelineId);
-      if (!canInheritUserPipelineState(stateFromPipelineId, ownerContext))
-        return { success: false, error: WORKFLOW_STATE_UNAVAILABLE };
-    } catch (error) {
-      return { success: false, error: toErrorMessage(error) };
-    }
-  }
+  // Saving in the editor as the user records the owner of a new pipeline
+  // and clears any agent marker. CAN-5782: the save is the person's, so it
+  // stamps their approval of the content it committed, under the pipeline's
+  // schedule guard and only while the pipeline is still at that revision.
   const recordUserSave = async (
     saved: Pick<PipelineInfo, 'id' | 'revision'>,
   ): Promise<void> => {
     if (existingUserPipelineId === undefined)
       recordUserPipelineOwner(saved.id, ownerContext);
+    // CAN-7228: a person's save makes the content it committed theirs, so a
+    // schedule an agent wrote before it runs that content as the person's.
+    // An agent's never does, and drops an earlier person's.
     if (writer === 'person') {
       if (saved.revision !== undefined)
         await stampPersonAuthored(saved.id, saved.revision);
@@ -1706,6 +1704,8 @@ export async function saveEditorPipeline(
         stampPersonApproval(saved.id, revision),
       );
   };
+  // An existing pipeline's write and stamp hold its guard together, so a
+  // timed fire never checks the approval between them.
   const guardedWrite = (
     write: () => Promise<IPCResultWithOutcome<PipelineInfo>>,
   ): Promise<IPCResultWithOutcome<PipelineInfo>> => {
@@ -1739,6 +1739,9 @@ export async function saveEditorPipeline(
       : undefined;
   if (input.sourceRemoteId) {
     const sourceRemoteId = input.sourceRemoteId;
+    // Core reads and validates the share itself, never the renderer's
+    // copy, and installs it with its receipt (with resource contexts on)
+    // and subscription.
     return guardedWrite(
       async (): Promise<IPCResultWithOutcome<PipelineInfo>> => {
         try {
@@ -1774,7 +1777,11 @@ export async function saveEditorPipeline(
     ownerContext,
   );
   if (ownerRefusal !== null) return { success: false, error: ownerRefusal };
+  // Core validates, refuses a stale revision, and runs the store's
+  // effects; this projection keeps the legacy result and owner records.
   const result = await guardedWrite(async () => {
+    // CAN-5782: under the guard, so a schedule enabled meanwhile is either
+    // checked here or checks against the committed definition.
     if (existingUserPipelineId !== undefined) {
       const refusal = await scheduleSaveRefusalFor(
         existingUserPipelineId,
@@ -1796,25 +1803,6 @@ export async function saveEditorPipeline(
             : {}),
         };
     }
-    const marker = authorForSave(writer, existingUserPipelineId);
-    if ('refusal' in marker) return { success: false, error: marker.refusal };
-    const createId =
-      stateFromPipelineId === undefined ? undefined : randomUUID();
-    const newId =
-      createId ?? (input.id === undefined ? newPipelineId : undefined);
-    if (createId !== undefined) {
-      beginInlineRevisionStaging(createId);
-      if (!markUserPipelineInstallStaging(createId)) {
-        endInlineRevisionStaging(createId);
-        releaseUserPipelineInstallStaging(createId);
-        return { success: false, error: WORKFLOW_STATE_UNAVAILABLE };
-      }
-    }
-    const releaseReservation = (): void => {
-      if (createId === undefined) return;
-      endInlineRevisionStaging(createId);
-      releaseUserPipelineInstallStaging(createId);
-    };
     const saved = await withPipelineCrudTelemetry(
       {
         action: input.id ? 'update' : 'create',
@@ -1836,95 +1824,27 @@ export async function saveEditorPipeline(
               ? {}
               : { rawContent: input.rawContent }),
             ...(newOwner && { owner: newOwner }),
-            ...(newId === undefined ? {} : { createId: newId }),
           },
           PIPELINE_DEFINITION_DESKTOP_CALLER,
           {
-            author: marker.author,
+            author: null,
             owner: newOwner?.owner,
             provenance,
             ...(restoreProvenance ? { restoreProvenance } : {}),
           },
         ),
     );
-    if (!saved.success || !saved.data) {
-      if (saved.outcome === 'unknown' && createId !== undefined)
-        endInlineRevisionStaging(createId);
-      else releaseReservation();
-    } else if (createId !== undefined && saved.data.id !== createId) {
-      logMainProcessWarn(
-        '[automation-install] A workflow update was created under another id',
-      );
-      releaseReservation();
-    }
-    if (saved.success && saved.data) {
-      if (stateFromPipelineId === undefined) await recordUserSave(saved.data);
-      else {
-        const { id, revision } = saved.data;
-        beginInlineRevisionStaging(id);
-        try {
-          try {
-            if (!markUserPipelineInstallStaging(id))
-              throw new Error(WORKFLOW_STATE_UNAVAILABLE);
-            await recordUserSave(saved.data);
-            await bindResourceInstallLocalId(
-              'pipelines',
-              stateFromPipelineId,
-              id,
-            );
-            await assertStoredPipelineContext(id);
-            if (!inheritUserPipelineState(stateFromPipelineId, id))
-              throw new Error(WORKFLOW_STATE_UNAVAILABLE);
-            const assets = normalizePipelineAssets(input.content.assets) ?? [];
-            if (assets.length > 0) {
-              await carryForwardAssets(
-                stateFromPipelineId,
-                id,
-                new Set(assets.map((asset) => asset.id)),
-              );
-              rememberStagedAutomationAssets(id, revision);
-            }
-            const predecessor = service.getStoredPipelineBySource(
-              'user',
-              stateFromPipelineId,
-            );
-            if (!predecessor.success || !predecessor.data)
-              throw new Error(WORKFLOW_STATE_UNAVAILABLE);
-            await copyRevisionPreferences(
-              { id: stateFromPipelineId, content: predecessor.data.content },
-              { id, content: input.content },
-            );
-            if (!clearUserPipelineInstallStaging(id))
-              throw new Error(WORKFLOW_STATE_UNAVAILABLE);
-          } catch (error) {
-            const deleted = await deleteUserPipeline(id, revision ?? null);
-            if (deleted.success)
-              await discardPipelineInstallAssets(id).catch(
-                (cleanupError: unknown) => {
-                  logMainProcessWarn(
-                    '[automation-install] Could not discard staged workflow assets',
-                    cleanupError,
-                  );
-                },
-              );
-            return { success: false, error: toErrorMessage(error) };
-          }
-        } finally {
-          endInlineRevisionStaging(id);
-        }
-      }
-    }
+    if (saved.success && saved.data) await recordUserSave(saved.data);
     return saved;
   });
   if (result.success && result.data) {
+    // Decision 6 (CAN-5782): a workflow page's schedules take its name.
     if (existingUserPipelineId !== undefined) {
       await copyWorkflowNameToSchedules(result.data.id, input.name, provenance);
+      // P7 (CAN-6183): its cloud schedules run the workflow as saved.
       const { getAutomationsService } = await import('../automations/service');
       await getAutomationsService()
         .syncCloudSchedulesAfterPipelineSave(result.data.id, input.name)
-        .catch(() => undefined);
-      await getAutomationsService()
-        .endCreditsHoldsForPipeline(result.data.id)
         .catch(() => undefined);
     }
   }
@@ -1934,6 +1854,7 @@ export async function saveEditorPipeline(
     : result;
 }
 
+/** Updates a shared pipeline the editor holds, as the editor's Save button does. */
 export async function updateSharedPipelineFromEditor(
   request: SharedPipelineWriteRequest & { remoteId: string },
 ): Promise<
@@ -1989,6 +1910,7 @@ export async function updateSharedPipelineFromEditor(
   );
 }
 
+/** A worktree a hosted controller reads pipelines in, by local IDs. */
 interface WorktreePipelineScope {
   projectId: string;
   worktreeId: string;
@@ -2023,6 +1945,11 @@ function worktreePipelineScope(
   return { projectId: value.projectId, worktreeId };
 }
 
+/*
+ * The window's calls as owners, so App Advisor's actions in Electron main
+ * make the same ones (CAN-6003).
+ */
+
 export function listPipelinesForCaller(): ReturnType<
   PipelineReadPort['pipelines']['list']
 > {
@@ -2030,6 +1957,8 @@ export function listPipelinesForCaller(): ReturnType<
     { action: 'list', source: 'unknown' },
     async (): Promise<IPCResult<PipelineInfo[]>> => {
       startManagedCuratedPipelineSync();
+      // Core lists the stored and catalog definitions, in its order. An
+      // unavailable account or catalog never hides local pipelines.
       let rows: PipelineInfo[];
       try {
         rows = (
@@ -2041,7 +1970,10 @@ export function listPipelinesForCaller(): ReturnType<
       } catch (error) {
         return { success: false, error: pipelineWriteErrorMessage(error) };
       }
+      // CAN-5782: the Workflow page reads a pipeline's schedule facts
+      // from the list, so they exist with zero schedules.
       rows = await withWorkflowPageInfo(rows);
+      // CAN-7409: the Library's "Made by" line, from the host-local log.
       rows = withPipelineListMakers(rows);
       if (!pipelineResourceContextEnabled())
         return { success: true, data: rows };
@@ -2092,9 +2024,15 @@ export async function getPipelineForCaller(
         }
       }
 
+      // A project file named by host path is read where it was found;
+      // core reads project definitions by worktree scope. The document
+      // carries main's recorded share link, so Share updates the existing
+      // share instead of creating another (CAN-10127).
       if (isProjectPipelineRequest(request)) {
         const loaded = await loadProjectPipelineData(request);
         if (!loaded.success || !loaded.data.info.filePath) return loaded;
+        // The link is the daemon's (CAN-9910 S1); without it the read fails
+        // closed, so Share never creates a duplicate of a linked workflow.
         let remote: Awaited<
           ReturnType<typeof service.readProjectPipelineRemoteMetadata>
         >;
@@ -2116,11 +2054,15 @@ export async function getPipelineForCaller(
       const lookup = pipelineLookupDefinition(request);
       if (!lookup)
         return { success: false, error: 'Invalid pipeline lookup request' };
+      // Store lookups never resolve a share or a project file.
       if (lookup.stored && !isStoredDefinitionId(lookup.definitionId))
         return {
           success: false,
           error: `Workflow not found: ${lookup.definitionId}`,
         };
+      // Core's get takes no source, so a bundled definition a user one
+      // shadows is read from the bundled store directly, without
+      // touching the shadow.
       if (
         lookup.source === 'bundled' &&
         getStoredPipelineIndexEntry(lookup.definitionId, 'user')
@@ -2156,10 +2098,12 @@ export async function getPipelineForCaller(
           data.info.id,
           owner,
           data.info.revision,
-        ).catch((): NonNullable<PipelineData['draftReconciliation']> => ({
-          id: data.info.id,
-          reason: 'registry_unavailable',
-        }));
+        ).catch(
+          (): NonNullable<PipelineData['draftReconciliation']> => ({
+            id: data.info.id,
+            reason: 'registry_unavailable',
+          }),
+        );
         const currentOwner = selectedWorkflowOwnerNow();
         if (
           (currentOwner && !isSameWorkspaceContext(owner, currentOwner)) ||
@@ -2224,23 +2168,10 @@ export function discoverProjectPipelinesForCaller(
   );
 }
 
-function withoutTakeoverFacts(row: PipelineInfo): PipelineInfo {
-  if (row.workflowPage === undefined) return row;
-  const workflowPage = { ...row.workflowPage };
-  delete workflowPage.owner;
-  delete workflowPage.agentTakeover;
-  return { ...row, workflowPage };
-}
-
 export function registerPipelineHandlers(): void {
   registerCuratedPipelineHandlers();
   app.once('will-quit', stopManagedCuratedPipelineSync);
-  registerIpcHandler(PIPELINE_CHANNELS.LIST, async (event) => {
-    const listed = await listPipelinesForCaller();
-    return resolveRemoteBridgeSender(event.sender) !== null && listed.success
-      ? { ...listed, data: listed.data?.map(withoutTakeoverFacts) }
-      : listed;
-  });
+  registerIpcHandler(PIPELINE_CHANNELS.LIST, () => listPipelinesForCaller());
   registerIpcHandler(
     PIPELINE_CHANNELS.DISCOVER_PROJECT,
     (_event, cwd: string) => discoverProjectPipelinesForCaller(cwd),
@@ -2249,6 +2180,8 @@ export function registerPipelineHandlers(): void {
     PIPELINE_CHANNELS.GET,
     (_event, request: PipelineLookupRequest) => getPipelineForCaller(request),
   );
+  // CAN-7409: the Workflow page's History. Read-only; a workflow the
+  // window can't open, or one not made on this computer, has none (`null`).
   registerIpcHandler(
     PIPELINE_CHANNELS.HISTORY,
     async (
@@ -2268,6 +2201,9 @@ export function registerPipelineHandlers(): void {
       )
         return { success: true, data: null };
       try {
+        // The daemon's readChatTitles parameter is a test seam until Lane 2
+        // wires the production reader into the daemon closure. Until then,
+        // always read history in-process so chat titles are not null.
         const { readWindowWorkflowHistory } =
           await import('./workflow-history-window');
         return {
@@ -2281,59 +2217,36 @@ export function registerPipelineHandlers(): void {
   );
   registerIpcHandler(
     PIPELINE_CHANNELS.SAVE,
-    async (event, input: PipelineEditorSaveInput) => {
+    async (event, input: PipelineSaveInput) => {
+      // CAN-7228: an editor save App Advisor pressed is the agent's, its
+      // retry after a schedule confirmation included. CAN-7409: on this
+      // computer, only the save the open editor marked for that request;
+      // its other saves while it is pending stay the person's. A Remote
+      // Control controller's editor may be the one App Advisor pressed, and
+      // an older controller sends no mark, so every controller save while
+      // it is pending stays the agent's, with no person event. Only this
+      // computer's agent save ends the request, so a controller save never
+      // ends it before that save or its confirmed retry.
       const via = pipelineIpcProvenanceVia(event.sender);
-      const requestId = input?.agentSaveRequestId;
-      const byAgent =
-        requestId !== undefined || input?.agentRequestedSave === true;
-      const asked =
-        via !== 'desktop' || byAgent
-          ? agentRequestedEditorSave(requestId)
-          : undefined;
-      if (byAgent && !asked)
-        return { success: false, error: SAVE_REQUEST_UNKNOWN };
       const agent =
-        via !== 'desktop' ||
-        input?.id !== undefined ||
-        input?.expectedRevision !== undefined ||
-        asked?.turnOrigin !== 'local'
-          ? asked
-          : undefined;
+        agentRequestedEditorSavePending() &&
+        (via !== 'desktop' || input?.agentRequestedSave === true);
       const result = await saveEditorPipeline(
         input,
-        agent ? { agent } : 'person',
+        agent ? 'agent' : 'person',
         agent ? undefined : { actor: PERSON_WORKFLOW_ACTOR, via },
       );
       if (
-        requestId !== undefined &&
+        agent &&
         via === 'desktop' &&
         result.scheduleRefusal !== 'needs_confirmation'
       )
-        endAgentRequestedEditorSave(requestId);
+        endAgentRequestedEditorSave();
       return result;
     },
   );
-  registerIpcHandler(
-    PIPELINE_CHANNELS.APPROVE_BROWSER_STEPS,
-    async (
-      _,
-      request: ApprovePipelineBrowserStepsRequest,
-    ): Promise<IPCResult> => {
-      const parsed = BROWSER_STEP_APPROVAL_CHECK.safeParse(request);
-      if (!parsed.success)
-        return { success: false, error: 'The approval request is not valid.' };
-      try {
-        validateId(parsed.data.pipelineId, 'pipelineId');
-        await assertStoredPipelineContext(parsed.data.pipelineId);
-        return await approvePipelineBrowserSteps(
-          parsed.data,
-          calledUserPipelineIdsIn,
-        );
-      } catch (error) {
-        return { success: false, error: toErrorMessage(error) };
-      }
-    },
-  );
+  // CAN-5782: a person's **Approve for schedules**. Person-only: no agent
+  // action or workflow assistant tool reaches it.
   registerIpcHandler(
     PIPELINE_CHANNELS.APPROVE_FOR_SCHEDULES,
     async (
@@ -2353,142 +2266,40 @@ export function registerPipelineHandlers(): void {
           request.packageDigest === null ||
           (typeof request.packageDigest === 'string' &&
             request.packageDigest.length > 0)
-        ) ||
-        !(
-          request.takeOverSchedules === undefined ||
-          request.takeOverSchedules === true
-        ) ||
-        !(
-          request.releaseAgentGrant === undefined ||
-          request.releaseAgentGrant === true
         )
       )
         return { success: false, error: 'The approval request is not valid.' };
-      const archiveImpact =
-        request.archiveImpact === undefined
-          ? undefined
-          : ARCHIVE_IMPACT_CHECK.safeParse(request.archiveImpact);
-      if (archiveImpact !== undefined && !archiveImpact.success)
-        return { success: false, error: 'The approval request is not valid.' };
-      if (archiveImpact?.success === true) {
-        const { target, scheduleIds } = archiveImpact.data;
-        try {
-          validateId(target.projectId, 'project id');
-          validateId(target.worktreeId, 'task id');
-          for (const chatId of target.chatIds ?? [])
-            validateId(chatId, 'chat id');
-          for (const scheduleId of scheduleIds)
-            validateId(scheduleId, 'schedule id');
-        } catch (error) {
-          return { success: false, error: toErrorMessage(error) };
-        }
-      }
       const via = pipelineIpcProvenanceVia(event.sender);
+      // The same context and access check as the editor's Save.
       try {
         await assertStoredPipelineContext(request.pipelineId);
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };
       }
-      if (archiveImpact?.success === true) {
-        const { target, scheduleIds } = archiveImpact.data;
-        let offered: boolean;
-        try {
-          const { getAutomationsService } =
-            await import('../automations/service');
-          const automations = getAutomationsService();
-          const wanted = new Set(scheduleIds);
-          offered = (
-            await listArchiveScheduleImpactInBatches(
-              (batch) => automations.listArchiveImpact(batch),
-              target,
-              { complete: true },
-            )
-          ).some(
-            ({ scheduleId, takeover }) =>
-              wanted.has(scheduleId) &&
-              takeover?.pipelineId === request.pipelineId &&
-              takeover.revision === request.revision &&
-              takeover.contentDigest === request.contentDigest &&
-              takeover.packageDigest === request.packageDigest &&
-              (takeover.agentGranted === true) ===
-                (request.releaseAgentGrant === true),
-          );
-        } catch {
-          offered = false;
-        }
-        if (!offered)
-          return {
-            success: false,
-            refusal: 'schedule_changed',
-            error:
-              'These schedules changed since this warning opened. Check them, then try again.',
-          };
-      }
-      const { authorship, ...approved } = await approvePipelineForSchedules(
+      return approvePipelineForSchedules(
         {
           pipelineId: request.pipelineId,
           revision: request.revision,
           contentDigest: request.contentDigest,
           packageDigest: request.packageDigest,
-          ...(request.releaseAgentGrant && { releaseAgentGrant: true }),
         },
         via,
       );
-      if (!approved.success || request.takeOverSchedules !== true)
-        return approved;
-      const { takeOverAgentSchedules } =
-        await import('../automations/chat-automation-save');
-      const schedulesKept = await takeOverAgentSchedules(
-        request.pipelineId,
-        { actor: PERSON_WORKFLOW_ACTOR, via },
-        authorship,
-      );
-      return schedulesKept === undefined
-        ? approved
-        : { ...approved, schedulesKept };
     },
   );
-  registerIpcHandler(
-    PIPELINE_CHANNELS.DELETE,
-    async (event, id: string, options?: PipelineDeleteOptions) => {
-      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
-      assertCanRemove?.();
-      return withPipelineCrudTelemetry(
-        { action: 'delete', source: 'user', hasPipelineId: true },
-        async (): Promise<IPCResultWithOutcome> => {
-          const deleteDefinition = async (
-            revision: number | null = null,
-          ): Promise<IPCResultWithOutcome> => {
-            const result = await deleteUserPipeline(
-              id,
-              revision,
-              undefined,
-              assertCanRemove,
-            );
-            return result.revisionRefused
-              ? { success: false, error: result.error }
-              : result;
-          };
-          if (options?.discardInstallAssets !== true) return deleteDefinition();
-          const expectedRevision = options.expectedRevision;
-          if (
-            expectedRevision !== undefined &&
-            (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
-          )
-            return {
-              success: false,
-              error: 'The workflow revision is invalid.',
-            };
-          return discardStagedAutomationWorkflow(
-            id,
-            expectedRevision,
-            undefined,
-            assertCanRemove,
-          );
-        },
-      );
-    },
-  );
+  // Core deletes the definition with its preferences, local metadata,
+  // subscription ledger entry and package install.
+  registerIpcHandler(PIPELINE_CHANNELS.DELETE, (_, id: string) => {
+    return withPipelineCrudTelemetry(
+      { action: 'delete', source: 'user', hasPipelineId: true },
+      async (): Promise<IPCResultWithOutcome> => {
+        const result = await deleteUserPipeline(id, null);
+        return result.revisionRefused
+          ? { success: false, error: result.error }
+          : result;
+      },
+    );
+  });
   registerIpcHandler(
     PIPELINE_CHANNELS.DUPLICATE,
     async (
@@ -2496,6 +2307,7 @@ export function registerPipelineHandlers(): void {
       request: PipelineLookupRequest,
     ): Promise<IPCResultWithOutcome<PipelineInfo>> => {
       const via = pipelineIpcProvenanceVia(event.sender);
+      // A copy belongs to the selected owner and carries no agent marker.
       const copyOwner = await selectedOwnerContext();
       const marker = {
         author: null,
@@ -2556,6 +2368,9 @@ export function registerPipelineHandlers(): void {
               success: false,
               error: 'Invalid pipeline lookup request for duplication',
             };
+          // Core reads project definitions by worktree scope; this request
+          // names the file by host path, so its copy is saved through core
+          // from the checked file.
           const loaded = await loadProjectPipelineData(request);
           if (!loaded.success) return loaded;
           const name = `${loaded.data.content.name} (Copy)`;
@@ -2574,7 +2389,10 @@ export function registerPipelineHandlers(): void {
         },
       );
       if (duplicated.success && duplicated.data) {
+        // Both copy routes already finalized the owner with the required marker.
         const sourceId = duplicateSourceId(request);
+        // A copy whose workflow facts didn't persist is removed: an
+        // Orchestrator copy would otherwise show its prompt to agents.
         if (sourceId !== undefined && isLocalUserPipeline(sourceId)) {
           const copied = await copyWorkflowPageFacts(
             sourceId,
@@ -2693,6 +2511,8 @@ export function registerPipelineHandlers(): void {
       try {
         return { success: true, data: await analyzePackageRequest(request) };
       } catch (error) {
+        // The Share dialog shows only this message, so keep the full error
+        // (stack and code) in the main log. The pipeline text is not logged.
         logMainProcessError(
           `[pipelines] Package analysis failed for ${request.pipelineId ?? 'an unsaved pipeline'}`,
           error,
@@ -2742,6 +2562,7 @@ export function registerPipelineHandlers(): void {
               created,
             );
             if (linked && !linked.success) {
+              // As above: a link that may have committed keeps its share.
               if (!request.remoteId && linked.outcome !== 'unknown')
                 await discardUnlinkedShare(
                   created.id,
@@ -2820,21 +2641,19 @@ export function registerPipelineHandlers(): void {
   registerIpcHandler(
     PIPELINE_CHANNELS.SHARED_DELETE,
     async (
-      event,
+      _event,
       request: SharedPipelineDeleteRequest,
     ): Promise<{ success: true } | { success: false; error: string }> => {
-      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
-      assertCanRemove?.();
       return withPipelineCrudTelemetry(
         { action: 'shared_delete', source: 'shared', hasPipelineId: true },
         async () => {
           try {
+            // A partial delete can also invalidate the Portal's cached rows.
             const { clearSharedPipelineListCache } =
               await import('../services/pipelines-service');
             try {
               await deleteSharedPipeline(request.remoteId, {
                 clearLinks: true,
-                ...(assertCanRemove && { assertCanRemove }),
               });
             } finally {
               clearSharedPipelineListCache();
@@ -2895,6 +2714,7 @@ export function registerPipelineHandlers(): void {
       | { success: false; error: string }
     > => {
       try {
+        // The share dialogs' pickers wait on this read (CAN-9628).
         const response = await withDialogReadBound((bound) =>
           listSharedOrganizations(
             { q: request.q, limit: request.limit },
@@ -2926,6 +2746,7 @@ export function registerPipelineHandlers(): void {
       | { success: false; error: string }
     > => {
       try {
+        // The share dialogs' pickers wait on this read (CAN-9628).
         const response = await withDialogReadBound((bound) =>
           listSharedTeams({ q: request.q, limit: request.limit }, bound),
         );
@@ -2944,6 +2765,29 @@ export function registerPipelineHandlers(): void {
       }
     },
   );
+  registerIpcHandler(
+    PIPELINE_CHANNELS.RESOLVE_ACTION,
+    (_, usesRef: string, repoPath?: string) => {
+      try {
+        return {
+          success: true,
+          data: resolveAction(usesRef, repoPath),
+        };
+      } catch (error) {
+        return { success: false, error: String(error) };
+      }
+    },
+  );
+  registerIpcHandler(PIPELINE_CHANNELS.LIST_ACTIONS, () => {
+    try {
+      return {
+        success: true,
+        data: listBuiltinActions(),
+      };
+    } catch (error) {
+      return { success: false, error: String(error) };
+    }
+  });
   registerIpcHandler(
     PIPELINE_CHANNELS.RESOLVE_PLUGIN_COLLECTIONS,
     async (
@@ -3144,6 +2988,12 @@ export function registerPipelineHandlers(): void {
       }
     },
   );
+  // Capability summary for every locally readable pipeline (CAN-2382).
+  // Powers the "Related pipelines" sections on skill/plugin detail pages and
+  // the "Related skills and plugins" section on the pipeline detail surface.
+  // Shared Cloud pipelines are deliberately excluded: summarizing them would
+  // require fetching every remote YAML, and unauthorized/unavailable items
+  // must never appear as recommendations.
   registerIpcHandler(
     PIPELINE_CHANNELS.LIST_CAPABILITY_REFS,
     async (
@@ -3195,6 +3045,8 @@ export function registerPipelineHandlers(): void {
 
         const cwd = request?.cwd;
         if (typeof cwd === 'string' && path.isAbsolute(cwd)) {
+          // Project discovery is best-effort: a missing or unreadable project
+          // pipelines directory must not fail the stored summaries.
           try {
             const projectInfos = await discoverProjectPipelines(cwd);
             for (const info of projectInfos) {
@@ -3218,7 +3070,9 @@ export function registerPipelineHandlers(): void {
                 capabilities: summarize(data.data.content),
               });
             }
-          } catch {}
+          } catch {
+            // Ignore project discovery failures.
+          }
         }
 
         return { success: true, data: { pipelines: entries } };
@@ -3230,6 +3084,8 @@ export function registerPipelineHandlers(): void {
       }
     },
   );
+  // CAN-9910: core-daemon reads and saves the model alias choices; main
+  // never reads or writes them in process.
   registerIpcHandler(
     PIPELINE_CHANNELS.LOAD_MODEL_ALIAS_PREFERENCES,
     async (
@@ -3291,6 +3147,8 @@ export function registerPipelineHandlers(): void {
       }
     },
   );
+  // CAN-9910: core-daemon saves the plugin collection preferences; main
+  // never writes them in process for this IPC.
   registerIpcHandler(
     PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES,
     async (
@@ -3347,6 +3205,8 @@ async function directoryExists(targetPath: string): Promise<boolean> {
 async function resolveStoredExecutionCwd(
   state: ExecutionState,
 ): Promise<string> {
+  // BOTS-49: a stored cwd in a custom Bot's folder is reused only for an
+  // active Bot and never through a link.
   return guardStoredBotPath(await findStoredExecutionCwd(state));
 }
 
@@ -3425,6 +3285,7 @@ async function buildReplayBaseBranchEnv(
   });
 }
 
+/** The desktop's own observers of an execution event; watchers settle apart. */
 function fanOutExecutionEvent(
   getWindow: () => BrowserWindow | null,
   event: ExecutionEvent,
@@ -3448,6 +3309,7 @@ function fanOutExecutionEvent(
   broadcastPipelineExecutionEvent(event);
 }
 
+/** An event an entry point reports itself rather than through the worker. */
 function emitExecutionEvent(
   getWindow: () => BrowserWindow | null,
   event: ExecutionEvent,
@@ -3480,15 +3342,23 @@ function pipelineExecutionFanOut(
   };
 }
 
+/** The nested pipeline executions an execution started. */
 export async function cancelPipelineExecutionFromMain(args: {
   executionId: string;
   getWindow: () => BrowserWindow | null;
 }): Promise<ExecutionState> {
+  // The local worker retires the execution tree's paused agents as Ledger
+  // owners, asks a live handle to stop, and takes the durable cancellation
+  // path, which force-finalizes a wedged run after its bounded window.
+  // The worker broadcasts the settled cancel to windows and watchers.
   return cancelPipelineThroughLocalWorker(args.executionId);
 }
 
 setPipelineExecutionFanOut(pipelineExecutionFanOut(() => null));
 
+// Renderer EXECUTE is also tunneled for Portal remote control, so `portal`
+// stays a foreground usage source here. Its recorded identity is still `user`:
+// `{ kind: 'portal' }` is only the direct Portal `runPipeline` command in main.
 const RENDERER_INITIATION_SOURCES: ReadonlySet<UsageInitiationSource> =
   new Set<UsageInitiationSource>(['user', 'app_advisor', 'portal']);
 
@@ -3536,6 +3406,9 @@ function sanitizeRendererExecuteOptions(
   if (options.planId !== undefined) {
     sanitized.planId = options.planId;
   }
+  // The renderer is always a foreground caller; background sources are set
+  // only by main's own trusted callers. App Advisor's global runs start in
+  // main, so a renderer global start is always a person's.
   if (
     options.initiationSource !== undefined &&
     isUsageInitiationSource(options.initiationSource) &&
@@ -3574,12 +3447,16 @@ function sanitizeRendererExecuteOptions(
   if (options.appAdvisorPipelineWatchers !== undefined) {
     sanitized.appAdvisorPipelineWatchers = options.appAdvisorPipelineWatchers;
   }
+  // Only a serialized owner is kept; main validates it against the saved
+  // owner and the account's memberships before the run starts.
   if (
     typeof options.requestedOwner === 'string' &&
     parseWorkspaceContext(options.requestedOwner) !== null
   ) {
     sanitized.requestedOwner = options.requestedOwner;
   }
+  // Identity is recorded from the sanitized usage source only; a renderer
+  // `initiator` or `agentOrigin` is never honored.
   sanitized.initiator =
     sanitized.initiationSource === 'app_advisor'
       ? { kind: 'app_advisor' }
@@ -3588,6 +3465,18 @@ function sanitizeRendererExecuteOptions(
   return sanitized;
 }
 
+/**
+ * Running a pipeline against a plan (`plan_ready`) counts as implicit approval
+ * of that plan. This is the single main-process choke point every trigger
+ * source funnels through (renderer EXECUTE, Portal/web `runPipeline`, and App
+ * Advisor `pipeline.run`), so approval/sync happens here instead of being
+ * duplicated across scattered renderer call sites.
+ *
+ * The write goes through `core.plan.update` as the pipeline plan writer. It
+ * no-ops when the plan id does not exist and only records the `plan_approved`
+ * usage event on the real `pending -> approved` transition, so re-approval is
+ * idempotent. Best-effort: a failure here must never fail the pipeline run.
+ */
 async function applyImplicitPlanApproval(args: {
   options: MainProcessExecutePipelineRequestOptions;
   executionId: string;
@@ -3595,6 +3484,11 @@ async function applyImplicitPlanApproval(args: {
   const { options, executionId } = args;
   const planId = options.planId ?? options.eventData?.plan_ready?.planId;
   const { projectId, worktreeId } = options;
+  // A run targets a plan when it carries a resolvable plan id AND is either a
+  // `plan_ready`-typed run (desktop renderer + App Advisor convention) or a
+  // Portal/web `runPipeline` call. Portal plan-ready commands now carry the
+  // trigger name as well as `planId`; the source fallback remains for older
+  // Portal commands and other plan-targeted dispatches.
   const targetsPlan =
     options.eventName === 'plan_ready' || options.initiationSource === 'portal';
   if (!targetsPlan || !planId || !projectId || !worktreeId) {
@@ -3615,6 +3509,9 @@ async function applyImplicitPlanApproval(args: {
       ...(initiationSource !== undefined ? { initiationSource } : {}),
     });
   } catch (error) {
+    // No worktree id is recorded here, honoring the app-diagnostics boundary;
+    // the plan id alone is enough to triage without crossing into worktree
+    // scope. The pipeline run itself already started successfully.
     getObservabilityService().recordAppDiagnostic({
       version: 1,
       timestamp: new Date().toISOString(),
@@ -3625,6 +3522,11 @@ async function applyImplicitPlanApproval(args: {
   }
 }
 
+/**
+ * `options` with each worktree it names by a saved, pre-UUID ID (the
+ * worktree's old name) named by its current ID. An ID that names no
+ * worktree is kept, so the start refuses it as before.
+ */
 function withCurrentWorktreeReferences(
   options: MainProcessExecutePipelineRequestOptions,
 ): MainProcessExecutePipelineRequestOptions {
@@ -3655,9 +3557,9 @@ interface StartPipelineExecutionArgs {
   onEvent?: ExecutionOptions['onEvent'];
   onStepOutput?: ExecutionOptions['onStepOutput'];
   executionReservationClaimed?: boolean;
-  slotId?: string;
 }
 
+/** Every caller's start: the renderer, Remote Control, automations, hooks. */
 export async function startPipelineExecutionFromMain(
   args: StartPipelineExecutionArgs,
 ): Promise<PipelineExecutionStartResult> {
@@ -3682,6 +3584,8 @@ async function startPipelineExecutionWithCurrentIds(
     const markerRefusal = markerRecoveryRefusal(args.options.pipelineId);
     if (markerRefusal) return markerRefusal;
   }
+  // CAN-7347: a deleted workflow never runs from a copy its caller still
+  // holds.
   if (
     isRemovedSavedDefinition(
       args.options.pipelineId,
@@ -3689,6 +3593,8 @@ async function startPipelineExecutionWithCurrentIds(
     )
   )
     return DEFINITION_REMOVED_REFUSAL;
+  // A global start is refused before any reservation, owner binding, scratch
+  // folder, or watcher exists, including when its owner checks can't read.
   const globalRefusal = await preflightGlobalStart(args.pipeline, args.options);
   if (globalRefusal)
     return {
@@ -3724,8 +3630,17 @@ async function startPipelineExecutionFromMainWithStartReservation(args: {
   onEvent?: ExecutionOptions['onEvent'];
   onStepOutput?: ExecutionOptions['onStepOutput'];
   executionReservationClaimed?: boolean;
-  slotId?: string;
 }): Promise<PipelineExecutionStartResult> {
+  // Cowork and App Advisor runs are always directory-scoped at their
+  // workspace root: without an explicit scope the executor infers `worktree`
+  // from projectId+worktreeId (`inferExecutionScope`), which would route the
+  // cowork `'home'` id or an App Advisor work-entry id into git worktree
+  // target resolution ("Worktree target ... no longer exists"). Forcing here
+  // covers every run source (renderer EXECUTE, portal, agent pipeline.run,
+  // execution chains) at one choke point; projectId/worktreeId stay on the
+  // options so `project_id`/`worktree_id` persist onto ExecutionState for
+  // listing and watchers. Worktree-only pipelines then fail the executor's
+  // own top-level scope gate with a scope error instead of a git one.
   const { options } = args;
   if (
     options.projectId !== undefined &&
@@ -3785,25 +3700,21 @@ function replayRefusal(error: unknown): ReplayRefusal {
   };
 }
 
-async function hasNoStoredRun(executionId: string): Promise<boolean> {
-  try {
-    return (await readStoredPipelineExecution(executionId)) === null;
-  } catch (error) {
-    reportMainAppError(error, { source: 'workflow_refused_run_read' });
-    return false;
-  }
-}
-
+/**
+ * Run a replay entry point's host side as a recovery control through core
+ * and the local worker (CAN-4141), keeping its `{ success }` result.
+ */
 async function replayThroughLocalWorker(
   control: PipelineControlRequest,
   replay: (secrets: RedeemedExecutionSecrets) => Promise<ReplayResult>,
-  brings: PipelineControlBrings = {},
-  newRun?: { executionId: string; origin: PipelineTurnOrigin },
+  /** Stays in the app for a run the daemon has (CAN-9910 S3). */
+  appOnly = false,
 ): Promise<ReplayResult> {
   try {
     const stored = await readStoredPipelineExecution(
       control.params.executionId,
     );
+    // A replay reads the definition's live supporting files.
     if (stored) {
       const refusal = await installRecoveryRefusal(stored.pipeline_id);
       if (refusal) return refusal;
@@ -3814,13 +3725,13 @@ async function replayThroughLocalWorker(
         const markerRefusal = markerRecoveryRefusal(stored.pipeline_id);
         if (markerRefusal) return markerRefusal;
       }
+      // CAN-7347: a retry or start-over of a deleted workflow's run.
       if (isRunOfRemovedSavedDefinition(stored))
         return DEFINITION_REMOVED_REFUSAL;
     }
     const secretBindings = await buildPipelineSecretBindings({
       workspaceId: stored?.project_id,
     });
-    if (newRun) await recordRunOrigin(newRun.executionId, newRun.origin);
     const { state } = await controlPipelineThroughLocalWorker(
       control,
       async (_control, _signal, secrets) => {
@@ -3830,20 +3741,15 @@ async function replayThroughLocalWorker(
       },
       'client',
       secretBindings,
-      brings,
+      appOnly,
     );
     return { success: true, data: state };
   } catch (error) {
-    if (
-      newRun &&
-      !isCanopyOutcomeUnknown(error) &&
-      (await hasNoStoredRun(newRun.executionId))
-    )
-      await forgetRefusedRunOrigin(newRun.executionId);
     return replayRefusal(error);
   }
 }
 
+/** Retry an execution's failed work in place, as a recovery control. */
 export async function retryPipelineExecutionFromMain(
   args: RetryPipelineExecutionArgs,
 ): Promise<ReplayResult> {
@@ -3862,10 +3768,21 @@ export async function retryPipelineExecutionFromMain(
       },
     },
     (secrets) => retryOnLocalWorker(args, secrets),
-    remoteControlBrings(args),
+    // A Remote Control command keeps its receipt and event forwarding.
+    Boolean(args.portalCommandId || args.onEvent || args.onStepOutput),
   );
 }
 
+/**
+ * Split PR lockdown for an app replay (retry, matrix job retry, rerun):
+ * these re-execute through the executor directly, bypassing the guarded
+ * `startPipelineExecutionFromMain` chokepoint, so the worktree check is
+ * applied here. Refuses while a split holds the run's worktree and, when it
+ * does not, keeps a Split PR from locking it until the returned release
+ * runs, which the caller does once the run has started (CAN-9910 S3, as the
+ * daemon path holds it). A run stored without a scope is a worktree run when
+ * it names one, as the executor infers it.
+ */
 function holdReplaySplitStarts(
   state: ExecutionState,
   operation: string,
@@ -3886,7 +3803,7 @@ async function retryOnLocalWorker(
   let releaseSplitStarts: (() => void) | undefined;
   try {
     const resourceGuard =
-      getResourceMonitorService().reservePipelineExecutionStart(executionId);
+      getResourceMonitorService().reservePipelineExecutionStart();
     releaseResourceGuard = (): void => resourceGuard.release();
 
     validateId(executionId, 'executionId');
@@ -3903,6 +3820,7 @@ async function retryOnLocalWorker(
       createMonitoredElectronExecutionRuntime(getWindow),
     );
     return await withReplayTargetRuntimeStartReservation(state, async () => {
+      // Held until the retried run has started.
       releaseSplitStarts = holdReplaySplitStarts(
         state,
         'retrying a workflow execution',
@@ -3914,10 +3832,12 @@ async function retryOnLocalWorker(
         state.project_id,
       );
       const authorization = await authorizePipelineReplay(state);
-      const preferenceEnv = await buildPipelinePreferenceEnv(
-        preferences,
-        state.project_id,
+      const agentTerminalMode = await shouldUsePipelineAgentTerminalMode(
+        getEffectivePipelinesMode(preferences),
       );
+      const preferenceEnv = await buildPipelinePreferenceEnv(preferences);
+      // CAN-9910: checked here and re-checked inside the executor under the
+      // execution write lock immediately before atomic state installation.
       const admitStart = (): void =>
         assertWorkflowRunNotHeldNow(state.pipeline_id, state.initiator);
       admitStart();
@@ -3925,6 +3845,7 @@ async function retryOnLocalWorker(
         cwd,
         ...authorization,
         admitStart,
+        agentTerminalMode,
         claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
         env: {
           ...pipelineRuntimeEnv.env,
@@ -3964,6 +3885,7 @@ async function retryOnLocalWorker(
   }
 }
 
+/** Retry a matrix job or chosen variants, as a recovery control. */
 export async function retryMatrixJobFromMain(args: {
   request: RetryMatrixJobRequest;
   getWindow: () => BrowserWindow | null;
@@ -4027,9 +3949,7 @@ async function retryMatrixJobOnLocalWorker(
   let releaseSplitStarts: (() => void) | undefined;
   try {
     const resourceGuard =
-      getResourceMonitorService().reservePipelineExecutionStart(
-        request.executionId,
-      );
+      getResourceMonitorService().reservePipelineExecutionStart();
     releaseResourceGuard = (): void => resourceGuard.release();
     reserveExecution(request.executionId);
     ownsReservation = true;
@@ -4040,6 +3960,7 @@ async function retryMatrixJobOnLocalWorker(
       createMonitoredElectronExecutionRuntime(getWindow),
     );
     return await withReplayTargetRuntimeStartReservation(state, async () => {
+      // Held until the retried job has started.
       releaseSplitStarts = holdReplaySplitStarts(
         state,
         'retrying a workflow matrix job',
@@ -4052,10 +3973,12 @@ async function retryMatrixJobOnLocalWorker(
         state.project_id,
       );
       const authorization = await authorizePipelineReplay(state);
-      const preferenceEnv = await buildPipelinePreferenceEnv(
-        preferences,
-        state.project_id,
+      const agentTerminalMode = await shouldUsePipelineAgentTerminalMode(
+        getEffectivePipelinesMode(preferences),
       );
+      const preferenceEnv = await buildPipelinePreferenceEnv(preferences);
+      // CAN-9910: checked here and re-checked inside the executor under the
+      // execution write lock immediately before atomic state installation.
       const admitStart = (): void =>
         assertWorkflowRunNotHeldNow(state.pipeline_id, state.initiator);
       admitStart();
@@ -4063,6 +3986,7 @@ async function retryMatrixJobOnLocalWorker(
         cwd,
         ...authorization,
         admitStart,
+        agentTerminalMode,
         claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
         env: {
           ...pipelineRuntimeEnv.env,
@@ -4089,6 +4013,10 @@ async function retryMatrixJobOnLocalWorker(
   }
 }
 
+/**
+ * Cancel one matrix variant as a recovery control. A paused run the cancel
+ * leaves ready to continue is resumed afterwards, as its own control.
+ */
 export async function cancelMatrixVariantFromMain(args: {
   request: CancelMatrixVariantRequest;
   getWindow: () => BrowserWindow | null;
@@ -4132,6 +4060,8 @@ export async function cancelMatrixVariantFromMain(args: {
     });
     return resumed.state;
   } catch (error) {
+    // The daemon already saved the pause. A refused Resume leaves that
+    // record and its owner intact, with no second write from this process.
     if (resumeAfterCancel) throw error;
     const resumable = structuredClone(cancelled);
     resumable.status = 'paused';
@@ -4148,6 +4078,10 @@ export async function cancelMatrixVariantFromMain(args: {
   }
 }
 
+/**
+ * The local worker's side of a variant cancel: a live run cancels it in
+ * place; otherwise the stored run records it (`stored`).
+ */
 async function cancelMatrixVariantOnLocalWorker(args: {
   request: CancelMatrixVariantRequest;
   getWindow: () => BrowserWindow | null;
@@ -4235,6 +4169,10 @@ async function cancelMatrixVariantOnLocalWorker(args: {
   return { outcome: 'updated', stored: true, state: cancelled };
 }
 
+/**
+ * A top-level global run works in its own scratch folder, ignoring any caller
+ * cwd; every other run needs the caller's cwd.
+ */
 function resolveExecutionStartCwd(
   options: MainProcessExecutePipelineRequestOptions,
   executionsDir: string,
@@ -4253,6 +4191,8 @@ function resolveExecutionStartCwd(
       throw new Error(
         "Project pipelines aren't available in a run with no project",
       );
+    // A run with no project resolves no project actions or pipelines, so a
+    // caller's project root is dropped along with its cwd.
     const globalOptions = {
       ...options,
       cwd: getGlobalExecutionWorkspaceDir(executionsDir, executionId),
@@ -4265,6 +4205,7 @@ function resolveExecutionStartCwd(
   return { ...options, cwd: options.cwd };
 }
 
+/** Who started a run when its trusted caller recorded no initiator. */
 function initiatorFromSource(
   source: UsageInitiationSource | undefined,
 ): PipelineExecutionInitiator {
@@ -4276,6 +4217,8 @@ function initiatorFromSource(
     case 'app_advisor':
       return { kind: 'app_advisor' };
     case 'automation':
+      // The automation service always records its own initiator; never
+      // invent an automation id here.
       logMainProcessWarn(
         '[pipelines] automation run started without an initiator; recording it as user',
       );
@@ -4285,6 +4228,12 @@ function initiatorFromSource(
   }
 }
 
+/**
+ * CAN-10644: whether `automationId` is a stored schedule that runs
+ * `pipelineId` in `projectId`'s Bot home and is that Bot's own
+ * (`botHomeScheduleRefusal`), of a workflow no other agent changed last
+ * (`botHomeWorkflowRefusal`).
+ */
 async function isBotHomeScheduleStart(
   automationId: string,
   projectId: string,
@@ -4313,6 +4262,7 @@ async function isBotHomeScheduleStart(
   );
 }
 
+/** Bind caller locators to trusted workspace roots before reading pipeline content. */
 async function resolvePipelineDispatchProject(
   options: MainProcessExecutePipelineRequestOptions & { cwd: string },
 ): Promise<string | undefined> {
@@ -4348,6 +4298,15 @@ async function resolvePipelineDispatchProject(
     )
       throw new Error('Inconsistent path');
     const repoPath = options.repoPath ? await realpath(options.repoPath) : cwd;
+    // CAN-10644: a custom Bot's home is no sidebar project. Only a
+    // schedule's own run of a saved workflow starts there: the initiator
+    // names a stored schedule that is this Bot's own home schedule of this
+    // workflow (`botHomeScheduleRefusal`, which the automations service also
+    // applies at save and run). A person's, Remote Control's, a hook's or an
+    // agent's start, another schedule's, and a workflow file read from the
+    // home, are refused below as before. A run that stays in that Bot's own
+    // guarded home is checked with no project target, as agent and skill
+    // context checks treat a Bot.
     const initiator = options.initiator;
     if (
       projectId &&
@@ -4422,12 +4381,10 @@ async function startPipelineExecutionFromMainInternal(args: {
   onEvent?: ExecutionOptions['onEvent'];
   onStepOutput?: ExecutionOptions['onStepOutput'];
   executionReservationClaimed?: boolean;
-  slotId?: string;
 }): Promise<PipelineExecutionStartResult> {
   let releaseResourceGuard: (() => void) | null = null;
   const executionId = args.options.executionId ?? createPipelineExecutionId();
   let releaseStartReservation = false;
-  let originRecorded = false;
   let sharedPipelineSource: SharedPipelineExecutionSource | undefined;
   try {
     if (args.executionReservationClaimed) {
@@ -4436,12 +4393,15 @@ async function startPipelineExecutionFromMainInternal(args: {
       }
       releaseStartReservation = true;
     } else {
-      if (!tryReserveExecution(executionId, 'pipeline-start', args.slotId)) {
+      if (!tryReserveExecution(executionId)) {
         throw new Error(`Execution "${executionId}" is already running`);
       }
       releaseStartReservation = true;
     }
 
+    // Split PR lockdown: refuse a worktree-scoped pipeline start while a split
+    // is in progress for that worktree. Non-worktree scopes and executions
+    // without a resolved worktree target are unaffected.
     if (
       args.options.scope === 'worktree' &&
       args.options.projectId &&
@@ -4455,9 +4415,7 @@ async function startPipelineExecutionFromMainInternal(args: {
     }
 
     const resourceGuard =
-      getResourceMonitorService().reservePipelineExecutionStart(
-        args.slotId ?? executionId,
-      );
+      getResourceMonitorService().reservePipelineExecutionStart();
     releaseResourceGuard = (): void => resourceGuard.release();
 
     const runtime = createMonitoredElectronExecutionRuntime(args.getWindow);
@@ -4475,16 +4433,19 @@ async function startPipelineExecutionFromMainInternal(args: {
       requireSentDefinition,
       definitionWorktreeId,
       personTakeover,
-      sendsPersonsMessage,
-      turnOrigin,
       ...executionOptions
     } = options;
+    // A share has no local document to check (CAN-7513).
     if (
       requestedExpectedRevision !== undefined &&
       sharedPipeline !== undefined
     ) {
       return { success: false, error: PIPELINE_REVISION_CHANGED_MESSAGE };
     }
+    // A run chosen against another worktree's copy of a project workflow
+    // runs that copy, checked as it is read (CAN-7513). It then runs as the
+    // definition, with no file of its own in this worktree, as a queued
+    // Home run does.
     const fromCheckout =
       definitionWorktreeId === undefined
         ? null
@@ -4526,7 +4487,11 @@ async function startPipelineExecutionFromMainInternal(args: {
       worktreeId: options.worktreeId,
       target: options.target,
     });
+    // A person's global run takes a saved or chosen owner, never the
+    // selected organization.
     const personGlobalStart = topLevelGlobal && isPersonStart(options);
+    // An automation with no project has no dispatch gate that knows its
+    // folder; its final authorization runs here once that folder exists.
     const globalAutomationRun =
       topLevelGlobal &&
       executionOptions.initiationSource === 'automation' &&
@@ -4548,6 +4513,8 @@ async function startPipelineExecutionFromMainInternal(args: {
       (executionOptions.pipelinePreferenceLocator?.type === 'stored' &&
         executionOptions.pipelinePreferenceLocator.source === 'curated') ||
       storedPipelineId?.startsWith('curated:') === true;
+    // A global run's definition is authorized against its owner once that is
+    // resolved below, never the selected navigation context.
     if (storedPipelineId !== undefined && !topLevelGlobal) {
       await assertStoredPipelineContext(storedPipelineId, targetProjectId);
       if (foregroundOrgDispatch && !storedCurated)
@@ -4555,6 +4522,9 @@ async function startPipelineExecutionFromMainInternal(args: {
     }
     let pipelineContent = fromCheckout?.pipeline ?? args.pipeline;
     let authorizedPipeline = args.pipeline;
+    // A checked copy keeps its own file's context: child workflows, assets
+    // and preferences resolve next to the file attached, and the run's
+    // worktree is only its working directory (CAN-7513).
     let pipelineFileDir: string | undefined =
       fromCheckout === null ? undefined : path.dirname(fromCheckout.filePath);
     let pipelinePreferenceLocator =
@@ -4584,6 +4554,8 @@ async function startPipelineExecutionFromMainInternal(args: {
       return { success: false, error: PIPELINE_REVISION_CHANGED_MESSAGE };
     }
     if (curatedId) {
+      // A curated run executes the revision core reads and validates, with
+      // the package that same read installed, never the caller's copy.
       const admitted = await admitCuratedRunDefinition(curatedId);
       const managed = admitted.managed;
       if (
@@ -4636,6 +4608,9 @@ async function startPipelineExecutionFromMainInternal(args: {
     }
 
     if (!curatedId && sharedPipeline) {
+      // A global run's owner is already known here: an agent's binding, or
+      // the person's choice, since a shared definition has no saved owner.
+      // Its definition is authorized against that owner, not navigation.
       const globalOwner = topLevelGlobal
         ? (executionOptions.executionContext ??
           (personGlobalStart ? requestedOwner : undefined))
@@ -4688,6 +4663,8 @@ async function startPipelineExecutionFromMainInternal(args: {
             },
             sharedPipeline.remoteId,
           ),
+          // A run with no project authorizes against no project, never an
+          // empty project id.
           options.scope === 'global' && !executionOptions.projectId
             ? { scope: 'global' }
             : {
@@ -4714,6 +4691,8 @@ async function startPipelineExecutionFromMainInternal(args: {
       );
     }
 
+    // A checked copy from another worktree is that worktree's project file:
+    // it is authorized as one, in the run's project (CAN-7513).
     if (fromCheckout !== null && fromCheckout.resource !== undefined) {
       if (args.options.projectId !== targetProjectId)
         throw new Error('Workflow unavailable (unsupported-target)');
@@ -4732,6 +4711,7 @@ async function startPipelineExecutionFromMainInternal(args: {
         try {
           await assertPipelineContext({ owner }, targetProjectId);
         } catch (error) {
+          // The owner is trusted here; an incompatible execution target is a context mismatch.
           if (
             error instanceof Error &&
             error.message === 'Workflow unavailable (unsupported-target)'
@@ -4760,6 +4740,9 @@ async function startPipelineExecutionFromMainInternal(args: {
         try {
           const { projectId, worktreeId } = args.options;
           if (!projectId) throw new Error('Missing target');
+          // A project-folder run has no worktree: its cwd, which its directory
+          // target must name, has to stay inside the project root authorized
+          // above.
           const { target } = args.options;
           const projectFolderRun =
             !worktreeId &&
@@ -4798,6 +4781,7 @@ async function startPipelineExecutionFromMainInternal(args: {
         }
       }
 
+      // One read: the bytes checked are the bytes that run (CAN-7513).
       const read = await readPipelineFileWithRevision(validated.data.filePath);
       if (
         expectedRevision !== undefined &&
@@ -4818,6 +4802,8 @@ async function startPipelineExecutionFromMainInternal(args: {
         executionResource?.owner ?? { shareScope: 'private' },
         {
           cwd: executionOptions.cwd,
+          // A checked copy's children resolve in its own checkout, as the
+          // executor resolves them from its source (CAN-7513).
           repoPath: fromCheckout?.sourceCwd ?? executionOptions.repoPath,
           getProjectPipelinesDirCandidates,
           pipelineId: executionOptions.pipelineId,
@@ -4833,9 +4819,15 @@ async function startPipelineExecutionFromMainInternal(args: {
         resources[0].provenance = executionResource.provenance;
       return resources;
     };
+    // Every top-level run records its owner. A foreground run with an
+    // organization owner, selected or derived, is authorized against it the
+    // way a background run is.
     const authorizeForegroundOrganizationRun = async (
       ownerContext: string,
     ): Promise<void> => {
+      // Foreground runs may contain a run-pipeline step with its own cwd or
+      // directory target. Those children are resolved at execution time; the
+      // persisted org context makes every replay reauthorize them afresh.
       const topLevelResources = runContextResources().filter(
         (resource) => resource.childPipeline === undefined,
       );
@@ -4861,6 +4853,8 @@ async function startPipelineExecutionFromMainInternal(args: {
         );
       executionOptions.allowUnverifiedForegroundChildren = true;
     };
+    // The automation's owner authorizes its definition and run-pipeline
+    // children in its own folder, as the dispatch gate does for a project run.
     const authorizeGlobalAutomationRun = async (
       ownerContext: string,
     ): Promise<void> => {
@@ -4892,6 +4886,8 @@ async function startPipelineExecutionFromMainInternal(args: {
           sharedPipeline,
         });
     const ownerResult = await resolveExecutionOwnerContext({
+      // A foreground dispatch in a selected organization binds to it; a
+      // global run keeps its saved or chosen owner instead.
       explicit:
         executionOptions.executionContext ??
         (foregroundOrgDispatch && !topLevelGlobal
@@ -4914,7 +4910,11 @@ async function startPipelineExecutionFromMainInternal(args: {
     if (!ownerContext)
       throw new Error(backgroundExecutionDeniedMessage('unsupported-target'));
     let admittedDocument: string | undefined;
-    let admittedStatePipelineId: string | undefined;
+    // A stored run executes the definition core validates, never the copy
+    // its caller sent; an id core doesn't know is an inline definition. Only
+    // a source main has itself loaded above opts out, never a caller's
+    // preference locator. A global run's definition is read for its owner,
+    // any other through the navigation context its start was checked in.
     if (
       !curatedId &&
       !sharedPipeline &&
@@ -4933,24 +4933,15 @@ async function startPipelineExecutionFromMainInternal(args: {
       if (admitted) {
         pipelineContent = admitted.pipeline;
         admittedDocument = admitted.definition.document;
-        if (admitted.definition.source === 'user') {
+        if (admitted.definition.source === 'user')
           userPipelineId = executionOptions.pipelineId;
-          admittedStatePipelineId = readPipelineLocalMetadata({
-            type: 'stored',
-            source: 'user',
-            value: userPipelineId,
-          }).statePipelineId;
-          const notReady = inlineRevisionRunRefusal(userPipelineId);
-          if (notReady !== undefined) throw new Error(notReady);
-          pipelinePreferenceLocator = {
-            type: 'stored',
-            source: 'user',
-            value: userPipelineId,
-          };
-        }
       } else if (requireSentDefinition === true) {
+        // A checked stored workflow that no longer exists doesn't run from
+        // the copy queued for it (CAN-7513).
         return { success: false, error: PIPELINE_REVISION_CHANGED_MESSAGE };
       } else if (
+        // A delete since the check above, as between a hook or automation's
+        // read of the workflow and this start.
         isRemovedSavedDefinition(
           executionOptions.pipelineId,
           executionOptions.pipelinePreferenceLocator,
@@ -4959,14 +4950,30 @@ async function startPipelineExecutionFromMainInternal(args: {
         throw new PipelineDefinitionRemovedError();
       }
     }
+    // CAN-10644: a run in a custom Bot's home is checked again here, on the
+    // definition core just admitted, which is what runs: the initiator still
+    // names this Bot's own home schedule of a workflow no other agent wrote
+    // last, and the definition runs no child workflow. The author is read
+    // after the admission: a write that lands before this read is refused
+    // by its new author, or by its pending marker while that author isn't
+    // recorded yet; a write after it doesn't change the admitted definition.
     if (
       options.projectId !== undefined &&
       isCustomBotProject(options.projectId) &&
       options.worktreeId === undefined
     ) {
+      // No other start names a custom Bot's project without a task: agents'
+      // `pipeline.run` refuses a Bot project, a run in a Bot's work entry
+      // names the entry, and the automations service sends only a sidebar
+      // Chat project to its project-folder runs. Retry and resume of an
+      // admitted run don't start here: they replay that run's snapshot,
+      // under its stored Bot path guard. Imported lazily, as the other
+      // automations reads here.
       const { BOT_HOME_START_REFUSAL, botHomeChildWorkflowRefusal } =
         await import('../automations/bot-home-schedule');
       const initiator = executionOptions.initiator;
+      // The dispatch check in `resolvePipelineDispatchProject` is an early
+      // filter; this check, on the admitted definition, is the one that holds.
       const startAllowed =
         executionOptions.initiationSource === 'automation' &&
         initiator?.kind === 'automation' &&
@@ -4983,6 +4990,8 @@ async function startPipelineExecutionFromMainInternal(args: {
         : BOT_HOME_START_REFUSAL;
       if (refusal !== null) return { success: false, error: refusal };
     }
+    // CAN-9550: asked of the text just admitted, before the run binds an
+    // owner or records anything (see `reviewHeldWorkflowRefusal`).
     if (userPipelineId !== undefined) {
       const held = await storedReviewHoldRefusal(userPipelineId);
       if (held !== undefined) return { success: false, error: held };
@@ -5002,6 +5011,9 @@ async function startPipelineExecutionFromMainInternal(args: {
           return { success: false, error: SCHEDULE_FAIL_CLOSED_RUN_MESSAGE };
       }
     }
+    // A run chosen at a revision runs only that revision: a project file was
+    // checked as it was read; a stored run is checked on the document core
+    // admitted, and an inline one has nothing to check (CAN-7513).
     if (
       expectedRevision !== undefined &&
       !pipelineFilePath &&
@@ -5010,6 +5022,8 @@ async function startPipelineExecutionFromMainInternal(args: {
     ) {
       return { success: false, error: PIPELINE_REVISION_CHANGED_MESSAGE };
     }
+    // The caller checked the definition it sent; one main admits in its
+    // place must be the same (CAN-7513).
     if (
       requireSentDefinition === true &&
       JSON.stringify(pipelineContent) !== JSON.stringify(args.pipeline)
@@ -5025,6 +5039,8 @@ async function startPipelineExecutionFromMainInternal(args: {
       if (!storedCurated) executionResource = resource;
     }
     if (foregroundSource && ownerContext.kind === 'organization') {
+      // The selected context is one the account is in; any other owner is
+      // checked before it is trusted.
       if (
         ownerResult.owner !== capturedExecutionContext &&
         !(await accountMayRunIn(ownerContext))
@@ -5035,6 +5051,9 @@ async function startPipelineExecutionFromMainInternal(args: {
     if (globalAutomationRun)
       await authorizeGlobalAutomationRun(ownerResult.owner);
     if (ownerResult.bindUserPipelineId !== undefined) {
+      // A person's first choice binds a legacy unowned pipeline once the run
+      // is authorized. The binding is an ownership decision, so it persists
+      // even if the start later fails.
       await bindUnownedUserPipeline(
         ownerResult.bindUserPipelineId,
         ownerResult.owner,
@@ -5049,6 +5068,9 @@ async function startPipelineExecutionFromMainInternal(args: {
       const markerRefusal = markerRecoveryRefusal(userPipelineId);
       if (markerRefusal) return markerRefusal;
     }
+    // CAN-7228: a person's takeover holds only for their own pipeline, at
+    // the stamp it was read with, when the definition admitted above is
+    // exactly the content they saved; any other write fails it.
     if (
       personTakeover !== undefined &&
       executionOptions.agentOrigin === undefined &&
@@ -5065,6 +5087,8 @@ async function startPipelineExecutionFromMainInternal(args: {
         personTakeover.botModeOrigins,
       );
     }
+    // A workflow assistant author is the person's, so neither this run nor a
+    // child run it starts depends on that chat.
     const initiatorChat =
       initiator.kind === 'agent' || initiator.kind === 'app_advisor'
         ? initiator.chat
@@ -5081,6 +5105,11 @@ async function startPipelineExecutionFromMainInternal(args: {
             }).agentAuthor,
           )
         : undefined;
+    // CAN-10162 R3(b): the Bots that started the run, beside its origin. A
+    // Bot chat's start carries its turn's set and its Bot; a run of an
+    // agent's workflow, the workflow author's; an automation's run, the set
+    // its caller passed. A start main sees from App Advisor without a chat
+    // (a renderer-routed one, R8) can't be placed, so it stores the floor.
     executionOptions.botModeOrigins = unionStoredBotModeOrigins(
       executionOptions.botModeOrigins,
       initiatorChat !== undefined
@@ -5090,16 +5119,13 @@ async function startPipelineExecutionFromMainInternal(args: {
           : undefined,
       authorBotModeOrigins(workflowAuthor),
     );
-    executionOptions.agentOrigin ??= initiatorChat ?? workflowAuthor?.chat;
-    if (
-      executionOptions.agentOrigin === undefined &&
-      executionOptions.botModeOrigins === undefined &&
-      sendsPersonsMessage?.(pipelineContent) === true
-    )
-      executionOptions.botModeOrigins = [];
     if (executionOptions.botModeOrigins === undefined)
       delete executionOptions.botModeOrigins;
+    executionOptions.agentOrigin ??= initiatorChat ?? workflowAuthor?.chat;
 
+    // Shared definitions are captured and authorized after fetching above. Project
+    // and curated sources can reload here, so refuse any changed definition
+    // before it reaches the executor with the old resource authorizations.
     if (
       (executionOptions.initiationSource === 'hook' ||
         executionOptions.initiationSource === 'automation') &&
@@ -5109,6 +5135,9 @@ async function startPipelineExecutionFromMainInternal(args: {
       throw new Error(backgroundExecutionDeniedMessage('unknown-provenance'));
     }
 
+    // CAN-5782: the installed package a timed `workflow`-only fire's
+    // approval was checked against, resolved under the schedule guard and
+    // run as resolved, so a reinstall after the check can't swap it.
     let approvedPackage:
       | {
           resolved: Awaited<
@@ -5116,6 +5145,10 @@ async function startPipelineExecutionFromMainInternal(args: {
           >;
         }
       | undefined;
+    // CAN-5782: an automation's run starts from the event the definition
+    // admitted here declares, chosen here, after the last replacement of
+    // `pipelineContent`, for timed fires and Run now alike. An agent's run
+    // names `dispatch` and is refused unless this definition declares it.
     if (executionOptions.initiationSource === 'automation') {
       const triggers = getTriggerTypes(pipelineContent.on);
       if (executionOptions.eventName !== undefined) {
@@ -5128,6 +5161,8 @@ async function startPipelineExecutionFromMainInternal(args: {
         if (event === 'unsupported')
           throw new ScheduledWorkflowRefusal(SCHEDULE_TRIGGER_REQUIRED_MESSAGE);
         if (event === 'workflow') {
+          // Only a saved copy a person approved runs a `workflow`-only
+          // definition on a schedule; a person's Run now runs what they see.
           if (sharedPipeline || curatedId)
             throw new ScheduledWorkflowRefusal(
               SCHEDULE_LIVE_SHARE_WORKFLOW_MESSAGE,
@@ -5139,6 +5174,8 @@ async function startPipelineExecutionFromMainInternal(args: {
             throw new ScheduledWorkflowRefusal(
               SCHEDULE_PROJECT_WORKFLOW_MESSAGE,
             );
+          // A bundled definition ships with the app and needs no stamp, as
+          // the scheduler's own check allows; anything else needs one.
           const timedFire =
             initiator.kind === 'automation' && initiator.background === true;
           const bundled =
@@ -5155,6 +5192,8 @@ async function startPipelineExecutionFromMainInternal(args: {
                   admittedDocument,
                 );
               approvedPackage = { resolved };
+              // The package the worker runs: an automation's own package
+              // comes first, as the start below passes it.
               return isPersonApprovedUserPipeline(
                 approvedId,
                 pipelineContent,
@@ -5162,6 +5201,8 @@ async function startPipelineExecutionFromMainInternal(args: {
               );
             }))
           )
+            // A person's approval names the workflow's own package; one an
+            // automation install brought isn't approvable yet.
             throw new ScheduledWorkflowRefusal(
               automationPipelinePackage
                 ? SCHEDULE_AUTOMATION_PACKAGE_WORKFLOW_MESSAGE
@@ -5181,6 +5222,8 @@ async function startPipelineExecutionFromMainInternal(args: {
     const pipelineRuntimeEnv = await resolvePipelineRuntimeEnv(
       executionOptions.projectId,
     );
+    // An installed package binds the document core admitted, so a store
+    // edit after admission never pairs it with another revision.
     const pipelinePackage = approvedPackage
       ? approvedPackage.resolved
       : !curatedId && !sharedPipeline && !pipelineFilePath
@@ -5189,35 +5232,31 @@ async function startPipelineExecutionFromMainInternal(args: {
             admittedDocument,
           )
         : undefined;
+    // Assets and the data dir resolve before the first step, so a missing
+    // required asset fails the start with a message naming it.
     const assetResolution = await resolvePipelineAssetExecutionOptions({
       pipeline: pipelineContent,
-      identity: {
-        ...pipelineAssetIdentity({
-          userPipelineId,
-          curatedId,
-          sharedPipeline,
-          projectPipelineSourcePath,
-          pipelinePreferenceLocator,
-        }),
-        ...(admittedStatePipelineId !== undefined
-          ? { statePipelineId: admittedStatePipelineId }
-          : {}),
-      },
+      identity: pipelineAssetIdentity({
+        userPipelineId,
+        curatedId,
+        sharedPipeline,
+        projectPipelineSourcePath,
+        pipelinePreferenceLocator,
+      }),
     });
     if (!assetResolution.ok) throw new Error(assetResolution.message);
     if (resourceContextSnapshot !== undefined)
       await assertPipelineContextSnapshot(resourceContextSnapshot);
-    await recordStartOrigin(executionId, initiator, turnOrigin);
-    originRecorded = true;
+    // Core records the run and dispatches its start to the local worker.
     const handle = await startPipelineThroughLocalWorker(pipelineContent, {
       ...executionOptions,
+      // The checked copy's own checkout and file, for its child workflows.
       ...(fromCheckout !== null
         ? {
             pipelineSource: {
               cwd: fromCheckout.sourceCwd,
               filePath: fromCheckout.filePath,
             },
-            definitionWorktreeId,
           }
         : {}),
       executionContext: ownerResult.owner,
@@ -5232,8 +5271,16 @@ async function startPipelineExecutionFromMainInternal(args: {
         sharedPipelinePackage ??
         curatedPipelinePackage ??
         pipelinePackage,
+      agentTerminalMode: await shouldUsePipelineAgentTerminalMode(
+        getEffectivePipelinesMode(preferences),
+      ),
       claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
       beforeStart: (state) => {
+        // Create the selected pipeline watcher in the background so dispatching
+        // the run (and its modal) is not blocked waiting on watcher setup. The
+        // execution state is persisted to disk before `beforeStart`, so the
+        // setup can resolve the execution; it runs concurrently with the
+        // pipeline and completes well before any non-trivial run finishes.
         void setupAppAdvisorPipelineWatchersForExecution({
           state,
           watcherSetups: executionOptions.appAdvisorPipelineWatchers,
@@ -5243,10 +5290,7 @@ async function startPipelineExecutionFromMainInternal(args: {
       },
       env: {
         ...pipelineRuntimeEnv.env,
-        ...(await buildPipelinePreferenceEnv(
-          preferences,
-          executionOptions.projectId,
-        )),
+        ...(await buildPipelinePreferenceEnv(preferences)),
         ...baseBranchEnv,
         ...(executionOptions.env ?? {}),
       },
@@ -5276,19 +5320,11 @@ async function startPipelineExecutionFromMainInternal(args: {
   } catch (error) {
     const sandboxErrorCode = sandboxAdmissionErrorCode(error);
     const errorCode = pipelineStartErrorCode(error, sandboxErrorCode);
-    const refused =
-      sandboxErrorCode !== undefined ||
-      errorCode === 'service_unavailable' ||
-      isOtherAppCopyRefusal(error) ||
-      isStoppedPipelineStart(error);
+    // A start that may run again takes a new execution, and its snapshot.
     if (
-      refused ||
-      (originRecorded &&
-        !isCanopyOutcomeUnknown(error) &&
-        (await hasNoStoredRun(executionId)))
+      (sandboxErrorCode || errorCode === 'service_unavailable') &&
+      sharedPipelineSource
     )
-      await forgetRefusedRunOrigin(executionId);
-    if (refused && sharedPipelineSource)
       await discardRefusedSharedSnapshot(
         sharedPipelineSource.cachedPipelinePath,
       );
@@ -5308,19 +5344,20 @@ async function startPipelineExecutionFromMainInternal(args: {
 type RerunPipelineExecutionArgs = {
   executionId: string;
   rerunExecutionId?: string;
-  turnChat?: PipelineAgentChatAddress;
   initiationSource?: 'user' | 'automation' | 'portal';
   getWindow: () => BrowserWindow | null;
   onEvent?: ExecutionOptions['onEvent'];
   onStepOutput?: ExecutionOptions['onStepOutput'];
 };
 
+/**
+ * Start an execution over as a new one, as a recovery control; core
+ * records the new execution's run.
+ */
 export async function rerunPipelineExecutionFromMain(
   args: RerunPipelineExecutionArgs,
 ): Promise<ReplayResult> {
   const { executionId } = args;
-  const rerunExecutionId = args.rerunExecutionId ?? randomUUID();
-  let origin: PipelineTurnOrigin;
   try {
     validateId(executionId, 'executionId');
     if (args.rerunExecutionId) {
@@ -5329,13 +5366,10 @@ export async function rerunPipelineExecutionFromMain(
         throw new Error('rerunExecutionId must differ from executionId');
       }
     }
-    origin = strictestOrigin(
-      await originOfRun(executionId),
-      args.turnChat ? await readTurnOrigin(args.turnChat) : 'local',
-    );
   } catch (error) {
     return { success: false, error: formatPipelineExecutionError(error) };
   }
+  const rerunExecutionId = args.rerunExecutionId ?? randomUUID();
   return replayThroughLocalWorker(
     {
       operation: 'worker.pipeline.execution.retry',
@@ -5350,11 +5384,11 @@ export async function rerunPipelineExecutionFromMain(
       },
     },
     (secrets) => rerunOnLocalWorker({ ...args, rerunExecutionId }, secrets),
-    remoteControlBrings({
-      onEvent: args.onEvent,
-      onStepOutput: args.onStepOutput,
-    }),
-    { executionId: rerunExecutionId, origin },
+    // A start over of a run the daemon has goes there too (CAN-9910 P1-G8);
+    // a Remote Control command keeps its receipt and event forwarding.
+    Boolean(
+      args.initiationSource === 'portal' || args.onEvent || args.onStepOutput,
+    ),
   );
 }
 
@@ -5376,11 +5410,8 @@ async function rerunOnLocalWorker(
   let rerunExecutionId: string | undefined;
   let releaseSplitStarts: (() => void) | undefined;
   try {
-    const reservedRerunExecutionId = args.rerunExecutionId ?? randomUUID();
     const resourceGuard =
-      getResourceMonitorService().reservePipelineExecutionStart(
-        reservedRerunExecutionId,
-      );
+      getResourceMonitorService().reservePipelineExecutionStart();
     releaseResourceGuard = (): void => resourceGuard.release();
 
     const { runtime, state } = await loadExecutionForReplay(
@@ -5388,6 +5419,7 @@ async function rerunOnLocalWorker(
       createMonitoredElectronExecutionRuntime(getWindow),
     );
     return await withReplayTargetRuntimeStartReservation(state, async () => {
+      // Held until the rerun has started.
       releaseSplitStarts = holdReplaySplitStarts(
         state,
         'starting over a workflow execution',
@@ -5398,13 +5430,16 @@ async function rerunOnLocalWorker(
       const pipelineRuntimeEnv = await resolvePipelineRuntimeEnv(
         state.project_id,
       );
+      const reservedRerunExecutionId = args.rerunExecutionId ?? randomUUID();
       reserveExecution(reservedRerunExecutionId);
       rerunExecutionId = reservedRerunExecutionId;
       const authorization = await authorizePipelineReplay(state);
-      const preferenceEnv = await buildPipelinePreferenceEnv(
-        preferences,
-        state.project_id,
+      const agentTerminalMode = await shouldUsePipelineAgentTerminalMode(
+        getEffectivePipelinesMode(preferences),
       );
+      const preferenceEnv = await buildPipelinePreferenceEnv(preferences);
+      // CAN-9910: checked here and re-checked inside the executor under the
+      // execution write lock immediately before atomic state installation.
       const admitStart = (): void =>
         assertWorkflowRunNotHeldNow(state.pipeline_id, state.initiator);
       admitStart();
@@ -5412,6 +5447,7 @@ async function rerunOnLocalWorker(
         cwd,
         ...authorization,
         admitStart,
+        agentTerminalMode,
         claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
         env: {
           ...pipelineRuntimeEnv.env,
@@ -5457,6 +5493,8 @@ export function registerExecutionHandlers(
   getWindow: () => BrowserWindow | null,
 ): void {
   setPipelineExecutionFanOut(pipelineExecutionFanOut(getWindow));
+  // CAN-9910 run-advisor S1: a watch that writes nothing follows the
+  // daemon's snapshot of the run it took over until that settles.
   getPipelineAdvisorService().setHandoverFollow((executionId, watchWindow) => {
     const { executionsDir } = createElectronExecutionRuntime();
     followPipelineAdvisorInDaemon({
@@ -5468,19 +5506,31 @@ export function registerExecutionHandlers(
   registerIpcHandler(
     PIPELINE_CHANNELS.EXECUTE,
     async (
-      _event,
+      event: Pick<IpcMainInvokeEvent, 'sender'> | null | undefined,
       pipeline: Pipeline,
       options: ExecutePipelineRequestOptions & PipelineRunLocationRequest,
     ) => {
+      // CAN-6187: a run with an execution target starts in the cloud, or is
+      // refused; it never falls back to running on this computer.
       if (options.targetId !== undefined) {
         const { startCloudPipelineRun } = await import('./cloud-pipeline-runs');
         return startCloudPipelineRun(options);
       }
-      return startPipelineExecutionFromMain({
-        pipeline,
-        options: sanitizeRendererExecuteOptions(options),
-        getWindow,
-      });
+      // CAN-9910 P1: the remote-control bridge's start stays in process
+      // (CAN-8398); every other start goes to the daemon.
+      const context: DaemonPipelineRouteContext = {
+        remoteControl:
+          event !== null &&
+          event !== undefined &&
+          resolveRemoteBridgeSender(event.sender) !== null,
+      };
+      return withDaemonPipelineRoute(context, () =>
+        startPipelineExecutionFromMain({
+          pipeline,
+          options: sanitizeRendererExecuteOptions(options),
+          getWindow,
+        }),
+      );
     },
   );
 
@@ -5580,9 +5630,13 @@ export function registerExecutionHandlers(
     async (_event, queueId: string) => {
       try {
         validateId(queueId, 'queueId');
-        const { cancelQueuedHookPipeline } =
+        const { cancelQueuedHookPipeline, listQueuedHookPipelines } =
           await import('../lib/hook-pipeline');
-        if (!(await cancelQueuedHookPipeline(queueId)))
+        const queued = listQueuedHookPipelines().some(
+          (entry): boolean => entry.queueId === queueId,
+        );
+        const cancelled = await cancelQueuedHookPipeline(queueId);
+        if (!cancelled && queued)
           throw new Error(
             'This workflow already started; stop the run itself.',
           );
@@ -5593,6 +5647,9 @@ export function registerExecutionHandlers(
     },
   );
 
+  // CAN-9910 W623: core-daemon writes the hook queue and answers the list
+  // from its ledger (only entries still queued, so no phantom files). No
+  // in-process fallback: an unavailable daemon is an error.
   registerIpcHandler(PIPELINE_CHANNELS.LIST_QUEUED_EXECUTIONS, async () => {
     try {
       const { listQueuedPipelineExecutions } =
@@ -5633,6 +5690,8 @@ export function registerExecutionHandlers(
             data: withPipelineTransientRetryState(state),
           };
         }
+        // daemon doesn't hold this run; fall back in-process so a run main
+        // started before the daemon is never invisible.
         const inProcessState = await loadExecutionState(
           executionId,
           createElectronExecutionRuntime().executionsDir,
@@ -5649,6 +5708,10 @@ export function registerExecutionHandlers(
     },
   );
 
+  // Worktree-scoped reads for hosted controllers (CAN-5985): the Portal
+  // pipeline services, addressed by project and worktree IDs, never a host
+  // path. Read-only; a missing or foreign run is the service's not-found.
+  // Without a worktree, the project's default one, as `portal.pipeline.list`.
   registerIpcHandler(
     PIPELINE_CHANNELS.LIST_FOR_WORKTREE,
     async (
@@ -5672,9 +5735,15 @@ export function registerExecutionHandlers(
         projectId: target.workspaceLocalId,
         worktreeId: target.worktreeLocalId,
       });
+      // The daemon scanned this checkout itself when it answers complete or
+      // reports its scan partial (refused by checkout confinement or excluded
+      // roots, cut at its bounds, or failed). Main never rescans such a
+      // checkout: that would read past the daemon's root and exclusion checks.
       const partial =
         daemon.served && daemon.data.projectDiscoveryPartial === true;
       if (daemon.served && (daemon.data.complete === true || partial)) {
+        // Authoritative scope miss or worktree mismatch: never fall back to a
+        // live write-granted scan.
         if (
           daemon.data.worktreeId === null ||
           daemon.data.worktreeId !== target.worktreeLocalId
@@ -5686,10 +5755,14 @@ export function registerExecutionHandlers(
           ...(partial ? { truncated: true } : {}),
         };
       }
+      // Daemon unserved, split-worker, or legacy (missing `complete`): use the
+      // strictly side-effect-free compatibility reader.
       return listPipelinesForWorktreeReadOnlyFallback(target);
     },
   );
 
+  // One pipeline's detail for browser controllers (CAN-5985): the read
+  // `portal.pipeline.get` runs, addressed by project and optional worktree.
   registerIpcHandler(
     PIPELINE_CHANNELS.GET_FOR_WORKTREE,
     async (
@@ -5702,6 +5775,9 @@ export function registerExecutionHandlers(
         request.pipelineId.length > 0 &&
         !isSharedPipelineLocalId(request.pipelineId)
       ) {
+        // Validate locator before the daemon call so invalid ids fall through to
+        // getPipeline, which throws RemoteControlServiceError('invalid_payload')
+        // — the same error the in-process path gives.
         let locatorValid = true;
         try {
           validatePipelineDefinitionLocator(request.pipelineId, 'pipelineId');
@@ -5709,6 +5785,9 @@ export function registerExecutionHandlers(
           locatorValid = false;
         }
         if (locatorValid) {
+          // Ownership gate: skip the daemon for a foreign project or worktreeId
+          // that in-process getPipeline would also reject. This keeps parity
+          // with the in-process path's resolvePipelineDefinitionTarget check.
           const { resolveWorktreeScope } =
             await import('../services/pipelines-service');
           if (await resolveWorktreeScope(scope.projectId, scope.worktreeId)) {
@@ -5721,6 +5800,9 @@ export function registerExecutionHandlers(
                   : { worktreeId: scope.worktreeId }),
               });
               if (daemon.served && daemon.found) {
+                // Apply the same context gate the in-process path applies:
+                // filterStoredPipelineContexts throws contextMismatch for a user
+                // pipeline installed for a different project.
                 const allowed = await filterStoredPipelineContexts(
                   [{ id: request.pipelineId }],
                   scope.projectId,
@@ -5732,11 +5814,20 @@ export function registerExecutionHandlers(
                     parsePipelineText(daemon.data.document),
                   );
                 }
+                // Filtered out: fall through to getPipeline which throws
+                // contextMismatch via assertStoredPipelineContext.
               }
-            } catch {}
+              // !daemon.found: fall through to in-process discovery (may apply
+              // different rules: extensions, symlinks, path normalization).
+              // !daemon.served: fall back in-process on all platforms.
+            } catch {
+              // Unexpected daemon error; fall through to in-process getPipeline.
+            }
           }
+          // Unknown project/worktree: fall through — getPipeline returns not_found.
         }
       }
+      // The service validates the locator and reports a missing pipeline.
       const { getPipeline } = await import('../services/pipelines-service');
       return getPipeline({
         pipelineId: request.pipelineId,
@@ -5812,6 +5903,8 @@ export function registerExecutionHandlers(
 
   registerIpcHandler(PIPELINE_CHANNELS.LIST_EXECUTIONS, async () => {
     try {
+      // Daemon and Electron main read the same pipeline-executions directory.
+      // Use the daemon result when served; fall back to in-process otherwise.
       const daemon = await listPipelineExecutionSummariesInDaemon();
       if (daemon.served) {
         return {
@@ -5838,6 +5931,8 @@ export function registerExecutionHandlers(
       }
       try {
         validateId(executionId, 'executionId');
+        // A run main watches keeps its turn here until the watcher handover
+        // (CAN-9910 run-advisor S2), so it has one snapshot writer.
         if (getPipelineAdvisorService().isWatching(executionId)) {
           return {
             success: true,
@@ -5848,6 +5943,7 @@ export function registerExecutionHandlers(
             }),
           };
         }
+        // Every other run's turn is core-daemon's: it writes the snapshot.
         const { executionsDir } = createElectronExecutionRuntime();
         return {
           success: true,
@@ -5932,6 +6028,9 @@ export function registerExecutionHandlers(
       }
       return withPipelineExecutionVisibilityWrite(executionId, async () => {
         try {
+          // Main writes active or reserved runs: the daemon's owner fence
+          // refuses a fresh write on them. Settle any older daemon request
+          // before main's local write so it cannot overwrite a newer choice.
           if (hasActiveExecution(executionId)) {
             await reconcilePendingPipelineExecutionVisibilityInDaemon(
               executionId,
@@ -5947,6 +6046,10 @@ export function registerExecutionHandlers(
                 data: daemon.data.execution,
               };
             }
+            // The daemon settled the key without writing. Main writes only a
+            // run it now holds (reserved or started since the check above);
+            // the store's owner fence admits that write under the
+            // cross-process lock. Any other run is not main's to write.
             if (daemon.served && !hasActiveExecution(executionId)) {
               return {
                 success: false,
@@ -5956,6 +6059,7 @@ export function registerExecutionHandlers(
                     : `Execution "${executionId}" not found`,
               };
             }
+            // !daemon.served: fall back in-process before dispatch.
           }
           const state = await setExecutionHidden(
             executionId,
@@ -6003,6 +6107,8 @@ export function registerExecutionHandlers(
           );
           if (daemon.served) {
             if ('error' in daemon) {
+              // If the execution wasn't found by the daemon, fall through to
+              // the in-process read to cover runs main started before the daemon.
               if (daemon.code !== 'core.pipeline.executionNotFound') {
                 return { success: false, error: daemon.error };
               }
@@ -6025,6 +6131,7 @@ export function registerExecutionHandlers(
               };
             }
           }
+          // !daemon.served or executionNotFound: fall back in-process.
         }
         const state =
           active?.getState() ??
@@ -6110,6 +6217,7 @@ export function registerExecutionHandlers(
 
       try {
         const format = options?.format === 'text' ? 'text' : 'lines';
+        // Preserve process-local generation for active positioned writers in Electron main.
         if (getStepLogGeneration(resolvedPath) === undefined) {
           const daemon = await readPipelineStepLogInDaemon(
             { kind: 'relativePath' as const, relativePath },
@@ -6118,7 +6226,10 @@ export function registerExecutionHandlers(
           if (daemon.served) {
             return { success: true, data: daemon.data };
           }
+          // !daemon.served: fall back in-process on all platforms.
         }
+        // `lines` stays the default for every existing reader; `text` adds the
+        // byte-exact snapshot the log catch-up reconciliation joins against.
         const data = await readStepLogFile(resolvedPath, { format });
         return { success: true, data };
       } catch (error) {

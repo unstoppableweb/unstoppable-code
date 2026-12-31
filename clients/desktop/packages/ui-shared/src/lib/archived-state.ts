@@ -15,6 +15,11 @@ export function getArchivedContainerStateDescription(
     : `Removed on ${formattedExpiresAt} unless you restore or archive it first.`;
 }
 
+/**
+ * Case-insensitive substring match used by the "Archived and deleted"
+ * overviews to filter rows by the search box. `query` must already be
+ * trimmed and lower-cased; an empty query matches everything.
+ */
 export function matchesArchivedQuery(
   query: string,
   ...fields: (string | undefined)[]

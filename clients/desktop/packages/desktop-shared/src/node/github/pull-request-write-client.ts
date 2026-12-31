@@ -3,6 +3,7 @@ import { GitHubBrokerError } from '@canopy/core-runtime/node/github/broker/error
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 import type { GitHubPullRequestOctokit } from './pull-request-client';
 
+/** The pull request writes the daemon serves (CAN-4109, CAN-9912). */
 export type GitHubPullRequestWriteOperation =
   | 'core.pullRequest.create'
   | 'core.pullRequest.update'
@@ -12,8 +13,10 @@ export type GitHubPullRequestWriteOperation =
   | 'core.pullRequest.labels.replace'
   | 'core.pullRequest.reviewers.request';
 
+/** One request the write client sends; the host adds the credential. */
 export interface GitHubWriteRequest {
   readonly method: 'GET' | 'POST' | 'PATCH' | 'PUT';
+  /** The path below the API root, its parameters already encoded. */
   readonly path: string;
   readonly body?: Readonly<Record<string, unknown>>;
 }
@@ -36,6 +39,7 @@ type Route =
   | 'issues.setLabels'
   | 'graphql.mergeQueueState';
 
+/** Each write's calls, and nothing else. */
 const ROUTES: Readonly<
   Record<GitHubPullRequestWriteOperation, ReadonlySet<Route>>
 > = {
@@ -60,6 +64,11 @@ const ROUTES: Readonly<
   ]),
 };
 
+/**
+ * sha256 of the merge policy's merge queue state query, the only GraphQL
+ * document a write may send (G1). Any other text, the enqueue mutation
+ * included, is refused.
+ */
 export const MERGE_QUEUE_STATE_QUERY_SHA256 =
   'a68b634ed7c167e100fe4cfbfecbf382c7f9690346095999d5b340e8972ef3ab';
 
@@ -95,6 +104,7 @@ function pullNumber(value: unknown): number {
   return value;
 }
 
+/** Whether `value` holds a space, a control character or DEL. */
 function hasControlOrSpace(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
@@ -103,6 +113,11 @@ function hasControlOrSpace(value: string): boolean {
   return false;
 }
 
+/**
+ * One path segment as GitHub's own client encodes it: `encodeURIComponent`,
+ * then `!`, `'`, `(`, `)` and `*` as well, so every segment the broker's route
+ * list checks is unreserved characters or percent-encoded octets.
+ */
 function pathSegment(value: string): string {
   return encodeURIComponent(value).replace(
     /[!'()*]/g,
@@ -110,6 +125,12 @@ function pathSegment(value: string): string {
   );
 }
 
+/**
+ * A branch name Git and GitHub accept, without anything that could leave its
+ * one path segment: no `..`, no component that starts with `.`, no backslash,
+ * no `%` (so nothing arrives pre-encoded), no control characters, no empty
+ * component.
+ */
 function branch(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -159,6 +180,7 @@ function optionalText(
   return typeof value === 'string' || value === null ? value : undefined;
 }
 
+/** A pull request's number and page, as create and list answer with it. */
 function locator(
   value: unknown,
   route: string,
@@ -172,6 +194,7 @@ function locator(
   return { number: value.number, html_url: value.html_url };
 }
 
+/** Octokit's RequestError shape, which the shared writer's checks read. */
 class GitHubWriteResponseError extends Error {
   readonly status: number;
   readonly response: GitHubWriteResponse;
@@ -192,6 +215,12 @@ class GitHubWriteResponseError extends Error {
   }
 }
 
+/**
+ * The daemon's GitHub client for the pull request writes (CAN-4109, G2): each
+ * of the shared writer's calls is one fixed method and path, allowed only for
+ * the operations that make it. Owner, repository, number and branch are
+ * checked and encoded before anything is sent; nothing else is constructible.
+ */
 export function createGitHubPullRequestWriteClient(options: {
   readonly operation: GitHubPullRequestWriteOperation;
   readonly send: (request: GitHubWriteRequest) => Promise<GitHubWriteResponse>;
@@ -203,6 +232,8 @@ export function createGitHubPullRequestWriteClient(options: {
         `The daemon does not send ${route} for ${options.operation}.`,
       );
   };
+  // Any status of 300 or more is refused, a redirect included: nothing is
+  // followed, and each route reads only the members its caller uses.
   const call = async <T>(
     request: GitHubWriteRequest,
     read: (data: unknown) => T,

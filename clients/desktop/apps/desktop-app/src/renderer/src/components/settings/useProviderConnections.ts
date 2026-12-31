@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -21,7 +20,6 @@ import type {
 import { subscribePreferencesUpdated } from '@/lib/preferences-events';
 import { useClaudeAuthStatus } from '@/hooks/useClaudeAuthStatus';
 import { useCodexAuthStatus } from '@/hooks/useCodexAuthStatus';
-import { copilotRefusalOf } from '@/hooks/useCopilotRefusal';
 import type { OrgModelGateway } from '@/hooks/useOrgModelGateway';
 import {
   antigravitySignInState,
@@ -33,30 +31,62 @@ import {
 import { useAccountProxyStatus } from '@/stores/accountProxyStore';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 
+/**
+ * Whether each provider on Settings, Providers is connected, for the page's
+ * two lists. `undefined` means not read yet: the page leaves that row out
+ * until it knows which list it belongs in, so no row starts in one list and
+ * jumps to the other.
+ */
 export interface ProviderConnections {
   readonly claude: boolean | undefined;
   readonly codex: boolean | undefined;
+  /** `supported` is whether this computer can run the provider at all. */
   readonly cursor: ManagedConnection<HarnessCursorStatus> | undefined;
   readonly copilot: ManagedConnection<HarnessCopilotStatus> | undefined;
   readonly opencode: ManagedConnection<HarnessOpenCodeStatus> | undefined;
   readonly antigravity: boolean | undefined;
+  /**
+   * What the page read about Antigravity, for its row to start on: whether
+   * the person withdrew this app's access, and the CLI's status when that
+   * read answered. `undefined` until the setting has been read.
+   */
   readonly antigravityRead:
     | {
         readonly disconnected: boolean;
+        /** `null` when the read failed or the computer can't run the CLI. */
         readonly runtime: HarnessAntigravityRuntimeStatus | null;
       }
     | undefined;
   readonly ollama: boolean | undefined;
+  /**
+   * Ollama's status as the page read it, and as Ollama has published it
+   * since, for its install row to start on. `undefined` until the read
+   * answers, and when it failed.
+   */
   readonly ollamaState: OllamaState | undefined;
   readonly accountProxy: boolean | undefined;
+  /**
+   * A read this hook runs is still unanswered, for a provider this computer
+   * may show. The page holds its lists until this clears, so the rows land
+   * together instead of one read at a time.
+   */
   readonly pending: boolean;
+  /**
+   * How many rows the unanswered reads may still add, so the skeleton that
+   * stands in for the lists has about their number of rows from its first
+   * frame.
+   */
   readonly unreadRows: number;
-  readonly readCopilot: () => void;
 }
 
+/** A provider this app installs and connects itself. */
 export interface ManagedConnection<Status = unknown> {
   readonly supported: boolean;
   readonly connected: boolean;
+  /**
+   * The status the page read, for the provider's row to start on. Missing
+   * when the read failed.
+   */
   readonly status?: Status;
 }
 
@@ -65,20 +95,23 @@ const UNREAD_MANAGED: ManagedConnection<never> = {
   connected: false,
 };
 
-const REFUSED_MANAGED: ManagedConnection<never> = {
-  supported: true,
-  connected: false,
-};
-
+/** What the reads this hook runs itself have answered so far. */
 interface ProbedConnections {
   readonly cursor?: ManagedConnection<HarnessCursorStatus>;
   readonly copilot?: ManagedConnection<HarnessCopilotStatus>;
   readonly opencode?: ManagedConnection<HarnessOpenCodeStatus>;
   readonly antigravityDisconnected?: boolean;
   readonly ollama?: boolean;
+  /** `undefined` again once a status read has failed. */
   readonly ollamaState?: OllamaState | undefined;
 }
 
+/**
+ * The last answers, kept while the app runs. The page opens on them and
+ * reads again, so only the first visit waits for the reads; a later visit
+ * shows its rows at once and moves a row only if its connection changed
+ * meanwhile (Daniil, 2026-11-26).
+ */
 let lastProbed: ProbedConnections = {};
 
 interface ManagedStatus {
@@ -97,12 +130,17 @@ function managedConnection<Status extends ManagedStatus>(
   };
 }
 
+/** A sign-in status that keeps its last answer while it is checked again. */
 function useLastKnown(value: boolean | undefined): boolean | undefined {
   const last = useRef(value);
   if (value !== undefined) last.current = value;
   return last.current;
 }
 
+/**
+ * Whether Ollama is set up on this computer: a usable install, or a server
+ * that answers on the configured port.
+ */
 function ollamaSetUp(state: OllamaState): boolean {
   return (
     state.installation.ready ||
@@ -111,11 +149,16 @@ function ollamaSetUp(state: OllamaState): boolean {
   );
 }
 
+/**
+ * How a read reports its answer: kept for the app's lifetime (`lastProbed`)
+ * and shown while the effect that asked is still the current one.
+ */
 function probeAnswers(
   setProbed: Dispatch<SetStateAction<ProbedConnections>>,
   isCurrent: () => boolean,
 ): {
   readonly answer: (next: ProbedConnections) => void;
+  /** A read that failed is reported, then answered with `next`. */
   readonly failed: (next: ProbedConnections) => (cause: unknown) => void;
 } {
   const answer = (next: ProbedConnections): void => {
@@ -133,9 +176,26 @@ function probeAnswers(
   };
 }
 
+/**
+ * Reads which providers are connected when the page opens, and again when a
+ * provider row reports that its connection changed (the local preferences
+ * broadcast a row sends once its connect or disconnect has finished). It
+ * does not follow the computer's own preference changes, which can arrive
+ * while a row is still setting a provider up: moving the row to the other
+ * list then would unmount it and cancel that setup.
+ *
+ * Each provider is read on its own, through the client its row reads
+ * through, so the row can start on the answer. A failed read counts as not
+ * connected.
+ */
 export function useProviderConnections({
   antigravityHostSupported,
 }: {
+  /**
+   * Whether this computer runs the Antigravity CLI, from the page's own
+   * check (one read per window); `undefined` until it answers. Its status
+   * is read only once this is `true`.
+   */
   readonly antigravityHostSupported: boolean | undefined;
 }): ProviderConnections {
   const harness = useOptionalCanopyClient()?.harnessSetup;
@@ -144,6 +204,8 @@ export function useProviderConnections({
   useEffect(() => {
     let current = true;
     const { answer, failed } = probeAnswers(setProbed, () => current);
+    // Statuses Ollama has published to this effect. A read that was asked
+    // before one of them answers with older news, so its answer is dropped.
     let ollamaPublished = 0;
     const read = (): void => {
       void window.api
@@ -160,6 +222,11 @@ export function useProviderConnections({
           answer({ cursor: managedConnection(status) });
         })
         .catch(failed({ cursor: UNREAD_MANAGED }));
+      void Promise.resolve(harness?.copilot.status())
+        .then((status) => {
+          answer({ copilot: managedConnection(status) });
+        })
+        .catch(failed({ copilot: UNREAD_MANAGED }));
       void Promise.resolve(harness?.opencode.status())
         .then((status) => {
           answer({ opencode: managedConnection(status) });
@@ -178,12 +245,16 @@ export function useProviderConnections({
           .catch((cause: unknown) => {
             reportClientAppError(cause);
             if (superseded()) return;
+            // Not connected, and nothing known about its install: the row
+            // must not act on the status an earlier read left behind.
             answer({ ollama: false, ollamaState: undefined });
           });
       }
     };
     read();
     const off = subscribePreferencesUpdated(read);
+    // Choosing or detecting an install in Ollama's own dialog saves no
+    // preference, so the row follows Ollama's status as it is published.
     const offOllama = isOllamaSupportedOnPlatform()
       ? window.api.onOllamaStatus((state) => {
           ollamaPublished += 1;
@@ -197,38 +268,12 @@ export function useProviderConnections({
     };
   }, [harness]);
 
-  const [copilotRound, setCopilotRound] = useState(0);
-  const readCopilot = useCallback(
-    (): void => setCopilotRound((round) => round + 1),
-    [],
-  );
+  // Antigravity's CLI is read on its own: the page's host check answers a
+  // moment after the page opens, and that answer must not send the other
+  // providers' reads a second time.
   useEffect(() => {
-    let current = true;
-    const { answer } = probeAnswers(setProbed, () => current);
-    const read = (): void => {
-      void Promise.resolve(harness?.copilot.status())
-        .then((status) => {
-          answer({ copilot: managedConnection(status) });
-        })
-        .catch((cause: unknown) => {
-          reportClientAppError(cause);
-          answer({
-            copilot:
-              copilotRefusalOf(cause) === undefined
-                ? UNREAD_MANAGED
-                : REFUSED_MANAGED,
-          });
-        });
-    };
-    read();
-    const off = subscribePreferencesUpdated(read);
-    return (): void => {
-      current = false;
-      off();
-    };
-  }, [harness, copilotRound]);
-
-  useEffect(() => {
+    // Only on a computer that can run the CLI, by the page's own host
+    // check: an unsupported computer is never asked for its status.
     if (antigravityHostSupported !== true) return undefined;
     const read = (): void => {
       void readAntigravityRuntimeStatus(harness?.antigravity);
@@ -239,6 +284,7 @@ export function useProviderConnections({
       if (status.phase === 'installed' && status.managed)
         recordAntigravityInstall(status);
     });
+    // Sign-in can install the managed CLI even if authentication later fails.
     const offExit = window.api.authTerminal.onExit(({ provider }) => {
       if (provider === 'antigravity') read();
     });
@@ -249,6 +295,8 @@ export function useProviderConnections({
     };
   }, [antigravityHostSupported, harness]);
 
+  // Claude's and Codex's rows follow their sign-in status as it is. The page
+  // holds their dialogs, so a row changing lists closes nothing.
   const claudeStatus = useClaudeAuthStatus();
   const codexStatus = useCodexAuthStatus();
   const claude = useLastKnown(claudeStatus?.authenticated);
@@ -258,6 +306,7 @@ export function useProviderConnections({
   );
   const proxy = useAccountProxyStatus();
   const { cursor, copilot, opencode } = probed;
+  // Settled as "no CLI" once the computer is known not to run it.
   const runtimeStatus = useAntigravityRuntimeStatus((state) => state.status);
   const antigravityRuntime =
     antigravityHostSupported === true
@@ -305,25 +354,35 @@ export function useProviderConnections({
       !antigravitySettled ||
       (isOllamaSupportedOnPlatform() && probed.ollama === undefined),
     unreadRows:
+      // Cursor brings Grok's row with it.
       (cursor === undefined ? 2 : 0) +
       (copilot === undefined ? 1 : 0) +
       (opencode === undefined ? 1 : 0),
-    readCopilot,
   };
 }
 
+/** A gateway's key, by the gateway it was read for. */
 const lastGatewayReady = new Map<string, boolean>();
 
 function gatewayKey(gateway: OrgModelGateway): string {
   return `${gateway.organizationId}\n${gateway.gatewayId ?? ''}\n${gateway.baseUrl}`;
 }
 
+/**
+ * The id a gateway's readiness goes by: its organization, and for an owner's
+ * gateway in a list its gateway too (CAN-10012).
+ */
 export function gatewayReadinessId(gateway: OrgModelGateway): string {
   return gateway.gatewayId
     ? `${gateway.organizationId}:${gateway.gatewayId}`
     : gateway.organizationId;
 }
 
+/**
+ * Whether this computer holds a working key for each AI gateway, by
+ * {@link gatewayReadinessId}; a gateway is missing from the record until its key has
+ * been read. Reads again when a gateway's key changes.
+ */
 export function useGatewayKeyReadiness(
   gateways: readonly OrgModelGateway[],
 ): Readonly<Record<string, boolean>> {
@@ -336,6 +395,8 @@ export function useGatewayKeyReadiness(
       }),
     [],
   );
+  // The list is a new array each render; its ids and addresses are what the
+  // read depends on.
   const key = gateways.map(gatewayKey).join('\n\n');
   const gatewaysRef = useRef(gateways);
   gatewaysRef.current = gateways;
@@ -375,6 +436,8 @@ export function useGatewayKeyReadiness(
       current = false;
     };
   }, [key, changes]);
+  // A gateway read on an earlier visit shows on its last answer while it is
+  // read again, as the providers do.
   const known: Record<string, boolean> = {};
   for (const gateway of gateways) {
     const last = lastGatewayReady.get(gatewayKey(gateway));
@@ -383,6 +446,7 @@ export function useGatewayKeyReadiness(
   return { ...known, ...ready };
 }
 
+/** The providers Settings, Providers lists besides Claude and Codex. */
 export interface OfferedProviders {
   readonly cursor: boolean;
   readonly copilot: boolean;
@@ -392,6 +456,12 @@ export interface OfferedProviders {
   readonly accountProxy: boolean;
 }
 
+/**
+ * Which providers this computer can run, with their connections: the one
+ * answer the Providers page builds its rows from and Settings search offers
+ * them by. A provider on a platform that cannot run it, or whose support has
+ * not been read yet, is not offered.
+ */
 export function useOfferedProviders(): {
   readonly connections: ProviderConnections;
   readonly offered: OfferedProviders;
@@ -403,6 +473,7 @@ export function useOfferedProviders(): {
   return {
     connections,
     offered: {
+      // `undefined` is a read not answered yet.
       cursor: connections.cursor?.supported === true,
       copilot:
         connections.copilot !== undefined &&

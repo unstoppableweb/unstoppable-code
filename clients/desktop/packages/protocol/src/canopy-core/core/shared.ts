@@ -28,6 +28,7 @@ const KeyedRetryDirectiveSchema = z.discriminatedUnion('kind', [
   CanopyRetryDirectiveSchema.options[3],
 ]);
 
+/** Error payload for inherent operations: `same_request` is the only replay. */
 export function inherentOperationErrorSchema<
   const Codes extends readonly [CanopyOperationCode, ...CanopyOperationCode[]],
 >(codes: Codes): z.ZodType<CanopyErrorPayload> {
@@ -37,6 +38,7 @@ export function inherentOperationErrorSchema<
   });
 }
 
+/** Error payload for keyed operations: `same_idempotency_key` is the only replay. */
 export function keyedOperationErrorSchema<
   const Codes extends readonly [CanopyOperationCode, ...CanopyOperationCode[]],
 >(codes: Codes): z.ZodType<CanopyErrorPayload> {

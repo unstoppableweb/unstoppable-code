@@ -21,6 +21,12 @@ interface VariableInsertDropdownProps {
   ownerDocument?: Document;
 }
 
+/**
+ * Inserts a template variable. The list is the shared `Menu`, so it
+ * places, flips and dismisses like every menu: the arrows (also from the
+ * trigger), Home and End move over the rows and skip unavailable ones, and
+ * Escape closes it and returns focus to the trigger.
+ */
 export function VariableInsertDropdown({
   variables,
   onInsert,

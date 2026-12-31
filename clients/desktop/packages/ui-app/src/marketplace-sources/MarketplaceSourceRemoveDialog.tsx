@@ -21,6 +21,7 @@ export interface MarketplaceSourceRemoveDialogProps {
   readonly restoreFocusRef?: RefObject<HTMLElement | null>;
 }
 
+/** The same accessible removal confirmation in new and retained source views. */
 export function MarketplaceSourceRemoveDialog({
   title,
   message,

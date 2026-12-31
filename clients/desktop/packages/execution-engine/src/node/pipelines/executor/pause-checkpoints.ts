@@ -112,6 +112,8 @@ export function applyPauseResponses(
   }
 
   const selectedIds = new Set(selected.map(({ checkpoint }) => checkpoint.id));
+  // A child's input answered here clears only its own reason on the step;
+  // the child's other pauses stay offered (CAN-6868).
   const childCheckpointIds = new Set<string>();
   const answeredChildReasons = new Set<string>();
   const selectedJobIds = new Set<string>();
@@ -122,6 +124,8 @@ export function applyPauseResponses(
     if (childPause !== undefined) {
       if (step.child_pause_reason_id !== undefined)
         answeredChildReasons.add(step.child_pause_reason_id);
+      // The child's own pause: its run-pipeline step resumes the same child
+      // with the answer, which the child checks and keeps as its own.
       step.child_pause_responses = [
         {
           checkpoint_id: childPause.id,

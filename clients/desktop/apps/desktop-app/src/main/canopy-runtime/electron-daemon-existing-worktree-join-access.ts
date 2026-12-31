@@ -23,6 +23,12 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/**
+ * Electron main's daemon access client for
+ * `core.workspace.existingWorktreeJoinOptions.list` (CAN-9912).
+ *
+ * IPC and App Advisor use this route on macOS, Linux, and Windows.
+ */
 export const DAEMON_EXISTING_WORKTREE_JOIN_OPTIONS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {

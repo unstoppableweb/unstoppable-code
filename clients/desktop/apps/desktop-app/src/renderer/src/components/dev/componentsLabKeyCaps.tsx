@@ -36,6 +36,10 @@ function ShortcutField({
   );
 }
 
+/**
+ * Key caps on their own line and nested in the controls that draw them: the
+ * search field, the tooltip and the button.
+ */
 export function KeyCapsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

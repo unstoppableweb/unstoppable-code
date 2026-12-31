@@ -11,13 +11,33 @@ import {
 } from '@/lib/composerShortcutRequests';
 
 export interface ComposerShortcutRequestsOptions {
+  /**
+   * The identity this composer answers to. Pass null while the composer
+   * cannot be addressed (no active chat, hidden panel, ...) so requests aimed
+   * at a sibling composer are ignored.
+   */
   target: ComposerShortcutScope | null;
+  /** Invoked on ⌥T. Should match the effort control's own click handler. */
   onCycleEffort: () => void;
+  /**
+   * ⌃M went down / came back up (after `heldMs`). Omit both where the
+   * composer has no voice dictation, so the chord stays unclaimed.
+   */
   onDictationPress?: () => void;
   onDictationRelease?: (heldMs: number) => void;
+  /** False while the controls are disabled; requests become no-ops. */
   enabled: boolean;
 }
 
+/**
+ * Subscribes a composer to its ⌥ shortcut requests (ECW-7984 follow-up) and
+ * returns the ⌥M open signal to hand to `ModelPicker`.
+ *
+ * Several composers can be mounted at once (split panels, the Pipeline
+ * Assistant drawer), so every request is matched against `target` before it
+ * is acted on — a broadcast would fire every mounted picker at once, which is
+ * exactly the fan-out defect the ⌘U attachment shortcut was fixed for.
+ */
 export function useComposerShortcutRequests({
   target,
   onCycleEffort,
@@ -46,6 +66,7 @@ export function useComposerShortcutRequests({
     }
 
     function handleOpenModelPicker(event: Event): void {
+      // `CustomEvent.detail` is `any`; the scope guards below narrow it.
       const detail: unknown =
         event instanceof CustomEvent ? event.detail : null;
       if (!addressesThisComposer(detail)) {
@@ -56,6 +77,7 @@ export function useComposerShortcutRequests({
     }
 
     function handleCycleEffort(event: Event): void {
+      // `CustomEvent.detail` is `any`; the scope guards below narrow it.
       const detail: unknown =
         event instanceof CustomEvent ? event.detail : null;
       if (!addressesThisComposer(detail)) {
@@ -66,6 +88,7 @@ export function useComposerShortcutRequests({
     }
 
     function handleDictationPress(event: Event): void {
+      // `CustomEvent.detail` is `any`; the scope guards below narrow it.
       const detail: unknown =
         event instanceof CustomEvent ? event.detail : null;
       if (!onDictationPress || !addressesThisComposer(detail)) {

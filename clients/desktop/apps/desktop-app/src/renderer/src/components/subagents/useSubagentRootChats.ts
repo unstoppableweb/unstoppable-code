@@ -64,6 +64,7 @@ interface RootChatsStoreSnapshot {
 interface MutableRootChatsRecord {
   readonly key: string;
   readonly scope: SubagentHostScope;
+  /** A cloud scope: main holds none of its delegates (CAN-7133). */
   readonly cloud: boolean;
   readonly paired: boolean;
   readonly listeners: Set<() => void>;
@@ -240,6 +241,7 @@ async function readRoots(record: MutableRootChatsRecord): Promise<void> {
     return;
   }
   if (record.cloud || record.paired) {
+    // Cloud and paired roots do not query local main-process delegates.
     record.snapshot = { ...record.snapshot, roots: [], loading: false };
     publish(record);
     return;
@@ -311,6 +313,12 @@ function acquireRoots(scope: SubagentHostScope): () => void {
 
 const EMPTY_PROCESSES: readonly BackgroundProcess[] = [];
 
+/**
+ * A cloud root's delegates: the ones on its own cards (CAN-7133). A card
+ * keeps its first state, so a delegate counts live only by a snapshot the
+ * window already holds for that chat, and only one no older than its newest
+ * card, as the tree reads it; nothing here starts a read.
+ */
 interface CloudRootDelegates {
   readonly total: number;
   readonly live: number;
@@ -321,6 +329,7 @@ function cloudRootDelegates(
   scope: SubagentHostScope,
   tab: ChatTab,
 ): CloudRootDelegates | undefined {
+  // An evicted transcript's own cards are kept with its summary.
   const runs = Object.entries(ownDelegationRunsOf(tab));
   if (runs.length === 0) return undefined;
   const held = heldCloudDelegationSnapshots({ ...scope, chatId: tab.id });
@@ -332,6 +341,7 @@ function cloudRootDelegates(
   return { total: runs.length, live };
 }
 
+/** What the held cloud snapshots add to a scope's root counts, as a key. */
 function heldCloudLiveKey(
   scope: SubagentHostScope,
   tabs: readonly ChatTab[],
@@ -341,6 +351,7 @@ function heldCloudLiveKey(
     .join('\n');
 }
 
+/** A root's workflow runs: by dir here, by ids on a paired computer. */
 function rootWorkflowLocations(
   scope: SubagentHostScope,
   tab: Exclude<ChatTab, { kind: 'file' }>,
@@ -367,6 +378,7 @@ function toRootChatSummary(
 ): readonly SubagentRootChatSummary[] {
   const cloud = isWebCoreScope(scope.projectId);
   const paired = isPairedComputerId(scope.projectId);
+  // A background Claude task is live while its process is queued or running.
   const backgroundStatuses = new Map(
     processes.map((process) => [
       `${process.chatId}\u0000${process.toolUseId}`,
@@ -480,6 +492,7 @@ function forgetClosedRoots(scopeKey: string, rootIds: readonly string[]): void {
   for (const rootId of rootIds) forgetSubagentDrafts(rootId);
 }
 
+/** Lists open root chats with managed or provider-native subagents (D4). */
 export function useSubagentRootChats(
   scope: SubagentHostScope,
   options: UseSubagentRootChatsOptions,
@@ -585,6 +598,8 @@ export function useSubagentRootChats(
         : EMPTY_PROCESSES,
   );
   const rootChats = useMemo((): readonly SubagentRootChatSummary[] => {
+    // Summaries read the workflow run cache and the held cloud snapshots; a
+    // new version of either recounts them.
     void workflowCacheVersion;
     void heldLiveKey;
     return enabled && loaded.hydrated

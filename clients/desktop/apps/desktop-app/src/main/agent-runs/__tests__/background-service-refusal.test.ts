@@ -1,26 +1,3 @@
-/**
- * @jest-environment-options {"releaseFinishedTests": true}
- */
-import type * as CancelRouteModule from '../../lib/daemon-operation-cancel-route';
-import type * as StartedServiceModule from '../../canopy-runtime/__tests__/message-login-started-service';
-import { registerDaemonClaudeTerminalBotScopeGolden } from '../../terminal/__tests__/daemon-claude-terminal-bot-scope-suite';
-import { registerDaemonClaudeTerminalHookRouteGolden } from '../../terminal/__tests__/daemon-claude-terminal-hook-route-suite';
-import { registerDaemonWorkflowChatRouteSuite } from '../../canopy-runtime/__tests__/daemon-workflow-chat-route-suite';
-import { registerDaemonDelegationSessionSuite } from './daemon-delegation-session-suite';
-import { registerDaemonSubagentRoute } from './daemon-subagent-run-suite';
-import { registerPullRequestReviewRefusalSuite } from '../../lib/__tests__/pull-request-review-refusal-suite';
-import {
-  describeDaemonModelDefault,
-  describeDaemonOwnModelDefault,
-} from '../../canopy-runtime/__tests__/daemon-model-default-suite';
-import {
-  describeDaemonOwnTurnCredentialAnswers,
-  describeDaemonTurnCredentialIssuer,
-} from '../../canopy-runtime/__tests__/daemon-turn-credentials-suite';
-import {
-  describeDaemonCustodyVouch,
-  describeTurnCredentialVouch,
-} from '../../canopy-runtime/__tests__/turn-credential-vouch-suite';
 import {
   OperationLedgerError,
   RemoteOperationService,
@@ -39,37 +16,16 @@ import {
 } from '../background-service-refusal';
 import type { currentSecurityPolicy } from '../background-service-refusal';
 import { TurnWorkerUnavailableError } from '../turn-runs';
-import type { PreferencesData } from '@canopy/desktop-shared/types';
-import { DEFAULT_PREFERENCES } from '@canopy/desktop-shared/node/preferences/defaults';
-import { registerManagedDelegationUnavailableSuite } from '../../app-advisor/__tests__/managed-delegation-unavailable-suite';
 import { registerSkillShareNudgeClientSuite } from '../../agents/__tests__/skill-share-nudge-client-suite';
 import { registerSkillSuggestionClientSuite } from '../../skill-suggestions/__tests__/skill-suggestion-client-suite';
-import { registerSkillSuggestionScanSuite } from '../../skill-suggestions/__tests__/skill-suggestion-scan-suite';
-import { registerComposerPayerSuite } from '@/stores/chat/web-core/__tests__/composer-payer-suite';
-import { registerAutomationChatSendSuite } from '../../automations/__tests__/automation-chat-send-suite';
-import { registerPairedScheduleLimitSuite } from '../../automations/__tests__/paired-schedule-limit-suite';
-import { registerAgentMessageBotRecordSuite } from '../../canopy-runtime/__tests__/agent-message-bot-record-suite';
-import { registerClaudeLoginRecordSuite } from '../../canopy-runtime/__tests__/claude-login-record-suite';
-import { registerSpeechModelProxyRouteSuite } from '../../canopy-runtime/__tests__/speech-model-proxy-route-suite';
-import { registerDaemonHostSendPayerSuite } from '../../canopy-runtime/__tests__/daemon-host-send-payer-suite';
-import { registerCodexOwnKeySuite } from '../../canopy-runtime/__tests__/codex-own-key-suite';
-import { registerShellOwnKeySuite } from '../../canopy-runtime/__tests__/shell-own-key-suite';
-import { registerHookSendConnectionSuite } from '../../canopy-runtime/__tests__/hook-send-connection-suite';
-import { registerHookTurnToolsSuite } from '../../canopy-runtime/__tests__/hook-turn-tools-suite';
-import { registerTrustedHostSendConnectionSuite } from '../../canopy-runtime/__tests__/trusted-host-send-connection-suite';
-import { registerDaemonSendPayerRouteSuite } from '../../canopy-runtime/__tests__/daemon-send-payer-route-suite';
-import { registerDaemonTurnAccountChoiceSuite } from '../../canopy-runtime/__tests__/daemon-turn-account-choice-suite';
-import { registerRemoteQueueChangesSuite } from '../../canopy-runtime/__tests__/remote-queue-changes-suite';
 
-jest.mock('../../canopy-runtime/daemon-message-login', () =>
-  jest
-    .requireActual<typeof StartedServiceModule>(
-      '../../canopy-runtime/__tests__/message-login-started-service',
-    )
-    .messageLoginWithStartedService(
-      jest.requireActual('../../canopy-runtime/daemon-message-login'),
-    ),
-);
+/*
+ * CAN-6986, fixed forward (SWAN, 3 Dec 13:32 GMT): a send whose turn no
+ * background service could admit is refused before anything is saved, with
+ * the composer's sentence, and parked like a gateway refusal so Try again
+ * never sends it twice. Only that refusal reads this way, never another
+ * ledger failure.
+ */
 
 async function lateAdmission(): Promise<unknown> {
   const remote = new RemoteOperationService({
@@ -97,12 +53,6 @@ async function lateAdmission(): Promise<unknown> {
     remote.close();
   }
 }
-
-registerRemoteQueueChangesSuite();
-registerDaemonSendPayerRouteSuite();
-registerTrustedHostSendConnectionSuite();
-registerHookSendConnectionSuite();
-registerHookTurnToolsSuite();
 
 describe('a send no background service could admit (CAN-6986)', () => {
   it('reads the late owner connection through the turn start failure', async () => {
@@ -158,12 +108,6 @@ describe('a send no background service could admit (CAN-6986)', () => {
 });
 
 describe('a send checks the background service before saving (CAN-6986)', () => {
-  afterEach(() => {
-    jest.dontMock('../../canopy-runtime/core-operation-adapter');
-    jest.dontMock('../../canopy-runtime/electron-daemon-health');
-    jest.resetModules();
-  });
-
   it('refuses within the admission deadline when the owner connection never comes while the service may not run, sending nothing', async () => {
     const transport = jest.fn(
       (): Promise<OperationLedgerTransport> =>
@@ -321,59 +265,6 @@ describe('a send checks the background service before saving (CAN-6986)', () => 
   });
 });
 
-describe('a cancel sent to the background service (CAN-10760)', () => {
-  const MOCKED = [
-    '../../canopy-runtime/electron-daemon-access',
-    '../../canopy-runtime/electron-daemon-health',
-    '../../pipelines/daemon-pipeline-owner',
-  ];
-
-  afterEach(() => {
-    for (const path of MOCKED) jest.dontMock(path);
-    jest.resetModules();
-  });
-
-  it('is refused while the app cannot claim the service, and goes out on a new connection once it can', async () => {
-    const manifest = { has: (): boolean => false };
-    const unproven = { name: 'before the claim', manifest };
-    const proven = { name: 'after the claim', manifest };
-    const get = jest.fn(
-      (_caller: unknown, _signal: unknown, options?: object) =>
-        Promise.resolve({ client: options ? proven : unproven }),
-    );
-    const claim = jest
-      .fn(() => Promise.resolve())
-      .mockRejectedValueOnce(new Error('The claim was refused.'));
-    jest.resetModules();
-    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
-      getElectronDaemonConnections: (): object => ({ get }),
-      getElectronDaemonFilesContext: (): Promise<object> =>
-        Promise.resolve({ authorityId: 'authority' }),
-    }));
-    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
-      getElectronDaemonHealth: (): object => ({
-        setConsumerEnabled: (): void => undefined,
-      }),
-    }));
-    jest.doMock('../../pipelines/daemon-pipeline-owner', () => ({
-      ensureDaemonPipelineOwnerSettlement: claim,
-      setDaemonPipelineOwnerScopeHandler: (): void => undefined,
-    }));
-    const { daemonOperationCancelClient } = jest.requireActual<
-      typeof CancelRouteModule
-    >('../../lib/daemon-operation-cancel-route');
-
-    await expect(daemonOperationCancelClient()).rejects.toMatchObject({
-      payload: {
-        kind: 'unavailable',
-        message: 'Operations cannot be cancelled right now. Try again.',
-      },
-    });
-    await expect(daemonOperationCancelClient()).resolves.toBe(proven);
-    expect(claim).toHaveBeenCalledTimes(2);
-  });
-});
-
 describe('a scheduled run waits for the background service to take admissions (CAN-10252)', () => {
   it('is ready only while health is ok and a live ledger read answers', async () => {
     const live: boolean[] = [];
@@ -395,6 +286,7 @@ describe('a scheduled run waits for the background service to take admissions (C
       }),
     ).toBe(true);
     expect(live).toEqual([true]);
+    // The reconnect window: the ledger's own refusal reads as not ready.
     const refusal = await lateAdmission();
     if (!(refusal instanceof Error)) throw new Error('The ledger admitted.');
     expect(
@@ -412,39 +304,5 @@ describe('a scheduled run waits for the background service to take admissions (C
   });
 });
 
-let preferences: PreferencesData = DEFAULT_PREFERENCES;
-registerDaemonDelegationSessionSuite();
-
-registerManagedDelegationUnavailableSuite({
-  read: () => Promise.resolve(preferences),
-  save: (patch) => {
-    preferences = { ...preferences, ...patch };
-    return Promise.resolve();
-  },
-});
 registerSkillShareNudgeClientSuite();
 registerSkillSuggestionClientSuite();
-registerSkillSuggestionScanSuite();
-registerDaemonSubagentRoute();
-registerPullRequestReviewRefusalSuite();
-
-registerDaemonClaudeTerminalHookRouteGolden();
-registerDaemonClaudeTerminalBotScopeGolden();
-registerDaemonWorkflowChatRouteSuite();
-
-registerDaemonHostSendPayerSuite();
-registerShellOwnKeySuite();
-registerCodexOwnKeySuite();
-registerAgentMessageBotRecordSuite();
-registerAutomationChatSendSuite();
-registerPairedScheduleLimitSuite();
-describeDaemonTurnCredentialIssuer();
-describeTurnCredentialVouch();
-registerDaemonTurnAccountChoiceSuite();
-registerClaudeLoginRecordSuite();
-registerSpeechModelProxyRouteSuite();
-registerComposerPayerSuite();
-describeDaemonModelDefault();
-describeDaemonOwnModelDefault();
-describeDaemonOwnTurnCredentialAnswers();
-describeDaemonCustodyVouch();

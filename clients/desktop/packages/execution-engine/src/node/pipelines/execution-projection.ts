@@ -30,15 +30,23 @@ import type {
   StepResult,
 } from '../../types/pipeline';
 
+/*
+ * Absolute host paths in error text: POSIX and home-relative paths not
+ * inside a word or URL, Windows drive paths, and UNC shares. Errors carry
+ * them verbatim from the host (an ENOENT names the file), and host paths
+ * never cross this boundary.
+ */
 const HOST_PATH_PATTERN =
   /(?<![\w.:/~-])~?\/[^\s'"`<>|)\]},;]+|\b[A-Za-z]:\\[^\s'"`<>|)\]},;]*|\\\\[^\s'"`<>|)\]},;]+/g;
 
+/** Error text a client may see: host paths replaced, then bounded. */
 export function portableErrorText(text: string): string {
   return text
     .replace(HOST_PATH_PATTERN, '<path>')
     .slice(0, WORKER_PIPELINE_ERROR_MAX_LENGTH);
 }
 
+/** Where a run's definition came from, by its preference locator. */
 export function definitionSourceOf(
   locator: ExecutionState['pipeline_preference_locator'],
 ): WorkerPipelineExecution['definitionSource'] {
@@ -47,6 +55,7 @@ export function definitionSourceOf(
   return locator.type === 'shared' ? 'shared' : 'project';
 }
 
+/** The run's owner as the summary carries it; one that isn't a context is `null`. */
 function ownerOf(state: ExecutionState): string | null {
   const owner = state.execution_context;
   return owner !== undefined && parseWorkspaceContext(owner) !== null
@@ -87,6 +96,12 @@ export function projectPipelineExecution(
     error: state.error === undefined ? null : portableErrorText(state.error),
   };
 }
+
+/*
+ * The detail projection (CAN-6117). Each mapping below is exhaustive over the
+ * executor's own union, so a value the executor gains fails to compile here
+ * until the protocol enum names it too.
+ */
 
 type ReasonKind = PipelineStatusReason['kind'];
 type ReasonCode = PipelineStatusReason['code'];
@@ -153,6 +168,7 @@ const HARNESSES: { readonly [K in Harness]: K } = {
   opencode: 'opencode',
 } satisfies Record<Harness, NonNullable<WorkerPipelineStatusReason['harness']>>;
 
+/** A stored time as the wire spells it; `null` when absent or unreadable. */
 function timeOf(value: string | undefined): string | null {
   if (value === undefined) return null;
   const time = Date.parse(value);
@@ -207,6 +223,7 @@ function projectStep(
   };
 }
 
+/** A variant's values when the wire schema admits them within the size limit, else `null`. */
 function matrixOf(
   values: Record<string, unknown> | undefined,
 ): WorkerPipelineVariantDetail['matrix'] {
@@ -214,6 +231,7 @@ function matrixOf(
   const serialized = JSON.stringify(values);
   if (Buffer.byteLength(serialized) > WORKER_PIPELINE_MATRIX_VALUES_MAX_BYTES)
     return null;
+  // The JSON round trip drops what JSON can't carry; the schema bounds the rest.
   const parsed = WorkerPipelineVariantDetailSchema.shape.matrix.safeParse(
     JSON.parse(serialized),
   );
@@ -227,7 +245,8 @@ function projectJobs(state: ExecutionState): WorkerPipelineJobDetail[] {
       const group = state.job_groups[logicalJobId];
       const physicalIds = group?.variant_job_ids.length
         ? group.variant_job_ids
-        : group?.kind === 'matrix'
+        : // A job that never materialized runs as its logical id.
+          group?.kind === 'matrix'
           ? []
           : [logicalJobId];
       const variants = physicalIds
@@ -356,6 +375,7 @@ function projectReasons(state: ExecutionState): WorkerPipelineStatusReason[] {
     });
 }
 
+/** Saved reports by where they were saved: the run, then each job and step. */
 function projectArtifacts(state: ExecutionState): WorkerPipelineArtifact[] {
   const artifacts: WorkerPipelineArtifact[] = [];
   const add = (
@@ -404,6 +424,7 @@ function projectInitiation(
     },
   );
   return {
+    // As the usage records attribute it.
     source:
       hook?.kind === 'hook' ? 'hook' : (state.initiation_source ?? 'user'),
     initiator: parsedInitiator.success ? parsedInitiator.data : null,
@@ -421,6 +442,7 @@ function projectInitiation(
   };
 }
 
+/** The digest a detail's `revision` carries, over everything else the view holds. */
 function revisionOf(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
@@ -468,6 +490,7 @@ export function projectPipelineExecutionDetail(
   return { revision: revisionOf({ execution, detail: rest }), ...rest };
 }
 
+/** The summary, with the detail when asked for. */
 export function projectPipelineExecutionView(
   state: ExecutionState,
   options: { detail: boolean },

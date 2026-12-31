@@ -1,3 +1,13 @@
+/**
+ * `diff.read` over `activity:file-diff`.
+ *
+ * The host returns a file's two sides (`oldValue` / `newValue`) for one
+ * source (uncommitted, committed or combined); the shared diff viewer wants a
+ * unified patch. This module builds it with a bounded Myers line diff. A
+ * change too large to diff within the bounds returns `oversized: true` and no
+ * patch, as a bounded host does. The combined worktree diff (no path) has no
+ * channel and is refused explicitly.
+ */
 import type {
   RemoteControlDiffPayload,
   RemoteControlDiffReadPayload,
@@ -11,8 +21,11 @@ import { isRecord, reply } from './decoders';
 import type { WireFileDiff } from './wire';
 
 const CONTEXT_LINES = 3;
+/** Lines per side above which the patch is not computed. */
 const MAX_DIFF_LINES = 20_000;
+/** Edit distance above which the patch is not computed. */
 const MAX_EDIT_DISTANCE = 2_000;
+/** Patch text above which the patch is cut at a line boundary. */
 const MAX_PATCH_CHARS = 1_000_000;
 
 const isFileDiff = reply<WireFileDiff>(
@@ -33,12 +46,14 @@ function splitLines(text: string): string[] {
   return lines;
 }
 
+/** Myers' O(ND) shortest edit script, or `null` past the distance bound. */
 function lineDiff(before: string[], after: string[]): Edit[] | null {
   const n = before.length;
   const m = after.length;
   const max = Math.min(n + m, MAX_EDIT_DISTANCE);
   const offset = max + 1;
   const frontier: number[] = new Array<number>(2 * max + 3).fill(0);
+  // Each step keeps only the diagonals backtracking reads: k in [-d-1, d+1].
   const trace: number[][] = [];
   for (let d = 0; d <= max; d += 1) {
     trace.push(frontier.slice(offset - d - 1, offset + d + 2));
@@ -104,6 +119,7 @@ export interface UnifiedPatch {
   readonly oversized: boolean;
 }
 
+/** A unified diff of one file, `a/<path>` to `b/<path>`. */
 export function unifiedPatch(
   filePath: string,
   oldValue: string,

@@ -10,12 +10,14 @@ interface Point {
   y: number;
 }
 
+/** A refused drag still has to be cancelled, without its files. */
 class RefusedDragError extends Error {
   public constructor(public readonly dragOperationsMask: number) {
     super('File-backed browser drags are not supported.');
   }
 }
 
+/** Decode only the portable CDP drag payload, never event envelopes or handles. */
 function dragData(value: unknown): Record<string, unknown> | undefined {
   if (
     !isCDPRecord(value) ||
@@ -39,12 +41,17 @@ function dragData(value: unknown): Record<string, unknown> | undefined {
       ...(typeof item.baseURL === 'string' ? { baseURL: item.baseURL } : {}),
     });
   }
+  // Do not accept filesystem-backed drags in browser agent actions.
   if (Array.isArray(value.files) && value.files.length > 0)
     throw new RefusedDragError(value.dragOperationsMask);
   return { items, dragOperationsMask: value.dragOperationsMask };
 }
 
 export interface DragResult {
+  /**
+   * The page started a drag only after the pointer was released, too late
+   * to deliver. It was cancelled, so the page saw no drop.
+   */
   undelivered: boolean;
 }
 
@@ -72,6 +79,7 @@ export async function dispatchDrag(options: {
             : 8;
   let data: Record<string, unknown> | undefined;
   let interceptionError: Error | undefined;
+  // Chromium holds an intercepted drag until a drop or cancel ends it.
   let cancelData: Record<string, unknown> | undefined;
   let dropped = false;
   let held = false;
@@ -95,7 +103,12 @@ export async function dispatchDrag(options: {
   });
   const clean = (): Promise<void> => {
     cleanup ??= (async (): Promise<void> => {
+      // An enable acknowledged after cancellation must precede disable.
       await enabling?.catch(() => undefined);
+      // Chromium reports an intercepted drag some time after the move that
+      // started it. The listener stays on until the end, and every wait
+      // below is followed by another look, so a report that lands during
+      // cleanup is still cancelled.
       const cancelIntercepted = async (): Promise<void> => {
         if (!cancelData || dropped || cancelled) return;
         cancelled = true;
@@ -148,6 +161,7 @@ export async function dispatchDrag(options: {
     point: Point,
   ): Promise<unknown> => {
     options.lane.signal.throwIfAborted();
+    // Blink starts a drag only from a move that names the held button.
     const button = type === 'mouseMoved' && !held ? 'none' : 'left';
     options.beforeInput?.({
       type,
@@ -163,17 +177,22 @@ export async function dispatchDrag(options: {
         button,
         buttons:
           type === 'mousePressed' || (type === 'mouseMoved' && held) ? 1 : 0,
+        // Held through the release, as a click's are; cleanup clears them.
         modifiers,
         clickCount: type === 'mouseMoved' ? 0 : 1,
       },
       options.sessionId,
     );
+    // Cleanup releases and cancels here. A point is the pointer's only once
+    // its event is past the fences and sent, so a move refused on the way
+    // never moves the release to a place the pointer did not go.
     last = point;
     if (type === 'mousePressed') held = true;
     return options.lane.trackCommand(sent);
   };
   try {
     options.lane.signal.throwIfAborted();
+    // Interception is an action-scoped input-mode mutation, so it is fenced.
     options.lane.beginDispatch();
     enabling = options.send(
       'Input.setInterceptDrags',

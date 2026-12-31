@@ -20,6 +20,28 @@ import {
   type ApprovalSessionHandle,
 } from '../approvals/approval-service';
 
+/*
+ * Claude worker tool approvals for core-daemon (CAN-9909 B2). The daemon's
+ * Claude worker asks over `worker.agent.hostRequests`; this answers with the
+ * shared approval service and the host tool guard the desktop worker
+ * service's own PreToolUse hook uses, unchanged.
+ *
+ * - One unattended session per open worker session: no window (a check that
+ *   would prompt is denied), not a chat turn, and no chat transcript to write
+ *   (no safety receipts, no turn timer pauses). Its chat key is its own, so
+ *   it is never a chat's approval handle (a chat's Canopy actions and mode
+ *   changes never reach it). It reads the approval rules the desktop worker
+ *   reads and writes none; the service records its usual approval
+ *   diagnostics, as for the desktop worker.
+ * - Session rules come only from a fixed list (the worker service's own
+ *   seeds); the daemon never names a rule target.
+ * - Fail closed: a check for a session not open here is denied, and the
+ *   owner drops every session when its subscription to the daemon ends.
+ *
+ * Inert until the daemon Claude worker runner (B4) raises these requests.
+ */
+
+/** The worker service's defaults for a launch with no workspace. */
 const WORKER_DEFAULT_PROJECT_ID = 'workers';
 const WORKER_DEFAULT_WORKTREE_ID = 'workers';
 const SESSION_KEY_PREFIX = 'daemon-claude-worker:';
@@ -39,6 +61,7 @@ interface OpenSession {
 
 const sessions = new Map<string, OpenSession>();
 
+/** A session rule allowing one tool on the worker's injected server. */
 function allowWorkerMcpTool(tool: string): ApprovalRule {
   return {
     id: randomUUID(),
@@ -49,10 +72,12 @@ function allowWorkerMcpTool(tool: string): ApprovalRule {
   };
 }
 
+/** The rules the desktop worker service seeds for the same launch. */
 async function sessionRules(
   allowances: readonly WorkerAgentClaudeWorkerApprovalAllowance[],
 ): Promise<ApprovalRule[]> {
   const allowed = new Set(allowances);
+  // Loaded only when asked for: the agent action module's graph is large.
   const pipelineAgentActionKeys = allowed.has('pipelineAgentActions')
     ? (await import('../canopy-tools/pipeline-agent-actions'))
         .PIPELINE_AGENT_ACTION_TOOL_KEYS
@@ -96,8 +121,10 @@ function denial(message: string): WorkerAgentHostResult {
   };
 }
 
+/** Answers one `claudeWorker.approval.*` request. */
 export async function answerDaemonClaudeWorkerApproval(
   request: ApprovalRequest,
+  /** Aborted when the request is withdrawn or its subscription ends. */
   signal?: AbortSignal,
 ): Promise<WorkerAgentHostResult> {
   switch (request.kind) {
@@ -108,7 +135,10 @@ export async function answerDaemonClaudeWorkerApproval(
         throw new Error('Too many Claude worker approval sessions are open.');
       const sessionKey = `${SESSION_KEY_PREFIX}${request.workerSessionId}`;
       const rules = await sessionRules(request.allowances);
+      // Withdrawn, or its daemon went away, while the rules loaded: a
+      // session now would belong to no one.
       signal?.throwIfAborted();
+      // Re-checked after the wait: two opens of one id raced.
       if (sessions.has(request.workerSessionId))
         throw new Error('This Claude worker approval session is already open.');
       if (sessions.size >= WORKER_AGENT_CLAUDE_WORKER_APPROVAL_SESSIONS_MAX)
@@ -117,13 +147,17 @@ export async function answerDaemonClaudeWorkerApproval(
         sessionKey,
         projectId: request.workspaceId ?? WORKER_DEFAULT_PROJECT_ID,
         worktreeId: request.worktreeId ?? WORKER_DEFAULT_WORKTREE_ID,
+        // Never a real chat's key: see above.
         chatId: sessionKey,
+        // A worker, as the desktop worker's route declares (CAN-10162 C4).
         chatTurn: false,
         provider: 'claude',
         workspaceRoot: request.cwd,
         mode: request.mode,
         sessionRules: rules,
+        // Unattended: an unexpected prompt fails closed.
         getWindow: () => null,
+        // No chat transcript: nothing is written for a worker's checks.
         trackChatTurn: false,
       });
       sessions.set(request.workerSessionId, {
@@ -155,6 +189,7 @@ export async function answerDaemonClaudeWorkerApproval(
       } catch {
         return denial(FAILED_MESSAGE);
       }
+      // Closed while the check ran: nothing it allowed still stands.
       if (sessions.get(request.workerSessionId) !== session)
         return denial(UNKNOWN_SESSION_MESSAGE);
       const { permissionDecision, permissionDecisionReason } =
@@ -181,6 +216,11 @@ export async function answerDaemonClaudeWorkerApproval(
   }
 }
 
+/**
+ * Opens a session, and returns how to drop exactly that session if the
+ * daemon never learns it opened. A later session under the same worker id
+ * (after a reconnect replays the open) is never touched.
+ */
 export async function openDaemonClaudeWorkerApproval(
   request: Extract<ApprovalRequest, { kind: 'claudeWorker.approval.open' }>,
   signal?: AbortSignal,
@@ -197,6 +237,7 @@ export async function openDaemonClaudeWorkerApproval(
   };
 }
 
+/** Drops every session: the daemon that opened them is gone or replaced. */
 export function disposeDaemonClaudeWorkerApprovals(): void {
   const open = [...sessions.values()];
   sessions.clear();

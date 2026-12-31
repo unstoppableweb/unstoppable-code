@@ -1,17 +1,23 @@
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CanopyOperationError } from '@canopy/core-runtime';
 import type { ChatForkAddress } from '@canopy/core-runtime/node/chat/state/lib/chat-fork-projection';
-import {
-  parseChatContinuationSeed,
-  type ChatContinuationSeed,
-} from '@canopy/core-runtime/node/chat/state/lib/chat-set-model-reducer';
-import {
-  isBoundedCanopyJsonValue,
-  type CanopyInstructionParams,
-} from '@canopy/protocol/canopy-core';
-import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
+import type { CanopyInstructionParams } from '@canopy/protocol/canopy-core';
+
+/**
+ * The daemon side of `core.chat.fork` (CAN-9199 S21): which fork fields it
+ * serves, and the agent address a forked chat is told about.
+ *
+ * Served: an ordinary fork in the source's own scope, optionally at a
+ * message. The rest refuse `capability_unavailable` with
+ * `details.reason: 'unserved'`, naming the fields, because their effects
+ * live in Electron main: a destination seed (`action.destinationCreate`)
+ * needs main's seed validators, a carried session id
+ * (`action.sourceSdkSessionId`) and a sync warning (`action.syncWarning`)
+ * come from main's Claude terminal sessions, a `continuation` clone carries
+ * main's handoff summary and an `in-place` continue, `fastMode` and
+ * `revision` belong to the web core.
+ */
 
 type ForkParams = CanopyInstructionParams<'core.chat.fork'>;
 
@@ -19,97 +25,24 @@ export const DAEMON_CHAT_FORK_UNSERVED_FIELDS = [
   'action.cloneMode',
   'action.destinationCreate',
   'action.fastMode',
+  'action.sourceSdkSessionId',
+  'action.syncWarning',
 ] as const;
 
-function isHarnessSwitchFork({ action }: ForkParams): boolean {
-  const seed: unknown = action.destinationCreate?.seedTab;
-  return (
-    action.cloneMode === 'continuation' &&
-    isRecord(seed) &&
-    isRecord(seed.forkedFrom) &&
-    seed.forkedFrom.continuedFromProvider !== undefined
-  );
-}
-
+/** The fork fields the daemon does not serve that `params` sets. */
 export function unservedForkFields(params: ForkParams): string[] {
   const { action } = params;
-  const served: ReadonlySet<string> = new Set(
-    isHarnessSwitchFork(params)
-      ? ['action.cloneMode', 'action.destinationCreate']
-      : [],
-  );
   return [
     ...(params.revision === undefined ? [] : ['revision']),
     ...DAEMON_CHAT_FORK_UNSERVED_FIELDS.filter(
       (field) =>
-        !served.has(field) &&
         action[field.slice('action.'.length) as keyof typeof action] !==
-          undefined,
+        undefined,
     ),
   ];
 }
 
-export interface HarnessSwitch {
-  readonly atMessageId: string;
-  readonly seed: ChatContinuationSeed;
-}
-
-export function readHarnessSwitch(
-  params: ForkParams,
-): HarnessSwitch | undefined {
-  if (!isHarnessSwitchFork(params)) return undefined;
-  const {
-    sourceTabId,
-    targetTabId,
-    atMessageId,
-    destinationCreate,
-    sourceSdkSessionId,
-  } = params.action;
-  const parsed = parseChatContinuationSeed(destinationCreate?.seedTab, {
-    sourceTabId,
-    targetTabId,
-  });
-  const refused = [
-    ...(atMessageId === undefined ? ['action.atMessageId'] : []),
-    ...(sourceSdkSessionId === undefined ? [] : ['action.sourceSdkSessionId']),
-    ...(destinationCreate?.tabId === targetTabId
-      ? []
-      : ['action.destinationCreate.tabId']),
-    ...(destinationCreate?.seedFileRef === undefined
-      ? []
-      : ['action.destinationCreate.seedFileRef']),
-    ...('refused' in parsed
-      ? parsed.refused.map(
-          (field) => `action.destinationCreate.seedTab.${field}`,
-        )
-      : []),
-  ];
-  if ('refused' in parsed || atMessageId === undefined || refused.length > 0)
-    throw new CanopyOperationError({
-      kind: 'invalid_argument',
-      message: "The continued chat's details are invalid.",
-      details: { reason: 'continuation_seed', fields: refused },
-      retry: { kind: 'never' },
-    });
-  return { atMessageId, seed: parsed.seed };
-}
-
-export function continuationPluginsUnnamed(
-  message: string,
-  selections: ChatTabPluginSelections,
-): CanopyOperationError {
-  const pluginSelections: unknown = JSON.parse(JSON.stringify(selections));
-  const details = { reason: 'continuation_plugins', pluginSelections };
-  return new CanopyOperationError({
-    kind: 'failed_precondition',
-    message,
-    details: isBoundedCanopyJsonValue(details)
-      ? details
-      : { reason: 'continuation_plugins' },
-    retry: { kind: 'never' },
-  });
-}
-
+/** Electron main's cowork id map (`cowork_migration_map`), read only. */
 const COWORK_MIGRATION_MAP_FILE = 'cowork-migration.json';
 const MAX_COWORK_MAP_BYTES = 4 * 1024 * 1024;
 
@@ -124,6 +57,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * The cowork workspace id a legacy chat project's address names, as Electron
+ * main's `resolveCoworkWorkspaceId`. A missing map maps nothing. A map that
+ * is a link, not a regular file, too large, damaged or of a newer version
+ * throws, so the fork refuses rather than tell the chat a wrong address.
+ *
+ * The path is checked with `lstat` before it is opened, so a link (on every
+ * platform, Windows included, where `O_NOFOLLOW` does not exist) or a FIFO is
+ * refused without an `open` that could follow or block. The open is also
+ * nonblocking and no-follow where the platform has those flags, and the
+ * opened handle must be the same file `lstat` saw, so a swap between the two
+ * refuses too.
+ */
 export async function readCoworkWorkspaceId(
   dataRoot: string,
   projectId: string,
@@ -174,6 +120,7 @@ export async function readCoworkWorkspaceId(
   }
 }
 
+/** A project chat's agent address, as Electron main's `agentChatAddress`. */
 export function projectChatAddress(
   workspaceId: string,
   worktreeId: string,

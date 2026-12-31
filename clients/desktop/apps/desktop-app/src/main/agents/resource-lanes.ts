@@ -1,3 +1,9 @@
+import {
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
 import {
@@ -20,6 +26,12 @@ export function agentResourceContextEnabled(): boolean {
   return organizationProjectsAvailable();
 }
 
+/**
+ * Whether organization projects are off in this build (local-only). The
+ * build profile is fixed for the process, so the verdict is always settled.
+ * Organization Agent copies are removed then (CAN-6237, phase 10a), since
+ * Agents are no longer kept to their context.
+ */
 export function agentResourceContextSettledOff(): boolean {
   return !organizationProjectsAvailable();
 }
@@ -47,6 +59,7 @@ export async function agentContextAllowed(
   resource: ResourceContextInput['resource'],
 ): Promise<boolean> {
   if (!agentResourceContextEnabled()) return true;
+  // Defer the policy service and its account/observability graph until organization projects need it.
   const { getResourceContextPolicyService } =
     await import('../services/resource-context-policy-service');
   const decision = await getResourceContextPolicyService().decide({
@@ -61,12 +74,38 @@ export async function agentContextAllowed(
 
 export async function assertAgentContext(
   resource: ResourceContextInput['resource'],
+  projectId?: string,
 ): Promise<void> {
   if (!agentResourceContextEnabled()) return;
+  let target: ResourceContextInput['target'];
+  const appSurface =
+    (projectId !== undefined && isBotProjectId(projectId)) ||
+    projectId === PLAN_EXPLORE_CHAT_PROJECT_ID ||
+    projectId === CODE_REVIEW_CHAT_PROJECT_ID ||
+    projectId === PIPELINE_EDITOR_PROJECT_ID;
+  if (projectId && !appSurface) {
+    // Defer the heavy workspace/catalog graph until a project target is checked.
+    const { resolveWorkspaceTarget, WorkspaceTargetResolutionError } =
+      await import('../services/workspace-target');
+    const context = getWorkspaceContextService().getState().context;
+    try {
+      target = await resolveWorkspaceTarget(projectId, {
+        ...(context.kind === 'organization'
+          ? { organizationId: context.organizationId }
+          : {}),
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceTargetResolutionError)
+        throw new Error(`Agent unavailable (${error.reason})`);
+      throw error;
+    }
+  }
+  // Defer the policy service and its account/observability graph until organization projects need it.
   const { getResourceContextPolicyService } =
     await import('../services/resource-context-policy-service');
   const decision = await getResourceContextPolicyService().decide({
     resource,
+    ...(target ? { target } : {}),
     invocation: {
       mode: 'foreground',
       context: getWorkspaceContextService().getState().context,
@@ -124,6 +163,7 @@ function decodeCursor(value: string, snapshot: string, query: string): Cursor {
   return { snapshot, query, lanes };
 }
 
+/** Each lane keeps its own conditional response, cursor and in-flight request. */
 export async function listAgentLanes(
   params: ListSharedAgentsRequest,
   fetch: (
@@ -200,8 +240,9 @@ export async function listAgentLanes(
         },
       );
       const allowed = await Promise.all(
-        page.agents.map(async (row): Promise<boolean> =>
-          agentContextAllowed({ owner: row.owner }),
+        page.agents.map(
+          async (row): Promise<boolean> =>
+            agentContextAllowed({ owner: row.owner }),
         ),
       );
       const data = page.agents.filter((row, index) => {

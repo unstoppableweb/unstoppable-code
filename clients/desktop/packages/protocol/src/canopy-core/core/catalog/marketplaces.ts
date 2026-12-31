@@ -1,3 +1,7 @@
+// Cloud plugin marketplaces on the web core (CAN-6924 B6): the marketplace
+// sources a signed-in person manages on the web, apart from the desktop's
+// `core.catalog.source.*`. A marketplace has an owner and a pinned commit,
+// and its sync is a preview, then an apply pinned to that preview.
 import { z } from 'zod';
 import {
   defineCanopyInstruction,
@@ -10,6 +14,7 @@ import { CATALOG_GRANTS } from './operations';
 
 const IdSchema = z.string().min(1).max(512);
 const UuidSchema = z.uuid();
+/** A pinned commit, as the sync route takes `expectedRevision`. */
 const PinnedRevisionSchema = z
   .string()
   .regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
@@ -37,6 +42,7 @@ export const CatalogMarketplaceSourceSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({ type: z.literal('url'), url: z.string().min(1) }),
   z.strictObject({ type: z.literal('desktop'), deviceLabel: z.string() }),
+  /** A source this version does not describe. */
   z.strictObject({ type: z.literal('other') }),
 ]);
 
@@ -64,6 +70,7 @@ export const CatalogMarketplaceSchema = z.strictObject({
   lastSyncAt: DateTimeSchema.nullable(),
   lastSyncError: z.string().nullable(),
   plugins: z.array(CatalogMarketplacePluginSchema),
+  /** Whether this caller may update or remove it from the sources surface. */
   actions: z.strictObject({ update: z.boolean(), remove: z.boolean() }),
 });
 export type CatalogMarketplace = z.output<typeof CatalogMarketplaceSchema>;
@@ -83,6 +90,7 @@ export const CatalogMarketplaceSyncPluginSchema = z.strictObject({
   mcpOnly: z.boolean(),
   sourceUrl: z.string().nullable(),
   license: z.string().nullable(),
+  /** Null without an audit; sync serves it only at revision 2, add always. */
   securityAudit: z
     .strictObject({
       level: z.enum(['safe', 'low', 'medium', 'high', 'critical', 'unknown']),
@@ -92,6 +100,12 @@ export const CatalogMarketplaceSyncPluginSchema = z.strictObject({
     .optional(),
 });
 
+/**
+ * A sync's outcome. Each attempt claims a newer `syncGeneration`, the token a
+ * staged cleanup passes back. `failed` is a sync that failed after its claim,
+ * so the caller still learns the generation; a failure before any claim is
+ * the `marketplaceSyncFailed` error instead.
+ */
 export const CatalogMarketplaceSyncSchema = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.enum(['preview', 'applied', 'revision-mismatch']),
@@ -112,6 +126,7 @@ export type CatalogMarketplaceSync = z.output<
 >;
 
 export const CatalogMarketplaceListParamsSchema = z.strictObject({
+  /** `personal`: the caller's own and the system marketplaces. */
   scope: z
     .discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('personal') }),
@@ -127,25 +142,43 @@ export const CatalogMarketplaceListResultSchema = z.strictObject({
   marketplaces: z.array(CatalogMarketplaceSchema),
 });
 
+/**
+ * The minor schema revision `core.catalog.marketplace.sync` serves (protocol
+ * rule 5, CAN-6924): revision 2 adds each plugin's `securityAudit`. A client
+ * asks for it with `revision` only when the runtime advertises it; one that
+ * does not ask gets revision 1 output.
+ */
 export const CORE_CATALOG_MARKETPLACE_SYNC_SCHEMA_REVISION = 2;
 
 export const CatalogMarketplaceSyncParamsSchema = z.strictObject({
   marketplaceId: IdSchema,
   mode: z.enum(['preview', 'apply']),
+  /** The previewed revision an apply is pinned to; an apply without one is invalid. */
   expectedRevision: PinnedRevisionSchema.nullable(),
+  /** Revision 2 output, sent only when the runtime advertises it. */
   revision: z.literal(CORE_CATALOG_MARKETPLACE_SYNC_SCHEMA_REVISION).optional(),
 });
 
 export const CatalogMarketplaceDeleteParamsSchema = z.strictObject({
   marketplaceId: IdSchema,
+  /** Delete only a marketplace whose sync was never applied. */
   staged: z.boolean(),
+  /** With `staged`: only at this sync generation, the cleanup's token. */
   expectedSyncGeneration: z.number().int().min(0).nullable(),
 });
 
 export const CatalogMarketplaceAddParamsSchema = z.strictObject({
+  /** A GitHub repository (owner/repo, @ref or URL) or a skills.sh URL, as the route takes it. */
   source: z.string().min(1).max(2048),
 });
 
+/**
+ * A staged registration: never applied until a `sync` apply confirms it.
+ * `created` is false for a concurrent registration of the same source the
+ * add adopted, which the caller must not clean up. A sync that failed after
+ * its claim answers `failed` with the marketplace, or null once the service
+ * removed the row it created.
+ */
 export const CatalogMarketplaceAddResultSchema = z.strictObject({
   created: z.boolean(),
   marketplace: CatalogMarketplaceSchema.nullable(),
@@ -161,6 +194,7 @@ export const CORE_CATALOG_MARKETPLACE_CODES = {
   list: ['core.catalog.marketplaceInvalid'],
   add: [
     'core.catalog.marketplaceInvalid',
+    // The registration vanished after its claim, before it was read.
     'core.catalog.marketplaceNotFound',
     'core.catalog.marketplaceSyncFailed',
   ],
@@ -175,6 +209,8 @@ export const CORE_CATALOG_MARKETPLACE_CODES = {
   ],
 } as const;
 
+// Served by the web core only (CAN-6924): the daemon and the desktop
+// dispatcher do not register them, so they answer `capability_unavailable`.
 export const CORE_CATALOG_MARKETPLACE_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.catalog.marketplace.list': defineCanopyQuery({
@@ -197,6 +233,8 @@ export const CORE_CATALOG_MARKETPLACE_INSTRUCTION_DEFINITIONS =
       domain: 'catalog',
       version: 1,
       placement: 'core-only',
+      // Never replayed: each attempt claims a newer generation, so a replay
+      // would supersede an apply still in flight.
       idempotency: 'none',
       requiredGrants: [CATALOG_GRANTS.write],
       params: CatalogMarketplaceSyncParamsSchema,
@@ -208,6 +246,7 @@ export const CORE_CATALOG_MARKETPLACE_INSTRUCTION_DEFINITIONS =
       domain: 'catalog',
       version: 1,
       placement: 'core-only',
+      // Never replayed: its first sync claims a newer generation, as a sync's does.
       idempotency: 'none',
       requiredGrants: [CATALOG_GRANTS.write],
       params: CatalogMarketplaceAddParamsSchema,
@@ -219,6 +258,8 @@ export const CORE_CATALOG_MARKETPLACE_INSTRUCTION_DEFINITIONS =
       domain: 'catalog',
       version: 1,
       placement: 'core-only',
+      // A repeat has no further effect: the marketplace is gone, so it
+      // answers marketplaceNotFound, the route's 404.
       idempotency: 'inherent',
       requiredGrants: [CATALOG_GRANTS.write],
       params: CatalogMarketplaceDeleteParamsSchema,

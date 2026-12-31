@@ -1,3 +1,6 @@
+// Owned lifecycle for a provider probe child: its own process group, a hard
+// deadline, descendant tracking (native binaries may start their own process
+// groups), sampled socket egress, and a post-exit leak sweep.
 import { execFile, spawn } from 'node:child_process';
 import { createWriteStream, existsSync } from 'node:fs';
 import { readFile, writeFile, rename } from 'node:fs/promises';
@@ -20,9 +23,12 @@ function run(file, args, timeoutMs = 5_000) {
   });
 }
 
+/** Snapshot of every process: `{ pid, ppid, pgid, command }[]`. */
 export async function listProcesses() {
   const snapshotPath = process.env.BROWSER_AGENT_PROBE_PROCESS_SNAPSHOT;
   if (snapshotPath) {
+    // ps is a privileged executable on macOS and cannot run inside seatbelt.
+    // Consume only a fresh parent-owned snapshot of this probe's descendants.
     for (let attempt = 0; attempt < 20; attempt++) {
       try {
         const snapshot = JSON.parse(await readFile(snapshotPath, 'utf8'));
@@ -54,6 +60,7 @@ export async function listProcesses() {
   return out;
 }
 
+/** Every transitive descendant of `rootPid` in a process snapshot. */
 export function descendantsOf(processes, rootPid) {
   const children = new Map();
   for (const proc of processes) {
@@ -71,6 +78,10 @@ export function descendantsOf(processes, rootPid) {
   return out;
 }
 
+/**
+ * Parse `lsof -nP -i` output into connections with a remote endpoint.
+ * Listening sockets and unconnected UDP have no `->` and are ignored.
+ */
 export function parseLsofConnections(text) {
   const out = [];
   for (const line of text.split('\n').slice(1)) {
@@ -103,6 +114,11 @@ export function isLoopbackHost(host) {
   );
 }
 
+/**
+ * Run a probe child under `node --import tsx` with an owned process group.
+ *
+ * @param {{ script: string, env: Record<string,string>, deadlineMs: number, stdoutPath: string, stderrPath: string, sampleMs?: number, networkIsolation?: boolean }} options
+ */
 export async function runProbeChild({
   script,
   env,
@@ -161,6 +177,7 @@ export async function runProbeChild({
     stderrTail = (stderrTail + chunk).slice(-MAX_TAIL);
   });
 
+  /** pid -> { pid, pgid, command, firstSeenMs } */
   const seen = new Map();
   const egress = [];
   let sampling = false;
@@ -215,7 +232,9 @@ export async function runProbeChild({
   const killGroup = (signal) => {
     try {
       process.kill(-child.pid, signal);
-    } catch {}
+    } catch {
+      // Group already gone.
+    }
   };
   const deadline = setTimeout(() => {
     timedOut = true;
@@ -234,6 +253,8 @@ export async function runProbeChild({
     new Promise((resolve) => stdoutFile.end(resolve)),
     new Promise((resolve) => stderrFile.end(resolve)),
   ]);
+  // Report survivors first (sweepLeaks kills them), then clear the child's
+  // own group as a final safety net.
   const leaks = await sweepLeaks(
     [...seen.values()].filter((proc) => proc.pid !== child.pid),
   );
@@ -268,6 +289,10 @@ export async function runProbeChild({
   };
 }
 
+/**
+ * After the child exits, any tracked descendant still alive with the same
+ * command is a leak. Leaks are killed and reported.
+ */
 export async function sweepLeaks(tracked, settleMs = 1_500) {
   if (tracked.length === 0) return [];
   await new Promise((resolve) => setTimeout(resolve, settleMs));
@@ -285,11 +310,14 @@ export async function sweepLeaks(tracked, settleMs = 1_500) {
     });
     try {
       process.kill(proc.pid, 'SIGKILL');
-    } catch {}
+    } catch {
+      // Exited between the snapshot and the kill.
+    }
   }
   return leaks;
 }
 
+/** Ports the child reported as listening must refuse connections after exit. */
 export async function checkPortsClosed(ports) {
   const results = [];
   for (const port of ports) {

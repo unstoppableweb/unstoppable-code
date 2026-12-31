@@ -10,6 +10,20 @@ import {
   type UsageDataConsentState,
 } from './usage-data-policy';
 
+/*
+ * What main's host consumers of preferences may act on under a daemon-owned
+ * preferences row (CAN-8593): the usage-data policy, the Skill safety check's
+ * consent, the suggestions gate and the one-window switch. The outbox around
+ * the daemon client is the only source; it announces every change. The
+ * in-process port registers no source, so its commits apply as before.
+ *
+ * The rule: privacy effects follow only values the daemon acknowledged. A
+ * flow or consent turns on only when every acknowledged value has it on; a
+ * queued restriction (a revocation, a consent withdrawal) applies at once in
+ * every phase. What is served, the queue included, answers reads and drives
+ * only the one-window switch.
+ */
+
 export type HostAuthorityValues = Pick<
   PreferencesData,
   | 'usageData'
@@ -20,6 +34,7 @@ export type HostAuthorityValues = Pick<
   | 'skillSuggestionsEnabled'
 >;
 
+/** Restrictions a queued save holds: in force until the daemon has them. */
 export interface HostPendingRestrictions {
   readonly revokedFlows: readonly string[];
   readonly consentWithdrawn: boolean;
@@ -27,17 +42,28 @@ export interface HostPendingRestrictions {
 }
 
 export interface HostAuthority<T = HostAuthorityValues> {
+  /**
+   * `unconfirmed` while preferences are unproven (a held or last-good
+   * restore, an unreadable or unproven disk copy): nothing turns on.
+   */
   readonly kind: 'confirmed' | 'unconfirmed';
+  /** What reads are served: the stored values with the queue over them. */
   readonly served: T;
+  /**
+   * The values the daemon has acknowledged: the client's cached document
+   * and, while the daemon is unreachable, the disk copy it last wrote.
+   */
   readonly acknowledged: readonly T[];
   readonly pending: HostPendingRestrictions;
 }
 
+/** The usage-data state a confirmed authority allows, in one recompute. */
 export interface HostUsageDataTarget {
   readonly usageData: UsageDataPreferences;
   readonly consent: UsageDataConsentState;
 }
 
+/** What an unconfirmed authority turns off; it never turns anything on. */
 export interface HostUsageDataRestrictions {
   readonly revokedFlows: readonly UsageDataKey[];
   readonly consentWithdrawn: boolean;
@@ -53,6 +79,7 @@ type Source = () => HostAuthority | null;
 const sources: Source[] = [];
 const listeners = new Set<() => void>();
 
+/** The latest registered source answers; returns its unregister. */
 export function registerHostAuthoritySource(read: Source): () => void {
   sources.push(read);
   notifyHostAuthorityChanged();
@@ -66,14 +93,20 @@ export function registerHostAuthoritySource(read: Source): () => void {
   };
 }
 
+/** Null with no source, or before the source has read anything. */
 export function readHostAuthority(): HostAuthority | null {
   return sources.length === 0 ? null : sources[sources.length - 1]();
 }
 
+/**
+ * Whether the source, not a commit, decides what main's usage-data policy
+ * and suggestions gate hold: true under a daemon-owned preferences row.
+ */
 export function ownsHostUsageData(): boolean {
   return sources.length > 0;
 }
 
+/** Calls `listener` after each change the source announces. */
 export function subscribeHostAuthority(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -91,6 +124,7 @@ export function notifyHostAuthorityChanged(): void {
   }
 }
 
+/** A confirmed authority's target: acknowledged values, restrictions over them. */
 export function usageDataTargetOf(
   authority: HostAuthority,
 ): HostUsageDataTarget {
@@ -117,6 +151,11 @@ export function usageDataTargetOf(
   };
 }
 
+/**
+ * Every flow off in an acknowledged value or revoked in the queue, and a
+ * queued consent withdrawal. Consent missing from a provisional value is no
+ * withdrawal: a held restore may lack it.
+ */
 export function restrictionsOf(
   authority: HostAuthority,
 ): HostUsageDataRestrictions {
@@ -136,6 +175,12 @@ const sameGate = (a: HostSuggestionsGate, b: HostSuggestionsGate): boolean =>
   (a.skillSuggestionsEnabled !== false) ===
     (b.skillSuggestionsEnabled !== false);
 
+/**
+ * The suggestions gate a confirmed authority sets, or null to leave it as it
+ * is: unconfirmed, or acknowledged values that disagree. Either direction can
+ * purge skill history or start fingerprinting, so only a value every
+ * acknowledged copy holds may set it.
+ */
 export function suggestionsGateOf(
   authority: HostAuthority,
 ): HostSuggestionsGate | null {

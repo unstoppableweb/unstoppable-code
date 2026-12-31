@@ -27,16 +27,23 @@ const LEFT_OPEN_COPY: Record<
   chat_archived: (time) => `Its chat was archived ${time} and left it open.`,
 };
 
+/** Describes why an open entry was left behind. */
 export function ledgerLeftOpenText(
   leftOpen: LedgerLeftOpen,
   now: number,
 ): string {
   const time = formatLedgerRelativeTime(leftOpen.at, new Date(now));
+  // The time sits mid-sentence; "Just now" is the only capitalized form.
   return LEFT_OPEN_COPY[leftOpen.reason](
     time === 'Just now' ? 'just now' : time,
   );
 }
 
+/**
+ * Whether an entry a session left open says so now: only once its owner and
+ * every agent above it have rested ten minutes (`ledgerLeftOpenShowsAt`). The
+ * caller re-renders when that time comes.
+ */
 export function useLedgerLeftOpenShown(
   leftOpen: LedgerLeftOpen | undefined,
   ownerKind: LedgerActorKind,
@@ -60,6 +67,10 @@ export function useLedgerLeftOpenShown(
   return showsAt !== null && Math.max(now, Date.now()) >= showsAt;
 }
 
+/**
+ * A quiet warning at the end of an entry's line. Its hover card says the entry
+ * may have been left open; a click shows the options under the line.
+ */
 export function LedgerLeftOpenTrigger({
   leftOpen,
   now,
@@ -86,6 +97,8 @@ export function LedgerLeftOpenTrigger({
         </span>
       }
     >
+      {/* The card describes the span: a plain hover card clears its own
+          trigger's aria-expanded, which the button keeps. */}
       <span className="inline-flex shrink-0">
         <Button
           type="button"
@@ -122,15 +135,19 @@ export interface LedgerLeftOpenNoteProps {
   readonly onClose: () => Promise<
     { ok: true } | { ok: false; message: string }
   > | void;
+  /** The entry is already owned by the person or can't be assigned to them. */
   readonly takeItDisabled?: boolean;
+  /** Why Take it is unavailable; shown as the disabled button's tooltip. */
   readonly disabledReason?: string;
   readonly testId?: string;
 }
 
 type PendingAction = 'hand-to' | 'take-it' | 'close';
 
+/** Fixed copy: a caught message can quote paths and command output. */
 const ACTION_FAILURE_MESSAGE = "Couldn't complete this action.";
 
+/** The options for an entry a session left open, shown under its line. */
 export function LedgerLeftOpenNote({
   leftOpen,
   now,
@@ -215,6 +232,8 @@ export function LedgerLeftOpenNote({
             variant="capsule"
           />
           {takeUnavailable ? (
+            // A disabled button takes no pointer events: the reason's tooltip
+            // hangs on its wrapper.
             <Tooltip label={disabledReason}>{takeButton}</Tooltip>
           ) : (
             takeButton

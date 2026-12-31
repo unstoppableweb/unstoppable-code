@@ -1,3 +1,8 @@
+/**
+ * Representative results and pushes of allowlisted controller channels
+ * (`MOBILE_CONTROLLER_CHANNELS`), shaped like the desktop handlers return
+ * them, plus the RPC envelopes that carry them.
+ */
 export interface CorpusEntry {
   channel: string;
   value: unknown;
@@ -140,6 +145,7 @@ export function ipcResultCorpus(): CorpusEntry[] {
   ];
 }
 
+/** RPC envelopes as the desktop host sends them for a corpus entry. */
 export function rpcEnvelopes(entry: CorpusEntry, id: number): unknown[] {
   return [
     {

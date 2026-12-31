@@ -1,8 +1,4 @@
-import type {
-  ClaudeModsUpdateErrorCode,
-  ClaudeProjectServers,
-} from '@canopy/protocol/claude-mods';
-import { claudeModsSkippedPluginName } from '@canopy/ui-shared/components';
+import type { ClaudeModsUpdateErrorCode } from '@canopy/protocol/claude-mods';
 
 export const CLAUDE_MODS_COPY = {
   admissionLabel: 'Allow in Claude chats',
@@ -12,9 +8,12 @@ export const CLAUDE_MODS_COPY = {
   killSwitchLabel: 'Turn off every Mod',
   killSwitchDescription:
     'Turns off every Mod in Claude chats this app starts. Hooks in your own Claude settings keep running. If Claude offers to turn on a Mod in a terminal chat, that choice is yours there.',
+  /** The same switch as a row of the Claude card, where Claude is named. */
   killSwitchRowDescription:
     'In Claude chats this app starts. Hooks in your own Claude settings keep running.',
+  /** A Mod the engine does not name, as a log line or toast shows it. */
   unnamedMod: 'A Mod',
+  /** Follows the Mod's name in a log line: what it did to the draft. */
   composerRead: 'read your draft',
   composerFill: 'filled your draft',
   composerCopy: 'Copied text to your clipboard',
@@ -26,77 +25,6 @@ export const CLAUDE_MODS_COPY = {
     authorityUnreadable:
       "Your Mod preferences can't be read, so every Mod stays off and changes are paused.",
   },
-} as const;
-
-function pluginsText(names: readonly string[]): string {
-  const [name = '', ...others] = names;
-  return others.length === 0 ? `“${name}”` : `${names.length} plugins`;
-}
-
-function serversText({
-  servers,
-  runsHooks,
-}: Pick<ClaudeProjectServers, 'servers' | 'runsHooks'>): string {
-  const listed = servers
-    .map(({ name, command, helper }) => {
-      const programs = [
-        ...(command ? [command] : []),
-        ...(helper ? [`helper program ${helper}`] : []),
-      ].join(', ');
-      return programs === '' ? name : `${name} (${programs})`;
-    })
-    .join(', ');
-  return `${servers.length === 1 ? 'Server' : 'Servers'}: ${listed}. Arguments and other settings aren't shown.${
-    runsHooks ? ' It also runs the hooks its marketplace adds.' : ''
-  }`;
-}
-
-export const CLAUDE_PROJECT_SERVERS_COPY = {
-  title: (names: readonly string[], project: string): string =>
-    names.length === 1
-      ? `Allow the servers of ${pluginsText(names)} in ${project}?`
-      : `Allow the servers of ${names.length} plugins in ${project}?`,
-  message: (
-    count: number,
-    folder: string,
-    onAnotherComputer: boolean,
-  ): string => {
-    const [it, its] = count === 1 ? ['it', 'its'] : ['them', 'their'];
-    const where = onAnotherComputer
-      ? 'the computer this chat runs on'
-      : 'this computer';
-    return `Only the project in ${folder} turns ${it} on. Claude chats that run in the background service keep ${it} off until you say yes. If you allow ${it}, ${its} server programs start on ${where}. Your yes covers the plugin's own files, not other programs those servers run, such as a script in the project.`;
-  },
-  allowedTitle: (names: readonly string[], project: string): string =>
-    `${names.length === 1 ? pluginsText(names) : `${names.length} plugins`} allowed in ${project}`,
-  allowedMessage:
-    'In chats that run in the background service, the servers start from your next message, or once running background work ends.',
-  allowedRow: 'Allowed',
-  changed: 'Changed since you answered',
-  servers: serversText,
-  allow: 'Allow',
-  refuse: "Don't allow",
-  allowLabel: (pluginId: string): string =>
-    `Allow the servers of ${claudeModsSkippedPluginName(pluginId)}`,
-  refuseLabel: (pluginId: string): string =>
-    `Don't allow the servers of ${claudeModsSkippedPluginName(pluginId)}`,
-  changedWhileAsking:
-    'This plugin changed since the question was shown. Check it, then answer again.',
-  gone: "The project no longer turns this plugin on, or the plugin can't be checked.",
-  unreadable:
-    "Your answers can't be read right now, so the background service keeps the servers off. Try again later.",
-  settingLabel: (name: string): string => `Allow the servers of ${name}`,
-  settingDescription: ({
-    folder,
-    answer,
-  }: Pick<ClaudeProjectServers, 'folder' | 'answer'>): string =>
-    answer === 'refused'
-      ? `Off in every Claude chat of the project in ${folder}, from its next message.`
-      : `In Claude chats of the project in ${folder} that run in the background service.`,
-  changedLater:
-    'The plugin changed since you answered, so these chats keep it off until you allow it again.',
-  unavailable:
-    "The project doesn't turn this plugin on right now, you turned it on yourself, or it can't be checked.",
 } as const;
 
 export const CLAUDE_MODS_UPDATE_ERROR_COPY: Record<

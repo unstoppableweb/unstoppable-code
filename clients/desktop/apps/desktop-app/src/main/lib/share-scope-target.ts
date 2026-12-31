@@ -4,6 +4,7 @@ export interface ShareScopeTarget {
   organizationId?: string;
 }
 
+/** Reject scoped shares that would otherwise silently drop their target id. */
 export function assertShareScopeTarget(
   target: ShareScopeTarget,
   noun: string,

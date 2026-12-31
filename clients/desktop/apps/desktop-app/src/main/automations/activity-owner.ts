@@ -17,12 +17,22 @@ export function isContextOwnedInstall(
   );
 }
 
+/**
+ * Whether the activity definition came from another source. Only
+ * `installedFrom` marks a foreign definition; `remote` records that this
+ * device published the activity, so the author's copy is never foreign.
+ */
 export function isForeignAutomationDefinition(
   activity: Pick<ScheduledActivity, 'installedFrom'>,
 ): boolean {
   return Boolean(activity.installedFrom);
 }
 
+/**
+ * Owner of a public install: the context in scope when the user installed it.
+ * Installs recorded before that context was captured are Personal; an
+ * unreadable context stays unverified.
+ */
 export function publicInstallOwner(
   activity: Pick<ScheduledActivity, 'publicInstallContext'>,
 ): ResourceOwner | { shareScope: 'private' } | undefined {
@@ -35,6 +45,16 @@ export function publicInstallOwner(
     : { shareScope: 'private' };
 }
 
+/**
+ * Background-authorization resource for the activity definition itself.
+ *
+ * Every non-foreign activity is a locally authored, Personal definition
+ * whatever audience it was shared with: the `'private'` literal is the owner
+ * classifier's Personal marker, not the share audience, so never pass
+ * `remote.shareScope` through. Public installs belong to their install
+ * context. Team/org installs are resolved by the host from their install
+ * receipt and the share's current owner.
+ */
 export function automationDefinitionResource(
   activity: ActivityProvenance,
 ): PipelineContextResource {

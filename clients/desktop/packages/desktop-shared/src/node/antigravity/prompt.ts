@@ -1,7 +1,7 @@
 import type {
   ContentBlock,
   InitializeResponse,
-} from '@agentclientprotocol/sdk/unstable';
+} from '@agentclientprotocol/sdk';
 import { lstat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
@@ -13,6 +13,7 @@ import {
   type AcpAttachmentSelection,
 } from '../acp/prompt-attachments';
 
+/** 1.5.1 advertises embedded context but drops resource.text in live prompts. */
 export async function readAntigravityAttachments(
   selection: AcpAttachmentSelection | undefined,
   signal: AbortSignal,
@@ -45,10 +46,15 @@ export function assertAntigravityAttachmentCapabilities(
     );
 }
 
+/** Why an earlier attachment was not restored. */
 export type AntigravityUnrestoredReason =
+  /** Missing, changed, unreadable or outside the upload folder. */
   | 'unavailable'
+  /** Too large for one attachment, or did not fit in what remained of the per-prompt limits. */
   | 'over-limit'
+  /** An image, and the runtime does not accept images. */
   | 'images-unsupported'
+  /** A file type Google chats refuse: PDF, or content that is not UTF-8 text. */
   | 'unsupported-type';
 
 export interface AntigravityUnrestoredAttachment {
@@ -57,17 +63,22 @@ export interface AntigravityUnrestoredAttachment {
 }
 
 export interface AntigravityHistoricalAttachments {
+  /** Content blocks in transcript order, ready to follow the restored history. */
   blocks: ContentBlock[];
+  /** Restored paths, in the same order as `blocks`. */
   restored: string[];
+  /** Earlier attachments that were not restored, in transcript order. */
   unrestored: AntigravityUnrestoredAttachment[];
 }
 
 const PDF_EXTENSION = /\.pdf$/i;
 
+/** Encoded size a file of `bytes` will take, used to skip it before reading. */
 function estimatedEncodedBytes(file: string, bytes: number): number {
   return isAcpImagePath(file) ? Math.ceil((bytes * 4) / 3) : bytes;
 }
 
+/** One entry per file, keyed by resolved path, kept at its latest use. */
 function latestUse(paths: readonly string[]): string[] {
   const byKey = new Map<string, string>();
   for (const path of paths) {
@@ -98,6 +109,7 @@ type EarlierAttachmentOutcome =
   | { block: ContentBlock; size: number }
   | { reason: AntigravityUnrestoredReason };
 
+/** Why a file can't be restored before reading it, if the type or size says so. */
 function refusedBeforeRead(
   file: string,
   bytes: number,
@@ -106,6 +118,9 @@ function refusedBeforeRead(
 ): AntigravityUnrestoredReason | undefined {
   if (PDF_EXTENSION.test(file)) return 'unsupported-type';
   if (!images && isAcpImagePath(file)) return 'images-unsupported';
+  // Skip a file that cannot fit before reading it. The estimate is a lower
+  // bound on the encoded size; the encoded size after reading is
+  // authoritative, and the reader repeats every safety check.
   if (
     remaining <= 0 ||
     bytes > ACP_ATTACHMENT_LIMITS.rawBytes ||
@@ -115,12 +130,18 @@ function refusedBeforeRead(
   return undefined;
 }
 
+/** The reader's typed refusal means attaching the same file again can't help. */
 function reasonForReadError(error: unknown): AntigravityUnrestoredReason {
   return error instanceof AcpAttachmentTypeError
     ? 'unsupported-type'
     : 'unavailable';
 }
 
+/**
+ * Reads one earlier attachment, or says why it can't be restored. Cheap checks
+ * that explain a file (folder, existence, type) run before the budget, so a
+ * missing file is never reported as one that didn't fit.
+ */
 async function readEarlierAttachment(
   file: string,
   remaining: number,
@@ -158,6 +179,13 @@ async function readEarlierAttachment(
   return size > remaining ? { reason: 'over-limit' } : { block, size };
 }
 
+/**
+ * Re-reads attachments that earlier messages saved in this chat's attachment
+ * directory, so replayed history keeps their contents. Each file passes the
+ * same checks as a new attachment. The current message's attachments keep
+ * priority: history only uses what remains of the per-prompt budget, newest
+ * first. A file that cannot be restored is reported, never guessed.
+ */
 export async function readAntigravityHistoricalAttachments(options: {
   attachmentDirectories: readonly string[];
   paths: readonly string[];
@@ -178,6 +206,8 @@ export async function readAntigravityHistoricalAttachments(options: {
   const reasons = new Map<string, AntigravityUnrestoredReason>();
   for (const file of [...ordered].reverse()) {
     options.signal.throwIfAborted();
+    // A full count leaves no room, but the file is still checked so its reason
+    // is accurate.
     const remaining =
       count >= ACP_ATTACHMENT_LIMITS.count
         ? 0
@@ -210,6 +240,7 @@ export async function readAntigravityHistoricalAttachments(options: {
   };
 }
 
+/** Counts by reason, for one diagnostic line per turn without any paths. */
 export function antigravityUnrestoredCounts(
   history: AntigravityHistoricalAttachments,
 ): {
@@ -276,6 +307,7 @@ const UNRESTORED_REASON_TEXT: Readonly<
   'unsupported-type': 'file type not supported',
 };
 
+/** The system notice for replayed history, or undefined when nothing needs saying. */
 export function antigravityHistoryNotice(
   recovered: boolean,
   history: AntigravityHistoricalAttachments | undefined,
@@ -285,11 +317,18 @@ export function antigravityHistoryNotice(
   const intro =
     "Google's saved conversation is unavailable. Continuing with this chat's saved messages";
   if (sentences.length > 0) return `${intro}. ${sentences.join(' ')}`;
+  // Say "and attachments" only when an earlier file was actually restored;
+  // files the new message attaches again are sent with it instead.
   return history && history.restored.length > 0
     ? `${intro} and attachments.`
     : `${intro}.`;
 }
 
+/**
+ * Orders one prompt: replayed history, the earlier attachments restored for
+ * it, then the new message and its own attachments. Without restored
+ * attachments, history and message share one text block as before.
+ */
 export function antigravityPromptContent(input: {
   history: string;
   restored: AntigravityHistoricalAttachments | undefined;

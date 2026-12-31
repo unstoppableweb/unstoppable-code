@@ -18,11 +18,18 @@ export type FocusShortcutPort = Pick<
   'apply' | 'getActiveAccelerator'
 >;
 
+/**
+ * The host effects a committed preferences save drives on this computer
+ * (CAN-4474). The save decides when each runs; the host decides how. CAN-5722
+ * drives the same ports from daemon-committed changes.
+ */
 export interface PreferenceNativeEffects {
   keepAwake: Pick<WakeLockService, 'setEnabled'>;
   backgroundPresence: { applyCloseToTray(enabled: boolean): void };
   activationSchedule: { notificationInputsChanged(): void };
+  /** Null until the shortcut service starts, as in unit suites. */
   focusShortcut(): FocusShortcutPort | null;
+  /** Serial: each request applies after every earlier one settles. */
   defaultBrowser: { requestRegistration(enabled: boolean): Promise<unknown> };
 }
 
@@ -35,6 +42,9 @@ function createElectronPreferenceNativeEffects(): PreferenceNativeEffects {
     backgroundPresence: {
       applyCloseToTray: (enabled) => {
         setCloseToTrayPreference(enabled);
+        // Create or destroy the tray to match, and fall back to disabling
+        // close-to-tray if creation fails -- a resident app with no window and
+        // no tray icon is unreachable except through Task Manager.
         if (!syncActivationTray()) {
           setCloseToTrayPreference(false);
         }
@@ -46,6 +56,8 @@ function createElectronPreferenceNativeEffects(): PreferenceNativeEffects {
     focusShortcut: () => tryGetGlobalFocusShortcutService(),
     defaultBrowser: {
       requestRegistration: (enabled) => {
+        // Resolved inside the queue, so a service that never started becomes
+        // this request's rejection rather than a throw at the caller.
         const operation = registrationQueue.then(() =>
           getDefaultBrowserRegistrationService().apply({
             enabled,

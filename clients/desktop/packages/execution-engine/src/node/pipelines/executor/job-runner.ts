@@ -1,4 +1,3 @@
-import type { PipelineLaunchSecrets } from './launch-secrets';
 import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
 import type { ChildPipelineAuthorization } from './child-pipeline-resolver';
@@ -10,22 +9,17 @@ import {
   rehydrateJobContext,
   type ExpressionAssetsContext,
   type ExpressionCanopyContext,
-  type ExpressionContext,
   type ExpressionJobState,
   type ExpressionNeedsState,
 } from './execution-context';
 import { randomUUID } from 'node:crypto';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { evaluateCondition } from './expression-evaluator';
-import { keepActionProgress } from './action-progress';
-import { keepStoppedChild, runsElsewhere } from './child-resume';
-import type { EarlierStep } from './action-use';
-import { interpolateNormalizedStep } from './step-interpolation';
 import {
-  childStepInputReader,
-  interpolateKeptText,
-} from '../../../pipelines/inline-child-workflow';
+  evaluateCondition,
+  interpolateExpression,
+} from './expression-evaluator';
+import { interpolateNormalizedStep } from './step-interpolation';
 import {
   createPendingStep,
   isStepTerminal,
@@ -50,7 +44,6 @@ import type {
   JobResult,
   NormalizedJob,
   NormalizedPipeline,
-  NormalizedStep,
   StepOutputEvent,
   StepResult,
 } from './types';
@@ -76,11 +69,9 @@ import { filterPipelinePackageOverlayForStep } from '@canopy/execution-engine/no
 import { recordedLedgerAgentSession } from './pipeline-ledger';
 import { isPipelineHostWaitStep, type PipelineStepDrain } from './step-drain';
 import {
-  createPipelineStepCapacitySlot,
   pipelineStepMemoryEstimate,
   type PipelineCapacityGate,
   type PipelineStepActionFacts,
-  type PipelineStepCapacitySlot,
 } from './capacity-gate';
 import { resolveActionRuntime } from '../action-resolver';
 
@@ -93,10 +84,11 @@ export interface RunJobOptions {
   cwd: string;
   env: Record<string, string>;
   pipelineFileDir?: string;
+  /** In-memory file source locator, independent of the execution target. */
   pipelineSource?: { cwd: string; filePath: string };
+  /** In-memory inherited provenance for inline children; never sourced from YAML. */
   inlinePipelineResource?: ResourceContextInput['resource'];
   secretEnv?: Record<string, string>;
-  launchSecrets: PipelineLaunchSecrets;
   runtime: ExecutionRuntime;
   repoPath?: string;
   executionCheckoutRoot?: string | null;
@@ -107,6 +99,7 @@ export interface RunJobOptions {
   needs: Record<string, ExpressionNeedsState>;
   inputs: Record<string, PipelineInputValue>;
   canopy?: ExpressionCanopyContext;
+  /** Resolved asset paths and data dirs; inherited by child runs. */
   pipelineAssets?: PipelineAssetExecutionContext;
   signal: AbortSignal;
   saveState: () => Promise<void>;
@@ -122,6 +115,7 @@ export interface RunJobOptions {
   childPipelineAuthorizations?: readonly ChildPipelineAuthorization[];
   allowUnverifiedForegroundChildren?: boolean;
   agentTerminalMode?: boolean;
+  /** Host-only; see ExecutionOptions.claudeWorkerStrictMcp (CAN-9909). */
   claudeWorkerStrictMcp?: boolean;
   pipelineId?: string;
   pipelineName?: string;
@@ -137,14 +131,30 @@ export interface RunJobOptions {
   pipelinePackageOverlay?: PipelinePackageCapabilityOverlay;
   pipelinePackageBindings?: PipelinePackageBinding[];
   pipelinePackageLogicalJobId?: string;
+  /** Holds new steps while the run drains for a checkpoint (CAN-6199). */
   stepDrain?: PipelineStepDrain;
+  /**
+   * Holds a step that would start while its host's memory is tight
+   * (CAN-6325). `keepChatReserve` leaves the chats' share free for a run
+   * that shares its worktree with them.
+   */
   capacity?: {
     readonly gate: PipelineCapacityGate;
     readonly keepChatReserve: boolean;
   };
+  /**
+   * Checks the step that just ran; a message fails it, whatever its
+   * `continue_on_error` says, and ends the job. A read-only job's variant
+   * uses it to refuse a step that changed its checkout (CAN-6892).
+   */
   afterStep?: (stepId: string) => Promise<string | null>;
 }
 
+/**
+ * The Ledger agent session of the attempt a job retry replaces: the step's
+ * session in the latest retry snapshot, when it ran with Ledger tools. A new
+ * iteration is a new identity, not a retry, so it has none.
+ */
 function retriedLedgerAgentSession(
   jobResult: JobResult,
   stepId: string,
@@ -158,6 +168,7 @@ function retriedLedgerAgentSession(
     : { ledgerPredecessorAgentSessionId: previous };
 }
 
+/** What a step's action manifest declares, for its memory estimate. */
 function stepActionFacts(
   options: RunJobOptions,
   step: NormalizedJob['steps'][number],
@@ -178,65 +189,9 @@ function stepActionFacts(
         : { logFormatHint: action.definition.log_format_hint }),
     };
   } catch {
+    // The step runner reports an action it can't read; estimate a shell step.
     return undefined;
   }
-}
-
-async function stepsBeforeRepeat(
-  options: RunJobOptions,
-  step: NormalizedJob['steps'][number],
-  attempt: number,
-): Promise<readonly EarlierStep[] | undefined> {
-  if (!step.uses) return undefined;
-  try {
-    await access(
-      getStepLogFilePath(
-        options.runtime,
-        options.executionId,
-        options.jobId,
-        step.id,
-        attempt,
-        options.jobResult.iteration_count ?? 1,
-        0,
-        options.childId,
-      ),
-    );
-  } catch {
-    return undefined;
-  }
-  return options.job.steps
-    .slice(0, options.job.steps.indexOf(step))
-    .map(({ id }) => ({
-      actionPath: id,
-      failed: options.jobResult.steps[id]?.outcome === 'failure',
-    }));
-}
-
-class StepValuesError extends Error {}
-
-function fillStep(
-  step: NormalizedStep,
-  context: ExpressionContext,
-): NormalizedStep {
-  try {
-    return interpolateNormalizedStep(step, context);
-  } catch (error) {
-    throw new StepValuesError(String(error));
-  }
-}
-
-function createFailedStepResult(error: string): StepResult {
-  const now = new Date().toISOString();
-  return {
-    status: 'failure',
-    conclusion: 'failure',
-    outcome: 'failure',
-    outputs: {},
-    dynamic_env: {},
-    started_at: now,
-    completed_at: now,
-    error,
-  };
 }
 
 function createSkippedStepResult(): StepResult {
@@ -250,30 +205,15 @@ function createSkippedStepResult(): StepResult {
   };
 }
 
-function createCancelledStepResult(before: StepResult | undefined): StepResult {
-  return keepStoppedChild(
-    keepActionProgress(
-      {
-        status: 'cancelled',
-        conclusion: 'cancelled',
-        outcome: 'cancelled',
-        outputs: {},
-        dynamic_env: {},
-        completed_at: new Date().toISOString(),
-      },
-      before,
-    ),
-    before,
-  );
-}
-
-function awaitsLocalChild(
-  step: NormalizedStep,
-  runtime: ExecutionRuntime,
-): boolean {
-  return (
-    step.uses === 'builtin/run-pipeline' && !runsElsewhere({ runtime, step })
-  );
+function createCancelledStepResult(): StepResult {
+  return {
+    status: 'cancelled',
+    conclusion: 'cancelled',
+    outcome: 'cancelled',
+    outputs: {},
+    dynamic_env: {},
+    completed_at: new Date().toISOString(),
+  };
 }
 
 function buildJobContext(
@@ -374,7 +314,7 @@ function finalizeJobResult(
   jobResult.outputs = Object.fromEntries(
     Object.entries(job.outputs ?? {}).map(([name, expression]) => [
       name,
-      interpolateKeptText(
+      interpolateExpression(
         expression,
         buildExpressionContext({
           env,
@@ -399,6 +339,8 @@ function finalizeJobResult(
     hasFailure && job.continue_on_error && isFinalAttempt
       ? 'success'
       : jobResult.outcome;
+  // status mirrors the job's own outcome; conclusion may still be "success"
+  // due to continue_on_error and is used for downstream dependency gating.
   jobResult.status = jobResult.outcome;
   jobResult.completed_at = new Date().toISOString();
 }
@@ -422,9 +364,7 @@ async function executeJobAttempt(
   const cancelRemainingSteps = async (): Promise<JobResult> => {
     for (const remainingStep of options.job.steps) {
       if (!isStepTerminal(options.jobResult.steps[remainingStep.id])) {
-        options.jobResult.steps[remainingStep.id] = createCancelledStepResult(
-          options.jobResult.steps[remainingStep.id],
-        );
+        options.jobResult.steps[remainingStep.id] = createCancelledStepResult();
       }
     }
     options.jobResult.status = 'cancelled';
@@ -436,6 +376,8 @@ async function executeJobAttempt(
   };
 
   for (const step of options.job.steps) {
+    // A step that would start waits while the run drains for a checkpoint,
+    // and counts as running from then until it ends.
     let leaveDrain = isStepTerminal(options.jobResult.steps[step.id])
       ? undefined
       : await options.stepDrain?.admit(
@@ -489,38 +431,47 @@ async function executeJobAttempt(
       continue;
     }
 
-    let capacitySlot: PipelineStepCapacitySlot | undefined;
+    // A step that would start waits while its host's memory is tight. While
+    // it waits it counts to the drain as a wait, not a running step, so a
+    // checkpoint never waits on it; and it never holds memory while the
+    // drain holds it, so other runs' steps can still finish.
+    let leaveCapacity: (() => void) | undefined;
+    let capacityStarted: (() => void) | undefined;
     const estimateBytes = options.capacity
       ? pipelineStepMemoryEstimate(step, stepActionFacts(options, step))
       : 0;
     if (options.capacity && estimateBytes > 0) {
       const hostWait = isPipelineHostWaitStep(step);
-      const { gate, keepChatReserve } = options.capacity;
-      const request = { estimateBytes, keepChatReserve };
       leaveDrain?.();
       leaveDrain = undefined;
       while (!options.signal.aborted) {
         const leaveWait = options.stepDrain?.wait();
-        const admitted = await gate.admit(options.signal, request, () => {
-          options.jobResult.steps[step.id] = {
-            ...(options.jobResult.steps[step.id] ?? createPendingStep()),
-            status: 'waiting_for_capacity',
-          };
-          options.jobResult.status = 'waiting_for_capacity';
-          void options.saveState().catch(() => undefined);
-        });
+        const admitted = await options.capacity.gate.admit(
+          options.signal,
+          {
+            estimateBytes,
+            keepChatReserve: options.capacity.keepChatReserve,
+          },
+          () => {
+            options.jobResult.steps[step.id] = {
+              ...(options.jobResult.steps[step.id] ?? createPendingStep()),
+              status: 'waiting_for_capacity',
+            };
+            options.jobResult.status = 'waiting_for_capacity';
+            // The step's next save reports any failure.
+            void options.saveState().catch(() => undefined);
+          },
+        );
         leaveWait?.();
         if (!admitted) break;
         if (!options.stepDrain?.isDraining()) {
-          capacitySlot = createPipelineStepCapacitySlot(
-            gate,
-            options.signal,
-            request,
-            admitted,
-          );
+          leaveCapacity = admitted.release;
+          capacityStarted = admitted.started;
           leaveDrain = await options.stepDrain?.admit(options.signal, hostWait);
           break;
         }
+        // The drain holds it: give the memory back while it waits there,
+        // and ask again if the drain lets it go without stopping the run.
         admitted.release();
         const leaveHeld = await options.stepDrain.admit(
           options.signal,
@@ -532,6 +483,7 @@ async function executeJobAttempt(
         }
         leaveHeld();
       }
+      // A cancel while it waited has already settled the step and its job.
       const heldStep = options.jobResult.steps[step.id];
       if (heldStep?.status === 'waiting_for_capacity')
         options.jobResult.steps[step.id] = { ...heldStep, status: 'pending' };
@@ -539,19 +491,23 @@ async function executeJobAttempt(
         options.jobResult.status = 'running';
       if (options.signal.aborted) {
         leaveDrain?.();
-        capacitySlot?.leave();
+        leaveCapacity?.();
         return cancelRemainingSteps();
       }
     }
     const leaveStep = (): void => {
       leaveDrain?.();
-      capacitySlot?.leave();
+      leaveCapacity?.();
     };
 
+    // Whatever ends the step, including a throw before it runs, releases
+    // its drain and capacity shares.
     let stepResult: StepResult;
-    let savesNormalMode = false;
     try {
-      const interpolatedStep = fillStep(step, expressionContext);
+      const interpolatedStep = interpolateNormalizedStep(
+        step,
+        expressionContext,
+      );
       let resolvedStep = interpolatedStep;
       if (recoveryCheckpoint?.strategy === 'continue_session') {
         const sessionId = recoveryCheckpoint.session_id;
@@ -583,14 +539,10 @@ async function executeJobAttempt(
         options.childId,
       );
 
+      // Resuming a checkpoint keeps the Ledger agent session it paused with.
       const resumedLedgerAgentSession = recoveryCheckpoint
         ? recordedLedgerAgentSession(existingStep)
         : undefined;
-      savesNormalMode =
-        resolvedStep.uses !== undefined &&
-        options.agentTerminalMode !== true &&
-        (recoveryCheckpoint === undefined ||
-          existingStep.agentTerminalMode === false);
       options.jobResult.steps[step.id] = {
         status: 'running',
         outputs: {},
@@ -598,7 +550,6 @@ async function executeJobAttempt(
         started_at: new Date().toISOString(),
         log_file: logFile,
         resolved_run: resolvedStep.run,
-        ...(savesNormalMode && { agentTerminalMode: false }),
         ...(recoveryCheckpoint
           ? {
               agent_recovery: recoveryCheckpoint,
@@ -610,13 +561,8 @@ async function executeJobAttempt(
             }
           : {}),
         child_execution_id: existingStep?.child_execution_id,
-        ...(existingStep?.child_execution_id === undefined &&
-          awaitsLocalChild(resolvedStep, options.runtime) && {
-            child_start_pending: true as const,
-          }),
         selected_child_reason_ids: existingStep?.selected_child_reason_ids,
         child_pause_responses: existingStep?.child_pause_responses,
-        action_progress: existingStep?.action_progress,
       };
       await options.saveState();
 
@@ -625,7 +571,6 @@ async function executeJobAttempt(
         jobId: options.jobId,
         jobName: options.job.name ?? options.jobId,
         step: resolvedStep,
-        readChildInput: childStepInputReader(step, expressionContext),
         cwd: options.cwd,
         env: cascadeEnv(
           options.env,
@@ -642,7 +587,6 @@ async function executeJobAttempt(
           ? { inlinePipelineResource: options.inlinePipelineResource }
           : {}),
         secretEnv: options.secretEnv,
-        launchSecrets: options.launchSecrets,
         runtime: options.runtime,
         repoPath: options.repoPath,
         executionCheckoutRoot: options.executionCheckoutRoot,
@@ -659,6 +603,7 @@ async function executeJobAttempt(
         ...(resumedLedgerAgentSession
           ? { ledgerAgentSessionId: resumedLedgerAgentSession }
           : {}),
+        // A retry restarts at iteration 1; later iterations are new agents.
         ...(recoveryCheckpoint === undefined &&
         (options.jobResult.iteration_count ?? 1) === 1
           ? retriedLedgerAgentSession(options.jobResult, step.id)
@@ -667,8 +612,6 @@ async function executeJobAttempt(
         resumeChildExecutionId: existingStep?.child_execution_id,
         resumeChildReasonIds: existingStep?.selected_child_reason_ids,
         resumeChildPauseResponses: existingStep?.child_pause_responses,
-        actionProgress: existingStep?.action_progress,
-        earlierSteps: await stepsBeforeRepeat(options, step, attempt),
         jobContext,
         canopy: options.canopy,
         pipelineAssets: options.pipelineAssets,
@@ -699,9 +642,7 @@ async function executeJobAttempt(
         modelAliases: options.modelAliases,
         modelAliasPreferences: options.modelAliasPreferences,
         onStepPostProcess: options.runtime.onStepPostProcess,
-        ...(capacitySlot
-          ? { capacitySlot, onProcessStart: capacitySlot.started }
-          : {}),
+        ...(capacityStarted ? { onProcessStart: capacityStarted } : {}),
         onLogMetadataResolved: async (
           metadata: StepLogMetadata,
         ): Promise<void> => {
@@ -725,13 +666,6 @@ async function executeJobAttempt(
             }
           : {}),
       });
-      stepResult = keepStoppedChild(
-        keepActionProgress(stepResult, options.jobResult.steps[step.id]),
-        options.jobResult.steps[step.id],
-      );
-    } catch (error) {
-      if (!(error instanceof StepValuesError)) throw error;
-      stepResult = createFailedStepResult(error.message);
     } finally {
       leaveStep();
     }
@@ -771,7 +705,10 @@ async function executeJobAttempt(
             ...stepResult.outputs,
             transcript_file: combinedTranscriptFile,
           };
-        } catch {}
+        } catch {
+          // A missing transcript should not turn a successful provider recovery
+          // into a failed pipeline step. The individual recovery log remains.
+        }
       }
       const history = [...(existingStep.agent_recovery_history ?? [])];
       const activeAttempt = history[history.length - 1];
@@ -801,7 +738,6 @@ async function executeJobAttempt(
       stepResult.agent_recovery &&
       stepResult.pause_reason
     ) {
-      if (savesNormalMode) stepResult.agentTerminalMode = false;
       options.jobResult.steps[step.id] = stepResult;
       options.jobResult.status = 'paused';
       options.jobResult.completed_at = undefined;
@@ -952,9 +888,8 @@ async function executeJobAttempt(
     if (stepResult.conclusion === 'cancelled') {
       for (const remainingStep of options.job.steps) {
         if (!isStepTerminal(options.jobResult.steps[remainingStep.id])) {
-          options.jobResult.steps[remainingStep.id] = createCancelledStepResult(
-            options.jobResult.steps[remainingStep.id],
-          );
+          options.jobResult.steps[remainingStep.id] =
+            createCancelledStepResult();
         }
       }
       options.jobResult.status = 'cancelled';
@@ -1047,8 +982,9 @@ export async function runJob(options: RunJobOptions): Promise<JobResult> {
       result.retry_count = attempt;
       result.retry_history = retryHistory;
       await options.saveState();
+      // Undo the loop increment — restarts should not consume retry attempts
       attempt -= 1;
-      continue;
+      continue; // attemptStartedAt intentionally preserved across iteration restarts
     }
 
     if (result.conclusion !== 'failure' || attempt === finalAttempt) {
@@ -1059,7 +995,7 @@ export async function runJob(options: RunJobOptions): Promise<JobResult> {
     resetJobForRetry(options.job, result);
     result.retry_count = attempt + 1;
     result.retry_history = retryHistory;
-    attemptStartedAt = undefined;
+    attemptStartedAt = undefined; // reset for next retry attempt
     await options.saveState();
   }
 

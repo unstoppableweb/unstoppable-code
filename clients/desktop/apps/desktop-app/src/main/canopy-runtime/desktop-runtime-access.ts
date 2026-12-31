@@ -13,6 +13,7 @@ export function getDesktopCanopyRuntime(): DesktopCanopyDispatcher {
   return currentRuntime;
 }
 
+/** The runtime when it is ready, for bookkeeping that may skip without it. */
 export function peekDesktopCanopyRuntime(): DesktopCanopyDispatcher | null {
   return currentRuntime;
 }

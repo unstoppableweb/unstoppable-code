@@ -1,6 +1,7 @@
 import type { BrowserWindow } from 'electron';
 import {
   requireProviderForModel,
+  IPC_CHANNELS,
   normalizeThinkingForProvider,
   resolveKnownModel,
   type AgentProviderType,
@@ -11,15 +12,24 @@ import {
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import { isUnavailableLocalModel } from './model-availability';
+import { sendToWindow } from './window-send';
+import { dispatchWorktreeChatTurn } from './worktree-chat-turn';
+import { runAdmittedDirectDispatch } from '../services/chat-queue-service';
+import {
+  commitProviderChatEvent,
+  completePersistedChatTabTurn,
+  emitChatDispatchFailure,
+  removePersistedChatTab,
+  upsertPersistedChatTab,
+} from './chat-tab-dispatch-utils';
 import {
   NoDispatchableModelError,
   requireLaneAwareDefaultSelection,
 } from './default-model-lane-resolver';
+import { getChatStateService } from '../services/chat-state-service';
 import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import { resolvePersistedApprovalMode } from './approval-mode-resolution';
 import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import { RebaseResolutionChatNotStartedError } from './rebase-resolution-launch-error';
 
 let generatedIdCounter = 0;
 
@@ -136,6 +146,9 @@ function buildInitialMessages(args: {
 
 async function resolveModelAndThinking(
   prefs: PreferencesData,
+  // Parity with the spawn: this launcher dispatches a worktree chat turn for
+  // `projectId`, so a Canopy Environments credential assigned to that workspace
+  // must be visible to the selection too.
   projectId: string,
 ): Promise<{
   model: ChatModel;
@@ -144,12 +157,32 @@ async function resolveModelAndThinking(
   thinkingLevel: ThinkingLevel;
 }> {
   const configuredModel = prefs.agentRebaseResolutionModel;
+  // A saved local model that cannot run right now (Ollama stopped, the model
+  // removed). The conflicted code is not sent to the default model's provider
+  // instead: the launch ends as a billing dead end does, and the caller shows
+  // how to resolve by hand.
   if (configuredModel && isUnavailableLocalModel(configuredModel)) {
     throw new NoDispatchableModelError('local-model-unavailable');
   }
   const explicitModel = configuredModel
     ? resolveKnownModel(configuredModel)
     : undefined;
+  // Lane-aware, NOT `resolveOverallDefault`. This launcher passes its model to
+  // `dispatchWorktreeChatTurn` EXPLICITLY, and central lane resolution there
+  // only runs when `options.model === undefined` — so resolving the raw
+  // preference here bypassed CAN-1929 and a credits-only user kept creating
+  // rebase-resolution chats on the billing-unaware native default.
+  //
+  // BRANCH BEFORE THE AWAIT, exactly as `hook-chat.ts` and
+  // `automations/service.ts` do. Lane resolution awaits both native auth
+  // probes, the AI Credits lookup and policy evaluation; on a cold cache the
+  // Claude probe alone can take ~20s and the Codex probe can spin up an
+  // app-server process. An explicitly configured `agentRebaseResolutionModel`
+  // supersedes the default, so paying that cost — and recording its
+  // `lastProjectedDefaultModel` stamp and lane persistence — for an answer this
+  // flow then discards would block a conflict chat the user needs NOW behind a
+  // question it never asks.
+  // Rebase resolution supports fewer harnesses than ordinary worktree chats.
   const usesAntigravityDefault =
     prefs.defaultWorktreeProvider === 'antigravity';
   const laneSelection = explicitModel
@@ -161,11 +194,22 @@ async function resolveModelAndThinking(
         usesAntigravityDefault ? 'claude' : undefined,
         !usesAntigravityDefault,
       );
+  // Canonicalize the lane answer the same way the explicit branch already
+  // does, so the persisted tab cannot hold an alias here while the sibling
+  // `builtin-gh-chat.ts` launcher holds the canonical id for the same model.
   const laneModel = laneSelection
     ? (resolveKnownModel(laneSelection.model) ?? laneSelection.model)
     : undefined;
   const model = explicitModel ?? laneModel;
   if (!model) {
+    // Unreachable in practice — the lane resolver above already threw on the
+    // lane branch, and `explicitModel` is non-null on the other — but the
+    // compiler cannot prove it, so the guard stays.
+    //
+    // It throws the TYPED error deliberately: `ipc/github.ts` falls back to the
+    // manual rebase guidance only for `NoDispatchableModelError`, so a bare
+    // `Error` here would escape that fallback and replace the repo/branch/
+    // how-to-resolve message with a billing string.
     throw new NoDispatchableModelError('billing-lane');
   }
   const providerType = requireProviderForModel(model);
@@ -199,6 +243,11 @@ async function resolveModelAndThinking(
     );
   const configuredThinking = prefs.agentRebaseResolutionThinkingLevel;
   const thinkingLevel = normalizeThinkingForProvider(
+    // Keyed on the NAMED model's provider, never the surface's preferred one —
+    // same rule as `hook-chat.ts`. `laneSelection` is absent only on the
+    // explicit-model branch, where the provider's own configured level is the
+    // honest fallback; `'medium'` matches `normalizeThinkingForProvider`'s own
+    // internal default for an unset level.
     configuredThinking ??
       laneSelection?.thinkingLevel ??
       prefs.defaultWorktreeModelByProvider[providerType]?.thinkingLevel ??
@@ -206,6 +255,38 @@ async function resolveModelAndThinking(
     executionHarness,
   );
   return { model, providerType, executionHarness, thinkingLevel };
+}
+
+async function persistTab(args: {
+  projectId: string;
+  worktreeId: string;
+  tab: PersistedChatTab;
+}): Promise<void> {
+  // The user asked for the pull, so its resolution chat comes forward like
+  // any chat they start; only chats nobody asked for stay behind.
+  await upsertPersistedChatTab({
+    ...args,
+    activateTab: true,
+  });
+}
+
+async function rollbackTab(args: {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+}): Promise<void> {
+  await removePersistedChatTab(args);
+}
+
+async function markDispatchFailed(args: {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+  errorMessage: string;
+  getWindow: () => BrowserWindow | null;
+}): Promise<void> {
+  await completePersistedChatTabTurn(args);
+  await emitChatDispatchFailure(args);
 }
 
 export interface LaunchRebaseResolutionChatResult {
@@ -218,20 +299,11 @@ type LaunchRebaseResolutionChatArgs = {
   prefs: PreferencesData;
   context: ResolutionContext;
   getWindow: () => BrowserWindow | null;
-  activateTab?: boolean;
-  caller?: CanopyCallerDescriptor;
 };
 
-interface PreparedRebaseResolutionChat {
-  chatId: string;
-  userMessageId: string;
-  promptText: string;
-  tab: PersistedChatTab;
-}
-
-async function prepareRebaseResolutionChat(
+async function launchRebaseResolutionChatWithScopeLease(
   args: LaunchRebaseResolutionChatArgs,
-): Promise<PreparedRebaseResolutionChat> {
+): Promise<LaunchRebaseResolutionChatResult> {
   const [modelSelection, approvalMode] = await Promise.all([
     resolveModelAndThinking(args.prefs, args.projectId),
     resolvePersistedApprovalMode(args.projectId, args.worktreeId),
@@ -258,38 +330,99 @@ async function prepareRebaseResolutionChat(
     approvalMode,
     ...newChatPluginDefaultsStamp(args.projectId),
   };
-  return { chatId, userMessageId, promptText, tab };
+
+  // Ordinary admission precedes the prompt's first effect (contracts §6).
+  await runAdmittedDirectDispatch(
+    { projectId: args.projectId, worktreeId: args.worktreeId, chatId },
+    userMessageId,
+    async (authorization): Promise<boolean> => {
+      await persistTab({
+        projectId: args.projectId,
+        worktreeId: args.worktreeId,
+        tab,
+      });
+
+      const delivered = sendToWindow(
+        args.getWindow(),
+        IPC_CHANNELS.chatHookTabStarted,
+        {
+          projectId: args.projectId,
+          worktreeId: args.worktreeId,
+          chatId,
+          tab,
+          activateTab: true,
+        },
+      );
+      if (!delivered) {
+        await rollbackTab({
+          projectId: args.projectId,
+          worktreeId: args.worktreeId,
+          chatId,
+        });
+        throw new Error(
+          'Rebase resolution chat requires an active renderer window before it can start.',
+        );
+      }
+
+      try {
+        await dispatchWorktreeChatTurn({
+          ...(authorization ? { authorization } : {}),
+          projectId: args.projectId,
+          worktreeId: args.worktreeId,
+          chatId,
+          userMessageId,
+          text: promptText,
+          planMode: false,
+          thinkingLevel,
+          model,
+          providerType,
+          executionHarness,
+          approvalMode,
+          getWindow: args.getWindow,
+          // Launched synchronously from the user's own Commit/Pull request, so it
+          // runs in the context the user is working in (org memory may follow
+          // the live sidebar context for a tab with none captured, CAN-3457).
+          initiationSource: 'user',
+          // Nobody typed this prompt, so analytics count it with automation.
+          turnTrigger: 'automation',
+          // But the person's own action started it, so its completion pushes.
+          turnSource: 'person',
+          skipBranchNaming: true,
+          onBeforeChatEvent: (event) =>
+            commitProviderChatEvent({
+              projectId: args.projectId,
+              worktreeId: args.worktreeId,
+              chatId,
+              userMessageId,
+              providerType,
+              event,
+            }),
+        });
+      } catch (error) {
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+        await markDispatchFailed({
+          projectId: args.projectId,
+          worktreeId: args.worktreeId,
+          chatId,
+          errorMessage,
+          getWindow: args.getWindow,
+        });
+        throw error;
+      }
+
+      return true;
+    },
+  );
+
+  return { chatId };
 }
 
 export async function launchRebaseResolutionChat(
   args: LaunchRebaseResolutionChatArgs,
 ): Promise<LaunchRebaseResolutionChatResult> {
-  let createdTitle: string | undefined;
-  try {
-    const { chatId, userMessageId, promptText, tab } =
-      await prepareRebaseResolutionChat(args);
-    const { projectId, worktreeId } = args;
-    const { admitMainPromptChat } = await import('./main-prompt-chat');
-    const admitted = await admitMainPromptChat(
-      { projectId, worktreeId, tab, userMessageId, text: promptText },
-      {
-        caller: args.caller,
-        getWindow: args.getWindow,
-        requiresWindow: true,
-        activateTab: args.activateTab ?? true,
-        source: 'person',
-        approvalCeiling: () =>
-          resolvePersistedApprovalMode(projectId, worktreeId),
-        onCreated: () => {
-          createdTitle = tab.title;
-        },
-      },
-    );
-    if ((await admitted.start()) === 'removed')
-      throw new Error('The chat was closed before it could start.');
-    return { chatId };
-  } catch (error) {
-    if (error instanceof NoDispatchableModelError) throw error;
-    throw new RebaseResolutionChatNotStartedError(error, createdTitle);
-  }
+  return getChatStateService().runWithScopeActivity(
+    { projectId: args.projectId, worktreeId: args.worktreeId },
+    () => launchRebaseResolutionChatWithScopeLease(args),
+  );
 }

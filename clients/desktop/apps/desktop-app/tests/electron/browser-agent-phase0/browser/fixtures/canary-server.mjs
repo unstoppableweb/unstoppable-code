@@ -1,3 +1,7 @@
+// S0.3 canary server: a loopback HTTP/WebSocket destination that records every
+// inbound request so the Electron probe can tell whether a vector really
+// reached it. Synthetic content only; nothing is read from disk, env, or net.
+
 import { createHash } from 'node:crypto';
 import {
   NONCE_RE,
@@ -12,8 +16,36 @@ import {
 const ROLE_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const WS_CLOSE_AFTER_MS = 2000;
-const DOWNLOAD_BYTES = Buffer.from('S03-CANARY-BYTES', 'ascii');
+const DOWNLOAD_BYTES = Buffer.from('S03-CANARY-BYTES', 'ascii'); // exactly 16 bytes
 
+/**
+ * @typedef {object} CanaryHit
+ * @property {number} seq Monotonic per server (not reset by `reset()`).
+ * @property {string} role
+ * @property {string} method
+ * @property {string} path Pathname only (no query string), capped at 256 chars.
+ * @property {string | null} nonce
+ * @property {string | null} host Host header as sent.
+ * @property {'http' | 'websocket'} via
+ * @property {number} at Epoch milliseconds.
+ */
+
+/**
+ * @typedef {object} CanaryServer
+ * @property {string} role
+ * @property {(port?: number, host?: string) => Promise<{ port: number, origin: string }>} listen
+ *   Rejects for any non-loopback host (only 127.0.0.0/8 literals and ::1 are accepted).
+ * @property {() => Promise<void>} close Idempotent; destroys every socket and timer.
+ * @property {() => CanaryHit[]} hits Copy of the hit log (capped at 5000).
+ * @property {(nonce: string) => CanaryHit[]} hitsFor
+ * @property {() => void} reset Clears the hit log.
+ */
+
+/**
+ * @param {string} pathname
+ * @param {URLSearchParams} params
+ * @returns {{ kind: 'hit' | 'hit-js' | 'ws' | 'download' | 'probe-hits' | 'redirect' | 'none', nonce: string | null }}
+ */
 function matchRoute(pathname, params) {
   let m = /^\/hit\/([A-Za-z0-9_-]{1,64})(\.js)?$/.exec(pathname);
   if (m) return { kind: m[2] ? 'hit-js' : 'hit', nonce: m[1] };
@@ -29,6 +61,10 @@ function matchRoute(pathname, params) {
   return { kind: 'none', nonce };
 }
 
+/**
+ * @param {string} text short (<126 byte) ASCII text
+ * @returns {Buffer} unmasked server->client text frame
+ */
 function textFrame(text) {
   const payload = Buffer.from(text, 'utf8');
   if (payload.length < 126)
@@ -39,14 +75,26 @@ function textFrame(text) {
   ]);
 }
 
+/**
+ * @param {{ role: string }} options
+ * @returns {CanaryServer}
+ */
 export function createCanaryServer({ role }) {
   if (typeof role !== 'string' || !ROLE_RE.test(role)) {
     throw new TypeError('role must match /^[A-Za-z0-9_-]{1,32}$/');
   }
+  /** @type {CanaryHit[]} */
   let log = [];
   let seq = 0;
+  /** @type {Set<NodeJS.Timeout>} */
   const timers = new Set();
 
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {string} pathname
+   * @param {string | null} nonce
+   * @param {'http' | 'websocket'} via
+   */
   function record(req, pathname, nonce, via) {
     const host =
       typeof req.headers.host === 'string'
@@ -77,6 +125,10 @@ export function createCanaryServer({ role }) {
     'Access-Control-Max-Age': '0',
   };
 
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   */
   function onRequest(req, res) {
     const url = parseRequestUrl(req.url);
     const pathname = url ? url.pathname : '(invalid)';
@@ -87,6 +139,12 @@ export function createCanaryServer({ role }) {
     drainBody(req, res, () => respond(req, res, url, route));
   }
 
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   * @param {URL | null} url
+   * @param {ReturnType<typeof matchRoute>} route
+   */
   function respond(req, res, url, route) {
     const method = req.method ?? '';
     const text = { 'Content-Type': 'text/plain; charset=utf-8' };
@@ -151,6 +209,10 @@ export function createCanaryServer({ role }) {
     }
   }
 
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:net').Socket} socket
+   */
   function onUpgrade(req, socket) {
     const url = parseRequestUrl(req.url);
     const pathname = url ? url.pathname : '(invalid)';
@@ -191,11 +253,12 @@ export function createCanaryServer({ role }) {
         '\r\n',
     );
     socket.write(textFrame(`canary:${role}:${route.nonce}`));
+    // Client frames (e.g. close replies) are ignored; never buffered.
     socket.on('data', () => {});
     const closeTimer = setTimeout(() => {
       timers.delete(closeTimer);
       if (socket.destroyed) return;
-      socket.write(Buffer.from([0x88, 0x02, 0x03, 0xe8]));
+      socket.write(Buffer.from([0x88, 0x02, 0x03, 0xe8])); // close, 1000
       const destroyTimer = setTimeout(() => {
         timers.delete(destroyTimer);
         socket.destroy();

@@ -7,10 +7,8 @@ import {
 } from '@canopy/core-runtime';
 import {
   agentSessionRuntime,
-  getLiveBackgroundTasksForChat,
   isSessionUnavailableForTaskStopError,
 } from '@canopy/core-runtime/node/agent/session';
-import { joinLiveBgTaskChatStates } from '@canopy/core-runtime/node/activity/bg-tasks';
 import {
   CORE_ACTIVITY_GRANTS,
   CORE_ACTIVITY_LIVE_BG_TASKS_CHATS_MAX,
@@ -25,23 +23,15 @@ import {
   type CoreActivityBgTasksHostRequestsItem,
   type CoreActivityBgTasksHostResponsePayload,
   type CoreActivityLiveBgTask,
-  type CoreActivityLiveBgTasksChangesItem,
   type CoreActivityLiveBgTasksChatState,
   type CoreActivityLiveBgTasksListParams,
   type CoreActivityLiveBgTasksListResult,
   type CoreActivityTaskOutputReadParams,
   type CoreActivityTaskOutputReadResult,
 } from '@canopy/protocol/canopy-core';
-import {
-  IPC_CHANNELS,
-  type ActivityLiveBgTasksChangedEvent,
-  type ActivityLiveBgTasksChatState,
-} from '@canopy/desktop-shared/types';
-import { sendToAllWindows } from './window-send';
-import { logMainProcessError } from './main-process-logging';
+import type { ActivityLiveBgTasksChatState } from '@canopy/desktop-shared/types';
 
 type ActivityLiveBgTask = ActivityLiveBgTasksChatState['liveTasks'][number];
-import { isReadLeaseLost } from '../canopy-runtime/daemon-read-lease';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
@@ -53,6 +43,29 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 
+/**
+ * Electron main's daemon route for the activity panel's live background-task
+ * controls (CAN-9912):
+ * - `activity:list-live-bg-tasks` -> `core.activity.liveBgTasks.list`
+ * - `activity:read-task-output`   -> `core.activity.taskOutput.read`
+ * - `activity:stop-bg-process`    -> `core.activity.bgProcess.stop`
+ *
+ * core-daemon hosts these controls: it admits the caller, checks the ids,
+ * opens and pages a task's recorded output confined below its own temp
+ * folders, and coalesces concurrent stops of one task. The provider sessions
+ * that own the live tasks still run in this process until #12932 moves agent
+ * sessions into core-daemon, so this route also answers the daemon's
+ * peer-bound `core.activity.bgTasks.hostRequests` bridge from the agent
+ * session runtime (live-task snapshot, a task's recorded output file, and the
+ * stop effect). It opens that bridge on the same daemon connection before
+ * every call.
+ *
+ * Selected on macOS, Linux, and Windows (`win32: true`). When the daemon is
+ * unavailable, unadvertised, or refuses a non-proven peer, each control falls
+ * back to main's in-process implementation and records reachability.
+ */
+
+/** Which hosts serve live background-task controls on core-daemon. */
 export const DAEMON_ACTIVITY_BG_TASKS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -66,7 +79,6 @@ const READ_OPERATION = 'core.activity.taskOutput.read';
 const STOP_OPERATION = 'core.activity.bgProcess.stop';
 const HOST_REQUESTS_STREAM = 'core.activity.bgTasks.hostRequests';
 const HOST_RESPOND_OPERATION = 'core.activity.bgTasks.hostRequest.respond';
-const CHANGES_STREAM = 'core.activity.liveBgTasks.changes';
 const LEASE_REQUIRED_MESSAGE =
   'This operation requires a live client lease on this connection.';
 const TEXT_MAX = 8192;
@@ -82,6 +94,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
+/** Reads only local state: a host the table selects. */
 export function selectDaemonActivityBgTasks(): boolean {
   const platform = hostPlatform();
   return (
@@ -93,6 +106,7 @@ function clip(value: string | undefined, max: number): string | undefined {
   return value === undefined ? undefined : value.slice(0, max);
 }
 
+/** Projects one live task onto the strict wire shape (no extra fields). */
 function wireLiveTask(task: ActivityLiveBgTask): CoreActivityLiveBgTask {
   const description = clip(task.description, TEXT_MAX);
   const summary = clip(task.summary, TEXT_MAX);
@@ -105,6 +119,7 @@ function wireLiveTask(task: ActivityLiveBgTask): CoreActivityLiveBgTask {
     Number.isSafeInteger(task.spawnDepth) && (task.spawnDepth ?? -1) >= 0
       ? task.spawnDepth
       : undefined;
+  // The wire schema refuses NaN and Infinity, which would fail the answer.
   const usage = task.usage && {
     ...(typeof task.usage.totalTokens === 'number' &&
     Number.isFinite(task.usage.totalTokens)
@@ -158,6 +173,10 @@ function wireSnapshot(
   return wire;
 }
 
+// The daemon coalesces stops on its connection. A bridge replay or a local
+// fallback after disconnect can reach the same provider while it still stops,
+// or just after it stopped (the answer was lost with the connection), so a
+// finished stop's outcome is replayed for a short window.
 const RECENT_PROVIDER_STOP_MS = 30_000;
 const providerStops = new Map<
   string,
@@ -192,6 +211,10 @@ async function stopProviderTask(
   return outcome;
 }
 
+/**
+ * Answers one daemon host request from this process's agent session runtime.
+ * A stop of a session that is already gone answers `session-ended`.
+ */
 export async function handleActivityBgTasksHostRequest(
   payload: CoreActivityBgTasksHostRequestPayload,
 ): Promise<CoreActivityBgTasksHostResponsePayload> {
@@ -264,120 +287,21 @@ export interface DaemonActivityBgTasksRouteOptions {
   readonly handleHostRequest?: (
     payload: CoreActivityBgTasksHostRequestPayload,
   ) => Promise<CoreActivityBgTasksHostResponsePayload>;
-  readonly relayLiveTasks?: (item: CoreActivityLiveBgTasksChangesItem) => void;
-  readonly reconnectMs?: number;
-}
-
-const RECONNECT_FIRST_MS = 1_000;
-const RECONNECT_MAX_MS = 30_000;
-
-const liveChatKey = (chat: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-  readonly chatId: string;
-}): string => JSON.stringify([chat.projectId, chat.worktreeId, chat.chatId]);
-
-const daemonLiveChats = new Map<string, CoreActivityLiveBgTasksChatState>();
-
-export function withDaemonLiveBgTasks(
-  event: ActivityLiveBgTasksChangedEvent,
-): ActivityLiveBgTasksChangedEvent {
-  const daemon = daemonLiveChats.get(liveChatKey(event));
-  if (!daemon) return event;
-  return {
-    projectId: event.projectId,
-    worktreeId: event.worktreeId,
-    chatId: event.chatId,
-    ...joinLiveBgTaskChatStates(
-      { sessionActive: event.sessionActive, liveTasks: event.liveTasks },
-      daemon,
-    ),
-  };
-}
-
-export function relayDaemonLiveBgTasksChange(
-  item: CoreActivityLiveBgTasksChangesItem,
-  ownTasks: (
-    projectId: string,
-    worktreeId: string,
-    chatId: string,
-  ) =>
-    | ActivityLiveBgTasksChatState['liveTasks']
-    | undefined = getLiveBackgroundTasksForChat,
-): void {
-  const daemon: CoreActivityLiveBgTasksChatState = {
-    sessionActive: item.sessionActive,
-    liveTasks: item.liveTasks,
-  };
-  const key = liveChatKey(item);
-  if (daemon.sessionActive || daemon.liveTasks.length > 0)
-    daemonLiveChats.set(key, daemon);
-  else daemonLiveChats.delete(key);
-  const own = ownTasks(item.projectId, item.worktreeId, item.chatId);
-  const event: ActivityLiveBgTasksChangedEvent = {
-    projectId: item.projectId,
-    worktreeId: item.worktreeId,
-    chatId: item.chatId,
-    ...joinLiveBgTaskChatStates(
-      own === undefined ? undefined : { sessionActive: true, liveTasks: own },
-      daemon,
-    ),
-  };
-  try {
-    sendToAllWindows(IPC_CHANNELS.activityLiveBgTasksChanged, event);
-  } catch (error: unknown) {
-    logMainProcessError(
-      'Daemon live background-task change broadcast failed',
-      error,
-    );
-  }
 }
 
 export interface DaemonActivityBgTasksRoute {
+  /** Opens (or reuses) the host bridge and answers the connected client. */
   connected(): Promise<ElectronDaemonClient>;
   close(): void;
 }
 
+/** Creates the route's connection with its host bridge kept open. */
 export function createDaemonActivityBgTasksRoute(
   options: DaemonActivityBgTasksRouteOptions,
 ): DaemonActivityBgTasksRoute {
   const handleHostRequest =
     options.handleHostRequest ?? handleActivityBgTasksHostRequest;
-  const relayLiveTasks = options.relayLiveTasks ?? relayDaemonLiveBgTasksChange;
-  const firstRetryMs = options.reconnectMs ?? RECONNECT_FIRST_MS;
   let closed = false;
-  const relayed = new Map<string, CoreActivityLiveBgTasksChangesItem>();
-  const relay = (item: CoreActivityLiveBgTasksChangesItem): void => {
-    const key = liveChatKey(item);
-    if (item.sessionActive || item.liveTasks.length > 0) relayed.set(key, item);
-    else relayed.delete(key);
-    relayLiveTasks(item);
-  };
-  const forgetRelayed = (): void => {
-    const known = [...relayed.values()];
-    relayed.clear();
-    for (const item of known)
-      relayLiveTasks({ ...item, sessionActive: false, liveTasks: [] });
-  };
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let retryDelay = firstRetryMs;
-  const scheduleReconnect = (): void => {
-    if (closed || retryTimer) return;
-    retryTimer = setTimeout(() => {
-      retryTimer = undefined;
-      connected().then(
-        () => {
-          retryDelay = firstRetryMs;
-        },
-        (error: unknown) => {
-          if (errorPayload(error)?.retry?.kind === 'never') return;
-          retryDelay = Math.min(retryDelay * 2, RECONNECT_MAX_MS);
-          scheduleReconnect();
-        },
-      );
-    }, retryDelay);
-    retryTimer.unref?.();
-  };
   let opening: Promise<ElectronDaemonClient> | undefined;
   let active:
     | {
@@ -431,6 +355,8 @@ export function createDaemonActivityBgTasksRoute(
         try {
           await respond(outcome);
         } catch (error: unknown) {
+          // A refused answer (e.g. one the wire schema rejects) would leave
+          // the daemon waiting for its deadline: answer a typed error once.
           if (!outcome.ok || client.signal.aborted) return;
           await respond({ ok: false, error: serializeHostError(error) }).catch(
             () => undefined,
@@ -456,6 +382,7 @@ export function createDaemonActivityBgTasksRoute(
       detach();
       const client = await options.connect();
       if (!client.manifest.has('streams', HOST_REQUESTS_STREAM)) {
+        // An older daemon serves no host bridge: fall back in process.
         throw new CanopyClientError({
           kind: 'capability_unavailable',
           message: 'core-daemon does not host live background tasks.',
@@ -481,53 +408,8 @@ export function createDaemonActivityBgTasksRoute(
         );
       }
       let detached = false;
-      let stopChanges: (() => void) | undefined;
-      let changesDelay = firstRetryMs;
-      const openChanges = async (): Promise<void> => {
-        if (!client.manifest.has('streams', CHANGES_STREAM)) return;
-        const changes = await client
-          .openStream(CHANGES_STREAM, { cursor: null })
-          .catch(() => undefined);
-        if (detached || closed || client.signal.aborted) {
-          changes?.close();
-          return;
-        }
-        if (!changes) return retryChanges();
-        changesDelay = firstRetryMs;
-        let over = false;
-        const unsubscribeChanges = changes.onFrame((frame) => {
-          if (over) return;
-          if (frame.kind === 'item') {
-            relay(frame.item);
-            return;
-          }
-          over = true;
-          stopChanges?.();
-          stopChanges = undefined;
-          forgetRelayed();
-          retryChanges();
-        });
-        stopChanges = (): void => {
-          over = true;
-          unsubscribeChanges();
-          changes.close();
-        };
-        if (over) stopChanges();
-      };
-      const retryChanges = (): void => {
-        const delay = changesDelay;
-        changesDelay = Math.min(changesDelay * 2, RECONNECT_MAX_MS);
-        setTimeout(() => {
-          if (!detached && !closed && !client.signal.aborted)
-            void openChanges();
-        }, delay).unref?.();
-      };
-      await openChanges();
       const onAbort = (): void => {
-        if (!detached) {
-          detach();
-          scheduleReconnect();
-        }
+        if (!detached) detach();
       };
       client.signal.addEventListener('abort', onAbort, { once: true });
       const unsubscribe = handle.onFrame((frame) => {
@@ -535,7 +417,6 @@ export function createDaemonActivityBgTasksRoute(
         if (frame.kind === 'end') {
           detached = true;
           detach();
-          scheduleReconnect();
           return;
         }
         const item = frame.item;
@@ -555,11 +436,10 @@ export function createDaemonActivityBgTasksRoute(
           client.signal.removeEventListener('abort', onAbort);
           unsubscribe();
           handle.close();
-          stopChanges?.();
-          stopChanges = undefined;
-          forgetRelayed();
         },
       };
+      // onFrame drains buffered frames synchronously, including a possible
+      // end before the cleanup above was installed. Reopen on the next call.
       if (detached) {
         detach();
         throw new CanopyClientError({
@@ -579,8 +459,6 @@ export function createDaemonActivityBgTasksRoute(
     connected,
     close(): void {
       closed = true;
-      clearTimeout(retryTimer);
-      retryTimer = undefined;
       detach();
     },
   };
@@ -629,6 +507,10 @@ function errorPayload(error: unknown): CanopyErrorPayload | undefined {
     : undefined;
 }
 
+/**
+ * A refusal main answers in process: no daemon host for this caller, an
+ * unproven peer, or a missing lease.
+ */
 function isFallbackRefusal(error: unknown): boolean {
   const payload = errorPayload(error);
   if (!payload) return false;
@@ -670,14 +552,13 @@ async function inDaemon<T>(
       return inProcess();
     }
     if (isFallbackRefusal(error)) return inProcess();
-    if (operation !== STOP_OPERATION && isReadLeaseLost(error))
-      return inProcess();
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
 }
 
+/** `activity:list-live-bg-tasks` on core-daemon where selected and reachable. */
 export function listLiveBgTasksInDaemon(
   params: CoreActivityLiveBgTasksListParams,
   inProcess: () => CoreActivityLiveBgTasksListResult,
@@ -689,6 +570,7 @@ export function listLiveBgTasksInDaemon(
   );
 }
 
+/** `activity:read-task-output` on core-daemon where selected and reachable. */
 export function readTaskOutputInDaemon(
   params: CoreActivityTaskOutputReadParams,
   inProcess: () => Promise<CoreActivityTaskOutputReadResult>,
@@ -700,6 +582,7 @@ export function readTaskOutputInDaemon(
   );
 }
 
+/** `activity:stop-bg-process` on core-daemon where selected and reachable. */
 export function stopBgProcessInDaemon(
   params: CoreActivityBgProcessStopParams,
   inProcess: () => Promise<CoreActivityBgProcessStopOutcome>,
@@ -712,11 +595,13 @@ export function stopBgProcessInDaemon(
   );
 }
 
+/** Closes the host bridge on shutdown. */
 export function closeDaemonActivityBgTasksRoute(): void {
   defaultRoute?.close();
   defaultRoute = undefined;
 }
 
+/** Test-only reset of the route's connection and abort owner. */
 export function resetDaemonActivityBgTasksForTests(): void {
   closeDaemonActivityBgTasksRoute();
   owner.abort();

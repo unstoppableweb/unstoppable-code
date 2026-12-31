@@ -18,6 +18,21 @@ import type { StepResult } from '@canopy/execution-engine/types/pipeline';
 import { loadExecutionState } from '../executor/execution-state';
 import { PIPELINE_RUNNER_EXECUTIONS_DIR } from './execution-handoff';
 
+/*
+ * An agent step's transcript, read back by the runner's owner (CAN-6421,
+ * cloud pipelines CP-24). A Claude Code or Codex step records its
+ * transcript as its `transcript_file` output, a JSONL file the step runner
+ * keeps in the run's execution directory. The step's events carry the same
+ * lines as output, but output is budgeted, and the sandbox that holds the
+ * file goes, so the web core reads each finished agent step's file in
+ * chunks and keeps it as a run artifact.
+ *
+ * Only a regular file inside the run's own execution directory, once every
+ * link resolves, is read: the state is the host's, but a path it names never
+ * reaches outside the run.
+ */
+
+/** How many transcript digests a runner keeps between the chunks of an export. */
 const DIGESTS_KEPT = 64;
 
 interface Digest {
@@ -49,6 +64,14 @@ function outputOf(step: StepResult, name: string): string | undefined {
     : undefined;
 }
 
+/**
+ * Where a step's transcript is, as the step runner records it: a finished
+ * step's `transcript_file` output; a step paused for provider recovery, its
+ * recovery checkpoint's; a failed one, its `agent_failure_transcript_file`;
+ * and an agent step that recorded neither, such as a cancelled Codex turn,
+ * its own step log, which is its transcript. Another step's log is its
+ * output, not a transcript.
+ */
 function transcriptPathOf(step: StepResult): string | undefined {
   const agent =
     step.agent_provider !== undefined ||
@@ -62,8 +85,10 @@ function transcriptPathOf(step: StepResult): string | undefined {
   );
 }
 
+/** The agent steps' transcripts one runner's runs recorded. */
 export class PipelineRunnerTranscriptStore implements PipelineRunnerTranscriptPort {
   readonly #executionsDir: string;
+  /** The digest of each transcript an export read lately, by its path. */
   readonly #digests = new Map<string, Digest>();
 
   constructor(dataRoot: string) {
@@ -127,6 +152,7 @@ export class PipelineRunnerTranscriptStore implements PipelineRunnerTranscriptPo
     };
   }
 
+  /** The transcript file the step's latest attempt recorded, inside its run. */
   async #transcriptOf(
     params: WorkerPipelineExecutionTranscriptExportParams,
   ): Promise<string> {
@@ -155,6 +181,8 @@ export class PipelineRunnerTranscriptStore implements PipelineRunnerTranscriptPo
         throw pipelineTranscriptNotFoundError();
       throw error;
     }
+    // Inside the run once every link resolves, as the host may record it
+    // through another name of the data root.
     if (!isInside(real.runDir, real.file))
       throw pipelineTranscriptRefusedError(
         "This step's transcript is not a file of its run.",
@@ -162,6 +190,7 @@ export class PipelineRunnerTranscriptStore implements PipelineRunnerTranscriptPo
     return real.file;
   }
 
+  /** The file's SHA-256, kept while its size, time and inode stay the same. */
   async #digestOf(file: string, key: string): Promise<string> {
     const kept = this.#digests.get(file);
     if (kept?.key === key) return kept.sha256;

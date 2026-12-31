@@ -4,19 +4,35 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 
+/** A full commit or tree id: SHA-1 or SHA-256, lowercase. */
 export const GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+/**
+ * The comparisons the change-set engine reads. `worktree` compares the
+ * checkout with its index against `HEAD` or an object; `objects` compares two
+ * committed states. Bases are already resolved: the engine never selects one.
+ */
 export type GitChangeSetRange =
   | { readonly kind: 'worktree'; readonly base: string }
   | { readonly kind: 'objects'; readonly base: string; readonly head: string };
 
+/**
+ * The fixed reads the engine runs. Each names one Git command; nothing else
+ * is expressible. Output is `-z`, so paths arrive raw.
+ */
 export type GitChangeSetRead =
+  /** `diff <range> --name-status -z --find-renames --find-copies` */
   | { readonly kind: 'diff-name-status'; readonly range: GitChangeSetRange }
+  /** `diff <range> --numstat -z --find-renames --find-copies` */
   | { readonly kind: 'diff-numstat'; readonly range: GitChangeSetRange }
+  /** `ls-files --others --exclude-standard -z` */
   | { readonly kind: 'untracked-files' }
+  /** `ls-files --unmerged -z` */
   | { readonly kind: 'unmerged-files' }
+  /** `rev-parse --verify --quiet <object>^{object}`: exits 1 when absent. */
   | { readonly kind: 'object-exists'; readonly object: string };
 
+/** A revision the engine passes to Git: `HEAD` or a full object id. */
 export function isGitChangeSetRevision(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -24,12 +40,14 @@ export function isGitChangeSetRevision(value: unknown): value is string {
   );
 }
 
+/** A range's revision arguments for `git diff`. */
 export function gitChangeSetRangeArgs(range: GitChangeSetRange): string[] {
   return range.kind === 'worktree'
     ? [range.base]
     : [`${range.base}..${range.head}`];
 }
 
+/** The argv of a {@link GitChangeSetRead}, after the Git executable. */
 export function gitChangeSetReadArgs(read: GitChangeSetRead): string[] {
   switch (read.kind) {
     case 'diff-name-status':
@@ -59,16 +77,26 @@ export function gitChangeSetReadArgs(read: GitChangeSetRead): string[] {
   }
 }
 
+/** One untracked file's estimated added lines, and whether it is binary. */
 export interface GitUntrackedEstimate {
   readonly insertions: number;
   readonly binary: boolean;
+  /** A confined estimate skipped the file: its parent resolves outside the root. */
   readonly confined?: true;
 }
 
+/** At most this many untracked files are listed, in Git's listing order. */
 export const GIT_CHANGE_SET_MAX_UNTRACKED_FILES = 200;
 
+/** Host reads for one repository. Paths are repository-relative. */
 export interface GitChangeSetReader {
+  /** Untrimmed stdout of a read that exited 0; any other outcome rejects. */
   read(this: void, read: GitChangeSetRead): Promise<string>;
+  /**
+   * Added-line estimates for untracked files, in order: regular files of at
+   * most 512,000 bytes, binary when a NUL is in the first 8,000 bytes, 0 for
+   * anything unreadable, and at most 100,000 lines in total, counted in order.
+   */
   estimateUntracked(
     this: void,
     paths: readonly string[],
@@ -79,12 +107,19 @@ export type GitReadOutcome =
   | { readonly ok: true; readonly stdout: string }
   | { readonly ok: false; readonly error: unknown };
 
+/**
+ * Every read of one comparison, settled: what the canonical result and a
+ * host's compatibility projection are both built from.
+ */
 export interface GitChangeSetSample {
   readonly range: GitChangeSetRange;
   readonly nameStatus: GitReadOutcome;
   readonly numstat: GitReadOutcome;
+  /** `worktree` ranges only. */
   readonly untracked: GitReadOutcome | null;
+  /** `worktree` ranges only. */
   readonly unmerged: GitReadOutcome | null;
+  /** For the first {@link GIT_CHANGE_SET_MAX_UNTRACKED_FILES} untracked paths. */
   readonly untrackedEstimates: readonly GitUntrackedEstimate[];
 }
 
@@ -95,6 +130,7 @@ function settle(promise: Promise<string>): Promise<GitReadOutcome> {
   );
 }
 
+/** `\0`-separated fields; the trailing terminator leaves no empty field. */
 function fields(stdout: string): string[] {
   const parts = stdout.split('\0');
   if (parts[parts.length - 1] === '') parts.pop();
@@ -106,15 +142,17 @@ export function parseGitPathListZ(stdout: string): string[] {
 }
 
 export interface GitNameStatusRecord {
+  /** Git's status, such as `M` or `R087`. */
   readonly code: string;
   readonly path: string;
+  /** Renames and copies only. */
   readonly previousPath?: string;
 }
 
 export function parseGitNameStatusZ(stdout: string): GitNameStatusRecord[] {
   const parts = fields(stdout);
   const records: GitNameStatusRecord[] = [];
-  for (let index = 0; index < parts.length;) {
+  for (let index = 0; index < parts.length; ) {
     const code = parts[index] ?? '';
     const paired = code.startsWith('R') || code.startsWith('C');
     const first = parts[index + 1];
@@ -131,16 +169,18 @@ export function parseGitNameStatusZ(stdout: string): GitNameStatusRecord[] {
 }
 
 export interface GitNumstatRecord {
+  /** Git's text: digits, or `-` for binary content. */
   readonly added: string;
   readonly deleted: string;
   readonly path: string;
+  /** Renames and copies only. */
   readonly previousPath?: string;
 }
 
 export function parseGitNumstatZ(stdout: string): GitNumstatRecord[] {
   const parts = fields(stdout);
   const records: GitNumstatRecord[] = [];
-  for (let index = 0; index < parts.length;) {
+  for (let index = 0; index < parts.length; ) {
     const [added = '', deleted = '', ...rest] = (parts[index] ?? '').split(
       '\t',
     );
@@ -150,6 +190,7 @@ export function parseGitNumstatZ(stdout: string): GitNumstatRecord[] {
       index += 1;
       continue;
     }
+    // A rename or copy: an empty path field, then source and destination.
     const previousPath = parts[index + 1];
     const path = parts[index + 2];
     index += 3;
@@ -160,6 +201,7 @@ export function parseGitNumstatZ(stdout: string): GitNumstatRecord[] {
 }
 
 export interface GitUnmergedRecord {
+  /** `<mode> <object> <stage>`. */
   readonly entry: string;
   readonly path: string;
 }
@@ -173,6 +215,7 @@ export function parseGitUnmergedZ(stdout: string): GitUnmergedRecord[] {
   });
 }
 
+/** Reads every part of one comparison, failures included. */
 export async function sampleGitChangeSet(
   reader: GitChangeSetReader,
   range: GitChangeSetRange,
@@ -230,6 +273,7 @@ function count(text: string): number {
   return text === '-' ? 0 : Number.parseInt(text, 10) || 0;
 }
 
+/** The canonical files of a sample whose reads all succeeded. */
 function changedFiles(
   sample: GitChangeSetSample,
   nameStatus: string,
@@ -300,6 +344,10 @@ function endpoints(range: GitChangeSetRange): string[] {
   return range.kind === 'worktree' ? [range.base] : [range.base, range.head];
 }
 
+/**
+ * `rev-parse --verify --quiet` exits 1, and only 1, for an absent object. A
+ * desktop read rejects with that `code`, a read host's with that `exitCode`.
+ */
 async function exists(
   reader: GitChangeSetReader,
   object: string,
@@ -328,6 +376,7 @@ function internal(cause: unknown): CanopyOperationError {
   );
 }
 
+/** Why a comparison's diff failed: a missing endpoint, or Git itself. */
 async function diffFailure(
   reader: GitChangeSetReader,
   range: GitChangeSetRange,
@@ -364,6 +413,11 @@ async function diffFailure(
   return internal(cause);
 }
 
+/**
+ * The canonical changed files of a sample: raw paths, Git's statuses in the
+ * spec's vocabulary, rename and copy counts and binary flags, and `truncated`
+ * past the untracked cap. A failed read fails the call with a typed error.
+ */
 export async function toWorkerGitChangedFiles(
   reader: GitChangeSetReader,
   sample: GitChangeSetSample,

@@ -44,29 +44,31 @@ function toWindow(
   return {
     revision: settings.revision,
     disabledTerminalShellProfileIds: [...settings.disabledProfileIds],
-    terminalPresets: settings.presets.map((preset): TerminalPreset => ({
-      id: preset.presetId,
-      name: preset.name,
-      terminalProfileId: preset.profileId,
-      command: preset.command,
-      enabled: preset.enabled,
-      ...(preset.icon === null
-        ? {}
-        : {
-            icon:
-              preset.icon.kind === 'character'
-                ? { ...preset.icon }
-                : {
-                    kind: 'image',
-                    ...(preset.icon.lightArtifactId === null
-                      ? {}
-                      : { lightDataUrl: image(preset.icon.lightArtifactId) }),
-                    ...(preset.icon.darkArtifactId === null
-                      ? {}
-                      : { darkDataUrl: image(preset.icon.darkArtifactId) }),
-                  },
-          }),
-    })),
+    terminalPresets: settings.presets.map(
+      (preset): TerminalPreset => ({
+        id: preset.presetId,
+        name: preset.name,
+        terminalProfileId: preset.profileId,
+        command: preset.command,
+        enabled: preset.enabled,
+        ...(preset.icon === null
+          ? {}
+          : {
+              icon:
+                preset.icon.kind === 'character'
+                  ? { ...preset.icon }
+                  : {
+                      kind: 'image',
+                      ...(preset.icon.lightArtifactId === null
+                        ? {}
+                        : { lightDataUrl: image(preset.icon.lightArtifactId) }),
+                      ...(preset.icon.darkArtifactId === null
+                        ? {}
+                        : { darkDataUrl: image(preset.icon.darkArtifactId) }),
+                    },
+            }),
+      }),
+    ),
   };
 }
 
@@ -83,6 +85,7 @@ export async function readTerminalSettingsThroughCore(
       ),
     ),
   );
+  // The daemon includes the full image map in the result (CAN-9905).
   const finalImages = result.presetImages
     ? new Map(Object.entries(result.presetImages))
     : images;
@@ -126,28 +129,30 @@ export async function updateTerminalSettingsThroughCore(
       dataUrls.push(url);
     }
   }
-  const presets = request.terminalPresets.map((preset): CoreTerminalPreset => ({
-    presetId: preset.id,
-    name: preset.name,
-    profileId: preset.terminalProfileId,
-    command: preset.command,
-    enabled: preset.enabled,
-    icon: !preset.icon
-      ? null
-      : preset.icon.kind === 'character'
-        ? { ...preset.icon }
-        : {
-            kind: 'image',
-            lightArtifactId:
-              preset.icon.lightDataUrl === undefined
-                ? null
-                : terminalPresetImageArtifactId(preset.icon.lightDataUrl),
-            darkArtifactId:
-              preset.icon.darkDataUrl === undefined
-                ? null
-                : terminalPresetImageArtifactId(preset.icon.darkDataUrl),
-          },
-  }));
+  const presets = request.terminalPresets.map(
+    (preset): CoreTerminalPreset => ({
+      presetId: preset.id,
+      name: preset.name,
+      profileId: preset.terminalProfileId,
+      command: preset.command,
+      enabled: preset.enabled,
+      icon: !preset.icon
+        ? null
+        : preset.icon.kind === 'character'
+          ? { ...preset.icon }
+          : {
+              kind: 'image',
+              lightArtifactId:
+                preset.icon.lightDataUrl === undefined
+                  ? null
+                  : terminalPresetImageArtifactId(preset.icon.lightDataUrl),
+              darkArtifactId:
+                preset.icon.darkDataUrl === undefined
+                  ? null
+                  : terminalPresetImageArtifactId(preset.icon.darkDataUrl),
+            },
+    }),
+  );
   const presetImages: Record<string, string> | undefined =
     dataUrls.length > 0
       ? Object.fromEntries(
@@ -179,6 +184,7 @@ export async function updateTerminalSettingsThroughCore(
           }),
         ),
     );
+    // The daemon includes the full image map in the result (CAN-9905).
     let available: Map<string, string>;
     if (result.presetImages) {
       available = new Map(Object.entries(result.presetImages));

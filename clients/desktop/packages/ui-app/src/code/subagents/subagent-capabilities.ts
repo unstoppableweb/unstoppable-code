@@ -6,6 +6,13 @@ import {
 } from '@canopy/ui-shared';
 import type { SubagentViewerCapabilities } from './types';
 
+/**
+ * Narrows a host's viewer flags for one subagent. Managed delegates keep the
+ * host's flags. Workflow agents and workflow groups are read-only (workflow
+ * actions stay). A provider-native subagent offers Interrupt only when
+ * `nativeSubagentInterruptSupported` allows its kind (Claude Task agents
+ * today). Returns the same object when nothing changes.
+ */
 export function subagentCapabilitiesForKind(
   capabilities: SubagentViewerCapabilities,
   kind: SubagentKind,

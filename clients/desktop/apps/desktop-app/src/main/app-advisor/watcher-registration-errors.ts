@@ -1,3 +1,9 @@
+/**
+ * Watcher registration errors live in this dependency-free module so a class
+ * binding never sits in `watchers.ts`, whose import graph is circular
+ * (watchers -> auto-archive -> ... -> hook-watcher-events -> watchers). An
+ * exported class there is uninitialized while that cycle evaluates.
+ */
 export class WatcherRegistrationRollbackError extends Error {
   constructor(
     readonly code:

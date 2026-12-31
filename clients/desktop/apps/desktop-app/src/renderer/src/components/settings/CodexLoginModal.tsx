@@ -30,6 +30,7 @@ import {
 } from '@/lib/remote-control/open-sign-in-link';
 import { isProviderSignInLink } from '@canopy/desktop-shared/lib/provider-sign-in-links';
 
+/** Answer to a start while another window's Codex sign-in runs (CAN-6718). */
 const ALREADY_RUNNING_COPY =
   'A Codex login is already running on the computer. Try again when it finishes.';
 
@@ -38,6 +39,12 @@ interface CodexLoginModalProps {
   ownerDocument?: Document;
 }
 
+/**
+ * Opens the waiting attempt's sign-in page. This computer's own window asks
+ * main to open the browser (it holds the browser method's URL); a window that
+ * shows another computer opens the device-code page that computer published,
+ * in this computer's browser.
+ */
 function openSignInPage(
   state: CodexLoginState,
   remote: boolean,
@@ -46,6 +53,8 @@ function openSignInPage(
 ): void {
   if (remote) {
     if (!state.verificationUrl) return;
+    // The other computer checked the page before publishing it; this one
+    // checks again, so that computer can't send its browser elsewhere.
     if (isProviderSignInLink('codex', state.verificationUrl))
       openSignInLink(state.verificationUrl);
     else
@@ -74,12 +83,15 @@ export function CodexLoginModal({
     activeWorkCount: 0,
   });
   const [error, setError] = useState<InlineFailure | null>(null);
+  /** Shows a failure of a step this dialog started; a cancellation shows nothing. */
   const fail = useCallback(
     (appError: AppError | undefined, copy: string): void => {
       if (appError) setError(inlineFailure(appError, copy));
     },
     [],
   );
+  // Started from another computer, sign-in uses a device code: the browser
+  // method's callback runs on the controlled computer, where nobody is.
   const remote = isRemoteSignIn();
   const initialMethod = remote ? 'chatgptDeviceCode' : 'chatgpt';
   const [method, setMethod] = useState<'chatgpt' | 'chatgptDeviceCode'>(
@@ -114,6 +126,11 @@ export function CodexLoginModal({
   const cancellationScheduled = useRef(false);
   const startPromise = useRef<Promise<CodexLoginState> | null>(null);
   const openedAttempt = useRef<string | null>(null);
+  /**
+   * The attempt this dialog's own start or cancel answered with. State is
+   * pushed to every window, controllers' included, so a pushed state for any
+   * other attempt is someone else's sign-in and is ignored.
+   */
   const ownAttempt = useRef<string | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -149,12 +166,19 @@ export function CodexLoginModal({
     [refuse],
   );
 
+  /**
+   * Pushes that arrive while a start is pending, the latest one per attempt,
+   * applied once the start's answer names its attempt. The waiting state with the
+   * device code can arrive before the start's answer, which carries only the
+   * state when the start returned.
+   */
   const earlyStates = useRef<Map<string, CodexLoginState> | null>(null);
   const receiveStartAnswer = useCallback(
     (next: CodexLoginState): void => {
       const early = earlyStates.current;
       earlyStates.current = null;
       receive(next);
+      // A kept push for this attempt is no older than the answer.
       const kept =
         next.attemptId === null ? undefined : early?.get(next.attemptId);
       if (kept) receive(kept);
@@ -167,6 +191,8 @@ export function CodexLoginModal({
       if (cancellationScheduled.current) return;
       cancellationScheduled.current = true;
       const pending = startPromise.current ?? Promise.resolve();
+      // Cancel once the start settles either way; a failed start already shows
+      // its own error.
       void Promise.allSettled([pending])
         .then(() => window.api.codexLogin.cancel())
         .catch((caught: unknown) => {
@@ -175,6 +201,8 @@ export function CodexLoginModal({
               toAppError(resolveClientAppError(caught)),
               "Couldn't cancel. Try again.",
             );
+          // Closing the dialog cancels in the background, with nowhere to show
+          // a failure.
           else reportClientAppError(caught);
         });
     },
@@ -185,6 +213,8 @@ export function CodexLoginModal({
     let disposed = false;
     const unsubscribe = window.api.codexLogin.onState((next) => {
       if (disposed || next.attemptId === null) return;
+      // While a start is pending, its attempt is unknown: a retry starts a
+      // new attempt while this dialog still knows the old one.
       const early = earlyStates.current;
       if (early) {
         early.set(next.attemptId, next);
@@ -193,6 +223,8 @@ export function CodexLoginModal({
       if (next.attemptId === ownAttempt.current) receive(next);
     });
     earlyStates.current = new Map();
+    // Each run starts an attempt of its own (the dialog's page can be hidden
+    // and shown again), and each attempt can be cancelled once.
     cancellationScheduled.current = false;
     const pending = window.api.codexLogin.start({
       confirmPause: false,
@@ -202,6 +234,7 @@ export function CodexLoginModal({
     void pending
       .then((next) => {
         if (disposed) return;
+        // A failure kept from an attempt before the hide is not this one's.
         setError(null);
         receiveStartAnswer(next);
       })
@@ -285,6 +318,8 @@ export function CodexLoginModal({
       onClose={cancel}
       ownerDocument={ownerDocument}
       dataTestId="auth-login-modal"
+      // One action row in one order, in the dialog's footer: Cancel, then
+      // any alternative, then the step that moves sign-in forward.
       footer={
         <>
           <Button

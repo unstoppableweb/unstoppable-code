@@ -5,14 +5,21 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
+/*
+ * CAN-9912 L6: the repositories the GitHub credential reaches, read by
+ * core-daemon itself (Mike 12:14:18Z (3), Ruling 12:38). Internal: only the
+ * launching desktop's proven peer gets the grant, never a renderer window,
+ * the bridge, Portal or the CLI. The request names nothing: the daemon's
+ * GitHub paths are fixed, so a caller cannot pick what is read.
+ */
+
 export const CORE_INTEGRATION_GITHUB_REPOSITORIES_GRANT =
   'core.integration.github.repositories.read' as const;
-
-export const CORE_INTEGRATION_GITHUB_REPOSITORIES_PAGE_SIZE = 300;
 
 const Text = (max: number): z.ZodString => z.string().max(max);
 const Timestamp = z.string().min(1).max(64);
 
+/** One row of `github:list-user-repos`, as Electron main returned it. */
 export const CoreIntegrationGitHubRepositorySummarySchema = z.strictObject({
   fullName: Text(512),
   ownerLogin: Text(256),
@@ -28,6 +35,7 @@ export const CoreIntegrationGitHubRepositorySummarySchema = z.strictObject({
   updatedAt: Timestamp.nullable(),
 });
 
+/** What `core.integration.resource.list` reads beside each row. */
 export const CoreIntegrationGitHubRepositoryAccessSchema = z.strictObject({
   fullName: Text(512),
   htmlUrl: Text(2_048),
@@ -40,18 +48,15 @@ export const CoreIntegrationGitHubRepositoryAccessSchema = z.strictObject({
 });
 
 export const CoreIntegrationGitHubRepositoriesReadParamsSchema = z.strictObject(
-  { offset: z.number().int().nonnegative().optional() },
+  {},
 );
 
 export const CoreIntegrationGitHubRepositoriesReadResultSchema = z.strictObject(
   {
+    /** Changes whenever the listing is read again. */
     snapshotId: z.string().min(1).max(128),
-    repos: z
-      .array(CoreIntegrationGitHubRepositorySummarySchema)
-      .max(CORE_INTEGRATION_GITHUB_REPOSITORIES_PAGE_SIZE),
-    access: z
-      .array(CoreIntegrationGitHubRepositoryAccessSchema)
-      .max(CORE_INTEGRATION_GITHUB_REPOSITORIES_PAGE_SIZE),
+    repos: z.array(CoreIntegrationGitHubRepositorySummarySchema).max(300),
+    access: z.array(CoreIntegrationGitHubRepositoryAccessSchema).max(300),
   },
 );
 
@@ -61,37 +66,9 @@ export type CoreIntegrationGitHubRepositorySummary = z.output<
 export type CoreIntegrationGitHubRepositoryAccess = z.output<
   typeof CoreIntegrationGitHubRepositoryAccessSchema
 >;
-export type CoreIntegrationGitHubRepositoriesReadParams = z.output<
-  typeof CoreIntegrationGitHubRepositoriesReadParamsSchema
->;
 export type CoreIntegrationGitHubRepositoriesReadResult = z.output<
   typeof CoreIntegrationGitHubRepositoriesReadResultSchema
 >;
-
-export async function readAllGitHubRepositories(
-  read: (
-    params: CoreIntegrationGitHubRepositoriesReadParams,
-  ) => Promise<CoreIntegrationGitHubRepositoriesReadResult>,
-  servesOnlyFirstPage: (error: unknown) => boolean,
-): Promise<CoreIntegrationGitHubRepositoriesReadResult> {
-  const first = await read({});
-  const repos = [...first.repos];
-  const access = [...first.access];
-  let page = first;
-  while (page.repos.length === CORE_INTEGRATION_GITHUB_REPOSITORIES_PAGE_SIZE) {
-    try {
-      page = await read({ offset: repos.length });
-    } catch (error) {
-      if (servesOnlyFirstPage(error)) break;
-      throw error;
-    }
-    if (page.snapshotId !== first.snapshotId)
-      return readAllGitHubRepositories(read, servesOnlyFirstPage);
-    repos.push(...page.repos);
-    access.push(...page.access);
-  }
-  return { snapshotId: first.snapshotId, repos, access };
-}
 
 export const CORE_INTEGRATION_GITHUB_REPOSITORIES_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {

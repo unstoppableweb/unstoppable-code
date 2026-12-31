@@ -43,7 +43,9 @@ interface SelectionObservation {
   disabledLabel?: string;
   already: boolean;
   verified?: boolean;
+  /** A combobox whose named list is already open (`aria-expanded`). */
   expanded?: boolean;
+  /** The list has its own secret autocomplete token; its options were withheld. */
   secretList?: boolean;
   optionCount: number;
   options?: OptionRow[];
@@ -53,6 +55,14 @@ const NATIVE_VERIFY_SETTLE_MS = 50;
 const COMBO_OPEN_SETTLE_MS = 50;
 const COMBO_SEARCH_SETTLE_MS = 450;
 
+/**
+ * The options a list control offers: a listbox's own options, or every
+ * option in the elements a combobox names with `aria-controls` or
+ * `aria-owns`, looked up in the combobox's own tree (its document or shadow
+ * root). The inspection and the option click share it, so an index names the
+ * same element in both.
+ */
+/** Whether an element's autocomplete names a secret field, as in the page model. */
 const SECRET_AUTOCOMPLETE_FUNCTION = `(element) => {
   const tokens = new Set(${JSON.stringify(Array.from(SECRET_AUTOCOMPLETE_TOKENS))});
   return String(element.getAttribute('autocomplete') || '')
@@ -74,8 +84,12 @@ const ARIA_ROWS_FUNCTION = `(el, combobox) => {
     const container = typeof scope.getElementById === 'function' ? scope.getElementById(name) : null;
     if (!container) continue;
     found = true;
+    // A list is secret, as in the page model, when it has its own secret
+    // autocomplete token, or when a secret control in the same tree names
+    // it, even when the combobox that opens it is not secret.
     if ([container, ...Array.from(container.querySelectorAll('[role="listbox"]'))].some(secretList))
       secret = true;
+    // So is one inside a secret list.
     for (let node = container.parentElement; node; node = node.parentElement)
       if (secretList(node)) secret = true;
     const namedBySecret = Array.from(scope.querySelectorAll('[aria-controls], [aria-owns]')).some(control => {
@@ -108,8 +122,11 @@ const SELECT_INSPECT = `function(choice, secret, afterOpen, verifyIndex, afterAp
   const combobox = !native && role === 'combobox';
   if (!native && !listbox && !combobox)
     return { kind: 'unsupported' };
+  // The option a click was about to choose, kept in this isolated world so
+  // it can be checked after a popup that unmounts on select.
   const expectations = globalThis.__canopySelectExpectations ||
     (globalThis.__canopySelectExpectations = new WeakMap());
+  // aria-disabled on the control or an ancestor disables it too.
   let ariaDisabled = false;
   for (let node = el; node && node.nodeType === 1; node = node.parentElement)
     if ((node.getAttribute('aria-disabled') || '').toLowerCase() === 'true') ariaDisabled = true;
@@ -144,11 +161,15 @@ const SELECT_INSPECT = `function(choice, secret, afterOpen, verifyIndex, afterAp
   let rows = [];
   let listFound = true;
   let expanded = false;
+  // A select or listbox can gain a secret autocomplete token, for example on
+  // focus; from then on it is treated as secret.
   let listSecret = (${SECRET_AUTOCOMPLETE_FUNCTION})(el);
   if (native) {
     rows = Array.from(el.options);
   } else {
     const collected = (${ARIA_ROWS_FUNCTION})(el, combobox);
+    // An open combobox is read as it is; opening one that toggles would
+    // close it.
     expanded = combobox && collected.found &&
       String(el.getAttribute('aria-expanded') || '').toLowerCase() === 'true';
     if (combobox && afterOpen !== true && !expanded) return emptyResult;
@@ -160,6 +181,8 @@ const SELECT_INSPECT = `function(choice, secret, afterOpen, verifyIndex, afterAp
 
   const descriptor = option => {
     const label = native ? labelFor(option) : normalizeSpace(option.textContent);
+    // An ARIA option without a value attribute is known by its label, as
+    // snapshot rows and receipts give it.
     const value = native
       ? String(option.value)
       : (option.getAttribute('data-value') ?? option.getAttribute('value') ?? label);
@@ -187,6 +210,9 @@ const SELECT_INSPECT = `function(choice, secret, afterOpen, verifyIndex, afterAp
   const descriptors = rows.map(descriptor);
   const matches = [];
   let missingCount = 0;
+  // The options the first attempt chose, kept in this isolated world. After
+  // it, an index means that option wherever it now is: a focus handler may
+  // have reordered the options.
   const plans = globalThis.__canopySelectPlans ||
     (globalThis.__canopySelectPlans = new WeakMap());
   const plan = native && afterApply === true && key === 'indexes' ? plans.get(el) : undefined;
@@ -199,6 +225,7 @@ const SELECT_INSPECT = `function(choice, secret, afterOpen, verifyIndex, afterAp
         return row.label.toLowerCase() === request.normalized;
       return row.value.toLowerCase() === request.normalized;
     });
+    // As Playwright's selectOption(string): a value no option has matches a label.
     if (index < 0 && key === 'values' && !plan) {
       const label = normalizeSpace(request.entry).toLowerCase();
       index = descriptors.findIndex(row => row.label.toLowerCase() === label);
@@ -211,14 +238,21 @@ const SELECT_INSPECT = `function(choice, secret, afterOpen, verifyIndex, afterAp
   const selectedIndexes = descriptors
     .map((row, index) => row.selected ? index : -1)
     .filter(index => index >= 0);
+  // A button has a value property too, but shows its text.
   const showsValue = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
   const comboValue = normalizeSpace(showsValue ? el.value : el.textContent);
+  // A list that takes several options: there aria-selected is the selection.
   const multiple = index =>
     (rows[index].closest('[role="listbox"]')?.getAttribute('aria-multiselectable') || '')
       .toLowerCase() === 'true';
+  // In a combobox popup aria-selected can mark the highlighted option, not
+  // the chosen one. It is the choice when the list takes several options,
+  // or when the combobox itself shows the option's label and this action
+  // typed no search text, which would be what it shows.
   const chosen = index => !combobox || multiple(index) ||
     (typeof typed !== 'string' &&
       comboValue.toLowerCase() === descriptors[index].label.toLowerCase());
+  // Complete only when every requested option is there.
   const already = missingCount === 0 && (native
     ? matches.length === selectedIndexes.length &&
       matches.every(index => selectedIndexes.includes(index))
@@ -243,8 +277,14 @@ const SELECT_INSPECT = `function(choice, secret, afterOpen, verifyIndex, afterAp
       ? descriptors.findIndex(item => item.label === expected.label && item.value === expected.value)
       : -1;
     const row = rowIndex < 0 ? undefined : descriptors[rowIndex];
+    // The shown text proves the choice only when no other option has its label.
     const labelTells = !!expected && expected.uniqueLabel !== false &&
       sameLabelCount(expected.label) <= 1;
+    // What held before the click holds after it. While a combobox's list
+    // still shows the option, aria-selected can be the highlight, and a
+    // label this action typed as search text proves nothing. Once the list
+    // has closed, or in a list that takes several options, aria-selected is
+    // the selection.
     const open = combobox && !!row && row.hidden !== true;
     const selection = row?.selected === true && (!open || multiple(rowIndex));
     const typedLabel = typeof typed === 'string' && !!expected &&
@@ -281,6 +321,7 @@ const SELECT_INSPECT = `function(choice, secret, afterOpen, verifyIndex, afterAp
       };
 }`;
 
+/** Whether a native select is disabled, by itself, a fieldset, or aria-disabled. */
 const NATIVE_SELECT_DISABLED_FUNCTION = `(select) => {
   if (select.matches(':disabled')) return true;
   for (let node = select; node && node.nodeType === 1; node = node.parentElement)
@@ -295,9 +336,14 @@ const NATIVE_APPLY = `function(indexes) {
   const select = this;
   const selectDisabled = ${NATIVE_SELECT_DISABLED_FUNCTION};
   const optionDisabled = ${NATIVE_OPTION_DISABLED_FUNCTION};
+  // A handler can give the select a secret token and take it away again
+  // before this returns, so it is looked for after each step.
   const hasSecretToken = ${SECRET_AUTOCOMPLETE_FUNCTION};
   let secret = false;
   const note = () => { if (hasSecretToken(select)) secret = true; };
+  // A focus handler can reorder or replace the options, so the planned ones
+  // are found again after focus: the same element, or else one with the same
+  // value and label.
   const planned = indexes
     .map(index => select.options[index])
     .filter(Boolean)
@@ -319,6 +365,8 @@ const NATIVE_APPLY = `function(indexes) {
   globalThis.__canopySelectPlans.set(select, chosen);
   const selectedNow = () => Array.from(select.options, (option, index) => option.selected ? index : -1)
     .filter(index => index >= 0);
+  // A focus handler that removed a requested option, or disabled the select
+  // or an option, leaves the selection as it was.
   if (chosen.some(option => !option || optionDisabled(option)) || selectDisabled(select)) {
     select.blur();
     note();
@@ -356,6 +404,8 @@ const NATIVE_FALLBACK = `function(indexes, multiple) {
     if (!option) return { selected: [], secret };
     select.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
     note();
+    // A mousedown handler can move, remove, or disable the option: it is
+    // found again by identity, and is not chosen if it is gone or disabled.
     const current = Array.from(select.options).indexOf(option);
     if (current < 0 || optionDisabled(option) || selectDisabled(select))
       return { selected: selectedNow(), secret };
@@ -625,6 +675,8 @@ function comboFailure(
     inputMode: 'trusted',
     readback: { code: 'state_unchanged' },
     warnings: [
+      // An option in a list that is still open can carry aria-selected as
+      // the highlight, so the combobox is what has to show the choice.
       issue === 'unchanged'
         ? 'The combobox did not show the requested option as its choice.'
         : optionMessage('aria', issue, label, secret),
@@ -638,6 +690,8 @@ async function runNativeSelect(
   options: FormActionOptions,
   choice: BrowserOptionChoice,
 ): Promise<FormActionResult> {
+  // A select can become secret, for example on focus; once it is, nothing
+  // about its options is reported.
   let secret = options.secret;
   const latchSecret = (): void => {
     secret = true;
@@ -654,6 +708,8 @@ async function runNativeSelect(
     if (seen.secretList === true) latchSecret();
     return seen;
   };
+  // A handler can mark the select secret and take the mark away within one
+  // page call, where no later read sees it; the call reports it.
   const apply = async (
     declaration: string,
     arguments_: unknown[],
@@ -776,6 +832,8 @@ async function runNativeSelect(
       target: targetState(final, secret),
     };
 
+  // The page removed or replaced the requested option: a second attempt
+  // would have nothing to select.
   if (final.missingCount > 0 || final.matches.length === 0)
     return {
       inputMode: 'direct',
@@ -785,6 +843,7 @@ async function runNativeSelect(
     };
   options.lane.signal.throwIfAborted();
   options.lane.beginDispatch();
+  // The options as they are now, after the first attempt's focus.
   await apply(NATIVE_FALLBACK, [final.matches, observed.multiple]);
   await delay(NATIVE_VERIFY_SETTLE_MS);
   options.lane.signal.throwIfAborted();
@@ -804,6 +863,8 @@ async function runAriaSelect(
   choice: BrowserOptionChoice,
   searchText?: string,
 ): Promise<FormActionResult> {
+  // A list that appears when the combobox opens can be secret even though
+  // the combobox is not; once one is seen, nothing about it is reported.
   let secret = options.secret;
   const look = async (
     afterOpen: boolean,
@@ -845,6 +906,9 @@ async function runAriaSelect(
     );
 
   let settleMs: number | undefined;
+  // A combobox that is already open is read like a listbox, before any
+  // input: clicking it would close one that toggles. With searchText it is
+  // focused instead, for the typing.
   const alreadyOpen =
     observed.kind === 'combobox' &&
     observed.expanded === true &&
@@ -885,6 +949,7 @@ async function runAriaSelect(
         dialog: opened.dialog,
       };
     if (searchText !== undefined) {
+      // Keys go to whatever has focus, and opening can move it.
       const focused = (await callPage(options, HAS_FOCUS_FUNCTION)) === true;
       if (!focused)
         return {
@@ -939,6 +1004,8 @@ async function runAriaSelect(
       searchText === undefined ? COMBO_OPEN_SETTLE_MS : COMBO_SEARCH_SETTLE_MS,
     );
     options.lane.signal.throwIfAborted();
+    // The page model knows what the page check cannot, such as a field that
+    // was ever a password, so it is asked about the list the page opened.
     if (!secret && options.refreshSecret && (await options.refreshSecret()))
       secret = true;
     options.lane.signal.throwIfAborted();
@@ -1009,6 +1076,8 @@ async function runAriaSelect(
     await delay(NATIVE_VERIFY_SETTLE_MS);
     options.lane.signal.throwIfAborted();
     const verified = await look(true, matchedIndex);
+    // An index means the option it chose before the click; the option now at
+    // that index can be another one.
     if (
       verified.verified === true ||
       (verified.already && !Array.isArray(choice.indexes))
@@ -1049,6 +1118,7 @@ async function runAriaSelect(
   }
 }
 
+/** Choose options from a native select or a rendered ARIA list. */
 export async function runSelectOption(
   options: FormActionOptions & {
     choice: BrowserOptionChoice;

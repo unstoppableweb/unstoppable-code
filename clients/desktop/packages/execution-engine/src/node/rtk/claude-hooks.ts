@@ -4,23 +4,11 @@ import type {
   HookInput,
   HookJSONOutput,
 } from '@anthropic-ai/claude-agent-sdk';
-import {
-  mayHoldClaudeRules,
-  type ClaudeRuleList,
-} from '../claude/claude-settings';
 import { runRtkRewrite, type RtkRewriteOptions } from './rewrite';
 
-export interface RtkClaudeHookRewrite {
-  toolUseId: string | undefined;
-  original: Record<string, unknown>;
-  rewritten: Record<string, unknown>;
-}
-
+/** Node-only options for the Claude RTK hook integration. */
 export interface RtkClaudeHookOptions extends RtkRewriteOptions {
-  cwd?: string;
-  answersAskRules?: boolean;
   isEnabled?: () => boolean;
-  onRewrite?: (rewrite: RtkClaudeHookRewrite) => void;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -35,25 +23,6 @@ function getToolInput(input: unknown): unknown {
   return input['tool_input'];
 }
 
-function namesAgentSecrets(text: string): boolean {
-  return text
-    .replace(/['"\\]/g, '')
-    .toLowerCase()
-    .includes('agent-secrets');
-}
-
-async function mustRunAsWritten(
-  command: string,
-  cwds: readonly string[],
-  env: Readonly<Record<string, string | undefined>>,
-  lists: readonly ClaudeRuleList[],
-): Promise<boolean> {
-  return (
-    [command, ...cwds].some(namesAgentSecrets) ||
-    (await mayHoldClaudeRules({ cwds, env, lists }))
-  );
-}
-
 export function buildRtkClaudeHooks(
   options: RtkClaudeHookOptions,
 ): Partial<Record<HookEvent, HookCallbackMatcher[]>> {
@@ -64,7 +33,7 @@ export function buildRtkClaudeHooks(
         hooks: [
           async (
             input: HookInput,
-            toolUseId: string | undefined,
+            _toolUseId: string | undefined,
             hookOptions: {
               signal: AbortSignal;
             },
@@ -83,20 +52,6 @@ export function buildRtkClaudeHooks(
               return { continue: true };
             }
 
-            const cwds = [options.cwd, input.cwd].filter(
-              (cwd): cwd is string => typeof cwd === 'string' && cwd !== '',
-            );
-            if (
-              await mustRunAsWritten(
-                command,
-                Array.from(new Set(cwds)),
-                options.env ?? process.env,
-                options.answersAskRules ? ['deny'] : ['deny', 'ask'],
-              )
-            ) {
-              return { continue: true };
-            }
-
             const rewrittenCommand = await runRtkRewrite(
               command,
               options,
@@ -110,15 +65,6 @@ export function buildRtkClaudeHooks(
               ...originalToolInput,
               command: rewrittenCommand,
             };
-            options.onRewrite?.({
-              toolUseId:
-                toolUseId ??
-                (input.hook_event_name === 'PreToolUse'
-                  ? input.tool_use_id
-                  : undefined),
-              original: originalToolInput,
-              rewritten: updatedInput,
-            });
             return {
               hookSpecificOutput: {
                 hookEventName: 'PreToolUse',

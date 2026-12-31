@@ -6,6 +6,7 @@ import { Notice } from '../../primitives/Notice';
 
 const PROMPT_LIMIT = 'This call cannot be approved from a prompt.';
 
+/** Exhaustive per reason, so a new safety rule cannot ship without copy. */
 export const APPROVAL_SAFETY_DENIED_COPY: Record<
   SafetyDenyReason,
   { title: string; message: string }
@@ -30,9 +31,18 @@ export const APPROVAL_SAFETY_DENIED_COPY: Record<
 
 export interface ApprovalSafetyDeniedNoticeProps {
   reason: SafetyDenyReason;
+  /** Bounded, redacted display text; rendered as text, never markup. */
   command: string;
 }
 
+/**
+ * Transcript receipt for a tool call a safety rule denied. Explanatory only:
+ * no action, because a prompt cannot approve the call. Persistence and
+ * placement beside the denied tool row belong to the host transcript.
+ *
+ * Memoized so ordinary transcript rerenders keep the same live-region text
+ * and never announce it again.
+ */
 function ApprovalSafetyDeniedNoticeComponent({
   reason,
   command,
@@ -50,6 +60,7 @@ function ApprovalSafetyDeniedNoticeComponent({
         command.length > 0 ? (
           <code
             data-testid="approval-safety-denied-command"
+            // The whole command line is conversation content for replay.
             className={`${REPLAY_BLOCK_CLASS} block whitespace-pre-wrap font-mono wrap-anywhere`}
           >
             {command}

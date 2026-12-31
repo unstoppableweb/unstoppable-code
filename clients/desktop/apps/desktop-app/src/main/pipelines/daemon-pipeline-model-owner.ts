@@ -11,6 +11,13 @@ import {
   type PipelineOwnerRun,
 } from './pipeline-owner-requests';
 
+/*
+ * Electron main answers the owner requests of the daemon runs with model
+ * steps it started (CAN-5095 D14): each goes to its run's owner context, over
+ * the one CAN-5771 owner subscription. A request for any other run is
+ * refused; its run's scope comes from the start, never from the request.
+ */
+
 const contexts = new Map<string, PipelineOwnerRunContext>();
 
 async function answer(
@@ -28,6 +35,11 @@ async function answer(
     : { result };
 }
 
+/**
+ * Answers `run`'s owner requests until the returned detach runs. Attached
+ * before its start is sent, since a step can ask before the start returns;
+ * detach closes the run's routes, Ledger attempts and tool sessions (D16).
+ */
 export function attachDaemonPipelineOwnerRun(
   run: PipelineOwnerRun,
 ): (finalState: ExecutionState | null) => Promise<void> {

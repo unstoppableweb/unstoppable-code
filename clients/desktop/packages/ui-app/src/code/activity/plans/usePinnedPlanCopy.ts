@@ -5,6 +5,7 @@ import {
   type PlanCopyState,
 } from '@canopy/ui-shared/components';
 
+/** One stored revision of a tracked plan. */
 export interface PinnedPlanTarget {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -27,6 +28,13 @@ function targetKey(target: PinnedPlanTarget): string {
   ]);
 }
 
+/**
+ * Copy plan for one exact plan revision, such as the proposal a plan prompt
+ * asks about (CAN-5354). Reads that revision's full Markdown through the
+ * host's `plan.get`, pinned by `revisionNumber`, so a truncated transcript or
+ * a newer revision is never copied in its place. A changed target discards
+ * the previous result and any read still in flight.
+ */
 export function usePinnedPlanCopy(
   target: PinnedPlanTarget | null,
 ): PlanCopyState | undefined {
@@ -67,6 +75,7 @@ export function usePinnedPlanCopy(
     return (): void => {
       current = false;
     };
+    // `key` carries every field of `target`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, key]);
 

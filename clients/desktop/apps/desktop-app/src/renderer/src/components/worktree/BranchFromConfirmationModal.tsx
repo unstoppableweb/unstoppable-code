@@ -16,6 +16,10 @@ import {
   useBranchFromStore,
 } from '@/stores/branchFromStore';
 
+/**
+ * The two ways to continue are variants of one choice (what happens to the
+ * uncommitted changes), so they share one icon and only the first shows it.
+ */
 const CONTINUE_MENU_ITEMS: readonly ActionMenuItem<BranchFromChoice>[] = [
   { key: 'commit-first', label: 'Commit first', icon: <GitCommitIcon /> },
   { key: 'do-not-commit', label: 'Do not commit', icon: <GitCommitIcon /> },

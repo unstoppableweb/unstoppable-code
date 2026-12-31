@@ -13,14 +13,20 @@ import { Divider, TextLink } from '@canopy/ui-shared/components';
 import { ACTIVE_PLUGINS_LABEL } from '@canopy/ui-shared/lib';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
+// A cloud project's Network, Host and Plugins settings tabs (CAN-7053), shared
+// by the web's and the desktop's project settings dialogs. Each host owns the
+// state, the reads and the saves; these render it.
+
 const PROJECT = WORKSPACE_LABEL.toLowerCase();
 
 export interface CloudProjectNetworkTabProps {
   readonly fieldId: string;
+  /** The egress hosts as typed, one per line. */
   readonly value: string;
   readonly onChange: (value: string) => void;
 }
 
+/** The hosts a project's sandbox may reach. */
 export function CloudProjectNetworkTab({
   fieldId,
   value,
@@ -50,6 +56,7 @@ export interface CloudProjectSandboxRoute {
   readonly url: string;
 }
 
+/** The Host tab's live URLs, as the project's sandbox last answered. */
 export type CloudProjectHostRoutes =
   | { readonly state: 'checking' }
   | { readonly state: 'unavailable' }
@@ -63,14 +70,18 @@ export interface CloudProjectHostTabProps {
   readonly hostModeEnabled: boolean;
   readonly onHostModeChange: (enabled: boolean) => void;
   readonly portsFieldId: string;
+  /** The ports as typed, comma separated. */
   readonly portsText: string;
   readonly onPortsTextChange: (text: string) => void;
+  /** Why the typed ports can't be saved, or null. */
   readonly portsError: string | null;
+  /** Shown only while the stored settings have host mode on. */
   readonly routesVisible: boolean;
   readonly routes: CloudProjectHostRoutes;
   readonly onRefreshRoutes: () => void;
 }
 
+/** Host mode, its declared ports and the sandbox's forwarded URLs. */
 export function CloudProjectHostTab({
   hostModeEnabled,
   onHostModeChange,
@@ -157,6 +168,8 @@ export function CloudProjectHostTab({
               </p>
             ) : routes.routes.length > 0 ? (
               <>
+                {/* Forwarded URLs are unguessable access links: kept out of
+                    desktop session replay (inert on the web). */}
                 <ul
                   className={`flex flex-col gap-1 ${REPLAY_BLOCK_CLASS}`}
                   data-testid="cloud-workspace-settings-host-routes-list"
@@ -202,6 +215,7 @@ export function CloudProjectHostTab({
   );
 }
 
+/** The heading and copy around a project's default plugins picker. */
 export function CloudProjectPluginsTab({
   children,
 }: {

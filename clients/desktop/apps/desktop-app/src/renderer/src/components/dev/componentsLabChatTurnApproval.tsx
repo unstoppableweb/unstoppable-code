@@ -13,9 +13,6 @@ import {
 
 const respond = (): Promise<void> => Promise.resolve();
 
-const respondSlowly = (): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, 3_000));
-
 const LONG_COMMAND = `bash -c '${Array.from({ length: 30 }, (_, index) => `echo "step ${index + 1}"`).join('\n')}'`;
 
 const COMMAND: ApprovalPromptRequest = {
@@ -347,20 +344,6 @@ export function ToolApprovalCardSpecimen(): JSX.Element {
             />
           </div>
         </SpecimenCell>
-        <SpecimenCell
-          label="Slow answer: the pressed button shows a spinner for 3 seconds"
-          wide
-        >
-          <div className="w-full">
-            <ToolApprovalCard
-              pending={COMMAND}
-              onRespond={respondSlowly}
-              ruleScopes
-              denyReason
-              denyAndStop
-            />
-          </div>
-        </SpecimenCell>
         <SpecimenCell label="Reason limited to 40 characters" wide>
           <div className="w-full">
             <ToolApprovalCard
@@ -392,6 +375,7 @@ const QUEUE: readonly ApprovalPromptRequest[] = [
   request('3', 'git push origin main'),
 ];
 
+/** A dock whose answered approvals leave the queue, with a way to refill it. */
 function QueueDock({
   initial,
   chatKey,

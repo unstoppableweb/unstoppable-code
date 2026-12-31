@@ -107,6 +107,7 @@ export function registerDaemonHelperRouteSuite(): void {
             kind === 'operations' && names.includes(name),
         },
       });
+      // The shipped launch: no credential custody, so main keeps the route.
       expect(
         daemonServesBrokeredHelper(owner(['worker.agent.helper.request'])),
       ).toBe(false);

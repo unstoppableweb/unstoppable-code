@@ -7,6 +7,10 @@ import {
   isCodexThreadClosingError,
 } from './connection';
 
+/**
+ * Rebuilds a failed turn outcome as an error without losing its transport
+ * marker (`CodexTurnOutcome.transportFailure`).
+ */
 export class CodexTurnTransportFailureError extends Error {
   readonly detail: CodexTransportErrorDetail;
 
@@ -17,6 +21,7 @@ export class CodexTurnTransportFailureError extends Error {
   }
 }
 
+/** The error for a failed turn outcome, keeping its transport marker. */
 export function codexTurnOutcomeError(
   outcome: {
     error?: string;
@@ -30,8 +35,16 @@ export function codexTurnOutcomeError(
     : new Error(message);
 }
 
+// Recovery and wrapper errors keep the transport failure as `Error.cause`
+// (for example a shared restart whose bystander recovery then failed).
 const MAX_CAUSE_DEPTH = 5;
 
+/**
+ * The structured marker for a failure raised by the app-server transport, or
+ * null for any other failure. Matches error types, not message text, except
+ * for the app-server's own "thread is closing" rejection, which has no code.
+ * Follows a bounded, cycle-safe `Error.cause` chain.
+ */
 export function classifyCodexTransportError(
   error: unknown,
 ): CodexTransportErrorDetail | null {
@@ -43,6 +56,7 @@ export function classifyCodexTransportError(
     const detail = classifyOwnTransportError(current);
     if (detail) return detail;
     if (!(current instanceof Error)) return null;
+    // `Error.cause` is not in this package's TypeScript lib; read it directly.
     const cause: unknown = Reflect.get(current, 'cause');
     if (cause === undefined) return null;
     current = cause;

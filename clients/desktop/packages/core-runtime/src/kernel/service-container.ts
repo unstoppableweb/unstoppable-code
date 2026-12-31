@@ -6,11 +6,14 @@ import type { CanopyRuntimeProfile } from '../runtime/types';
 
 export type ServiceStopPhase = 3 | 4 | 5 | 6 | 7;
 
+// Type aliases (not interfaces) stay assignable to JSON value contracts.
 export type RuntimeHealthCheck = {
   name: string;
   status: 'pass' | 'warn' | 'fail';
   message: string | null;
+  /** A service's own machine-readable cause; `message` stays prose. */
   reason?: string;
+  /** Closed machine-readable facts behind `reason`; never prose, paths or output. */
   details?: Readonly<Record<string, CanopyJsonValue>>;
 };
 
@@ -36,17 +39,23 @@ export interface ServiceContainerOptions {
   profile: CanopyRuntimeProfile;
   services: readonly RuntimeService[];
   onChange?: (health: RuntimeHealth) => void;
+  /**
+   * Observes how long each attempted service took to run its migrations and
+   * start hook, started or not (CAN-9855). Its throws are ignored.
+   */
   onServiceStart?: (name: string, durationMs: number) => void;
 }
 
 export interface ServiceContainer {
   readonly order: readonly string[];
   start(signal?: AbortSignal): Promise<void>;
+  /** Also publishes the snapshot to `onChange` when it changed. */
   health(): RuntimeHealth;
   markStopping(): void;
   stopPhase(phase: ServiceStopPhase, signal: AbortSignal): Promise<void>;
 }
 
+// Validated fields are copied so later caller mutation cannot bypass checks.
 type Entry = {
   source: RuntimeService;
   name: string;
@@ -59,6 +68,7 @@ type ServiceStatus = 'pending' | 'started' | { unavailable: string };
 
 const STOPPED_EARLY = 'Service container stopped before startup completed';
 
+// Formatting a hostile throw value must not escape as a second failure.
 function describe(error: unknown): string {
   try {
     return String(error instanceof Error ? error.message : error);
@@ -71,12 +81,14 @@ function withCause(message: string, cause: unknown): Error {
   return Object.assign(new Error(message), { cause });
 }
 
+/** Always invokes `run`; only the wait for its promise is bounded by `signal`. */
 async function waitWithin(
   signal: AbortSignal,
   run: () => void | Promise<void>,
 ): Promise<void> {
   const result = run();
   if (result === undefined) return;
+  // Assimilates cross-realm and structural promises that fail `instanceof`.
   const pending = Promise.resolve(result);
   await new Promise<void>((resolve, reject) => {
     const onAbort = (): void =>
@@ -119,6 +131,7 @@ function validateAndOrder(
         );
     }
 
+  // Depth-first in declaration order: dependencies first, stable ties.
   const order: Entry[] = [];
   const path: string[] = [];
   const visit = (entry: Entry): void => {
@@ -207,6 +220,7 @@ export function createServiceContainer(
 
   const health = (): RuntimeHealth => {
     const current = snapshot();
+    // Nested calls only read; lifecycle changes they flag are drained here.
     if (publishing) return current;
     publishing = true;
     try {
@@ -217,7 +231,9 @@ export function createServiceContainer(
           lastPublished = key;
           try {
             options.onChange?.(next);
-          } catch {}
+          } catch {
+            // An observer failure must not alter container lifecycle.
+          }
         }
         if (!republish) break;
       }
@@ -276,7 +292,9 @@ export function createServiceContainer(
           } finally {
             try {
               options.onServiceStart?.(name, performance.now() - startedAt);
-            } catch {}
+            } catch {
+              // An observer failure must not alter container lifecycle.
+            }
           }
         }
         changed();
@@ -304,6 +322,7 @@ export function createServiceContainer(
     order: Object.freeze(ordered.map(({ name }) => name)),
     start(signal?: AbortSignal): Promise<void> {
       if (startPromise === null) {
+        // Shared before any hook or observer runs, so reentry gets this promise.
         let adopt: (run: Promise<void>) => void = () => undefined;
         startPromise = new Promise<void>((resolve) => {
           adopt = resolve;
@@ -327,6 +346,7 @@ export function createServiceContainer(
     markStopping,
     async stopPhase(phase, signal): Promise<void> {
       markStopping();
+      // Startup is already aborted; a deadline here must not skip cleanup.
       await waitWithin(signal, () =>
         startPromise?.catch(() => undefined),
       ).catch(() => undefined);

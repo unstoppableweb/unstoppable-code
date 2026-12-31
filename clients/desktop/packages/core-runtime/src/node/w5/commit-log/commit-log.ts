@@ -31,6 +31,11 @@ import {
 
 export { fingerprintW5File };
 
+/**
+ * A W5 resource with its own revision (CAN-3799 D4): the workspace
+ * collection (membership and order), one workspace (index entry and
+ * manifest), one workspace's worktree collection, and one worktree row.
+ */
 export type W5Resource =
   | { kind: 'workspaces' }
   | { kind: 'workspace'; workspaceId: string }
@@ -50,27 +55,36 @@ export function w5ResourceKey(resource: W5Resource): string {
   }
 }
 
+/** Atomic read-only backup position, including revisions of deleted resources. */
 export interface W5BackupPosition {
   readonly commitId: number;
   readonly schemaVersion: number;
   readonly revisions: Readonly<Record<string, number>>;
 }
 
+/** Who asked for a keyed change, and the request's identity. */
 export type W5ReceiptKey = KeyedReceiptKey;
 
 export interface W5FileChange {
   path: string;
+  /** The new contents, or `null` to remove the file. */
   contents: string | null;
+  /** {@link fingerprintW5File} of the contents this change replaces. */
   previousFingerprint: string | null;
 }
 
 export interface W5CommitRequest {
   operation: string;
+  /** Present for a keyed request; binds the outcome to key and parameters. */
   receipt?: W5ReceiptKey & { fingerprint: string };
+  /** Revisions the caller read; any that moved refuses the commit. */
   expectedRevisions?: ReadonlyArray<{ resource: W5Resource; revision: number }>;
+  /** Resources whose revision this change advances. */
   advance: readonly W5Resource[];
   files: readonly W5FileChange[];
+  /** The result a replay of this request returns. */
   outcome: unknown;
+  /** The reservation this commit completes, if it ran uncertain effects. */
   reservationId?: string;
 }
 
@@ -78,15 +92,18 @@ export type W5CommitResult =
   | {
       status: 'committed';
       commitId: number;
+      /** The new revision of each advanced resource, by resource key. */
       revisions: Record<string, number>;
     }
   | { status: 'replayed'; commitId: number; outcome: unknown }
+  /** Already completed; never rerun, even though its outcome has expired. */
   | { status: 'replay-expired'; commitId: number };
 
 export type W5ReceiptLookup =
   | { status: 'none' }
   | { status: 'replay'; commitId: number; outcome: unknown }
   | { status: 'replay-expired'; commitId: number }
+  /** The committed change never reached its files; it awaits recovery. */
   | {
       status: 'commit-recovery-required';
       commitId: number;
@@ -106,6 +123,7 @@ export interface W5PendingCommit {
   files: W5FileChange[];
 }
 
+/** Content-free diagnostics for a failed live reservation. */
 export interface W5ReservationFailureDiagnostics {
   operation: string;
   errorName: string;
@@ -119,12 +137,14 @@ export interface W5Reservation {
   diagnostics: unknown;
 }
 
+/** Full outcomes survive for 30 days after completion (CAN-4029). */
 export const W5_RECEIPT_RETRY_WINDOW_MS = KEYED_RECEIPT_RETRY_WINDOW_MS;
 export const W5_COMPACTION_BATCH_SIZE = 100;
 export const W5_COMPACTION_INTERVAL = 100;
 
 export interface W5CommitLogOptions {
   openBusyTimeoutMs?: number;
+  /** Milliseconds since the epoch. */
   clock?: () => number;
   retryWindowMs?: number;
 }
@@ -148,6 +168,17 @@ function parseJson(text: string | null): unknown {
   return text === null ? null : JSON.parse(text);
 }
 
+/**
+ * The W5 commit log (CAN-3805): the one durable commit decision for every W5
+ * change. A commit records, in a single SQLite transaction, the new contents
+ * of each JSON file the change writes, the revisions it advances and, for a
+ * keyed request, its retry receipt. The JSON files are then brought up to
+ * date by the applier, and a commit left unapplied by a crash is applied at
+ * the next launch, so restart shows either the previous state with no new
+ * outcome or the complete new state with its outcome.
+ *
+ * Synchronous: the host runs it on one connection, off the main event loop.
+ */
 export class W5CommitLog {
   private commitsSinceCompaction = 0;
 
@@ -187,6 +218,7 @@ export class W5CommitLog {
     if (this.db.isOpen) this.db.close();
   }
 
+  /** The current revision of a resource; 0 when it has none yet. */
   revision(resource: W5Resource): number {
     const row = this.db
       .prepare('SELECT revision FROM w5_revisions WHERE resource = ?')
@@ -194,10 +226,12 @@ export class W5CommitLog {
     return row ? asInteger(row.revision) : 0;
   }
 
+  /** Runs synchronously on the worker's single exclusively held connection. */
   snapshot(): W5BackupPosition {
     return readW5BackupPosition(this.db);
   }
 
+  /** Bounded retained evidence, not a claim of canonical revision eligibility. */
   captureEvidence(
     files: readonly { file: W5CaptureFile; path: string }[],
   ): W5CaptureEvidence {
@@ -232,6 +266,7 @@ export class W5CommitLog {
     const predicates = Array.from(keys, () => 'resource = ?');
     const parameters = Array.from(keys);
     prefixes.forEach((prefix): void => {
+      // Binary ranges, not LIKE: IDs can contain underscores, and keys can contain NUL.
       predicates.push('(resource >= ? AND resource < ?)');
       parameters.push(prefix, `${prefix.slice(0, -1)}0`);
     });
@@ -249,6 +284,7 @@ export class W5CommitLog {
       ) {
         const row = next.value;
         if (++count > W5_CAPTURE_LIMITS.evidenceRows) limit();
+        // node:sqlite truncates TEXT results at NUL; bounded hex preserves the key.
         const key = Buffer.from(asText(row.resource), 'hex').toString('utf8');
         if (key.length > W5_CAPTURE_KEY_MAX) limit();
         revisions[key] = asInteger(row.revision);
@@ -257,6 +293,10 @@ export class W5CommitLog {
       revisionRows.return?.();
     }
     const evidence: W5FileLogEvidence[] = [];
+    // The path's unapplied rows and its latest applied one. CROSS JOIN fixes
+    // the loop order and INDEXED BY the ranges (`state != 'applied'` exactly),
+    // so neither side walks the path's history: the first reads only
+    // unresolved commits, the second stops at the newest applied row.
     const query = this.db.prepare(`SELECT commit_id, state,
       CASE WHEN previous IS NULL THEN NULL ELSE hex(substr(CAST(previous AS BLOB), 1, 65)) END AS previous_fingerprint,
       CASE WHEN image IS NULL THEN NULL ELSE hex(substr(CAST(image AS BLOB), 1, 65)) END AS new_fingerprint
@@ -323,6 +363,7 @@ export class W5CommitLog {
         rows.return?.();
       }
     }
+    // `state != 'applied'` as two index ranges, so only unresolved rows are read.
     const commits = this.db
       .prepare(
         `SELECT retained, (SELECT COUNT(*) FROM w5_commits INDEXED BY w5_commits_by_state
@@ -364,6 +405,10 @@ export class W5CommitLog {
     };
   }
 
+  /**
+   * One summary row per path, kept by the schema's triggers, so neither the
+   * row limit nor the cost grows with history. A path without one has none.
+   */
   private chainEvidence(
     files: readonly { file: W5CaptureFile; path: string }[],
   ): W5FileChainEvidence[] {
@@ -381,6 +426,11 @@ export class W5CommitLog {
     });
   }
 
+  /**
+   * What a keyed request should do before any effect: replay a committed
+   * outcome (whatever the target's state now), refuse a key reused with other
+   * parameters, or wait for or recover an attempt still pending.
+   */
   lookupReceipt(key: W5ReceiptKey, fingerprint: string): W5ReceiptLookup {
     const receipt = this.db
       .prepare(
@@ -394,6 +444,7 @@ export class W5CommitLog {
       if (asText(receipt.fingerprint) !== fingerprint) {
         return { status: 'key-reused' };
       }
+      // A replay never reports an outcome the files do not hold.
       if (asText(receipt.state) === 'recovery-required') {
         return {
           status: 'commit-recovery-required',
@@ -434,6 +485,12 @@ export class W5CommitLog {
         };
   }
 
+  /**
+   * Record an operation identity before effects that cannot be undone or
+   * repeated safely (a clone, `git worktree add`). A reservation still held
+   * at the next launch becomes `recovery-required`; its key cannot be reused
+   * until the user resolves it.
+   */
   reserve(input: {
     workspaceIdentity?: string;
     reservationId: string;
@@ -479,6 +536,7 @@ export class W5CommitLog {
     });
   }
 
+  /** Update only the owning live identity's bounded, content-free recovery facts. */
   updateReservationDiagnostics(
     reservationId: string,
     diagnostics: WorkspaceCreationDiagnostics,
@@ -521,6 +579,7 @@ export class W5CommitLog {
     });
   }
 
+  /** Drop a reservation whose operation failed before any uncertain effect. */
   releaseReservation(reservationId: string): void {
     this.transaction(() => {
       this.requireReservationState(reservationId, 'reserved');
@@ -530,6 +589,7 @@ export class W5CommitLog {
     });
   }
 
+  /** A failed live attempt is blocked immediately, without resuming or compensating. */
   markReservationRecoveryRequired(
     reservationId: string,
     diagnostics: W5ReservationFailureDiagnostics,
@@ -542,6 +602,7 @@ export class W5CommitLog {
         )
         .get(reservationId);
       const previous = row ? asText(row.diagnostics_json) : 'null';
+      // Keep owned-path evidence; error-only reservations retain failure facts.
       const keepCreation = workspaceCreationDiagnosticsSchema.safeParse(
         parseJson(previous),
       ).success;
@@ -556,8 +617,10 @@ export class W5CommitLog {
     });
   }
 
+  /** The user resolved an interrupted operation; its key may be used again. */
   resolveRecovery(reservationId: string): void {
     this.transaction(() => {
+      // A reservation still in progress is never resolved out from under it.
       this.requireReservationState(reservationId, 'recovery-required');
       this.db
         .prepare('DELETE FROM w5_reservations WHERE reservation_id = ?')
@@ -565,6 +628,7 @@ export class W5CommitLog {
     });
   }
 
+  /** Mark every reservation an earlier process left held as needing recovery. */
   markInterruptedReservations(): number {
     const result = this.db
       .prepare(
@@ -592,6 +656,13 @@ export class W5CommitLog {
       });
   }
 
+  /**
+   * Commit a change. In one transaction: a keyed request whose receipt
+   * already exists replays its outcome before any revision check; otherwise
+   * every expected revision must match, each advanced revision moves by one,
+   * and the file contents, outcome and receipt are recorded together. A
+   * refusal changes nothing.
+   */
   commit(request: W5CommitRequest): W5CommitResult {
     this.refuseListReservation(request);
     const result = this.transaction((): W5CommitResult => {
@@ -607,12 +678,18 @@ export class W5CommitLog {
     return result;
   }
 
+  /**
+   * The typed refusals a decision would raise, in order, deciding nothing: a
+   * file recheck must not hide why this commit could never have been decided.
+   */
   refuseInadmissibleCommit(request: W5CommitRequest): void {
     this.refuseListReservation(request);
     this.refuseUndecidableCommit(request);
   }
 
+  /** This low-level repository operation has never owned external effects. */
   private refuseListReservation(request: W5CommitRequest): void {
+    // Composite/reserved producers must use their semantic operation name.
     if (
       request.operation === 'w5.worktree_list.write' &&
       request.reservationId !== undefined
@@ -629,6 +706,10 @@ export class W5CommitLog {
     this.refuseUnappliedChanges(request.files);
   }
 
+  /**
+   * A keyed request replays its committed outcome; otherwise its key must be
+   * free, or held by the reservation this commit completes.
+   */
   private replayOrAdmitKey(request: W5CommitRequest): W5CommitResult | null {
     if (!request.receipt) return null;
     const lookup = this.lookupReceipt(
@@ -652,6 +733,11 @@ export class W5CommitLog {
     return null;
   }
 
+  /**
+   * A commit may only complete a reservation that is still held, and a
+   * keyed one only the reservation of its own key and parameters. A
+   * reservation awaiting recovery stays until the user resolves it.
+   */
   private refuseUnlessReservationIsHeld(request: W5CommitRequest): void {
     for (const file of request.files) {
       if (basename(file.path) !== 'workspace.json') continue;
@@ -803,6 +889,7 @@ export class W5CommitLog {
     return revisions;
   }
 
+  /** Committed changes not yet written to their files, oldest first. */
   listPendingCommits(): W5PendingCommit[] {
     const files = this.db.prepare(
       `SELECT path, previous_fingerprint, contents FROM w5_commit_files
@@ -828,6 +915,7 @@ export class W5CommitLog {
       });
   }
 
+  /** Local paths for an explicit retry's execution-owner lock. */
   recoveryCommitPaths(commitId: number): string[] {
     return this.db
       .prepare(
@@ -837,6 +925,7 @@ export class W5CommitLog {
       .map((row) => asText(row.path));
   }
 
+  /** Commits waiting for manual recovery, oldest first. */
   listRecoveryRequiredCommitIds(): number[] {
     return this.db
       .prepare(
@@ -847,12 +936,14 @@ export class W5CommitLog {
       .map((row) => asInteger(row.commit_id));
   }
 
+  /** Local recovery evidence, never a wire DTO. Invalid JSON remains ineligible. */
   listRecoveryRequiredCommits(): Array<{
     commitId: number;
     operation: string;
     hasReceipt: boolean;
     fileCount: number;
     diagnostics: { conflicts: W5FileConflict[]; written: string[] } | undefined;
+    /** Its apply stopped on a transient I/O error before writing anything. */
     transientFailure: boolean;
   }> {
     return this.db
@@ -881,6 +972,7 @@ export class W5CommitLog {
       });
   }
 
+  /** Content-free apply diagnostics for the host's launch report. */
   listRecoveryRequiredCommitDiagnostics(): Array<{
     commitId: number;
     conflictCount: number;
@@ -930,6 +1022,12 @@ export class W5CommitLog {
     });
   }
 
+  /**
+   * One bounded batch, after launch recovery and every 100 new commits.
+   * Identities, completion times and file fingerprints are never removed.
+   * Pending commits and reservations are ineligible. SQLite reuses the freed
+   * pages for later writes; this does not VACUUM on the commit path.
+   */
   compact(): number {
     const cutoff = new Date(this.clock() - this.retryWindowMs).toISOString();
     const changed = this.transaction(
@@ -949,6 +1047,11 @@ export class W5CommitLog {
     return asInteger(changed);
   }
 
+  /**
+   * The user restored the files of a commit awaiting recovery: put it back in
+   * the apply flow, where its files are checked against both sides again and
+   * it is flagged once more if they still match neither.
+   */
   retryRecoveryRequiredCommit(commitId: number): void {
     this.transaction(() => {
       this.requireCommitState(commitId, 'recovery-required');
@@ -961,6 +1064,12 @@ export class W5CommitLog {
     });
   }
 
+  /**
+   * The user kept the files as they are: drop a commit awaiting recovery.
+   * Its changes never reached the files, so its receipt goes too and a retry
+   * with the same key runs again (receipts never claim an outcome the files
+   * do not hold). Its revision advances stay: revisions only move forward.
+   */
   abandonRecoveryRequiredCommit(commitId: number): void {
     this.transaction(() => {
       this.requireCommitState(commitId, 'recovery-required');
@@ -976,6 +1085,7 @@ export class W5CommitLog {
     });
   }
 
+  /** A file changed out of band; the commit waits for manual recovery. */
   markCommitRecoveryRequired(commitId: number, diagnostics: unknown): void {
     this.transaction(() => {
       this.requireCommitState(commitId, 'committed');
@@ -1065,7 +1175,15 @@ export class W5CommitLog {
     }
   }
 
+  /**
+   * A change computed from the files on disk would lose a committed change
+   * that has not reached them yet, so it waits until that one is applied.
+   */
   private refuseUnappliedChanges(files: readonly W5FileChange[]): void {
+    // Unresolved commits first: starting from the path index walks the file's
+    // whole history on every commit. IN keeps two index searches (a range
+    // pair would scan the index under ORDER BY); state allows only these two
+    // values besides 'applied'.
     const pending = this.db.prepare(
       `SELECT c.commit_id, c.operation
         FROM w5_commits c INDEXED BY w5_commits_by_state CROSS JOIN w5_commit_files f

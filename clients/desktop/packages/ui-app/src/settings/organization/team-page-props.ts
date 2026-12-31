@@ -1,6 +1,7 @@
 import type { OrganizationTeamPageData } from '@canopy/protocol/settings';
 import type { TeamPageProps } from './team-page';
 
+/** The {@link TeamPage} props every organization tab takes from its page data. */
 export type TeamPageDataProps = Pick<
   TeamPageProps,
   | 'initialDetail'
@@ -11,6 +12,12 @@ export type TeamPageDataProps = Pick<
   | 'mobileBrowser'
 >;
 
+/**
+ * Map the shared `OrganizationTeamPageData` DTO (the web server loader's
+ * projection, or `settings.pageData` on desktop) onto the {@link TeamPage}
+ * props. `digestsEnabled` drives only the settings rail, so TeamPage does not
+ * take it.
+ */
 export function teamPagePropsFromData(
   data: OrganizationTeamPageData,
 ): TeamPageDataProps {
@@ -24,6 +31,7 @@ export function teamPagePropsFromData(
   };
 }
 
+/** A one-shot `?<name>=1` flag, read the way the web route read it. */
 export function searchFlagIsSet(
   values: readonly string[],
   options: { readonly allowRepeated: boolean },

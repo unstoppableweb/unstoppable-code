@@ -27,6 +27,7 @@ export function CalendarDayNumber({
   );
 }
 
+/** A calendar date gets the same red emphasis as the current day marker. */
 export function CalendarAgendaDayLabel({
   date,
   today,
@@ -53,6 +54,7 @@ export function CalendarAgendaDayLabel({
   );
 }
 
+/** An agenda entry's dot has the same status ink and fill as its event. */
 export function CalendarAgendaDot({
   statusClasses,
   paused = false,
@@ -80,6 +82,11 @@ export function CalendarAgendaDot({
   );
 }
 
+/**
+ * The current-time line: across a calendar column at `top` pixels, or, with
+ * `left` (a share of the track such as `42%`), down through a lane track,
+ * as the Schedule lanes draw it.
+ */
 export function CalendarNowMark(
   props:
     | { readonly top: number; readonly testId?: string }

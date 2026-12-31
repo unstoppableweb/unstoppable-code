@@ -40,8 +40,19 @@ import {
   type WorkerGitServedSelection,
 } from '../worker-git-selection';
 
+/**
+ * The daemon host for the repository shadow single writer (CAN-9912). It
+ * maps a recorded repository scope to its canonical root from trusted
+ * workspace records only, and supplies this request's non-interactive Git.
+ */
 export interface WorkerGitRepoShadowHost extends WorkerGitServedSelection {
+  /** Absent where the host does not compose the shadow writer. */
   readonly manager: RepoShadowManager | undefined;
+  /**
+   * Refuses an unrecorded workspace or repository before any Git runs.
+   * `source` names the workspace's recorded source repository, as the
+   * reference-repository health check reads it, whatever the workspace type.
+   */
   resolveRepository(
     scope: WorkerGitRecordedRepositoryScope,
     context: CanopyHandlerContext,
@@ -189,6 +200,8 @@ async function ensureFor(
     return await ensure(false);
   } catch (error) {
     if (!(error instanceof RepoShadowNoDefaultBranchError)) throw error;
+    // A cached best-effort miss is not evidence that the remote has no HEAD:
+    // ask the remote once, and retry past the cache only when it answers.
     if ((await git.remoteHead(repoRoot)) === null)
       return { outcome: 'noDefaultBranch' };
     return ensure(true);
@@ -222,10 +235,14 @@ export function createWorkerGitRepoShadowHandlers(
         params.scope,
         context,
         (repoRoot) => ensureFor(host, repoRoot, params.purpose, context),
+        // Health reads the workspace's recorded source repository.
         params.purpose === 'health',
       ),
     'worker.git.checkout.repoShadow.reconcile': async (params, context) => {
       assertCaller(context);
+      // An ended call starts no refresh or reap. A reap already under way
+      // runs to its bound; each removal is whole and changes no referenced
+      // shadow.
       if (context.signal.aborted) throw canopyCancelledError();
       if (params.reason === 'baselineRead') {
         managerOf(host).refreshSources();
@@ -240,8 +257,14 @@ export function createWorkerGitRepoShadowHandlers(
   };
 }
 
+/**
+ * The owner-only pin (CAN-9912): only the daemon's proven owner connection,
+ * on a live transport lease, may hold a repository shadow for a Code Graph
+ * build. Each pin is bound to that client instance and transport lease.
+ */
 export function createCoreRepoShadowPinHandlers(
   host: WorkerGitRepoShadowHost,
+  /** Whether the trusted caller is the daemon's proven owner. */
   isOwner: (context: CanopyHandlerContext) => boolean,
 ): CoreRepoShadowPinHandlers {
   function holderOf(context: CanopyHandlerContext): RepoShadowPinHolder {

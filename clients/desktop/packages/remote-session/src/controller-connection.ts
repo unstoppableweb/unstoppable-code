@@ -4,7 +4,6 @@ import {
   HelloResultSchema,
   InvokeParamsSchema,
   PairRevokeResultSchema,
-  REMOTE_CORE_DEFAULT_DEADLINE_MS,
   REMOTE_CORE_GATE_CODES,
   REMOTE_CORE_OPERATIONS,
   REMOTE_EVENTS,
@@ -25,11 +24,9 @@ import {
   inheritedPersistentPromptTarget,
   requestsCodexPersistentEffort,
   unknownMethodMessage,
-  withoutPluginBase,
   withoutSendSteerIntent,
   type BrowserRemoteIpcTransport,
   type ControllerKind,
-  type CoreCallParams,
   type CoreCallResult,
   type HelloParams,
   type HelloResult,
@@ -42,11 +39,6 @@ import {
   type SessionClockBase,
 } from '@canopy/protocol/remote-control';
 import {
-  CoreStreams,
-  type CoreStreamListener,
-  type CoreStreamSession,
-} from './core-streams';
-import {
   HostUnsupportedError,
   RemoteSessionError,
   type HostSecurityFeature,
@@ -55,14 +47,40 @@ import { RpcClosedError, RpcPeer, RpcRemoteError } from './rpc-peer';
 import { defaultScheduler, type SchedulerPort } from './scheduler';
 import type { RemoteSessionManager, SecureSession } from './session-manager';
 
+/** How this controller identifies itself in `session.hello`. */
 export interface ControllerProfile {
   kind: ControllerKind;
+  /** This build's version; `protocolVersion` is its `REMOTE_PROTOCOL_VERSION`. */
   version: RemoteVersion;
+  /**
+   * Oldest host protocol this controller accepts. Restricted kinds (browser,
+   * hosted, mobile) may accept any newer host that affirmatively advertises
+   * controller profiles; desktop controllers require an exact match.
+   */
   minVersion: number;
+  /**
+   * Offers the exact (`local:`/`remote:`) worktree base-branch mode in hello.
+   * A host that agrees lists exact branch catalogues and admits exact bases.
+   */
   exactWorktreeBaseBranch?: boolean;
+  /**
+   * Declares `coreCalls` in hello: this controller reaches the operations
+   * the host lists over `core.call`, so the host refuses their channels
+   * (CAN-8398 4b-1).
+   */
   coreCalls?: boolean;
 }
 
+/**
+ * The hello profile of a web controller: a browser tab, or the hosted agent
+ * the web server runs for MCP Remote Control. It reports this build's
+ * protocol and accepts any host from `WEB_CONTROLLER_MIN_PROTOCOL_VERSION`
+ * up, so a desktop a release behind the web stays controllable. Host
+ * features are checked separately (`assertHostSupportsController`). A
+ * browser offers the exact worktree base-branch mode (CAN-7437) and lists
+ * directories over `core.call` (CAN-8398 4b-1); the hosted agent keeps the
+ * legacy short-name catalogue and the channels.
+ */
 export function webControllerProfile(
   kind: Extract<ControllerKind, 'browser' | 'hosted'>,
   appVersion: string,
@@ -77,14 +95,25 @@ export function webControllerProfile(
   };
 }
 
+/** Host security features this controller will rely on for a session. */
 export interface RequiredHostFeatures {
   hostedDelegation?: boolean;
   pairingProof?: boolean;
 }
 
+/** Hello timeout, as the desktop controller uses. */
 export const SESSION_HELLO_TIMEOUT_MS = 15_000;
+/** The host stores the values, then settles the agent's wait. */
 const SECRET_REQUEST_SETTLE_TIMEOUT_MS = 30_000;
 
+/**
+ * Checks a host's `session.hello` answer for this controller. A restricted
+ * controller needs `features.controllerProfiles` (plus `hostedDelegation` or
+ * `pairingProof` when it uses them) and a host protocol of at least
+ * `minVersion`; a desktop controller needs the exact protocol version.
+ * Throws `HostUnsupportedError` otherwise; the caller must not retry with
+ * another version.
+ */
 export function assertHostSupportsController(
   hello: HelloResult,
   profile: ControllerProfile,
@@ -115,6 +144,11 @@ export function assertHostSupportsController(
   if (missing.length > 0) throw new HostUnsupportedError(missing);
 }
 
+/**
+ * Sends `session.hello` on a fresh RPC peer and validates the answer for this
+ * controller. A protocol-mismatch refusal or an unknown method (a host too
+ * old to serve hello where it is needed) becomes `HostUnsupportedError`.
+ */
 export async function helloHost(
   rpc: RpcPeer,
   profile: ControllerProfile,
@@ -127,8 +161,10 @@ export async function helloHost(
       ? { exactWorktreeBaseBranch: true }
       : {}),
     ...(profile.coreCalls === true ? { coreCalls: true } : {}),
+    // This build parses `reason` in a secret-request.settle result.
     secretRequestSettleReason: true,
     ...(profile.kind === 'browser' ? { codexPersistentEffort: true } : {}),
+    // Its core calls carry an expiry on the host's clock (CAN-4182, 8398 4a).
     expiries: true,
   };
   let answer: unknown;
@@ -160,46 +196,80 @@ export type ControllerConnectionStatus =
 
 export interface ControllerConnectionOptions {
   sessions: RemoteSessionManager;
+  /** The paired host and its pinned public key. */
   host: { deviceId: string; publicKey: string };
   controller: ControllerProfile;
+  /**
+   * Hosted delegation for the session manager's identity. Required features
+   * then include `hostedDelegation`; once it expires the connection stops
+   * with `delegation_expired` instead of reconnecting.
+   */
   delegation?: HostedDelegation;
   scheduler?: SchedulerPort;
   onStatusChange?: (
     status: ControllerConnectionStatus,
     error: Error | null,
   ) => void;
+  /** A dropped session was re-established; resubscribe host-side interest. */
   onReconnected?: () => void;
+  /** The open session closed or the connection was released. */
   onSessionEnded?: () => void;
+  /**
+   * Serves host → controller requests (`dialog.open` and the like). Without
+   * it the controller answers with an unknown-method error, as releases
+   * that predate a method do.
+   */
   onHostRequest?: (method: string, params: unknown) => Promise<unknown>;
+  /** Reconnect after an unexpected drop (default true). */
   autoReconnect?: boolean;
+  /**
+   * Observes an `on` listener that threw; delivery to the other listeners
+   * goes on either way. Receives the thrown value as is. Default: dropped.
+   */
   onListenerError?: (error: unknown) => void;
+  /**
+   * Observes a failed background reconnect (backoff timer or `retryNow`),
+   * which no caller awaits. The status still changes to `error` as before.
+   * Receives the thrown value as is. Default: dropped.
+   */
   onReconnectError?: (error: unknown) => void;
   minRetryDelayMs?: number;
   maxRetryDelayMs?: number;
 }
 
+/** This device's monotonic clock, which pauses while it sleeps. */
 const monotonicNow = (): number => globalThis.performance.now();
-
-const OUT_OF_TIME: CoreCallResult = {
-  ok: false,
-  error: {
-    kind: 'deadline_exceeded',
-    message: 'The call ran out of time before it was sent.',
-    retry: { kind: 'same_request' },
-  },
-};
 
 const ENDED_MESSAGES = {
   disconnected: 'The other computer ended this session.',
   revoked: 'The other computer no longer allows this device to control it.',
 } as const;
 
+/**
+ * A controller's control connection to one paired host, exposing the shared
+ * `RemoteIpcTransport`:
+ *
+ * - `invoke` maps to `ipc.invoke { channel, args }` with no deadline. If the
+ *   session drops first it rejects with `RemoteTransportDisconnectedError`
+ *   (outcome unknown) and is never replayed. Without an open session (and
+ *   none being opened) it rejects with `not_connected` and sends nothing.
+ * - `send` maps to the `ipc.send` event and is dropped while disconnected.
+ * - `on` filters `ipc.push` events by channel. Pushes addressed to another
+ *   controller surface (the desktop App Advisor window) are not delivered.
+ * - {@link transportFor} gives the same transport for another surface: its
+ *   calls name that surface, so the host serves them from that surface's
+ *   bridge, and it receives that surface's pushes plus untargeted ones.
+ *
+ * After an unexpected drop it reconnects with backoff unless the host ended
+ * the session on purpose, refused this controller, or the delegation expired.
+ */
 export class RemoteControllerConnection {
   private rpc: RpcPeer | null = null;
   private pendingRpc: RpcPeer | null = null;
   private connecting: Promise<RpcPeer> | null = null;
   private wanted = false;
   private generation = 0;
+  /** Set when reconnecting cannot help; cleared by `connect()`. */
   private terminalError: Error | null = null;
   private hadSession = false;
   private retryTimer: unknown = null;
@@ -207,9 +277,10 @@ export class RemoteControllerConnection {
   private statusValue: ControllerConnectionStatus = 'idle';
   private errorValue: Error | null = null;
   private helloValue: HelloResult | null = null;
-  private helloRefresh: Promise<void> | null = null;
+  /** The open session's clock, from its hello or a later read. */
   private clockBase: SessionClockBase | null = null;
   private clockRefresh: Promise<void> | null = null;
+  /** Core calls waiting on the session being opened, ended by `close()`. */
   private readonly closeWaiters = new Set<() => void>();
   private readonly listeners = new Map<
     RemoteSurface,
@@ -219,18 +290,19 @@ export class RemoteControllerConnection {
     RemoteSurface,
     BrowserRemoteIpcTransport
   >();
-  private readonly coreStreams: CoreStreams;
   private readonly scheduler: SchedulerPort;
   readonly transport: BrowserRemoteIpcTransport;
 
   constructor(private readonly options: ControllerConnectionOptions) {
     this.scheduler = options.scheduler ?? defaultScheduler;
-    this.coreStreams = new CoreStreams(this.scheduler, (error) =>
-      this.observe(options.onListenerError, error),
-    );
     this.transport = this.transportFor('main');
   }
 
+  /**
+   * The transport for one controller surface. `main` is {@link transport};
+   * `app-advisor` is the App Advisor surface, where the host delivers
+   * Orchestrator questions. One instance per surface.
+   */
   transportFor(surface: RemoteSurface): BrowserRemoteIpcTransport {
     const existing = this.transports.get(surface);
     if (existing) return existing;
@@ -249,6 +321,10 @@ export class RemoteControllerConnection {
     return transport;
   }
 
+  /**
+   * Stores a file on the host (`upload.put`) and returns its path there.
+   * Not retried: a drop before the answer rejects with an unknown outcome.
+   */
   async upload(fileName: string, bytes: Uint8Array): Promise<string> {
     const rpc = await this.openRpc(REMOTE_METHODS.uploadPut);
     try {
@@ -266,6 +342,7 @@ export class RemoteControllerConnection {
     }
   }
 
+  /** Calls sent on the open session and not yet answered or timed out. */
   get pendingCalls(): number {
     return this.rpc?.pendingRequests ?? 0;
   }
@@ -282,8 +359,10 @@ export class RemoteControllerConnection {
     return this.helloValue;
   }
 
+  /** Opens (or keeps) the session; resolves with the host's hello. */
   async connect(): Promise<HelloResult> {
     this.wanted = true;
+    // Asking again is the user's choice to retry after a terminal refusal.
     this.terminalError = null;
     await this.ensure();
     const hello = this.helloValue;
@@ -292,25 +371,12 @@ export class RemoteControllerConnection {
     return hello;
   }
 
-  refreshHello(): Promise<void> {
-    this.helloRefresh ??= this.readHelloAgain().finally(() => {
-      this.helloRefresh = null;
-    });
-    return this.helloRefresh;
-  }
-
-  private async readHelloAgain(): Promise<void> {
-    const rpc = await this.openRpc(REMOTE_METHODS.hello);
-    try {
-      const hello = await helloHost(rpc, this.options.controller);
-      if (this.rpc === rpc) this.helloValue = hello;
-    } catch (error) {
-      if (error instanceof RpcClosedError)
-        throw new RemoteTransportDisconnectedError(REMOTE_METHODS.hello);
-      throw error;
-    }
-  }
-
+  /**
+   * Asks the host to forget this controller's own pairing (for a delegated
+   * hosted session, the root it acts for), then ends the session. Requires
+   * the host's `pairRevoke` feature. Not retried: a disconnect before the
+   * answer leaves the outcome unknown and rejects.
+   */
   async revokeOwnPairing(): Promise<void> {
     const rpc = await this.ensure();
     if (this.helloValue?.features?.pairRevoke !== true)
@@ -328,18 +394,29 @@ export class RemoteControllerConnection {
         throw new RemoteTransportDisconnectedError(REMOTE_METHODS.pairRevoke);
       throw error;
     }
-    this.close('end-streams');
+    this.close();
   }
 
+  /**
+   * Answers a waiting RequestSecrets form on the host
+   * (`secret-request.settle`, U7). Requires an open session and the host's
+   * `secretRequestSettle` feature: without either nothing is sent, and it
+   * never opens or waits for a session. Not retried: a disconnect before
+   * the answer leaves the outcome unknown and rejects, and the host takes
+   * only the first answer anyway.
+   */
   async settleSecretRequest(
     params: SecretRequestSettleParams,
   ): Promise<SecretRequestSettleResult> {
+    // Checked before anything is sent, so a bad value never leaves.
     const request = SecretRequestSettleParamsSchema.safeParse(params);
     if (!request.success)
       throw new RemoteSessionError(
         'invalid_request',
         'Check the secrets and try again.',
       );
+    // Only over the session that is open now: the values never wait for a
+    // reconnect, and a computer that is offline is refused, not queued.
     const rpc = this.rpc;
     if (rpc === null || rpc.isClosed)
       throw new RemoteSessionError(
@@ -366,6 +443,7 @@ export class RemoteControllerConnection {
     }
   }
 
+  /** Retries now instead of waiting out the backoff (host came online). */
   retryNow(): void {
     if (
       !this.wanted ||
@@ -381,7 +459,8 @@ export class RemoteControllerConnection {
     this.reconnect();
   }
 
-  close(streams: 'pause-streams' | 'end-streams' = 'pause-streams'): void {
+  /** Ends the session and stops reconnecting. Listeners stay registered. */
+  close(): void {
     this.wanted = false;
     this.generation += 1;
     this.connecting = null;
@@ -393,8 +472,6 @@ export class RemoteControllerConnection {
     this.pendingRpc?.close('closed');
     this.pendingRpc = null;
     this.hadSession = false;
-    if (streams === 'end-streams') this.coreStreams.end();
-    else this.coreStreams.sessionClosed();
     for (const closed of this.closeWaiters) closed();
     this.options.onSessionEnded?.();
     this.setStatus('idle', null);
@@ -415,7 +492,6 @@ export class RemoteControllerConnection {
       (error: unknown) => {
         if (this.connecting === connecting) this.connecting = null;
         if (generation !== this.generation) return;
-        if (this.terminalError !== null) this.coreStreams.end();
         this.setStatus(
           'error',
           error instanceof Error ? error : new Error('Could not connect.'),
@@ -426,8 +502,10 @@ export class RemoteControllerConnection {
     return connecting;
   }
 
+  /** The open session's peer, or the one being opened; never a new one. */
   private async openRpc(channel: string): Promise<RpcPeer> {
     if (this.rpc && !this.rpc.isClosed) return this.rpc;
+    // Never sent yet: waiting for the session being opened is not a replay.
     if (this.connecting) return this.connecting;
     throw new RemoteSessionError(
       'not_connected',
@@ -435,11 +513,20 @@ export class RemoteControllerConnection {
     );
   }
 
+  /**
+   * Whether the open session's hello listed `operation` at `version`, waiting
+   * for a session being opened. A caller decides by this, never after a
+   * refused call, whether to use `core.call` or its channel (CAN-8398 4b-1).
+   */
   async listsCore(operation: string, version: number): Promise<boolean> {
     await this.openRpc(REMOTE_METHODS.coreCall);
     return this.helloValue?.coreOperations?.[operation] === version;
   }
 
+  /**
+   * {@link openRpc}, but rejected with `timeout` at `expiresAt` if the
+   * session is still opening then. The open goes on for other callers.
+   */
   private openRpcBy(channel: string, expiresAt: number): Promise<RpcPeer> {
     return new Promise((resolve, reject) => {
       const timer = this.scheduler.setTimeout(
@@ -465,6 +552,7 @@ export class RemoteControllerConnection {
     args: readonly unknown[],
     surface: RemoteSurface,
     installRefreshToken?: string,
+    /** Rpc-peer drops the request at its deadline; none waits for good. */
     deadline?: InvokeDeadline,
   ): Promise<unknown> {
     let rpc: RpcPeer;
@@ -477,6 +565,8 @@ export class RemoteControllerConnection {
         let refused = requestsCodexPersistentEffort(channel, args[0], {
           classifyPrompt: browser,
         });
+        // Only inherited slash sends to an older desktop need a round trip.
+        // Read and send on the same session, under the original deadline.
         const target =
           browser && !refused && channel === 'chat:command'
             ? inheritedPersistentPromptTarget(args[0])
@@ -506,6 +596,7 @@ export class RemoteControllerConnection {
         throw new RemoteTransportDisconnectedError(channel);
       throw error;
     }
+    // Out of time once the session is open (maybe after a reconnect): unsent.
     if (deadline !== undefined && deadline.expiresAt <= this.scheduler.now()) {
       deadline.onSettled?.();
       throw new RpcRemoteError('The call was out of time.', 'timeout');
@@ -515,10 +606,12 @@ export class RemoteControllerConnection {
         REMOTE_METHODS.invoke,
         {
           channel,
-          args: this.withAnnouncedFields(channel, args),
+          // Read on the hello of the session this call goes out on.
+          args: this.withAnnouncedSteerIntent(channel, args),
           ...(surface === 'main' ? {} : { surface }),
           ...(installRefreshToken === undefined ? {} : { installRefreshToken }),
         },
+        // The caller's own deadline, so rpc-peer times out and checks at it.
         deadline === undefined
           ? { timeoutMs: null }
           : {
@@ -533,13 +626,69 @@ export class RemoteControllerConnection {
     }
   }
 
+  /**
+   * Runs one core operation over `core.call` (CAN-8398 4a). Only an
+   * operation the open session's hello listed at `version` is sent; any
+   * other is refused here as `capability_unavailable`, as is every
+   * `REMOTE_CORE_OPERATIONS` update operation, whose host skips the expiry
+   * gate (updates keep their own session route). The call carries an
+   * expiry on the host's session clock, and one `deadlineMs` covers it, its
+   * clock reads and the wait for the host: a `stale_clock` refusal reads the
+   * clock again and resends once, and a call out of time is refused here as
+   * `deadline_exceeded` without being sent. The deadline starts here, so it
+   * also covers waiting for a session being opened. It never falls back to a
+   * channel. A session that closes while it is being opened rejects with
+   * `RemoteSessionError` `not_connected` (the call was never sent); one that
+   * drops during a clock read rejects with `RemoteTransportDisconnectedError`.
+   * Once the call is sent, a drop rejects with
+   * `RemoteTransportDisconnectedError`, and no answer by the deadline rejects
+   * with `RpcRemoteError` `timeout`: either way the outcome is unknown, and the
+   * call is never resent or reported as unsent. The deadline bounds when the
+   * host may run the call (the host enforces it through the stamped expiry),
+   * how long this device waits, and whether an answer is used: one that lands
+   * once this device's wall clock passed the deadline is a timeout too, as the
+   * session's RPC peer treats every late answer (CAN-9494). After the send,
+   * the wait ends on the peer's timer, set on the budget left at send, or on
+   * an answer; the peer's late-answer check uses the wall expiry it derives at
+   * send. So a wall step or sleep after the send can delay a sent call's
+   * timeout; it is never resent, and its outcome is unknown. A wait before the
+   * send (the opening, a clock read) ends when its timer, set from the smaller
+   * remainder as it starts, fires or the work settles; both clocks are checked
+   * again before anything is sent, so a wall step during a wait can delay
+   * `deadline_exceeded` but never lets a late call out. Closing the
+   * connection ends a wait for the opening at once, as `not_connected`.
+   */
   async coreCall(
     operation: string,
     version: number,
     params: unknown,
     options: { deadlineMs: number },
   ): Promise<CoreCallResult> {
-    const left = this.timeLeft(options.deadlineMs);
+    const deadline = monotonicNow() + options.deadlineMs;
+    const wallDeadline = this.scheduler.now() + options.deadlineMs;
+    // A sleep pauses the monotonic clock but not the wall one: whichever runs
+    // out first ends the budget, so a wall step can only shorten it. A wall
+    // step forward can end a call early; that is deliberate, it fails closed.
+    const left = (now = this.localClocks()): number =>
+      Math.min(deadline - now.monotonic, wallDeadline - now.wall);
+    // The budget and the expiry come from one clock sample, so the expiry
+    // never outlasts the budget and nothing is sent with none left.
+    const stamp = ():
+      | { expiry: { generation: number; at: number }; budget: number }
+      | undefined => {
+      const now = this.localClocks();
+      const budget = left(now);
+      const expiry = budget > 0 ? this.expiryNow(budget, now) : undefined;
+      return expiry && { expiry, budget };
+    };
+    const outOfTime: CoreCallResult = {
+      ok: false,
+      error: {
+        kind: 'deadline_exceeded',
+        message: 'The call ran out of time before it was sent.',
+        retry: { kind: 'same_request' },
+      },
+    };
     const closedWhileOpening = (): RemoteSessionError =>
       new RemoteSessionError(
         'not_connected',
@@ -565,62 +714,10 @@ export class RemoteControllerConnection {
       this.closeWaiters.delete(closedOn);
     }
     if (rpc === 'closed') throw closedWhileOpening();
-    if (!rpc || left() <= 0) return OUT_OF_TIME;
+    if (!rpc || left() <= 0) return outOfTime;
+    // A status listener can close the session before the wait returns it.
     if (rpc.isClosed) throw closedWhileOpening();
-    return (
-      this.unservedCore(operation, version) ??
-      this.gatedCore(
-        rpc,
-        REMOTE_METHODS.coreCall,
-        { operation, version, params },
-        left,
-      )
-    );
-  }
-
-  subscribeCore(
-    operation: string,
-    version: number,
-    params: unknown,
-    listener: CoreStreamListener,
-  ): () => void {
-    return this.coreStreams.subscribe(operation, version, params, listener);
-  }
-
-  private streamSession(rpc: RpcPeer): CoreStreamSession {
-    return {
-      subscribe: async (request, wanted) =>
-        this.unservedCore(request.operation, request.version) ??
-        this.gatedCore(
-          rpc,
-          REMOTE_METHODS.coreSubscribe,
-          request,
-          this.timeLeft(REMOTE_CORE_DEFAULT_DEADLINE_MS),
-          wanted,
-        ),
-      unsubscribe: async (subscriptionKey) => {
-        await rpc.request(
-          REMOTE_METHODS.coreUnsubscribe,
-          { subscriptionKey },
-          { timeoutMs: REMOTE_CORE_DEFAULT_DEADLINE_MS },
-        );
-      },
-    };
-  }
-
-  private timeLeft(
-    deadlineMs: number,
-  ): (now?: { monotonic: number; wall: number }) => number {
-    const deadline = monotonicNow() + deadlineMs;
-    const wallDeadline = this.scheduler.now() + deadlineMs;
-    return (now = this.localClocks()) =>
-      Math.min(deadline - now.monotonic, wallDeadline - now.wall);
-  }
-
-  private unservedCore(
-    operation: string,
-    version: number,
-  ): CoreCallResult | undefined {
+    // Own keys only, as the host's gate checks them.
     if (Object.prototype.hasOwnProperty.call(REMOTE_CORE_OPERATIONS, operation))
       return {
         ok: false,
@@ -639,52 +736,37 @@ export class RemoteControllerConnection {
           retry: { kind: 'never' },
         },
       };
-    return undefined;
-  }
-
-  private async gatedCore(
-    rpc: RpcPeer,
-    method: string,
-    request: Omit<CoreCallParams, 'expiry'>,
-    left: (now?: { monotonic: number; wall: number }) => number,
-    wanted: () => boolean = () => true,
-  ): Promise<CoreCallResult> {
-    const stamp = ():
-      | { expiry: { generation: number; at: number }; budget: number }
-      | undefined => {
-      const now = this.localClocks();
-      const budget = left(now);
-      const expiry = budget > 0 ? this.expiryNow(budget, now) : undefined;
-      return expiry && { expiry, budget };
-    };
     for (let attempt = 0; ; attempt += 1) {
       let stamped = stamp();
+      // A read is started only to be awaited, within the deadline; a read can
+      // fail or be dropped (it spanned a sleep), so allow a second.
       for (let reads = 0; !stamped && reads < 2 && left() > 0; reads += 1) {
         this.refreshClock(rpc);
-        await this.clockSettledWithin(rpc, method, left());
+        await this.clockSettledWithin(rpc, left());
         stamped = stamp();
       }
-      if (!stamped || !wanted()) return OUT_OF_TIME;
+      if (!stamped) return outOfTime;
       const { expiry, budget } = stamped;
       const stampedOn = this.clockBase;
       let answer: CoreCallResult;
       try {
         answer = CoreCallResultSchema.parse(
           await rpc.request(
-            method,
-            { ...request, expiry },
+            REMOTE_METHODS.coreCall,
+            { operation, version, params, expiry },
             { timeoutMs: Math.ceil(budget) },
           ),
         );
       } catch (error) {
         if (error instanceof RpcClosedError)
-          throw new RemoteTransportDisconnectedError(method);
+          throw new RemoteTransportDisconnectedError(REMOTE_METHODS.coreCall);
         throw error;
       }
       if (
         !answer.ok &&
         answer.error.code === REMOTE_CORE_GATE_CODES.staleClock
       ) {
+        // The rejected generation is never stamped again: the next send reads the clock.
         if (this.clockBase?.generation === expiry.generation)
           this.clockBase = null;
         if (attempt === 0) continue;
@@ -694,11 +776,14 @@ export class RemoteControllerConnection {
         answer.error.code === REMOTE_CORE_GATE_CODES.deliveryExpired &&
         this.clockBase === stampedOn
       )
+        // The base lagged the host (a delayed reading): the next call reads first.
+        // Identity, not generation: a newer same-generation base didn't lag.
         this.clockBase = null;
       return answer;
     }
   }
 
+  /** An expiry `budgetMs` after `now`, or none without a usable clock base. */
   private expiryNow(
     budgetMs: number,
     now: { monotonic: number; wall: number },
@@ -711,6 +796,7 @@ export class RemoteControllerConnection {
     return { monotonic: monotonicNow(), wall: this.scheduler.now() };
   }
 
+  /** Whether this device slept since `sent`: its wall clock ran ahead of its monotonic one. */
   private sleptSince(sent: { monotonic: number; wall: number }): boolean {
     const now = this.localClocks();
     return (
@@ -734,6 +820,7 @@ export class RemoteControllerConnection {
       .then(
         (reading) => {
           const parsed = SessionClockReadingSchema.safeParse(reading);
+          // A read this device slept through pairs an old reading with now.
           if (parsed.success && !this.sleptSince(sent) && this.rpc === rpc)
             this.clockBase = this.baseFrom(parsed.data);
         },
@@ -744,19 +831,22 @@ export class RemoteControllerConnection {
       });
   }
 
-  private async clockSettledWithin(
-    rpc: RpcPeer,
-    method: string,
-    ms: number,
-  ): Promise<void> {
+  /**
+   * Settles once a clock read under way has, but no later than `ms`. A peer
+   * that closed meanwhile rejects as a disconnect, not a lapsed deadline.
+   */
+  private async clockSettledWithin(rpc: RpcPeer, ms: number): Promise<void> {
     await this.settledWithin(this.clockRefresh ?? Promise.resolve(), ms);
-    if (rpc.isClosed) throw new RemoteTransportDisconnectedError(method);
+    if (rpc.isClosed)
+      throw new RemoteTransportDisconnectedError(REMOTE_METHODS.coreCall);
   }
 
+  /** `work`'s value, or undefined once `ms` passes first. */
   private async settledWithin<T>(
     work: Promise<T>,
     ms: number,
   ): Promise<T | undefined> {
+    // Late rejections after the timer won are nobody's to handle.
     work.catch(() => undefined);
     let timer: unknown = null;
     try {
@@ -774,19 +864,17 @@ export class RemoteControllerConnection {
     }
   }
 
-  private withAnnouncedFields(
+  /**
+   * A send's steer request goes only to a host that announced it; without it
+   * the message goes as a plain send and queues there (CAN-10289).
+   */
+  private withAnnouncedSteerIntent(
     channel: string,
     args: readonly unknown[],
   ): readonly unknown[] {
-    const features = this.helloValue?.features;
-    const send =
-      features?.chatSendSteerIntent === true
-        ? args
-        : withoutSendSteerIntent(channel, args);
-    return features?.chatPluginBase === true ||
-      features?.oneWindow !== undefined
-      ? send
-      : withoutPluginBase(channel, send);
+    return this.helloValue?.features?.chatSendSteerIntent === true
+      ? args
+      : withoutSendSteerIntent(channel, args);
   }
 
   private send(
@@ -794,7 +882,7 @@ export class RemoteControllerConnection {
     requested: unknown[],
     surface: RemoteSurface,
   ): void {
-    const args = this.withAnnouncedFields(channel, requested);
+    const args = this.withAnnouncedSteerIntent(channel, requested);
     if (
       this.helloValue?.features?.codexPersistentEffort !== true &&
       requestsCodexPersistentEffort(channel, args[0], {
@@ -822,6 +910,7 @@ export class RemoteControllerConnection {
     this.listeners.set(surface, byChannel);
     const set =
       byChannel.get(channel) ?? new Set<(...args: unknown[]) => void>();
+    // A wrapper, so registering one function twice yields two removable entries.
     const entry = (...args: unknown[]): void => listener(...args);
     set.add(entry);
     byChannel.set(channel, set);
@@ -836,6 +925,7 @@ export class RemoteControllerConnection {
     const parsed = InvokeParamsSchema.safeParse(payload);
     if (!parsed.success) return;
     const { channel, args, surface } = parsed.data;
+    // A push without a surface goes to every surface, as to every window.
     const surfaces: readonly RemoteSurface[] =
       surface === undefined ? Array.from(this.listeners.keys()) : [surface];
     for (const target of surfaces) {
@@ -845,6 +935,7 @@ export class RemoteControllerConnection {
         try {
           listener(...args);
         } catch (error) {
+          // One listener's failure must not starve the others.
           this.observe(this.options.onListenerError, error);
         }
       }
@@ -895,8 +986,6 @@ export class RemoteControllerConnection {
           return;
         }
         if (name === REMOTE_EVENTS.push) this.dispatchPush(payload);
-        else if (name === REMOTE_EVENTS.coreEvent)
-          this.coreStreams.handleEvent(payload);
       },
     });
     rpc.onClose(() => this.handleDropped(rpc));
@@ -919,12 +1008,14 @@ export class RemoteControllerConnection {
       ) {
         this.terminalError = error;
       }
+      // Never leave a session open that nothing will use.
       rpc.close('closed');
       throw error;
     } finally {
       if (this.pendingRpc === rpc) this.pendingRpc = null;
     }
     this.helloValue = hello;
+    // A hello this device slept through: its first core call reads the clock.
     this.clockBase =
       hello.clock && !this.sleptSince(helloSent)
         ? this.baseFrom(hello.clock)
@@ -933,7 +1024,6 @@ export class RemoteControllerConnection {
     this.attempt = 0;
     const reconnected = this.hadSession;
     this.hadSession = true;
-    this.coreStreams.sessionOpened(this.streamSession(rpc));
     this.setStatus('connected', null);
     if (reconnected) this.options.onReconnected?.();
     return rpc;
@@ -942,8 +1032,6 @@ export class RemoteControllerConnection {
   private handleDropped(rpc: RpcPeer): void {
     if (this.rpc !== rpc) return;
     this.rpc = null;
-    if (this.terminalError === null) this.coreStreams.sessionClosed();
-    else this.coreStreams.end();
     this.options.onSessionEnded?.();
     if (!this.wanted) {
       this.setStatus('idle', null);
@@ -957,6 +1045,10 @@ export class RemoteControllerConnection {
     this.scheduleRetry();
   }
 
+  /**
+   * A reconnect nobody awaits; its failure already sets the status. One a
+   * `close()` superseded is not a failure.
+   */
   private reconnect(): void {
     const generation = this.generation;
     void this.ensure().catch((error: unknown) => {
@@ -965,13 +1057,16 @@ export class RemoteControllerConnection {
     });
   }
 
+  /** Hands a failure to a host hook; a failing hook is contained. */
   private observe(
     hook: ((error: unknown) => void) | undefined,
     error: unknown,
   ): void {
     try {
       hook?.(error);
-    } catch {}
+    } catch {
+      // Observing a failure must not change how the connection behaves.
+    }
   }
 
   private scheduleRetry(): void {
@@ -986,10 +1081,12 @@ export class RemoteControllerConnection {
     const min = this.options.minRetryDelayMs ?? 1_000;
     const max = this.options.maxRetryDelayMs ?? 15_000;
     const base = Math.min(max, min * 2 ** this.attempt);
+    // Jitter, so controllers that lost a host together do not retry in step.
     const delay = base / 2 + this.scheduler.random() * (base / 2);
     this.attempt += 1;
     this.retryTimer = this.scheduler.setTimeout(() => {
       this.retryTimer = null;
+      // A refusal since scheduling was already reported where it happened.
       if (this.wanted && this.terminalError === null) this.reconnect();
     }, delay);
   }

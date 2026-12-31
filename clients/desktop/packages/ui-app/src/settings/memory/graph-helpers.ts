@@ -5,7 +5,12 @@ import type {
   ExplorerRetrievalPreview,
 } from '@canopy/protocol/settings/organization-memory';
 
+// Pure helpers for the entity graph view. Everything here is deliberately free
+// of React/DOM so the merge, cache-key, and highlight logic stays unit-testable.
+
 export interface EntityGraphLinkDatum {
+  // Precomputed `${sourceId}:${targetId}` so per-frame paint accessors never
+  // rebuild the key with string concat.
   key: string;
   weight: number;
   factIds: string[];
@@ -26,6 +31,17 @@ export function linkKey(sourceId: string, targetId: string): string {
   return `${sourceId}:${targetId}`;
 }
 
+/**
+ * Merge a fresh graph payload into the previous simulation data.
+ *
+ * - When the node and edge sets are unchanged, the previous node/link objects
+ *   are updated in place and the previous container identity is returned
+ *   (`reused: true`). Handing force-graph the same `graphData` object skips its
+ *   unconditional alpha(1) reheat entirely, so plain refreshes cannot jitter.
+ * - When the sets changed, new objects are built but existing nodes carry over
+ *   their simulation state (x/y/vx/vy and any fx/fy pin), so only genuinely
+ *   new nodes need to be laid out when the library reheats.
+ */
 export function mergeEntityGraphData(
   previous: EntityGraphSimData | null,
   graph: ExplorerEntityGraph,
@@ -102,8 +118,11 @@ export type EntityGraphLiveness = 'live' | 'superseded' | 'all';
 
 export interface EntityGraphFilters {
   liveness: EntityGraphLiveness;
+  /** YYYY-MM-DD or empty. */
   from: string;
+  /** YYYY-MM-DD or empty. */
   to: string;
+  /** Entity name contains-search or empty. */
   q: string;
 }
 
@@ -127,6 +146,9 @@ export function parseEntityGraphFilters(params: {
   };
 }
 
+// Defaults are omitted so the string doubles as both the shareable URL search
+// segment and the fetch query string, and so equivalent filter states always
+// produce the same cache key.
 export function entityGraphFilterSearch(filters: EntityGraphFilters): string {
   const params = new URLSearchParams();
   if (filters.liveness !== 'live') params.set('liveness', filters.liveness);
@@ -161,6 +183,7 @@ export function hasActiveEntityGraphFilters(
   return !sameEntityGraphFilters(filters, DEFAULT_ENTITY_GRAPH_FILTERS);
 }
 
+/** Order-insensitive id-set equality (used to skip redundant fact refetches). */
 export function sameIdSet(
   left: readonly string[],
   right: readonly string[],
@@ -168,6 +191,7 @@ export function sameIdSet(
   if (left.length !== right.length) return false;
   const seen = new Set(left);
   if (seen.size !== left.length) {
+    // Duplicates make length comparison unreliable; fall back to set compare.
     const rightSet = new Set(right);
     return (
       seen.size === rightSet.size && [...seen].every((id) => rightSet.has(id))
@@ -177,7 +201,9 @@ export function sameIdSet(
 }
 
 export interface RetrievalHighlight {
+  /** Entities of facts the pipeline would inject: strong highlight. */
   injectedIds: ReadonlySet<string>;
+  /** Entities of post-rerank near-miss candidates: secondary highlight. */
   candidateIds: ReadonlySet<string>;
 }
 
@@ -215,10 +241,16 @@ export function countHiddenHighlightEntities(
   return hidden;
 }
 
+// Hovering a hub node would otherwise paint hundreds of fillText labels per
+// frame; the neighborhood label set is capped, highlight rings are not.
 export const GRAPH_LABEL_CAP = 30;
 
 export interface HoverHighlightState {
   active: boolean;
+  // Whether non-highlighted elements fade. Only node hover dims the rest of
+  // the graph; link hover just emphasizes the hovered link. Fading the whole
+  // canvas on link hover made ordinary mouse travel across the view strobe,
+  // because wide link hit areas toggle hover constantly.
   dim: boolean;
   nodeIds: ReadonlySet<string>;
   linkKeys: ReadonlySet<string>;

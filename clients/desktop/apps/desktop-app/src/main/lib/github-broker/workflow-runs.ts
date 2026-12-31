@@ -87,6 +87,12 @@ function rootWorkflowFilePath(value: unknown): string | undefined {
   return workflowFilePath(path);
 }
 
+/**
+ * Where the run's workflow definition lives. Built only from GitHub's own
+ * `path`, `head_sha`, and `referenced_workflows` (`owner/repo/path@sha`);
+ * anything malformed drops the whole source so the definition graph is simply
+ * unavailable rather than read from a guessed location.
+ */
 function definitionSourceFromRun(
   run: RawWorkflowRun,
 ): GitHubWorkflowDefinitionSource | undefined {
@@ -116,6 +122,7 @@ function definitionSourceFromRun(
   return { path, sha, referenced };
 }
 
+/** GitHub timestamps are ISO 8601; anything else is dropped, never guessed. */
 function optionalIsoTimestamp(value: unknown): string | undefined {
   if (typeof value !== 'string' || value.length > 64) return undefined;
   const parsed = Date.parse(value);
@@ -141,6 +148,7 @@ const MAX_WORKFLOW_URL_LENGTH = 512;
 const MAX_JOB_STATUS_LENGTH = 64;
 const JOBS_PER_PAGE = 100;
 export const MAX_WATCHED_WORKFLOW_JOBS = 500;
+/** Run attempts already logged for listing fewer jobs than total_count. */
 const shortListedAttempts = new Set<string>();
 const MAX_SHORT_LISTED_ATTEMPTS = 1_000;
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -365,8 +373,8 @@ export function normalizeGitHubWorkflowRunState(
 
 export function normalizeGitHubWorkflowRun(
   value: unknown,
+  observedAt = new Date().toISOString(),
 ): GitHubWorkflowRunSnapshot {
-  const observedAt = new Date().toISOString();
   if (!isRecord(value)) {
     throw new GitHubBrokerError(
       'invalid_response',
@@ -451,7 +459,9 @@ export async function fetchGitHubWorkflowRun(options: {
   requestedAttempt?: number;
   priority: 'interactive' | 'watcher';
   signal?: AbortSignal;
+  /** Spend-summary label for the broker. */
   caller?: string;
+  timeoutMs?: number;
 }): Promise<GitHubWorkflowRunFetchResult> {
   const [owner, repository] = options.repository.split('/');
   if (!owner || !repository || !/^[1-9]\d*$/.test(options.runId)) {
@@ -465,6 +475,10 @@ export async function fetchGitHubWorkflowRun(options: {
       octokit,
       conditionalHeaders,
     ): Promise<GitHubRawResponse<GitHubWorkflowRunSnapshot>> => {
+      // Keep the identifier as a string so values beyond Number.MAX_SAFE_INTEGER
+      // reach GitHub without precision loss. Widening the route avoids Octokit's
+      // generated `number` type for this path parameter; its runtime supports
+      // string route substitutions.
       const workflowRunRoute: string = options.requestedAttempt
         ? 'GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}'
         : 'GET /repos/{owner}/{repo}/actions/runs/{run_id}';
@@ -501,7 +515,7 @@ export async function fetchGitHubWorkflowRun(options: {
       resourceKey: `workflow-run:${options.repository}/${options.runId}/${options.requestedAttempt ?? 'current'}`,
       conditional: true,
       isCachedData: isCachedWorkflowRunSnapshot,
-      timeoutMs: 20_000,
+      timeoutMs: options.timeoutMs ?? 20_000,
       ...(options.signal ? { signal: options.signal } : {}),
     },
   );
@@ -520,13 +534,20 @@ export async function fetchGitHubWorkflowRun(options: {
   };
 }
 
+/**
+ * Fetch the bounded job projection for one exact workflow-run attempt.
+ * Pages use independent conditional-cache keys and are coalesced by the
+ * shared broker; raw job steps and runner metadata never leave this module.
+ */
 export async function fetchGitHubWorkflowRunJobs(options: {
   repository: string;
   runId: string;
   runAttempt: number;
   priority: 'interactive' | 'watcher';
   signal?: AbortSignal;
+  /** Spend-summary label for the broker. */
   caller?: string;
+  timeoutMs?: number;
 }): Promise<GitHubWorkflowRunJobsFetchResult> {
   const [owner, repository] = options.repository.split('/');
   if (
@@ -581,7 +602,7 @@ export async function fetchGitHubWorkflowRunJobs(options: {
         resourceKey: `workflow-run-jobs:${options.repository}/${options.runId}/${options.runAttempt}/${pageNumber}`,
         conditional: true,
         isCachedData: isCachedWorkflowJobPage,
-        timeoutMs: 20_000,
+        timeoutMs: options.timeoutMs ?? 20_000,
         ...(options.signal ? { signal: options.signal } : {}),
       },
     );
@@ -599,10 +620,16 @@ export async function fetchGitHubWorkflowRunJobs(options: {
       pollIntervalMs = Math.max(pollIntervalMs ?? 0, result.pollIntervalMs);
     }
     page += 1;
+    // CAN-10374: a short page is the last one. Only full pages continue, so a
+    // poll reads at most ceil(total_count / 100) pages, 5 under the job cap; a
+    // total the pages never reached once paged without end.
   } while (fullPage && jobs.length < totalCount);
 
   const uniqueJobs = new Map<string, GitHubWorkflowJobSnapshot>();
   for (const job of jobs) uniqueJobs.set(job.jobId, job);
+  // A short last page means GitHub has no more jobs for this attempt: a re-run
+  // attempt's total_count can count jobs it never lists. Its listed jobs are
+  // the complete set; only a real gap (duplicates, or more than the total) fails.
   const listedShort = !fullPage && uniqueJobs.size === jobs.length;
   if (listedShort && uniqueJobs.size < totalCount) {
     const attempt = `${options.repository}/${options.runId}/${options.runAttempt}`;
@@ -634,6 +661,7 @@ export async function fetchGitHubWorkflowRunJobs(options: {
   };
 }
 
+/** Resolve a GitHub Actions job to its containing workflow run during setup. */
 export async function resolveGitHubWorkflowRunJob(options: {
   repository: string;
   jobId: string;

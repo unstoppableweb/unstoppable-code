@@ -14,9 +14,15 @@ import {
   GALLERY_FILE_PREVIEWS,
 } from '@/components/dev/ComposerStatesGallery';
 
+// The lab runs in a plain browser: the + menu's marketplace hook looks for
+// the preload bridge's `plugins` API before subscribing, so give it an empty
+// one. Every other bridge call in the composer is gated off by the lab.
 if (!('plugins' in window)) {
   Object.defineProperty(window, 'plugins', { value: {}, configurable: true });
 }
+// The model picker reads a few preferences through the preload bridge: stand
+// in for them with a signed-in Claude and Codex and a Cursor that is not set
+// up yet, so its harness tab offers to connect.
 if (!('api' in window)) {
   Object.defineProperty(window, 'api', {
     configurable: true,
@@ -25,6 +31,7 @@ if (!('api' in window)) {
         Promise.resolve({ cursorEnabled: false }),
       onPreferencesChanged: (): (() => void) => () => undefined,
       loadCanopyCloudAccount: (): Promise<null> => Promise.resolve(null),
+      // The states gallery's attachment tiles show their files.
       readFilePreview: ({
         absolutePath,
       }: {
@@ -43,6 +50,7 @@ if (!('api' in window)) {
           modifiedAtMs: 0,
         });
       },
+      // The states gallery's code-selection chips check their file.
       readFileContent: ({
         absolutePath,
       }: {
@@ -68,9 +76,13 @@ if (!rootElement) {
   throw new Error('Root element not found');
 }
 
+// `?view=states` shows every composer state side by side. The model picker's
+// recovery reads the purchase mode, so both views sit inside a purchase
+// provider; with no client (the lab has no bridge) nothing can be bought.
 createRoot(rootElement).render(
   <CreditsPurchaseProvider client={null}>
     {labParams.get('view') === 'states' ? (
+      // The code-selection chips read the file viewer's store.
       <CanopyClientProvider client={ipcCanopyClient}>
         <ComposerStatesGallery />
       </CanopyClientProvider>

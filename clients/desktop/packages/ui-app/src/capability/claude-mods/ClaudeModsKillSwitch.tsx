@@ -16,6 +16,11 @@ import {
 import { useClaudeMods } from './useClaudeMods';
 
 export interface ClaudeModsKillSwitchProps {
+  /**
+   * `section` (the default): its own titled section and box. `row`: one row
+   * inside the caller's group, such as the Claude card on Settings,
+   * Providers, with the short explanation.
+   */
   readonly placement?: 'section' | 'row';
 }
 

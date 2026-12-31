@@ -14,7 +14,6 @@ import type {
   ShowFilesRendererRequest,
   ShowFilesRendererResult,
   ShowFilesWorkspaceTarget,
-  UsageInitiationSource,
 } from '@canopy/desktop-shared/types';
 import {
   interfaceToolOutcomeToRendererResponse,
@@ -170,7 +169,6 @@ export interface RequestShowFilesInput {
   cwd?: string;
   reuseBrowserId?: string;
   focusReturnId?: string;
-  turnSource?: UsageInitiationSource;
 }
 
 type ShowFilesPolicyFields = ReturnType<typeof showFilesPresentationPolicy>;
@@ -188,11 +186,12 @@ type PreparedShowFiles =
     };
 
 function prepareShowFiles(input: RequestShowFilesInput): PreparedShowFiles {
-  const source =
-    input.turnSource ?? capturePresentationTurn(input.origin)?.source;
+  // Resolve once before any await. A later scheduled turn must never lend its
+  // provenance to this request (or borrow a preceding human turn's identity).
+  const turn = capturePresentationTurn(input.origin);
   const policy = showFilesPresentationPolicy({
     intent: input.intent ?? 'agent',
-    source,
+    source: turn?.source,
     handoffId: browserHandoffs.snapshot(
       input.target.projectId,
       input.target.worktreeId,
@@ -272,6 +271,12 @@ export async function requestShowFiles(
   );
 }
 
+/**
+ * CAN-4131: ShowFiles for a chat whose session bound `ui.show_files`. The
+ * main window's interface lease serves it; no window accessor is called.
+ * A chat driven from another computer is served by that computer's window
+ * lease (CAN-5823).
+ */
 export function requestShowFilesThroughLease(
   input: RequestShowFilesInput,
   options?: { signal?: AbortSignal },
@@ -279,6 +284,7 @@ export function requestShowFilesThroughLease(
   return requestShowFilesThroughInterfaceTool('ui.show_files', input, options);
 }
 
+/** CAN-4133: as {@link requestShowFilesThroughLease}, through the named ShowFiles tool. */
 export async function requestShowFilesThroughInterfaceTool(
   toolName: 'ui.show_files' | 'ui.app_advisor.show_files',
   input: RequestShowFilesInput,

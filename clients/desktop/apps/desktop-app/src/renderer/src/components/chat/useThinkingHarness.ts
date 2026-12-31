@@ -13,6 +13,7 @@ interface UseThinkingHarnessOptions {
   effectiveProviderType: AgentProviderType | undefined;
 }
 
+/** Resolve the execution harness that controls composer thinking semantics. */
 export function useThinkingHarness({
   lockedHarness,
   executionHarness,

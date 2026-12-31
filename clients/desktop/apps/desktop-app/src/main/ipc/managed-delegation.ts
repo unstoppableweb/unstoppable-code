@@ -27,35 +27,12 @@ import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-s
 import { registerIpcHandler } from './register';
 import { managedDelegationLifetimeStatus } from '../agents/delegation/lifetime-status';
 import {
-  isRemoteBridgeSender,
   remoteBridgeIsOneWindow,
   resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
 import { getWorkspaceType } from '../lib/workspace-registry';
 import { isWorktreeObservationTarget } from '../lib/worktree-read-availability';
-import { isLiveChatOfTask } from '../remote-control/host/live-chat-query';
-import {
-  pairedChatRequest,
-  PairedChatRefusedError,
-  pairedComputerHoldsGrant,
-  pairedComputerMayUseChat,
-  pairedTaskOpen,
-  type PairedTaskTarget,
-  readChatForPairedComputer,
-  type PairedChatRequest,
-  type PairedChatTarget,
-  type RemoteChatRead,
-} from '../remote-control/host/paired-chat-access';
-import {
-  cutPairedDelegateTranscript,
-  cutPairedDelegateTree,
-  cutPairedDelegateTranscriptPage,
-} from '../remote-control/host/paired-chat-fields';
-import type {
-  CanopyCallerDescriptor,
-  TranscriptTarget,
-} from '@canopy/protocol/canopy-core';
-import type { IpcMainInvokeEvent } from 'electron';
+import type { TranscriptTarget } from '@canopy/protocol/canopy-core';
 import {
   extendDelegationLifetimeLimitInDaemon,
   messageDelegationInDaemon,
@@ -77,6 +54,18 @@ import {
   subscribeDaemonDelegationActivity,
   subscribeDaemonDelegationLifetime,
 } from '../canopy-runtime/daemon-delegation-route';
+
+/**
+ * Managed delegation IPC registration: the nine read queries and two change
+ * broadcasts route to core-daemon on macOS, Linux and Windows via
+ * `daemon-delegation-route.ts`. Worktree reads fail closed on outages for
+ * this computer's own windows and retain the bridge fallback. The four
+ * user control handlers (`message`, `stop`, `stop-all`,
+ * `extend-lifetime-limit`) route to `core-daemon` (`core.managedDelegation.*`,
+ * CAN-9909) via `daemon-delegation-control-route.ts` where it is selected;
+ * otherwise, or when the daemon or its owner is unavailable, they load the
+ * delegation service in process, as before.
+ */
 
 function stopFailure(error: unknown): { ok: false; error: string } {
   return {
@@ -183,6 +172,7 @@ const transcriptSchema = chatTargetSchema.extend({
   standaloneHistory: z.boolean().optional(),
 });
 
+/** How long a change listing may take before it is abandoned. */
 const CHANGES_TIMEOUT_MS = 30_000;
 
 interface ChatTarget {
@@ -216,38 +206,46 @@ function listChatDelegationActivity(): ChatDelegationActivity[] {
   });
 }
 
-async function isCodeTask(target: {
-  projectId: string;
-  worktreeId: string;
-}): Promise<boolean> {
-  const type = getWorkspaceType(target.projectId);
-  return (
-    (type === 'single-repo' || type === 'multi-repo') &&
-    (await isWorktreeObservationTarget(target.projectId, target.worktreeId))
-  );
-}
-
-export async function pairedDelegateReadAllowed(
-  request: PairedChatRequest,
-  target: PairedChatTarget,
-): Promise<boolean> {
-  return (
-    pairedComputerHoldsGrant(request, 'core.chat.read') &&
-    (!remoteBridgeIsOneWindow(request.sender) || (await isCodeTask(target))) &&
-    (await pairedComputerMayUseChat(request, 'core.chat.read', target, {
-      liveOnly: true,
-    }))
-  );
-}
-
+/**
+ * Whether a caller may read a delegate's transcript through this chat
+ * (CAN-9185). A one-window paired window reads only through a live chat of
+ * a code task, never an archived one, and an unknown task or chat is refused
+ * before chat state or the delegation service keeps anything for it. This computer's own windows and
+ * every other Remote Control controller read as before.
+ */
 export async function pairedDelegationReadAllowed(
   sender: { id: number },
   target: { projectId: string; worktreeId: string; chatId: string },
+  /** A child page read's target: it must be a registered stream (CAN-9561). */
   stream?: TranscriptTarget | null,
 ): Promise<boolean> {
   if (!remoteBridgeIsOneWindow(sender)) return true;
-  if (!(await isCodeTask(target))) return false;
-  return stream === undefined && (await isLiveChatOfTask(target));
+  // Only a code task this computer has: chat state sets up storage for a
+  // scope it doesn't know, so an unknown project is refused before it.
+  const type = getWorkspaceType(target.projectId);
+  if (type !== 'single-repo' && type !== 'multi-repo') return false;
+  // ...and a worktree of it, read from its list, before chat state keeps a
+  // scope entry for one it doesn't have.
+  if (!(await isWorktreeObservationTarget(target.projectId, target.worktreeId)))
+    return false;
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  const chatState = getChatStateService();
+  const scope = { projectId: target.projectId, worktreeId: target.worktreeId };
+  const { tabs } = await chatState.getCompatibilityTabs(
+    scope,
+    // The live tab list only: no chat's transcript page is read for it.
+    { chatIds: [] },
+  );
+  if (!tabs.some((tab) => tab.id === target.chatId)) return false;
+  // A generation without a registered stream would fall to the legacy
+  // reader's whole-parent scan under the scope's queue (CAN-9561).
+  if (stream === undefined) return true;
+  return (
+    stream?.kind === 'delegation' &&
+    stream.chatId === target.chatId &&
+    (await chatState.hasRegisteredChildStream(scope, stream))
+  );
 }
 
 let unsubscribeActivity: (() => void) | null = null;
@@ -269,52 +267,7 @@ function subscribeCombinedDelegationActivity(
   };
 }
 
-export function registerManagedDelegationHandlers(
-  resolveCaller?: (
-    event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>,
-  ) => CanopyCallerDescriptor,
-): void {
-  const pairedReader = (
-    event: IpcMainInvokeEvent,
-    read?: RemoteChatRead,
-  ): PairedChatRequest | null =>
-    resolveCaller || isRemoteBridgeSender(event.sender)
-      ? pairedChatRequest(
-          event.sender,
-          () => {
-            if (!resolveCaller) throw new PairedChatRefusedError();
-            return resolveCaller(event);
-          },
-          read,
-        )
-      : null;
-  const assertTaskRead = (
-    event: IpcMainInvokeEvent,
-    scope: PairedTaskTarget,
-  ): void => {
-    if (
-      !pairedTaskOpen(scope) &&
-      (isRemoteBridgeSender(event.sender) || pairedReader(event))
-    )
-      throw new PairedChatRefusedError();
-  };
-  const readAllowed = (
-    event: IpcMainInvokeEvent,
-  ): {
-    readonly paired: PairedChatRequest | null;
-    readonly allowed: (target: PairedChatTarget) => Promise<boolean>;
-  } => {
-    const paired = pairedReader(event);
-    return {
-      paired,
-      allowed: async (target) =>
-        !pairedTaskOpen(target) && isRemoteBridgeSender(event.sender)
-          ? false
-          : paired
-            ? pairedDelegateReadAllowed(paired, target)
-            : pairedDelegationReadAllowed(event.sender, target),
-    };
-  };
+export function registerManagedDelegationHandlers(): void {
   unsubscribeLifetime?.();
   unsubscribeDaemonLifetime?.();
   unsubscribeLifetime = managedDelegationLifetimeStatus.subscribe((scope) => {
@@ -323,6 +276,7 @@ export function registerManagedDelegationHandlers(
   unsubscribeDaemonLifetime = subscribeDaemonDelegationLifetime((scope) => {
     managedDelegationLifetimeStatus.changed(scope);
   });
+  // Registration replaces handlers; replace the broadcast subscription too.
   unsubscribeActivity?.();
   unsubscribeActivity = subscribeCombinedDelegationActivity(
     (activity): void => {
@@ -331,20 +285,23 @@ export function registerManagedDelegationHandlers(
           IPC_CHANNELS.managedDelegationActivityChanged,
           activity,
         );
+      // The shared sidebar reads its rows' working state from the desktop
+      // session snapshot. The runtime-status service that also watches this
+      // activity runs only while a Remote Control session is active, so re-pull
+      // the snapshot here or a row stays working after its delegates finish.
       requestDesktopSessionSnapshotInvalidation('delegation.activity');
     },
   );
 
   registerIpcHandler<[unknown], ManagedDelegationMessageResult>(
     IPC_CHANNELS.managedDelegationMessage,
-    async (event, raw): Promise<ManagedDelegationMessageResult> => {
+    async (_event, raw): Promise<ManagedDelegationMessageResult> => {
       let request: z.infer<typeof messageSchema>;
       try {
         request = messageSchema.parse(raw);
         parseChatTarget(request);
         validateId(request.delegationId, 'delegationId');
         validateId(request.operationId, 'operationId');
-        assertTaskRead(event, request);
       } catch {
         return {
           ok: false,
@@ -373,43 +330,25 @@ export function registerManagedDelegationHandlers(
   );
   registerIpcHandler<[unknown], ManagedDelegationTreeResult>(
     IPC_CHANNELS.managedDelegationTree,
-    async (event, raw): Promise<ManagedDelegationTreeResult> => {
+    async (_event, raw): Promise<ManagedDelegationTreeResult> => {
       let target: ChatTarget;
       try {
         target = parseChatTarget(raw);
       } catch {
         return { ok: false, error: 'Invalid managed delegation request.' };
       }
-      const read = (): Promise<ManagedDelegationTreeResult> =>
-        readDelegationTreeInDaemon(target, async () => {
-          try {
-            const { readManagedDelegationTreeForUser } =
-              await import('../agents/delegation/service');
-            return {
-              ok: true,
-              entries: await readManagedDelegationTreeForUser(target),
-            };
-          } catch {
-            return { ok: false, error: "Couldn't read the delegation tree." };
-          }
-        });
-      const refused = {
-        ok: false,
-        error: "Couldn't read the delegation tree.",
-      } as const;
-      try {
-        if (!pairedTaskOpen(target) && isRemoteBridgeSender(event.sender))
-          return refused;
-        const paired = pairedReader(event, 'delegate-tree');
-        if (!paired) return await read();
-        const allowed = (): Promise<boolean> =>
-          pairedComputerMayUseChat(paired, 'core.chat.read', target);
-        if (!(await allowed())) return refused;
-        const tree = await read();
-        return (await allowed()) ? cutPairedDelegateTree(tree) : refused;
-      } catch {
-        return refused;
-      }
+      return readDelegationTreeInDaemon(target, async () => {
+        try {
+          const { readManagedDelegationTreeForUser } =
+            await import('../agents/delegation/service');
+          return {
+            ok: true,
+            entries: await readManagedDelegationTreeForUser(target),
+          };
+        } catch {
+          return { ok: false, error: "Couldn't read the delegation tree." };
+        }
+      });
     },
   );
   registerIpcHandler<[unknown], ManagedDelegationTranscriptPageResult>(
@@ -428,8 +367,7 @@ export function registerManagedDelegationHandlers(
         };
       }
       try {
-        const { paired, allowed } = readAllowed(event);
-        if (!(await allowed(request)))
+        if (!(await pairedDelegationReadAllowed(event.sender, request)))
           return {
             ok: false,
             code: 'not_found',
@@ -443,13 +381,15 @@ export function registerManagedDelegationHandlers(
             return readManagedDelegationTranscriptForUser(request);
           },
         );
-        if (!(await allowed(request)))
+        // Checked again after the read: a chat archived during it reads
+        // nothing for a one-window window (CAN-9435).
+        if (!(await pairedDelegationReadAllowed(event.sender, request)))
           return {
             ok: false,
             code: 'not_found',
             error: 'The delegation was not found in this chat.',
           };
-        return paired ? cutPairedDelegateTranscriptPage(page) : page;
+        return page;
       } catch {
         return {
           ok: false,
@@ -461,11 +401,10 @@ export function registerManagedDelegationHandlers(
   );
   registerIpcHandler<[unknown], ManagedDelegationRootsResult>(
     IPC_CHANNELS.managedDelegationRoots,
-    async (event, raw): Promise<ManagedDelegationRootsResult> => {
+    async (_event, raw): Promise<ManagedDelegationRootsResult> => {
       const scope = scopeSchema.parse(raw);
       validateId(scope.projectId, 'projectId');
       validateId(scope.worktreeId, 'worktreeId');
-      assertTaskRead(event, scope);
       try {
         return await readDelegationRootsInDaemon(scope, async () => {
           const { readManagedDelegationRootsForUser } =
@@ -477,6 +416,8 @@ export function registerManagedDelegationHandlers(
       }
     },
   );
+  // Settings read for Allowed models: cached registry and auth facts only;
+  // never starts a provider or allocates a billing route.
   registerIpcHandler<[], ManagedDelegationPolicyCatalogResult>(
     IPC_CHANNELS.managedDelegationModelPolicyCatalog,
     async (): Promise<ManagedDelegationPolicyCatalogResult> =>
@@ -492,13 +433,12 @@ export function registerManagedDelegationHandlers(
   );
   registerIpcHandler<[unknown], ManagedDelegationLifetimeStatus>(
     IPC_CHANNELS.managedDelegationLifetimeStatus,
-    async (event, raw): Promise<ManagedDelegationLifetimeStatus> => {
+    async (_event, raw): Promise<ManagedDelegationLifetimeStatus> => {
       let scope: z.infer<typeof scopeSchema>;
       try {
         scope = scopeSchema.parse(raw);
         validateId(scope.projectId, 'projectId');
         validateId(scope.worktreeId, 'worktreeId');
-        assertTaskRead(event, scope);
       } catch {
         return { kind: 'error', reason: 'invalid_request' };
       }
@@ -511,13 +451,15 @@ export function registerManagedDelegationHandlers(
   );
   registerIpcHandler<[unknown], ManagedDelegationExtendLifetimeLimitResult>(
     IPC_CHANNELS.managedDelegationExtendLifetimeLimit,
-    async (event, raw): Promise<ManagedDelegationExtendLifetimeLimitResult> => {
+    async (
+      _event,
+      raw,
+    ): Promise<ManagedDelegationExtendLifetimeLimitResult> => {
       let scope: z.infer<typeof scopeSchema>;
       try {
         scope = scopeSchema.parse(raw);
         validateId(scope.projectId, 'projectId');
         validateId(scope.worktreeId, 'worktreeId');
-        assertTaskRead(event, scope);
       } catch {
         return { ok: false, reason: 'invalid_request' };
       }
@@ -544,7 +486,6 @@ export function registerManagedDelegationHandlers(
       let request: z.infer<typeof changesSchema>;
       try {
         request = parseWorktreeRead(raw);
-        assertTaskRead(event, request);
       } catch {
         return { ok: false, error: 'Invalid managed delegation request.' };
       }
@@ -565,20 +506,14 @@ export function registerManagedDelegationHandlers(
 
   registerIpcHandler<[], ChatDelegationActivity[]>(
     IPC_CHANNELS.managedDelegationActivityList,
-    async (event): Promise<ChatDelegationActivity[]> => {
-      const paired = pairedReader(event);
-      const activity = await listDelegationActivityInDaemon(
-        listChatDelegationActivity,
-      );
-      return paired ? activity.filter(pairedTaskOpen) : activity;
-    },
+    (): Promise<ChatDelegationActivity[]> =>
+      listDelegationActivityInDaemon(listChatDelegationActivity),
   );
 
   registerIpcHandler<[unknown], ManagedDelegationStopResult>(
     IPC_CHANNELS.managedDelegationStop,
-    async (event, raw): Promise<ManagedDelegationStopResult> => {
+    async (_event, raw): Promise<ManagedDelegationStopResult> => {
       const target = parseChatTarget(raw);
-      assertTaskRead(event, target);
       const parsed = stopSchema.safeParse(raw);
       if (!parsed.success)
         throw new Error('Invalid managed delegation request');
@@ -592,6 +527,8 @@ export function registerManagedDelegationHandlers(
         if (daemon) return daemon.value;
       }
       try {
+        // Deferred local import: registering these handlers must not pull the
+        // delegation service's import graph into this module's.
         const { stopManagedDelegationForUser } =
           await import('../agents/delegation/service');
         const result = await stopManagedDelegationForUser(target, delegationId);
@@ -608,7 +545,6 @@ export function registerManagedDelegationHandlers(
     IPC_CHANNELS.managedDelegationChanges,
     async (event, raw): Promise<ManagedDelegationChangesResult> => {
       const request = parseWorktreeRead(raw);
-      assertTaskRead(event, request);
       return readDelegationChangesInDaemon(
         request,
         async () => {
@@ -641,50 +577,41 @@ export function registerManagedDelegationHandlers(
       if (archivedContainerId !== undefined)
         validateId(archivedContainerId, 'archivedContainerId');
       try {
-        const { paired, allowed } = readAllowed(event);
-        const read = (): Promise<ManagedDelegationTranscriptResult> =>
-          readDelegationTranscriptInDaemon(
-            {
+        if (!(await pairedDelegationReadAllowed(event.sender, target)))
+          return {
+            ok: false,
+            error: "Couldn't load the delegated task's transcript.",
+          };
+        const result = await readDelegationTranscriptInDaemon(
+          {
+            ...target,
+            delegationId,
+            runGeneration,
+            ...(archivedContainerId ? { archivedContainerId } : {}),
+            ...(standaloneHistory ? { standaloneHistory } : {}),
+          },
+          async () => {
+            // Chat state, not the delegation service, owns delegate logs; load it
+            // on demand like the other handlers load the service.
+            const { getChatStateService } =
+              await import('../services/chat-state-service');
+            const items = await getChatStateService().readDelegationItems({
               ...target,
               delegationId,
               runGeneration,
               ...(archivedContainerId ? { archivedContainerId } : {}),
               ...(standaloneHistory ? { standaloneHistory } : {}),
-            },
-            async () => {
-              const { getChatStateService } =
-                await import('../services/chat-state-access');
-              const items = await getChatStateService().readDelegationItems({
-                ...target,
-                delegationId,
-                runGeneration,
-                ...(archivedContainerId ? { archivedContainerId } : {}),
-                ...(standaloneHistory ? { standaloneHistory } : {}),
-              });
-              return { ok: true, items };
-            },
-          );
-        if (paired && !standaloneHistory && archivedContainerId !== undefined)
-          return await readChatForPairedComputer({
-            request: paired,
-            chat: target,
-            archivedOnly: true,
-            archiveId: archivedContainerId,
-            read,
-            cut: cutPairedDelegateTranscript,
-          });
-        if ((paired && standaloneHistory) || !(await allowed(target)))
+            });
+            return { ok: true, items };
+          },
+        );
+        // Checked again after the read, as for a page (CAN-9435).
+        if (!(await pairedDelegationReadAllowed(event.sender, target)))
           return {
             ok: false,
             error: "Couldn't load the delegated task's transcript.",
           };
-        const result = await read();
-        if (!(await allowed(target)))
-          return {
-            ok: false,
-            error: "Couldn't load the delegated task's transcript.",
-          };
-        return paired ? cutPairedDelegateTranscript(result) : result;
+        return result;
       } catch {
         return {
           ok: false,
@@ -696,9 +623,8 @@ export function registerManagedDelegationHandlers(
 
   registerIpcHandler<[unknown], ManagedDelegationStopAllResult>(
     IPC_CHANNELS.managedDelegationStopAll,
-    async (event, raw): Promise<ManagedDelegationStopAllResult> => {
+    async (_event, raw): Promise<ManagedDelegationStopAllResult> => {
       const target = parseChatTarget(raw);
-      assertTaskRead(event, target);
       if (selectDaemonDelegationControl()) {
         const daemon = await tryDaemonControl(
           () => stopAllDelegationsInDaemon(target),
@@ -707,6 +633,7 @@ export function registerManagedDelegationHandlers(
         if (daemon) return daemon.value;
       }
       try {
+        // Same deferred service load as the single stop above.
         const { stopAllManagedDelegationsForUser } =
           await import('../agents/delegation/service');
         const result = await stopAllManagedDelegationsForUser(target);

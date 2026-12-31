@@ -1,3 +1,26 @@
+/*
+ * Claude runtime port slots (CAN-9909, Lane 3 PR 4a).
+ *
+ * Two ports meet here:
+ * - `ClaudeRuntimeHostPort`: what the Claude runtime in
+ *   `@canopy/desktop-shared/node/agent/providers/claude/*` and the shared Claude
+ *   launch helpers in `@canopy/desktop-shared/node/claude/*` ask of the process
+ *   that hosts them (Electron main, or later the core daemon's agent host).
+ * - `ClaudeRuntimePort`: what the host process asks of the Claude runtime
+ *   without importing its implementation.
+ *
+ * Their shapes name Claude SDK, execution-engine and desktop-shared types,
+ * which core-runtime may not import, so they are declared type-only in
+ * `@canopy/desktop-shared/node/agent/providers/claude/ports` and bound to these
+ * slots through `ClaudeRuntimePortRegistry`, as
+ * `AgentSessionHostExtensionRegistry` binds the session host's types. This
+ * module holds only the slots: configure, read, and the test seams.
+ */
+
+/**
+ * Bound by `@canopy/desktop-shared/node/agent/providers/claude/ports` with
+ * `host: ClaudeRuntimeHostPort` and `runtime: ClaudeRuntimePort`.
+ */
 export interface ClaudeRuntimePortRegistry {
   readonly __claudeRuntimePortBrand?: never;
 }
@@ -40,11 +63,20 @@ declare global {
     | undefined;
 }
 
+/** Where a slot keeps its test resolver across `jest.resetModules()`. */
 interface TestResolverGlobal<T> {
   read(): (() => T) | undefined;
   write(resolver: (() => T) | undefined): void;
 }
 
+/*
+ * One slot per port. Configuring the same value again is a no-op; a second
+ * host's value throws, so one process never answers from two hosts. A test
+ * resolver answers only while nothing is configured. It is also kept on
+ * `globalThis`, as the session ports keep theirs, so it survives
+ * `jest.resetModules()`; `resetForTests` turns it off until the next
+ * `setTestResolver`.
+ */
 function createSlot<T>(
   name: string,
   resolverGlobal: TestResolverGlobal<T>,
@@ -107,16 +139,19 @@ const runtimeSlot = createSlot<BoundClaudeRuntimePort>('ClaudeRuntimePort', {
   },
 });
 
+/** Called by the composing host before any Claude runtime code runs. */
 export function configureClaudeRuntimeHostPort(
   port: BoundClaudeRuntimeHostPort,
 ): void {
   hostSlot.configure(port);
 }
 
+/** Whether a host port has been configured or resolved for this process. */
 export function hasClaudeRuntimeHostPort(): boolean {
   return hostSlot.has();
 }
 
+/** The composing host's port; throws when no host configured one. */
 export function claudeRuntimeHostPort(): BoundClaudeRuntimeHostPort {
   return hostSlot.get();
 }
@@ -131,14 +166,17 @@ export function resetClaudeRuntimeHostPortForTests(): void {
   hostSlot.resetForTests();
 }
 
+/** Called by the composing host with the Claude runtime it loaded. */
 export function configureClaudeRuntime(runtime: BoundClaudeRuntimePort): void {
   runtimeSlot.configure(runtime);
 }
 
+/** Whether a Claude runtime has been configured or resolved for this process. */
 export function hasClaudeRuntime(): boolean {
   return runtimeSlot.has();
 }
 
+/** The Claude runtime the host composed; throws when none was. */
 export function claudeRuntime(): BoundClaudeRuntimePort {
   return runtimeSlot.get();
 }

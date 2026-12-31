@@ -1,10 +1,22 @@
 'use client';
 
+/**
+ * Shared presentation for the desktop Codex speed selectors: the labels, the
+ * quick-cycle rule, and the configuration composer chip. Pure display: the
+ * host resolves availability (the actual route, model, and advertised tiers)
+ * and owns every state change, so nothing here decides whether Ultra fast can
+ * run. The values match the canonical `CodexSpeed` protocol enum.
+ */
 import { FastModeIcon, WarningIcon } from '../icons/AppIcons';
 import type { ChatComposerToolbarChipConfig } from './ChatComposerToolbar';
 
+/** A runtime speed. Structurally identical to the protocol `CodexSpeed`. */
 export type CodexSpeedChoice = 'standard' | 'fast' | 'ultrafast';
 
+/**
+ * What a selector shows as selected. `default` is a configuration
+ * composer's inherited choice, never a fourth runtime speed.
+ */
 export type CodexSpeedSelection = CodexSpeedChoice | 'default';
 
 export const CODEX_SPEED_CHOICES: readonly CodexSpeedChoice[] = [
@@ -21,16 +33,27 @@ export const CODEX_SPEED_LABELS: Readonly<Record<CodexSpeedChoice, string>> = {
 
 export const CODEX_SPEED_DEFAULT_LABEL = 'Use default';
 
+/** Usage help for every speed surface. No fixed multiplier is universal. */
 export const CODEX_SPEED_USAGE_HELP =
   'Higher speeds may use more of your subscription allowance.';
 
+/** The provider's current speed guidance. */
 export const CODEX_SPEED_HELP_URL =
   'https://learn.chatgpt.com/docs/agent-configuration/speed';
 
+/** How the host resolved one speed for the current route and model. */
 export interface CodexSpeedChoiceState {
+  /** Whether the speed can be chosen now. Regular and Fast always can. */
   selectable: boolean;
+  /** One-line reason for a full-picker row when it cannot be chosen. */
   shortReason?: string;
+  /** Complete explanation, naming an alternative, for tooltips. */
   reason?: string;
+  /**
+   * The speed definitely cannot run on this route (the model does not offer
+   * it, Auto, another connection), as opposed to a check that is still
+   * running or could not be confirmed. Hosts step a definite one down.
+   */
   definite?: boolean;
 }
 
@@ -46,6 +69,14 @@ export function codexSpeedSelectionLabel(
     : CODEX_SPEED_LABELS[selection];
 }
 
+/**
+ * The quick-cycle target: the next speed in Regular → Fast → Ultra fast order
+ * that can be chosen now. Ultra fast is skipped unless its state is
+ * selectable, so an unknown catalog keeps the existing Regular ↔ Fast toggle.
+ * `includeDefault` puts the inherited choice first for configuration
+ * composers. A blocked selection moves on like any other; the cycle never
+ * selects Ultra fast merely because it became available.
+ */
 export function nextCodexSpeedSelection(
   current: CodexSpeedSelection,
   states: CodexSpeedChoiceStates,
@@ -65,6 +96,7 @@ export function nextCodexSpeedSelection(
   return current;
 }
 
+/** {@link nextCodexSpeedSelection} for composers without an inherited choice. */
 export function nextCodexSpeed(
   current: CodexSpeedChoice,
   states: CodexSpeedChoiceStates,
@@ -74,23 +106,38 @@ export function nextCodexSpeed(
 }
 
 export interface CodexSpeedChipInput {
+  /** The explicit choice, or `default` for an inherited one. */
   selection: CodexSpeedSelection;
+  /**
+   * The runtime speed the selection resolves to. Omit it only for an
+   * inherited choice the host cannot resolve (a pipeline input inherits the
+   * run's configuration).
+   */
   effectiveSpeed?: CodexSpeedChoice;
+  /** What activating the chip selects (see {@link nextCodexSpeedSelection}). */
   next: CodexSpeedSelection;
+  /**
+   * Why the effective speed cannot run for the next request. The chip keeps
+   * the selection and shows this instead of silently changing speed.
+   */
   blockedReason?: string | null;
-  skippedNote?: string | null;
   onClick: () => void;
   disabled?: boolean;
   dataTestId?: string;
+  /** Capsule geometry matches the desktop composers. */
   variant?: 'chip' | 'capsule';
 }
 
+/**
+ * Toolbar chip for the quick speed cycle. It always names the current speed,
+ * so its accessible name states both the current speed and the next one; it
+ * is a three-state cycle, not a boolean `aria-pressed` toggle.
+ */
 export function buildCodexSpeedChip({
   selection,
   effectiveSpeed,
   next,
   blockedReason,
-  skippedNote,
   onClick,
   disabled,
   dataTestId,
@@ -125,7 +172,7 @@ export function buildCodexSpeedChip({
         },
     disabled,
     onClick,
-    title: blockedReason || skippedNote || CODEX_SPEED_USAGE_HELP,
+    title: blockedReason || CODEX_SPEED_USAGE_HELP,
     ariaLabel: `Speed: ${state}. Select to use ${target}.`,
     dataTestId,
   };

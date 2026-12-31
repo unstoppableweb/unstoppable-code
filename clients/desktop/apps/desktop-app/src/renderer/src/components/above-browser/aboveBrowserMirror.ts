@@ -21,9 +21,21 @@ import {
 } from '@/lib/overlayLayer';
 
 const SLOT = 'above-browser';
+/**
+ * Room around a marked element for its shadow (`shadow-xl` reaches about this
+ * far), so the copy over a page is not cut at the element's own edge.
+ */
 const SHADOW_MARGIN = 32;
 const MARKED_SELECTOR = `[${ABOVE_BROWSER_ATTRIBUTE}]`;
+/**
+ * What makes a `"hover"` element show: hovered (now, or by its own delayed
+ * `hover` class), or a handle being dragged.
+ */
 const HOVER_MODE_SHOWN_SELECTOR = ':hover, .hover, .active';
+/**
+ * Set on an original while its copy is drawn above a page, so tests and
+ * tooling can tell it is visible there.
+ */
 export const ABOVE_BROWSER_COPIED_ATTRIBUTE = 'data-above-browser-copied';
 
 interface Rect {
@@ -40,13 +52,19 @@ interface RenderedSize {
 
 interface MirrorEntry {
   readonly source: HTMLElement;
+  /** The outermost ancestor shell, appended to the frame. */
   root: HTMLElement;
+  /** The innermost shell (the source's parent's copy), holding the copy. */
   parent: HTMLElement;
   copy: HTMLElement;
+  /** The measured box a non-fixed copy is placed by; `null` when fixed. */
   placement: DOMRect | null;
+  /** The rendered size a fixed copy is held at; `null` when placed. */
   size: RenderedSize | null;
   readonly observer: MutationObserver;
+  /** The source's subtree changed beyond its own attributes. */
   stale: boolean;
+  /** The source's animations already playing on the current copy. */
   played: WeakSet<Animation>;
 }
 
@@ -104,6 +122,7 @@ function isShown(element: HTMLElement): boolean {
     : true;
 }
 
+/** Strips what must not repeat in a second document from a copied node. */
 function neutralize(element: Element): void {
   element.removeAttribute('id');
   element.removeAttribute(ABOVE_BROWSER_ATTRIBUTE);
@@ -124,6 +143,12 @@ function copyOf(source: HTMLElement): HTMLElement {
   return node;
 }
 
+/**
+ * Writes a changed text node's value onto its twin in the copy, found by the
+ * same child-index path, so ticking text (a working chat's elapsed time) does
+ * not re-copy the element and restart its animations. Returns false when the
+ * twin is not there, so the caller copies the element again.
+ */
 function copyText(source: HTMLElement, copy: HTMLElement, text: Node): boolean {
   const path: number[] = [];
   let node: Node = text;
@@ -140,6 +165,13 @@ function copyText(source: HTMLElement, copy: HTMLElement, text: Node): boolean {
   return true;
 }
 
+/**
+ * Holds a copy at its original's rendered size. The layer is cut to the
+ * overlap with a page, and inside it `vw`, `vh` and percentages resolve
+ * against that cut-down viewport: a copied `max-width: calc(100vw - 16px)`
+ * would shrink the copy and, at its main-window offset, move it off the
+ * layer.
+ */
 function pin(copy: HTMLElement, size: RenderedSize): void {
   copy.style.width = size.width;
   copy.style.minWidth = size.width;
@@ -149,6 +181,11 @@ function pin(copy: HTMLElement, size: RenderedSize): void {
   copy.style.maxHeight = size.height;
 }
 
+/**
+ * The original's laid-out size, without the transforms an opening
+ * animation scales it by. The resolved width and height keep the fractions
+ * that `offsetWidth` rounds away, which would wrap a tooltip's text.
+ */
 function renderedSize(
   source: HTMLElement,
   style: CSSStyleDeclaration,
@@ -163,6 +200,7 @@ function renderedSize(
   };
 }
 
+/** Places a copy at a measured box, relative to the frame. */
 function place(copy: HTMLElement, rect: DOMRect): void {
   copy.style.position = 'absolute';
   copy.style.left = `${rect.left}px`;
@@ -175,6 +213,11 @@ function place(copy: HTMLElement, rect: DOMRect): void {
   copy.style.boxSizing = 'border-box';
 }
 
+/**
+ * Box-less copies of the source's ancestors, so stylesheet rules that depend
+ * on them (`[data-window-layout='inset'] .canopy-sash`, `.dark …`) still
+ * match the copy. Returns the outermost and innermost shell.
+ */
 function ancestorShells(
   source: HTMLElement,
 ): { root: HTMLElement; parent: HTMLElement } | null {
@@ -200,6 +243,24 @@ function ancestorShells(
   return root !== null && parent !== null ? { root, parent } : null;
 }
 
+/**
+ * Draws elements marked with {@link ABOVE_BROWSER_ATTRIBUTE} above the native
+ * in-app browser pages they overlap, through the `above-browser` overlay
+ * layer: a transparent native view raised above every browser view. The
+ * originals stay in this document (where they keep working and draw over the
+ * rest of the app); wherever they overlap a page, a pointer-transparent copy
+ * in the layer shows over the live page.
+ *
+ * The layer is cut to the elements' overlap with one page (with room for
+ * their shadows), so it only ever covers page area: the app's own controls,
+ * and the triggers that open these overlays, never lose the pointer to it.
+ * Within that rectangle the layer does take the pointer, even where it is
+ * transparent, for as long as the overlay shows.
+ *
+ * A copy is re-made when the original's elements change, which restarts its
+ * CSS animations; text, attribute and position changes only update it. Mark
+ * elements whose structure holds still while shown.
+ */
 export class AboveBrowserMirror {
   private readonly window: Window & typeof globalThis;
   private readonly entries = new Map<HTMLElement, MirrorEntry>();
@@ -219,6 +280,12 @@ export class AboveBrowserMirror {
     this.evaluate();
   };
 
+  /**
+   * The pointer entering or leaving a marked element can show or hide it
+   * (`"hover"` mode). Moving between any other two elements changes nothing
+   * here, and re-evaluating for each of those ran the whole pass on most
+   * frames the pointer moved.
+   */
   private readonly onPointer = (event: PointerEvent): void => {
     const marks = (target: EventTarget | null): boolean =>
       target instanceof Element && target.closest(MARKED_SELECTOR) !== null;
@@ -249,6 +316,8 @@ export class AboveBrowserMirror {
 
   start(): void {
     setAboveBrowserMirrorActive(isOverlayLayerAvailable(SLOT));
+    // While a copy is drawn over a page it follows its original through any
+    // reflow, so it hears every change; otherwise only overlay changes.
     this.topologyUnsubscribe = subscribeBrowserOverlayTopology(this.schedule, {
       everyChange: () => this.entries.size > 0,
     });
@@ -261,6 +330,8 @@ export class AboveBrowserMirror {
       BROWSER_VIEW_BOUNDS_INVALIDATED_EVENT,
       this.schedule,
     );
+    // A pane reports a cover change from its own frame callback: answer in
+    // that frame, so an overlay over the live page shows at once.
     this.window.addEventListener(
       BROWSER_NATIVE_VIEW_COVER_CHANGED_EVENT,
       this.evaluateNow,
@@ -294,6 +365,7 @@ export class AboveBrowserMirror {
     setAboveBrowserMirrorActive(false);
   }
 
+  /** Lays every marked element over a page into the layer, or hides it. */
   evaluate(): void {
     if (this.disposed) return;
     if (this.layer?.isLost()) this.handleLayerLoss();
@@ -301,6 +373,8 @@ export class AboveBrowserMirror {
     const pageElements = Array.from(
       this.document.querySelectorAll<HTMLElement>(NATIVE_PAGE_AREA_SELECTOR),
     )
+      // A frozen page's native view is hidden, so the originals already
+      // show there: only live pages need the layer.
       .filter(
         (element) =>
           element.getAttribute(BROWSER_NATIVE_VIEW_FROZEN_ATTRIBUTE) !== 'true',
@@ -318,6 +392,9 @@ export class AboveBrowserMirror {
       return;
     }
 
+    // Marked overlays, plus the overlays covering a page its freeze frame does
+    // not stand in for yet: drawn over the live page until the frame does, so
+    // a menu is never cut off while the capture runs.
     const candidates = new Set<HTMLElement>();
     for (const source of Array.from(
       this.document.querySelectorAll<HTMLElement>(MARKED_SELECTOR),
@@ -343,6 +420,7 @@ export class AboveBrowserMirror {
       }
     }
 
+    // Each candidate's reach (its box plus shadow) over each page.
     const overlaps: { source: HTMLElement; rect: DOMRect; clips: Rect[] }[] =
       [];
     for (const source of Array.from(candidates)) {
@@ -361,6 +439,9 @@ export class AboveBrowserMirror {
         clips: pages.map((page) => intersect(reach, page) ?? EMPTY_RECT),
       });
     }
+    // One layer is one rectangle, and a rectangle spanning two pages would
+    // cover the app between them (a sash between two browsers would then
+    // lose the pointer to it). Draw over the page with the most overlap.
     const area = (rect: Rect): number =>
       Math.max(0, rect.right - rect.left) * Math.max(0, rect.bottom - rect.top);
     let pageIndex = -1;
@@ -394,6 +475,9 @@ export class AboveBrowserMirror {
     }
     const bounds = toLayerBounds(union(clips));
     const frame = this.ensureFrame(layer);
+    // The frame stands where the main viewport is, relative to the layer's
+    // own viewport (its bounds). Its transform makes it the containing block
+    // of `position: fixed` copies too, so those land where the originals are.
     frame.style.left = `${-bounds.x}px`;
     frame.style.top = `${-bounds.y}px`;
     frame.style.width = `${this.window.innerWidth}px`;
@@ -416,6 +500,8 @@ export class AboveBrowserMirror {
   private openLayer(): OverlayLayer | null {
     const layer = openOverlayLayer(SLOT);
     if (!layer) {
+      // The layer will not open on this page: marked overlays fall back to
+      // freezing the page, which counts them again.
       setAboveBrowserMirrorActive(false);
       return null;
     }
@@ -430,6 +516,7 @@ export class AboveBrowserMirror {
     this.layer = null;
     this.frame = null;
     this.sentBounds = null;
+    // The copies went with the layer; only the originals need resetting.
     for (const entry of Array.from(this.entries.values())) {
       entry.observer.disconnect();
       entry.source.removeAttribute(ABOVE_BROWSER_COPIED_ATTRIBUTE);
@@ -441,6 +528,7 @@ export class AboveBrowserMirror {
 
   private ensureFrame(layer: OverlayLayer): HTMLElement {
     if (this.frame?.isConnected) return this.frame;
+    // Created in this realm and adopted, like every node in the layer.
     const frame = this.document.createElement('div');
     frame.dataset.testid = 'above-browser-frame';
     frame.style.position = 'absolute';
@@ -478,6 +566,8 @@ export class AboveBrowserMirror {
               const value = source.getAttribute(name);
               if (value === null) current.copy.removeAttribute(name);
               else current.copy.setAttribute(name, value);
+              // The layer paints on its own: keep a placed copy where it is
+              // until the next evaluation measures it again.
               if (name === 'style' && current.placement !== null) {
                 place(current.copy, current.placement);
               } else if (name === 'style' && current.size !== null) {
@@ -513,6 +603,8 @@ export class AboveBrowserMirror {
       };
       this.entries.set(source, entry);
     } else if (entry.stale) {
+      // Re-copy only on subtree changes: a fresh copy restarts its CSS
+      // animations, which a position or state attribute change must not.
       const copy = copyOf(source);
       entry.parent.replaceChild(copy, entry.copy);
       entry.copy = copy;
@@ -535,6 +627,8 @@ export class AboveBrowserMirror {
       entry.size = renderedSize(source, style);
       pin(copy, entry.size);
     } else {
+      // Out of its layout context, an in-flow or absolute element is placed
+      // by its measured box instead.
       entry.placement = rect;
       entry.size = null;
       place(copy, rect);
@@ -542,6 +636,13 @@ export class AboveBrowserMirror {
     this.playAnimations(entry);
   }
 
+  /**
+   * Where a marked overlay can be while it animates. A fixed overlay that
+   * slides into place (a hover card moving to the next tab) is measured
+   * mid-way, so the layer, sized once, would cut it off as it lands: cover
+   * the way from its box now to its layout box, where it ends, and measure
+   * again once the animation ends.
+   */
   private travelOf(source: HTMLElement, rect: DOMRect): Rect {
     const now = {
       left: rect.left,
@@ -558,6 +659,8 @@ export class AboveBrowserMirror {
     for (const animation of running) {
       animation.finished.then(this.schedule, this.schedule);
     }
+    // A fixed element's offsets are viewport positions without transforms
+    // or animated translation: where it rests.
     return union([
       now,
       {
@@ -569,6 +672,12 @@ export class AboveBrowserMirror {
     ]);
   }
 
+  /**
+   * A copy does not inherit animations started on its source with the Web
+   * Animations API (a hover card sliding over from the previous tab), so the
+   * copy would jump while the hidden source moves. Each running keyframe
+   * animation is started once on the copy, from the source's current time.
+   */
   private playAnimations(entry: MirrorEntry): void {
     const { source, copy } = entry;
     if (typeof source.getAnimations !== 'function') return;
@@ -592,6 +701,7 @@ export class AboveBrowserMirror {
     this.entries.delete(entry.source);
   }
 
+  /** Empties and hides the layer; the layer stays open for the next use. */
   private clear(): void {
     setAboveBrowserMirrorPage(null);
     for (const entry of Array.from(this.entries.values())) {
@@ -604,6 +714,7 @@ export class AboveBrowserMirror {
   }
 }
 
+/** Starts mirroring for the main renderer; returns its disposer. */
 export function installAboveBrowserMirror(document: Document): () => void {
   const mirror = new AboveBrowserMirror(document);
   mirror.start();

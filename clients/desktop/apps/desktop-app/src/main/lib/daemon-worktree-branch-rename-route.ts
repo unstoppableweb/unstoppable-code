@@ -23,6 +23,24 @@ import {
   type WorktreeBranchRenameRequest,
 } from './worktree-branch-rename';
 
+/**
+ * `core.worktree.branch.rename` from Electron main to the daemon (CAN-3820).
+ * The daemon serves it to this app's own proven peer only, never a window.
+ * On a selected host, main sends each unwired rename on its own session; a
+ * host that isn't selected or a daemon that doesn't offer the operation keeps
+ * the rename in process. A daemon latched or found unreachable before the
+ * send fails closed (CAN-9913 PR 7.11e, Ruling 17:00 option b): the rename is
+ * refused as `unavailable` with its idempotency key and nothing runs in
+ * process. Nothing falls back after the send: a lost answer is refused as
+ * "may have completed". Main runs its list effects itself when a routed rename lands
+ * or its outcome is unknown, and never after no change or a refusal.
+ */
+
+/**
+ * Which hosts send branch renames to the daemon. Windows too (CAN-9905):
+ * main is the proven desktop peer there (CAN-5771 D19), and the rename's Git
+ * effect runs on the daemon's Git write host, which serves Windows.
+ */
 export const DAEMON_BRANCH_RENAME_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -40,14 +58,23 @@ export interface DaemonBranchRenameClient {
 }
 
 export interface DaemonBranchRenameRouteOptions {
+  /** Test-only; production reads the host's platform. */
   readonly platform?: PlatformOperatingSystem | null;
+  /**
+   * False while the daemon is latched unreachable: no attach is tried and the
+   * rename is refused as `unavailable`.
+   */
   readonly reachable?: () => boolean;
+  /** Main's own session; throws an unreachable daemon as such. */
   readonly session: () => Promise<DaemonBranchRenameClient>;
+  /** Why an error means no daemon was reached, or null. */
   readonly unreachableReason: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
   readonly onFallback?: (reason: BackgroundServiceUnreachableReason) => void;
+  /** Main's list effects for a routed rename that landed or may have. */
   readonly afterWrite: (workspaceId: string) => Promise<void>;
+  /** Called with each routed rename's settlement, so shutdown can wait for it. */
   readonly track?: (pending: Promise<unknown>) => void;
 }
 
@@ -72,9 +99,19 @@ function payloadOf(error: unknown): CanopyErrorPayload | null {
     : null;
 }
 
+/**
+ * Main's own pre-send refusal (CAN-9913 PR 7.11e). It never crosses the wire
+ * (a projected IPC call rethrows the host's own error), so the operation's
+ * declared codes don't list it. The IPC boundary presents it as
+ * `external.background_service_unavailable`.
+ */
 export const BRANCH_RENAME_DAEMON_UNAVAILABLE_CODE =
   'core.worktree.branchRename.daemonUnavailable';
 
+/**
+ * No daemon was reached before the send, so nothing was renamed: the rename is
+ * refused (never run in process) and may be retried with the same key.
+ */
 function daemonUnavailable(
   idempotencyKey: string,
   reason: BackgroundServiceUnreachableReason | 'latched',
@@ -88,6 +125,11 @@ function daemonUnavailable(
   });
 }
 
+/**
+ * Main's code for a rename it sent without a definite answer (CAN-10399),
+ * which the IPC boundary presents as `external.worktree_branch_rename_maybe_done`.
+ * Like the outage code, it never crosses the wire.
+ */
 export const BRANCH_RENAME_OUTCOME_UNKNOWN_CODE =
   'core.worktree.branchRename.outcomeUnknown';
 
@@ -128,6 +170,16 @@ const BRANCH_RENAME_REFUSAL_CODES: Readonly<
   'core.workspace.readOnly': 'read-only-scope',
 };
 
+/**
+ * A branch rename refusal, typed as the in-process boundary types it.
+ * Daemon-routed renames arrive with `details.reason` from
+ * `toCoreLifecycleWireError` (`refusalPayload` / `metadata-wire-errors`),
+ * while wire codes cover payloads without `details.reason` (including
+ * `core.workspace.notFound` and raw worker git codes). Checking
+ * `details.reason` first preserves distinct refusal reasons that share a
+ * wire code (such as `branch-unavailable` and `checkout-unavailable` under
+ * `core.worktree.invalidState`).
+ */
 function branchRenameRefusal(
   payload: CanopyErrorPayload,
 ): WorktreeBranchRenameRefusedError | undefined {
@@ -150,6 +202,12 @@ function branchRenameRefusal(
   return undefined;
 }
 
+/**
+ * Error kinds that prove the daemon refused before mutating Git, unless the
+ * payload names post-Git `core.worktree.recoveryRequired` or asks for a
+ * `same_idempotency_key` retry. `internal`, `cancelled`, `deadline_exceeded`,
+ * `unavailable`, and `resource_exhausted` leave the outcome unknown.
+ */
 const DEFINITE_PRE_EFFECT_KINDS: ReadonlySet<CanopyErrorPayload['kind']> =
   new Set([
     'invalid_argument',
@@ -170,6 +228,7 @@ function isDefinitePreEffectRefusal(payload: CanopyErrorPayload): boolean {
   );
 }
 
+/** Constructing the route makes no daemon contact. */
 export function createDaemonBranchRenameRoute(
   options: DaemonBranchRenameRouteOptions,
 ): DaemonBranchRenameRoute {
@@ -207,6 +266,9 @@ export function createDaemonBranchRenameRoute(
             payload !== null &&
             payload.code === 'core.worktree.recoveryRequired'
           ) {
+            // Git may have renamed the branch before the metadata commit
+            // failed or an earlier attempt was interrupted: refresh list
+            // effects while preserving the recoveryRequired payload.
             await options.afterWrite(params.workspaceId);
             throw new CanopyOperationError(payload);
           }
@@ -244,18 +306,25 @@ export function registerDaemonBranchRenameRoute(
   };
 }
 
+/** The caller behind an unwired branch rename, when main knows it. */
 export type BranchRenameRouteCaller = CanopyCallerDescriptor;
 
-export async function routeWorktreeBranchRename(
+/**
+ * An unwired rename on the registered route: the daemon's outcome, or
+ * undefined to run it in process. A latched or unreachable daemon rejects
+ * with `unavailable` instead (CAN-9913 PR 7.11e).
+ */
+export function routeWorktreeBranchRename(
   request: WorktreeBranchRenameRequest,
   routeCaller?: BranchRenameRouteCaller,
 ): Promise<WorktreeBranchRenameOutcome | undefined> {
   if (
+    !active ||
     !isDaemonRoutableWindowCaller(routeCaller) ||
     !isWritableScope(request.workspaceId) ||
     MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(request.workspaceId)
   )
-    return undefined;
+    return Promise.resolve(undefined);
   const params = CoreWorktreeBranchRenameParamsSchema.safeParse({
     workspaceId: request.workspaceId,
     worktreeId: request.worktreeId,
@@ -266,11 +335,6 @@ export async function routeWorktreeBranchRename(
     }),
     _meta: { idempotencyKey: request.idempotencyKey ?? randomUUID() },
   });
-  if (!params.success) return undefined;
-  if (!active)
-    throw daemonUnavailable(
-      params.data._meta.idempotencyKey,
-      'host_unavailable',
-    );
+  if (!params.success) return Promise.resolve(undefined);
   return active.run(params.data);
 }

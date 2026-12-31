@@ -11,6 +11,7 @@ interface AgentFilePresentation {
 interface AgentFilePresentationState {
   byTabId: Record<string, AgentFilePresentation>;
   transcriptOpenGenerationByScope: Record<string, number>;
+  /** Supersede pending transcript links only within their originating chat. */
   beginTranscriptOpen: (
     target: { projectId: string; worktreeId: string },
     originChatTabId?: string,

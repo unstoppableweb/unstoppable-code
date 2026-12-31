@@ -1,3 +1,4 @@
+// Test-only: operates exclusively on the unique synthetic targets supplied by the golden.
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -100,6 +101,7 @@ async function main(): Promise<void> {
     process.stdout.write(JSON.stringify(result) + '\n');
     return;
   }
+  // B needs a working credential set, not merely a failed read.
   const control = target + '-control';
   const receipt: Record<string, Reply | boolean | string> = {
     challenge: string(field(request, 'challenge')),
@@ -112,6 +114,7 @@ async function main(): Promise<void> {
     receipt.sameCreate = await run('create', target, new Uint8Array([23]));
     receipt.sameRead = await run('read');
   } finally {
+    // Also clean B's synthetic credentials when a later assertion/setup fails.
     receipt.sameDelete = await run('delete');
     receipt.controlDelete = await run('delete', control);
   }
@@ -127,6 +130,7 @@ async function main(): Promise<void> {
     }
   }
   profileStage('vault-probe:done');
+  // Synthetic bytes only: no session/user/profile facts in the receipt.
   profileStage('receipt:start');
   writeFileSync(string(field(request, 'output')), JSON.stringify(receipt));
   profileStage('receipt:done');

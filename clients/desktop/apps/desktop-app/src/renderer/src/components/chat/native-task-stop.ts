@@ -6,12 +6,8 @@ import {
   useCanopyClient,
 } from '@canopy/app-state';
 import { TASK_STOP_FAILED_LABEL } from '@canopy/ui-app';
-import {
-  chatFailurePlace,
-  failureDetails,
-  raiseActionFailure,
-  raiseActivityFailure,
-} from '@/stores/actionFailureStore';
+import { extractIpcErrorMessage } from '@/lib/errors';
+import { useGitHubStore } from '@/stores/githubStore';
 import {
   isWorktreeLiveTasksHydrated,
   liveBackgroundTaskKey,
@@ -46,6 +42,8 @@ export function deriveNativeTaskStopTarget(
     input.target === null ||
     input.target === undefined ||
     input.lockedHarness !== 'claude' ||
+    // A paired task's work runs on its own computer, which stopping here
+    // can't reach (CAN-7777; stopping there is CAN-8580).
     isPairedComputerId(input.target.projectId)
   ) {
     return null;
@@ -85,16 +83,14 @@ export function reportNativeTaskStopFailure(
   },
   error: unknown,
 ): void {
-  const { projectId, worktreeId, chatId } = target;
-  const failure = {
-    source: 'chat-task-stop',
-    message: TASK_STOP_FAILED_LABEL,
-    ...failureDetails(error),
-  };
-  if (chatId === undefined) raiseActivityFailure(target, failure);
-  else
-    raiseActionFailure(
-      chatFailurePlace({ projectId, worktreeId, chatId }),
-      failure,
-    );
+  const detail = extractIpcErrorMessage(error).trim();
+  const message = detail
+    ? `${TASK_STOP_FAILED_LABEL} ${detail}`
+    : TASK_STOP_FAILED_LABEL;
+  useGitHubStore.getState().addToast(message, 'error', undefined, {
+    category: 'Chat',
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    ...(target.chatId !== undefined ? { chatId: target.chatId } : {}),
+  });
 }

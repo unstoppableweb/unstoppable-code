@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SharedBackgroundServiceStatusSchema } from '../../../remote-control/shell/background-service';
+import { BackgroundServiceStatusSchema } from '../../../remote-control/shell/background-service';
 import { W5RecoveryStatusSchema } from '../../../remote-control/shell/w5-recovery';
 import {
   CanopyQueryRequestMetadataSchema,
@@ -15,6 +15,9 @@ import { inherentOperationErrorSchema } from '../shared';
 import { CoreWorkspaceRecordsWorkspaceIdSchema } from '../workspaceRecords/registry';
 import { SidebarGroupSchema } from './groups';
 
+// Only these selectors cross IPC. The rest of the facts come from main's
+// authenticated peer. Row references are offsets in this one read, never
+// capabilities, persistent handles or indices into another request.
 const id = z.string().min(1).max(512);
 const selector = id.regex(/^[a-z0-9][a-z0-9-]*$/);
 const row = z.int().min(0).max(99_999);
@@ -140,7 +143,7 @@ const shared = {
     .max(10000)
     .optional(),
   w5Recovery: W5RecoveryStatusSchema.optional(),
-  backgroundService: SharedBackgroundServiceStatusSchema.optional(),
+  backgroundService: BackgroundServiceStatusSchema.optional(),
 };
 export const SessionSnapshotParamsSchema = z
   .strictObject({

@@ -20,12 +20,14 @@ export interface OrchestratorNavControlsProps {
   onBack?: () => void;
   onToggleCollapsed: () => void;
   onOpenSettings?: () => void;
+  /** The settings button's name; a custom Bot's names its settings. */
   settingsLabel?: string;
   onCreateWorkEntry: () => void;
 }
 
 const DEFAULT_SETTINGS_LABEL = `${ORCHESTRATOR_LABEL} settings`;
 
+/** Exact web counterpart of desktop AppAdvisorTitlebarCorner controls. */
 export function OrchestratorNavControls({
   presentation = 'toolbar',
   collapsed,
@@ -35,6 +37,8 @@ export function OrchestratorNavControls({
   settingsLabel = DEFAULT_SETTINGS_LABEL,
   onCreateWorkEntry,
 }: OrchestratorNavControlsProps): JSX.Element {
+  // A custom Bot's label holds its name. The button shows only an icon, so
+  // the mask hides just that label from session replay.
   const settingsMask =
     settingsLabel === DEFAULT_SETTINGS_LABEL ? '' : REPLAY_MASK_CLASS;
   if (presentation === 'titlebar') {
@@ -45,7 +49,6 @@ export function OrchestratorNavControls({
           icon={SidebarHiddenLeftWideIcon}
           aria-label={collapsed ? 'Expand navigation' : 'Collapse navigation'}
           aria-expanded={!collapsed}
-          holdHoverWhenExpanded={false}
           data-testid="app-advisor-nav-collapse"
           tooltipLabel=""
         />

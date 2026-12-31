@@ -15,6 +15,11 @@ import { CanopyOperationError } from '../../runtime/errors';
 export const DEFAULT_ACTIVITY_BG_TASKS_HOST_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_PENDING_ACTIVITY_BG_TASKS_HOST_REQUESTS = 128;
 
+/**
+ * The live background-task state the daemon's activity host serves from: the
+ * agent session host that runs the provider processes. Each call may answer
+ * synchronously (an in-process session runtime) or over the reverse bridge.
+ */
 export interface CoreActivityBgTasksHostPort {
   stopTaskForSession(
     projectId: string,
@@ -61,6 +66,7 @@ interface HostSubscriber {
 }
 
 export interface CoreActivityBgTasksHostBridge {
+  /** Bridge-backed host port; rejects `capability_unavailable` with no host. */
   readonly port: CoreActivityBgTasksHostPort;
   subscribe(
     clientInstanceId: string,
@@ -75,6 +81,10 @@ export interface CoreActivityBgTasksHostBridge {
   dispose(): void;
 }
 
+/**
+ * The agent session host is not connected: callers that can still reach the
+ * sessions themselves (Electron main) treat this as a fallback refusal.
+ */
 export function activityBgTasksHostUnavailableError(
   message = 'The agent session host is not connected to core-daemon.',
 ): CanopyOperationError {
@@ -89,6 +99,8 @@ export function activityBgTasksHostUnavailableError(
 function mapHostError(
   error: CoreActivityBgTasksHostError,
 ): CanopyOperationError {
+  // The host itself failed: a typed failure, never a fallback refusal, so
+  // Electron main does not run the same effect again in process.
   return new CanopyOperationError({
     kind: error.kind,
     message: error.message,
@@ -113,6 +125,14 @@ function cancelledError(): CanopyOperationError {
   });
 }
 
+/**
+ * Peer-bound reverse host-request bridge for the daemon's live background-task
+ * host (CAN-9912). Keeps one active launching-desktop subscriber, replays
+ * pending requests onto a replacing subscriber, enforces a pending cap and a
+ * timeout, withdraws cancelled or timed-out requests, binds every response to
+ * the owning subscriber's `clientInstanceId`, and checks that the response
+ * answers the action asked.
+ */
 export function createCoreActivityBgTasksHostBridge(options?: {
   readonly timeoutMs?: number;
 }): CoreActivityBgTasksHostBridge {
@@ -132,7 +152,9 @@ export function createCoreActivityBgTasksHostBridge(options?: {
       void Promise.resolve(
         target.emit({ kind: 'withdrawal', requestId, reason }),
       ).catch(() => undefined);
-    } catch {}
+    } catch {
+      // Best-effort withdrawal; the subscriber may already be closing.
+    }
   };
 
   const invoke = (
@@ -292,6 +314,7 @@ export function createCoreActivityBgTasksHostBridge(options?: {
         emit,
       };
       subscriber = next;
+      // Replay pending requests onto the replacing subscriber.
       for (const entry of pending.values()) {
         entry.subscriberId = next.id;
         entry.subscriberClientInstanceId = next.clientInstanceId;
@@ -303,7 +326,9 @@ export function createCoreActivityBgTasksHostBridge(options?: {
               payload: entry.payload,
             }),
           ).catch(() => undefined);
-        } catch {}
+        } catch {
+          // The pending timer bounds a sink that drops immediately.
+        }
       }
       return (): void => {
         if (subscriber?.id !== next.id) return;

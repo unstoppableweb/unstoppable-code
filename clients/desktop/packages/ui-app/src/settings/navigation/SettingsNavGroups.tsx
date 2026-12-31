@@ -45,6 +45,8 @@ function RowContent({
         <Icon size={16} />
       </span>
       {row.attention ? (
+        // Outside any truncating span: the dot overhangs its label and a
+        // clipping ancestor would hide it.
         <AttentionDot
           label="Billing needs attention"
           testId={`${testIdPrefix}${row.key}-attention-dot`}
@@ -61,11 +63,19 @@ function RowContent({
 export interface SettingsNavRowLinkProps {
   readonly row: SettingsNavRow;
   readonly selected: boolean;
+  /** The host's link: `next/link` on web, an in-overlay link on desktop. */
   readonly LinkComponent: SettingsLinkComponent;
+  /** Runs when the row is chosen, before the link navigates. */
   readonly onNavigate?: (row: SettingsNavRow, event: MouseEvent) => void;
+  /** Test-id prefix: the row is `<prefix><row key>`. */
   readonly testIdPrefix: string;
 }
 
+/**
+ * One hosted settings rail row: a link, or an inert row while blocked. A
+ * host that mixes hosted rows into its own groups (desktop places account
+ * pages beside its local tabs) draws them one at a time with this.
+ */
 export function SettingsNavRowLink({
   row,
   selected,
@@ -105,18 +115,41 @@ export function SettingsNavRowLink({
 
 export interface SettingsNavGroupsProps {
   readonly groups: readonly SettingsNavGroup<string>[];
+  /** The one selected row key, or `null`. */
   readonly currentKey: string | null;
+  /** The host's link: `next/link` on web, an in-overlay link on desktop. */
   readonly LinkComponent: SettingsLinkComponent;
+  /** Runs when a row is chosen, before the link navigates. */
   readonly onNavigate?: (row: SettingsNavRow, event: MouseEvent) => void;
+  /**
+   * Test-id prefix for rows (`<prefix><row key>`) and groups
+   * (`<prefix>group-<group id>`). Web keeps `remote-control-settings-nav-`; desktop
+   * uses `settings-nav-`.
+   */
   readonly testIdPrefix: string;
+  /**
+   * What the host can do for a group's note (see `noteAction`). A note whose
+   * action the host leaves out shows its sentence alone.
+   */
   readonly noteActions?: Partial<Record<SettingsNavNoteAction, () => void>>;
+  /** The groups' rows are still loading: sample rows stand in for them. */
   readonly loading?: boolean;
+  /**
+   * The loading organization's stand-in, so the sample has about as many
+   * rows as the real ones and the rail below barely moves when they arrive.
+   */
   readonly loadingOrganization?: Pick<
     OrganizationSettingsNavModel,
     'viewerRole' | 'isPersonal'
   > | null;
 }
 
+/**
+ * Sample rows for an organization whose rows are loading, shaped by the
+ * viewer's role as the server shapes the real ones (see
+ * `buildOrganizationSettingsNavModel`). Flags the rail can't see yet assume
+ * the common case: projects and memory on, transcripts and billing off.
+ */
 function loadingSampleGroups(
   organization: SettingsNavGroupsProps['loadingOrganization'],
 ): SettingsNavGroup[] {
@@ -139,6 +172,7 @@ function loadingSampleGroups(
   return organizationNavGroups({
     id: 'loading',
     name: '',
+    // The Settings pages draw only under the Settings tab, as in the real rail.
     visibleTabs: settingsSubtabs.length > 0 ? [...tabs, 'settings'] : tabs,
     disabledTabs: [],
     billingNeedsAttention: false,
@@ -146,6 +180,7 @@ function loadingSampleGroups(
   });
 }
 
+/** A group's muted line, with its way out beside it when the host has one. */
 function GroupNote({
   group,
   onAction,
@@ -178,6 +213,12 @@ function GroupNote({
   );
 }
 
+/**
+ * Hosted settings rail groups: the account's pages or an organization's
+ * (see `settingsRailGroups`). Hosts own the surrounding `SidebarPageNav`,
+ * Back, the scope picker, and any groups of their own: web appends Admin,
+ * desktop places its local settings groups below the account's.
+ */
 export function SettingsNavGroups({
   groups,
   currentKey,

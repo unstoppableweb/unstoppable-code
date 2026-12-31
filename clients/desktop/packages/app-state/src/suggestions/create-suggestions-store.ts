@@ -15,35 +15,69 @@ import {
   type ClientStore,
 } from '../client-store-lifecycle';
 
+/**
+ * `unavailable`: the host keeps no suggestion preferences (`suggestions`
+ * capability unset), so callers keep their pre-CAN-4343 behavior. `loading`
+ * and `failed` (no confirmed state yet) refuse every claim.
+ */
 export type SuggestionsStatus = 'unavailable' | 'loading' | 'ready' | 'failed';
 
+/**
+ * A claim's place in arbitration. `refused` claims are not queued: the
+ * producer retries on its own next trigger. `none` means the token holds no
+ * claim (never claimed, or released).
+ */
 export type SuggestionClaimStatus = 'active' | 'waiting' | 'refused' | 'none';
 
+/** The one suggestion allowed on screen in this UI runtime. */
 export interface ActiveSuggestionClaim {
   readonly token: string;
   readonly suggestionId: SuggestionId;
   readonly placement: SuggestionPlacement;
+  /** Advances on every activation; display confirmation is keyed by it. */
   readonly activation: number;
 }
 
 export interface SuggestionsStoreState {
   readonly status: SuggestionsStatus;
+  /** The host's last committed state, or null before the first read. */
   readonly committed: SuggestionsState | null;
+  /** Effective master switch, including an in-flight optimistic change. */
   readonly enabled: boolean;
+  /** Effective dismissals, including dismissals the host has not confirmed. */
   readonly dismissed: Readonly<Partial<Record<SuggestionId, string>>>;
+  /** Effective corner stamp, including a display whose save failed. */
   readonly lastCornerShownAt: string | undefined;
+  /** A master-switch change is being saved. */
   readonly saving: boolean;
+  /** The last master-switch save failed and was rolled back. */
   readonly saveFailed: boolean;
+  /** Dismissals that are hidden this session but could not be saved. */
   readonly failedDismissals: readonly SuggestionId[];
   readonly active: ActiveSuggestionClaim | null;
   readonly claims: Readonly<Record<string, SuggestionClaimStatus>>;
+  /**
+   * Reads the state once per client and again on focus, visibility and
+   * source changes. Repeated calls only retry an unavailable/failed read.
+   */
   readonly load: () => void;
+  /** Takes committed state the host pushed after a change elsewhere. */
   readonly sync: (state: SuggestionsState) => void;
+  /**
+   * Asks for the one suggestion slot. Idempotent per token: a waiting or
+   * active claim keeps its place, a refused claim is re-evaluated.
+   *
+   * `itemKey` names the specific offer (a skill-share target, a repeated
+   * task). The corner card already shown this session for the same item is
+   * not a newly displayed card, so it may come back after a brief hide even
+   * though its own display closed the cap.
+   */
   readonly claim: (
     token: string,
     suggestionId: SuggestionId,
     itemKey?: string,
   ) => SuggestionClaimStatus;
+  /** Gives up the slot or a waiting place; the next eligible claim activates. */
   readonly updateClaim: (
     token: string,
     suggestionId: SuggestionId,
@@ -51,8 +85,15 @@ export interface SuggestionsStoreState {
   ) => SuggestionClaimStatus;
   readonly release: (token: string) => void;
   readonly getClaimStatus: (token: string) => SuggestionClaimStatus;
+  /**
+   * The active claim's UI became visible. True only for the first
+   * confirmation of that activation; a corner display closes the cap for
+   * every other corner claim, including ones already waiting.
+   */
   readonly confirmShown: (token: string, activation: number) => boolean;
+  /** Settings master switch. Resolves false when the save failed. */
   readonly setEnabled: (enabled: boolean) => Promise<boolean>;
+  /** Don't show again for a whole category. Hidden at once, saved after. */
   readonly dismiss: (suggestionId: SuggestionId) => Promise<void>;
 }
 
@@ -64,6 +105,7 @@ interface ClaimRecord {
   readonly suggestionId: SuggestionId;
   readonly itemKey: string | undefined;
   status: Exclude<SuggestionClaimStatus, 'none'>;
+  /** Arrival order among waiting claims; ties in priority go to the oldest. */
   arrival: number;
 }
 
@@ -80,25 +122,42 @@ function laterStamp(
   return Date.parse(b) > Date.parse(a) ? b : a;
 }
 
+/**
+ * Suggestion preferences and one-at-a-time arbitration (CAN-4343).
+ *
+ * Arbitration scope is this UI runtime (one provider/client store): one
+ * React root (including its pulled-out panel portals), or one Portal tab.
+ * It does not coordinate independent renderer roots or simultaneous Portal sessions; the persisted corner
+ * stamp is a display report, not an atomic cross-client grant. See
+ * `docs/in-app-suggestions.md`.
+ */
 export function createSuggestionsStore(
   client: CanopyClient,
   options: SuggestionsStoreOptions = {},
 ): ClientStore<SuggestionsStoreState> {
   const now = options.now ?? ((): Date => new Date());
   let disposed = false;
+  // Advances on every source change; stale reads, pushes and mutation
+  // completions from an earlier source are dropped.
   let sourceGeneration = 0;
+  // Advances on every read and every mutation start, so a read that raced a
+  // mutation never overwrites the mutation's newer state.
   let readGeneration = 0;
   let pushGeneration = 0;
   let mutationsInFlight = 0;
   let mutationQueue: Promise<unknown> = Promise.resolve();
+  // Latest master-switch change; an older failure never rolls back a newer one.
   let enableOperation = 0;
   let pendingEnabled: boolean | undefined;
+  // Dismissals hidden here that the host has not confirmed.
   let sessionDismissed: Partial<Record<SuggestionId, string>> = {};
+  // A corner display this session, kept when its save failed.
   let localCornerShownAt: string | undefined;
   const claims = new Map<string, ClaimRecord>();
   let arrivals = 0;
   let activations = 0;
   const confirmedActivations = new Set<number>();
+  // The corner item displayed this session, which may re-show under the cap.
   let shownCornerItem: string | null = null;
   const itemIdentity = (
     suggestionId: SuggestionId,
@@ -157,11 +216,18 @@ export function createSuggestionsStore(
         set({ claims: statuses, active });
       };
 
+      /**
+       * Refuses waiting claims that are no longer eligible, drops an active
+       * claim that became ineligible through disable or dismissal, and fills
+       * an empty slot with the highest-priority eligible waiting claim.
+       */
       const arbitrate = (): void => {
         let active = get().active;
         if (active !== null) {
           const record = claims.get(active.token);
           const state = get();
+          // A displayed corner card is never evicted by its own cap; only
+          // disable, dismissal or loss of readiness takes it down.
           const stillAllowed =
             record !== undefined &&
             state.status === 'ready' &&
@@ -241,6 +307,7 @@ export function createSuggestionsStore(
           .catch(() => {
             if (disposed || source !== sourceGeneration) return;
             if (request !== readGeneration) return;
+            // A later failure keeps the last confirmed state for this source.
             if (get().committed === null) {
               set({ status: 'failed' });
               refuseAll();
@@ -248,6 +315,7 @@ export function createSuggestionsStore(
           });
       };
 
+      /** Serialized so a mutation's result is never older than an earlier one's. */
       const mutate = (
         update: SuggestionsUpdate,
       ): Promise<SuggestionsState | null> => {
@@ -260,6 +328,9 @@ export function createSuggestionsStore(
             const pushed = pushGeneration;
             const state = await client.command('suggestions.update', update);
             if (disposed || source !== sourceGeneration) return null;
+            // Broadcasts are emitted at commit time, before the IPC response.
+            // A later writer may have committed by the time this older response
+            // arrives. Keep the newest pushed state rather than undoing it.
             return pushed === pushGeneration
               ? state
               : (get().committed ?? state);
@@ -320,6 +391,7 @@ export function createSuggestionsStore(
           if (stopWatchingSource === null) {
             stopWatchingSource =
               client.subscribeSuggestionsSourceChange?.(() => {
+                // Another desktop's preferences never show for this one.
                 resetForSource();
                 read();
               }) ?? null;
@@ -411,6 +483,8 @@ export function createSuggestionsStore(
           );
           if (shownCornerItem === item) return false;
           shownCornerItem = item;
+          // Stamp locally first: the cap holds this session even when the
+          // save fails, but is only durable once the host confirms it.
           localCornerShownAt = laterStamp(
             localCornerShownAt,
             now().toISOString(),
@@ -481,6 +555,7 @@ export function createSuggestionsStore(
               applyEffective();
             }
           } catch {
+            // Stays hidden this session; Settings can surface the retry.
             if (!get().failedDismissals.includes(suggestionId)) {
               set({
                 failedDismissals: [...get().failedDismissals, suggestionId],
@@ -504,6 +579,10 @@ export function createSuggestionsStore(
 
 const SUGGESTIONS_STORE_KEY = Symbol('suggestions-store');
 
+/**
+ * The provider-scoped store itself, for hosts that hand it to shared UI as a
+ * claim API (subscribe/getState outside React render).
+ */
 export function useSuggestionsStoreApi(): ClientStore<SuggestionsStoreState> {
   return useCanopyClientStore(SUGGESTIONS_STORE_KEY, createSuggestionsStore);
 }

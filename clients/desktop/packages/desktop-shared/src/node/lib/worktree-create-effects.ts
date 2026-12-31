@@ -53,6 +53,7 @@ export function normalizeBranchName(value: string | undefined): string | null {
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
 
+/** Allocates the new worktree's generated name, unique among `existingNames`. */
 export function makeWorktreeId(
   existingNames: string[],
   branchName: string | null,
@@ -187,6 +188,7 @@ async function validateWorkspaceRootWorktree(
     });
   }
 
+  // The brand's project config file name (CAN-9604).
   const configFile = path.basename(getCanopyJsonPath(worktreeRoot));
   try {
     const manifest = await readCanopyJson(worktreeRoot);
@@ -375,6 +377,7 @@ export async function createWorktreeGit(
     await mkdir(worktreeDir);
   }
 
+  // One checkout per repository: Git refuses the branch in a second one.
   for (const group of memberCheckouts(workspace.repos)) {
     await addGitWorktree(
       group.repoPath,
@@ -386,6 +389,7 @@ export async function createWorktreeGit(
   }
 }
 
+/** A closed child alone is insufficient: every planned creation effect must be absent. */
 export async function proveFailedWorktreeCreationAbsent(
   error: unknown,
   workspace: GitWorktreeWorkspace,
@@ -453,8 +457,10 @@ export async function seedCreatedWorktreePanelLayoutMode(
   options: CreateWorktreeServiceOptions,
   worktree: Pick<WorktreeData, 'uuid' | 'displayName'>,
 ): Promise<void> {
+  // The fixed App Advisor scope is named, not keyed, by its ID.
   if (
     options.seedPanelLayoutMode === false ||
+    // Default Bot only: the legacy global slot has no panel layout file.
     (options.workspaceId === APP_ADVISOR_PROJECT_ID &&
       worktree.displayName === APP_ADVISOR_WORKTREE_ID)
   ) {

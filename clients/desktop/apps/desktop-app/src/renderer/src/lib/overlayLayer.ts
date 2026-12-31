@@ -1,3 +1,12 @@
+/**
+ * Owns the transparent, per-slot child document used to render over native
+ * browser views. React containers must be created in the opener realm and
+ * adopted into the child document so their DOM prototypes remain compatible
+ * with opener-realm code. A layer opens lazily, reports loss before teardown,
+ * and is disposed with the opener page; failed opens and repeated early loss
+ * leave the slot unavailable for the rest of that page's lifetime.
+ */
+
 import { overlayLayerFrameName } from '@canopy/desktop-shared/lib/overlay-layer';
 import type {
   OverlayLayerFollow,
@@ -14,15 +23,32 @@ import {
 
 export interface OverlayLayer {
   readonly slot: OverlayLayerSlot;
+  /** The popup window (child realm). */
   readonly window: Window;
+  /** The popup's document. */
   readonly document: Document;
+  /**
+   * Opener-realm element adopted into the child body. It is fixed to the
+   * viewport, clipped, and pointer-transparent; callers append their own
+   * opener-realm content and position it absolutely.
+   */
   readonly root: HTMLElement;
+  /** True once the layer was lost or disposed. */
   isLost(): boolean;
+  /**
+   * Registers a once-only loss listener. It runs synchronously before child
+   * teardown; a listener added after loss is never called.
+   */
   onLost(listener: () => void): () => void;
+  /**
+   * Sets native layer bounds, and with `follow` how they move with the
+   * window. A rejected IPC loses the layer; this never rejects.
+   */
   setBounds(
     bounds: OverlayLayerRect | null,
     follow?: OverlayLayerFollow,
   ): Promise<void>;
+  /** Moves focus into the layer or back to the main page; this never rejects. */
   focus(target: 'layer' | 'main'): Promise<void>;
 }
 
@@ -81,6 +107,7 @@ function isOverlayLayerApi(value: unknown): value is OverlayLayerApi {
   );
 }
 
+/** Reflect through the preload surface so test and non-Electron hosts may omit it. */
 function getOverlayLayerApi(): OverlayLayerApi | null {
   if (typeof window === 'undefined') {
     return null;
@@ -105,13 +132,17 @@ function closeChildWindow(childWindow: WindowProxy): void {
     if (!childWindow.closed) {
       childWindow.close();
     }
-  } catch {}
+  } catch {
+    // A closed or navigating WindowProxy can throw during cross-window access.
+  }
 }
 
 function safelyDispose(disposables: DisposableStore): void {
   try {
     disposables.dispose();
-  } catch {}
+  } catch {
+    // Continue tearing down the remaining child-window resources.
+  }
 }
 
 function teardownRecord(record: LayerRecord): void {
@@ -122,7 +153,9 @@ function teardownRecord(record: LayerRecord): void {
 
   try {
     record.childWindow.removeEventListener('pagehide', record.onChildPageHide);
-  } catch {}
+  } catch {
+    // A closed child can reject access to its event target.
+  }
 
   safelyDispose(record.disposables);
   record.root.remove();
@@ -152,7 +185,9 @@ function loseRecord(record: LayerRecord, countEarlyLoss: boolean): void {
   for (const listener of Array.from(record.listeners)) {
     try {
       listener();
-    } catch {}
+    } catch {
+      // One consumer must not prevent other loss listeners from restoring UI.
+    }
   }
   record.listeners.clear();
 
@@ -174,6 +209,9 @@ function installOpenerPageHideListener(): void {
   openerPageHideListenerInstalled = true;
 }
 
+/**
+ * The slot's currently open (not lost) layer, without opening one.
+ */
 export function getOpenOverlayLayer(
   slot: OverlayLayerSlot,
 ): OverlayLayer | null {
@@ -181,6 +219,10 @@ export function getOpenOverlayLayer(
   return active && !active.lost ? active.layer : null;
 }
 
+/**
+ * Whether this page can layer the slot. A missing preload API, remote-control
+ * context, failed open, or repeated early loss is terminal for this page.
+ */
 export function isOverlayLayerAvailable(slot: OverlayLayerSlot): boolean {
   const state = getSlotState(slot);
 
@@ -201,6 +243,11 @@ export function isOverlayLayerAvailable(slot: OverlayLayerSlot): boolean {
   return true;
 }
 
+/**
+ * Opens and prepares the slot's child document on first use. The opener
+ * continues to own all script execution; the child contains only mirrored
+ * styling and opener-created DOM.
+ */
 export function openOverlayLayer(slot: OverlayLayerSlot): OverlayLayer | null {
   const existing = getOpenOverlayLayer(slot);
   if (existing) {
@@ -226,6 +273,8 @@ export function openOverlayLayer(slot: OverlayLayerSlot): OverlayLayer | null {
       return null;
     }
 
+    // Register before touching the child DOM so window-aware helpers resolve
+    // it during synchronous document preparation.
     disposables.add(registerWindow(childWindow));
 
     const childDocument = childWindow.document;
@@ -237,12 +286,17 @@ export function openOverlayLayer(slot: OverlayLayerSlot): OverlayLayer | null {
     disposables.add(mirrorStylesheetsInto(childDocument));
     disposables.add(mirrorHtmlAttributesInto(childDocument));
 
+    // These !important declarations keep the native view transparent over
+    // mirrored inline theme backgrounds and ordinary app stylesheet rules, so
+    // no head-order observer is needed when later stylesheets are mirrored.
     const transparentStyle = childDocument.createElement('style');
     transparentStyle.textContent =
       'html, body { background: transparent !important; overflow: hidden !important; }';
     childDocument.head.appendChild(transparentStyle);
     childDocument.title = OVERLAY_LAYER_TITLES[slot];
 
+    // Containers rendered by the opener must be created in this realm, then
+    // adopted into the child body's document.
     root = document.createElement('div');
     root.dataset.canopyOverlayLayerRoot = slot;
     root.style.position = 'fixed';
@@ -376,6 +430,7 @@ export function openOverlayLayer(slot: OverlayLayerSlot): OverlayLayer | null {
   }
 }
 
+/** Loses and tears down the slot's layer without changing availability. */
 export function disposeOverlayLayer(slot: OverlayLayerSlot): void {
   const active = slotStates.get(slot)?.active;
   if (active) {

@@ -15,26 +15,46 @@ export type ChatPreviewProviderType =
   | 'antigravity'
   | 'opencode';
 
+/**
+ * Compact chat row rendered inside sidebar badge hover popovers.
+ */
 export interface ChatPreviewRow {
   chatId: string;
   title: string;
   providerType: ChatPreviewProviderType | undefined;
   preview: string | undefined;
   scheduledAt?: string;
+  /**
+   * Host-formatted schedule line (`Every hour · next 6:00 PM`,
+   * `Sends Tue 9:00 AM`). When present it replaces the generic
+   * `Scheduled for …` line derived from `scheduledAt`.
+   */
   scheduleLabel?: string;
+  /** Marks a plan-explore chat row so the popover renders a plan icon. */
   isPlan?: boolean;
+  /**
+   * Set when the user marked the chat unread themselves. The row then says so
+   * instead of showing its last response, which is not why the dot is there.
+   */
   markedUnread?: boolean;
 }
 
+/** Secondary line for a chat the user marked unread themselves. */
 export const CHAT_PREVIEW_MARKED_UNREAD_COPY = 'Marked as unread';
 
 export interface ChatPreviewPopoverProps {
   anchorRect: DOMRect;
   rows: ChatPreviewRow[];
   heading: string;
+  /** Lets the badge that opened it name it in `aria-describedby`. */
   id?: string;
 }
 
+/**
+ * The sidebar badge cards (chats, scripts, hooks, terminals, workflows): the
+ * menu's corners, shadow and fill with card inset, like the worktree preview
+ * card beside them.
+ */
 export const BADGE_HOVER_CARD_SURFACE = {
   elevation: 'menu',
   surfacePadding: 'card',
@@ -52,6 +72,9 @@ export function ChatPreviewPopover({
   heading,
   id,
 }: ChatPreviewPopoverProps): JSX.Element | null {
+  // Portaled to the body, out of any parent's replay block. Chat titles are
+  // recorded; each message preview is conversation content and carries its
+  // own block.
   return (
     <HoverCard
       open

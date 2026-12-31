@@ -24,6 +24,7 @@ async function ordinaryDirectory(path: string): Promise<boolean> {
   }
 }
 
+/** Cold worker effect only. Ordinary owners mint new endpoints/keys/config at next launch. */
 export async function discardRelocatedRuntime(
   transition: RelocationTransition,
   workingRoot: string,
@@ -34,6 +35,7 @@ export async function discardRelocatedRuntime(
     throw new RelocationRefusedError('missing-destination');
   const runtime = join(dataRoot, 'runtime');
   if (await ordinaryDirectory(runtime)) {
+    // W5 maintenance, cohort and permanent lock evidence also lives here.
     for (const file of await readdir(runtime)) {
       if (
         file === 'core.sock' ||

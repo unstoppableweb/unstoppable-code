@@ -13,32 +13,48 @@ import { announceTelegramLinksChanged } from './telegram-links-changed';
 
 const ERROR_SCOPE = 'telegram-link-settings';
 
+/** The first wait before reading again while Telegram finishes connecting. */
 export const TELEGRAM_CONNECT_POLL_MS = 3_000;
+/** The longest wait between reads; each wait is half again the last. */
 export const TELEGRAM_CONNECT_POLL_MAX_MS = 15_000;
 
+/** A deep link the person is finishing in Telegram. */
 export interface TelegramPendingConnect {
   readonly url: string;
+  /** Epoch milliseconds. */
   readonly expiresAt: number;
 }
 
+/** How a Change computer ended. */
 export type TelegramLinkMoveOutcome = 'moved' | 'gone' | 'refused';
 
 export interface TelegramLinksController {
+  /** The last good read; kept while a refresh runs or fails. */
   readonly data: AccountTelegramLinks | null;
   readonly loadError: SettingsFailure | null;
   readonly refresh: (options?: { readonly quiet?: boolean }) => void;
+  /** The link a Disconnect, Pause or Resume is running for. */
   readonly busyLinkId: string | null;
   readonly actionError: SettingsFailure | null;
   readonly clearActionError: () => void;
+  /** Resolves true once the link is gone. */
   readonly remove: (linkId: string) => Promise<boolean>;
   readonly setPaused: (linkId: string, paused: boolean) => Promise<void>;
+  /**
+   * Connect: makes the computer's one-time deep link and starts waiting for
+   * Telegram. Resolves the link, or null after a refusal (`startError`).
+   */
   readonly start: (remoteId: string) => Promise<string | null>;
   readonly starting: boolean;
   readonly startError: TelegramLinkStartRefusal | 'failed' | null;
   readonly clearStartError: () => void;
+  /** The deep link being finished in Telegram, while it is. */
   readonly pending: TelegramPendingConnect | null;
+  /** The last deep link expired before Telegram connected. */
   readonly expired: boolean;
+  /** Stops waiting for Telegram (Cancel, or a new attempt). */
   readonly cancelPending: () => void;
+  /** Counts the links that landed while waiting. */
   readonly connectedCount: number;
   readonly move: (
     linkId: string,
@@ -49,6 +65,14 @@ export interface TelegramLinksController {
   readonly clearMoveError: () => void;
 }
 
+/**
+ * The one Telegram link controller for the Connections page (CAN-9005). It
+ * reads the link through the settings client, runs Disconnect, Pause,
+ * Resume and Change computer, and starts Connect: the deep link is made
+ * here, the person opens it and taps Start in Telegram, and the section
+ * reads again every few seconds until the link lands or the link expires.
+ * It also reads again when the window regains focus.
+ */
 export function useTelegramLinks({
   userId,
 }: {
@@ -71,8 +95,10 @@ export function useTelegramLinks({
   const [moveError, setMoveError] = useState<TelegramLinkMoveRefusal | null>(
     null,
   );
+  // Bumped per read and per account, so an older answer never lands.
   const readGeneration = useRef(0);
   const readInFlight = useRef<number | null>(null);
+  // The links on screen when a connect started; null while none waits.
   const linksBefore = useRef<ReadonlySet<string> | null>(null);
   const dataRef = useRef(data);
   dataRef.current = data;
@@ -134,6 +160,9 @@ export function useTelegramLinks({
     return (): void => window.removeEventListener('focus', onFocus);
   }, [refresh]);
 
+  // While Telegram finishes connecting, read quietly until the link lands
+  // (the read above ends the wait) or the deep link expires, backing off
+  // from 3 to 15 seconds; coming back to the window reads at once anyway.
   const waitingUntil = pending?.expiresAt ?? null;
   useEffect(() => {
     if (waitingUntil === null) return undefined;
@@ -181,6 +210,7 @@ export function useTelegramLinks({
         });
         return result.url;
       } catch (error: unknown) {
+        // Logged with its raw reason; the dialog shows our copy.
         errorCopy.actionFailure(error, { action: 'connect Telegram' });
         setStartError('failed');
         return null;
@@ -287,6 +317,7 @@ export function useTelegramLinks({
       } finally {
         setMovingLinkId(null);
         refresh({ quiet: true });
+        // An open Bot Telegram tab in this window reads it again (T7).
         announceTelegramLinksChanged();
       }
     },

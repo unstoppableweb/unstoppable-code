@@ -11,6 +11,7 @@ export const SIDEBAR_REORDER_IDS = Array.from(
   (_, index) => `entry-order-${index}`,
 );
 
+/** Small deterministic transcripts, including the user's large chat-count shape. */
 export function seedSidebarReorderWorkspace(userDataDir) {
   const dir = seedDeliveryCoworkWorkspace(userDataDir);
   const timestamp = '2026-07-01T12:00:00.000Z';
@@ -98,4 +99,100 @@ export async function dragSidebarReorderRow(
   ).toBeVisible();
   await window.mouse.move(b.x + b.width / 2, b.y + b.height / 4, { steps: 10 });
   await window.mouse.up();
+}
+
+/** Test-side IPC barriers; real handlers still execute and own persistence. */
+export async function installSidebarReorderBarriers(electronApp) {
+  await electronApp.evaluate(({ ipcMain }) => {
+    globalThis.__sidebarReorderBarriers?.restore?.();
+    const state = {
+      saves: 0,
+      reads: 0,
+      trace: [],
+      releaseSave: () => {},
+      releaseReads: () => {},
+      restore: () => {},
+    };
+    const saveGate = new Promise((resolve) => {
+      state.releaseSave = resolve;
+    });
+    const readGate = new Promise((resolve) => {
+      state.releaseReads = resolve;
+    });
+    const restores = [];
+    const overrideInvoke = (channel, wrapper) => {
+      const original = ipcMain._invokeHandlers?.get(channel);
+      if (typeof original !== 'function') {
+        throw new Error(`Missing sidebar test handler ${channel}`);
+      }
+      const wrapped = (event, ...args) => wrapper(original, event, ...args);
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, wrapped);
+      const installed = ipcMain._invokeHandlers?.get(channel);
+      let restored = false;
+      return () => {
+        if (restored) return;
+        restored = true;
+        if (ipcMain._invokeHandlers?.get(channel) === installed) {
+          ipcMain.removeHandler(channel);
+          ipcMain.handle(channel, original);
+        }
+      };
+    };
+    try {
+      for (const channel of [
+        'sidebar-item-groups:move-item',
+        'work-entries:list',
+        'projects:load',
+        'desktop:session-snapshot',
+      ]) {
+        restores.push(
+          overrideInvoke(channel, async (forward, event, ...args) => {
+            state.trace.push({ channel, stage: 'start', at: Date.now() });
+            if (channel === 'sidebar-item-groups:move-item') {
+              state.saves += 1;
+              await saveGate;
+            } else if (state.saves > 0) {
+              state.reads += 1;
+              await readGate;
+            }
+            const result = await forward(event, ...args);
+            state.trace.push({ channel, stage: 'end', at: Date.now() });
+            return result;
+          }),
+        );
+      }
+    } catch (error) {
+      state.releaseSave();
+      state.releaseReads();
+      for (const restore of restores.reverse()) {
+        try {
+          restore();
+        } catch {
+          // Best-effort rollback on partial install failure.
+        }
+      }
+      throw error;
+    }
+    let restoredAll = false;
+    state.restore = () => {
+      if (restoredAll) return;
+      restoredAll = true;
+      state.releaseSave();
+      state.releaseReads();
+      for (const restore of [...restores].reverse()) {
+        restore();
+      }
+      if (globalThis.__sidebarReorderBarriers === state) {
+        delete globalThis.__sidebarReorderBarriers;
+      }
+    };
+    globalThis.__sidebarReorderBarriers = state;
+  });
+}
+
+export async function releaseSidebarReorderBarriers(electronApp) {
+  await electronApp.evaluate(() =>
+    globalThis.__sidebarReorderBarriers?.restore(),
+  );
 }

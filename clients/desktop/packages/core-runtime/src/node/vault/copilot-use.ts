@@ -4,6 +4,7 @@ import { canonicalCopilotJson as canonical } from './repository/copilot-authorit
 import type { MigrationFamilyPorts } from './migration-ports';
 import type { VaultSecretPin } from '../../vault/contracts';
 
+/** Structural trusted seam. No recipient dependency and no consumer wire capability. */
 export interface CopilotUseBinding {
   readonly head: {
     readonly epoch: string;
@@ -28,9 +29,11 @@ export interface CopilotUseCompletion {
   readonly providerSuccess: true;
   readonly admittedCompletion: true;
 }
+/** A fresh supported model-discovery operation is required on each verification attempt. */
 export function createCopilotMigrationUse(options: {
   state: CopilotPilotState;
   current(): boolean;
+  /** Bind the fresh supported operation's existing audience to this request. */
   discoverModels(
     operationId: string,
     completed: (evidence: CopilotUseCompletion) => void,

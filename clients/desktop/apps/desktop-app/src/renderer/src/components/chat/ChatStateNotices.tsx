@@ -1,37 +1,18 @@
 import { useState, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import {
-  ComposerNoticeRank,
-  Notice,
-  NoticeButton,
-} from '@canopy/ui-shared/components';
-import { usePanelVisible } from '@canopy/ui-app/panel-contexts';
-import { usePanelHostState } from '@/lib/panels/panel-host-context';
-import { ActionFailureBanner } from '@/components/shared/ActionFailureBanner';
+import { Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
-import {
-  hasOpenQueuedEdit,
-  moveUnsavedHookChat,
-} from '@/lib/moveUnsavedHookChat';
-import { chatFailurePlace } from '@/stores/actionFailureStore';
-import { useChatStore, useChatTabRenderState } from '@/stores/chatStore';
-import { useUnsavedChatCopy } from '@/lib/unsavedChats';
+import { useChatStore } from '@/stores/chatStore';
 import { reopenPairedSession } from '@/stores/chat/paired-computer';
 import { chatStateNoticeShowsInChat } from '@/stores/chat/chat-state-notices';
-import { pendingTabCreation } from '@/stores/chat/pending-tab-creation';
 import {
   pairedComputerConnectionForProject,
   usePairedComputerConnectionStore,
   type PairedComputerConnectionEntry,
 } from '@/stores/chat/paired-computer/connection-store';
 import {
-  CHAT_CREATE_FAILED_TITLE,
-  UNSAVED_CHAT_IN_WINDOW_NOTICE,
-  UNSAVED_CHAT_KEPT_NOTICE,
-  UNSAVED_CHAT_NOT_KEPT_NOTICE,
   CHAT_STATE_COMMAND_FAILED_TITLE,
   CHAT_STATE_CONFLICT_TITLE,
   CHAT_STATE_UNCONFIRMED_TITLE,
@@ -46,6 +27,11 @@ function pairedConnectionBanner(
 ): {
   readonly intent: 'neutral' | 'attention';
   readonly message: string;
+  /**
+   * Whether the chat can't proceed until it clears. A first connect or a
+   * reconnect in progress is passing news, so it ranks as status instead of
+   * hiding every other notice and dropping failures.
+   */
   readonly stopsChat: boolean;
 } | null {
   if (entry === undefined) return null;
@@ -106,87 +92,31 @@ function pairedConnectionBanner(
   }
 }
 
-function UnsavedHookChatNotice({
-  save,
-  ...target
-}: {
-  save: 'failed' | 'refused';
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-}): JSX.Element {
-  const [moving, setMoving] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  const editing = useChatTabRenderState(
-    target,
-    ({ tab }) => tab !== undefined && hasOpenQueuedEdit(tab),
-  );
-  const move = (): void => {
-    setMoving(true);
-    setProblem(null);
-    void moveUnsavedHookChat(target)
-      .then((outcome) => {
-        if (outcome === 'sending')
-          setProblem(
-            'A message is still being sent. Move this chat when that ends.',
-          );
-      })
-      .catch((error: unknown) => {
-        reportClientAppError(error, { source: 'chat.move_unsaved_hook_chat' });
-        setProblem(
-          "Couldn't copy the attached files. Remove them, then move your message.",
-        );
-      })
-      .finally(() => setMoving(false));
-  };
-  const saveAgain = (): void => {
-    void pendingTabCreation(target.projectId, target.worktreeId, target.chatId);
-  };
-  return (
-    <Notice
-      intent="attention"
-      announcement="assertive"
-      composerRank="chat-change-failed"
-      data-testid="chat-state-unsaved-hook-chat-notice"
-      title="Couldn't save this chat"
-      actions={
-        <>
-          {save === 'failed' && (
-            <NoticeButton
-              variant="primary"
-              data-testid="chat-state-save-hook-chat-again"
-              disabled={moving}
-              onClick={saveAgain}
-            >
-              {CHAT_STATE_REFRESH_RETRY_LABEL}
-            </NoticeButton>
-          )}
-          <NoticeButton
-            variant={save === 'failed' ? 'secondary' : 'primary'}
-            data-testid="chat-state-move-to-new-chat"
-            busy={moving}
-            busyLabel="Moving…"
-            disabled={editing}
-            onClick={move}
-          >
-            Move to new chat
-          </NoticeButton>
-        </>
-      }
-    >
-      {editing
-        ? 'Save or cancel your edit before you move this chat.'
-        : (problem ??
-          (save === 'failed'
-            ? 'Your message is still here.'
-            : 'Your message is still here. Move it to a new chat to send it.'))}
-    </Notice>
-  );
-}
-
+/**
+ * Revisioned chat-state recovery treatments (frontend plan, "Required UI
+ * Behavior"), as members of the composer's notice stack. Renders nothing in
+ * the normal live path:
+ *
+ * - While a delta gap forces a one-shot snapshot refresh, the last good
+ *   transcript stays visible above and this shows the refreshing toast.
+ * - When a paired computer disconnects or reconnects, a status notice keeps
+ *   the last transcript visible until live state resumes.
+ * - When the refresh fails, an inline error keeps the last transcript and
+ *   offers an explicit Retry (destructive commands are never auto-retried).
+ * - Stale-conflict and non-conflict command failures surface their approved
+ *   copy as a dismissible notice. A failure scoped to one chat shows only
+ *   under that chat.
+ *
+ * Every treatment is a ranked shared `Notice` with no wrapper, so the
+ * composer's `ComposerNoticeStack` owns their spacing and shape and its
+ * one-notice slot decides which shows. Mount it once per chat surface: in
+ * `ChatInput`'s stack, or `ChatContent`'s fallback stack when no composer
+ * renders.
+ */
 export interface ChatStateNoticesProps {
   projectId: string;
   worktreeId: string;
+  /** The chat on screen; a failure scoped to another chat is not shown. */
   chatId?: string;
 }
 
@@ -197,26 +127,9 @@ export function ChatStateNotices({
 }: ChatStateNoticesProps): JSX.Element {
   const key = `${projectId}/${worktreeId}`;
   const isPaired = isPairedComputerId(projectId);
-  const { phase, firstReadFailed } = useChatStore(
-    useShallow((s) => {
-      const sync = s.chatStateSync?.[key];
-      return {
-        phase: sync?.phase,
-        firstReadFailed:
-          sync?.phase === 'refresh_error' && sync.revision === null,
-      };
-    }),
-  );
-  const waitingForCreation = useChatTabRenderState(
-    firstReadFailed && chatId ? { projectId, worktreeId, chatId } : null,
-    ({ tab }) => tab?.pendingInitialCreation === true,
-  );
-  const hookTabSave = useChatTabRenderState(
-    chatId ? { projectId, worktreeId, chatId } : null,
-    ({ tab }) => tab?.hookTabSave,
-  );
-  const unsavedCopy = useUnsavedChatCopy(chatId);
-  const copyMissing = unsavedCopy === 'missing';
+  // Optional-chained: host surfaces render these notices unconditionally,
+  // and partial store doubles in tests may omit the revisioned slice.
+  const phase = useChatStore((s) => s.chatStateSync?.[key]?.phase);
   const storedNotice = useChatStore(
     useShallow((s) => s.chatStateNotices?.[key]),
   );
@@ -234,10 +147,8 @@ export function ChatStateNotices({
     ? pairedConnectionBanner(pairedConnection)
     : null;
 
-  const hostVisible = usePanelHostState().visible !== false;
-  const panelVisible = usePanelVisible();
-
   const showRefreshing = phase === 'refreshing';
+  // The close icon hides this failure; the next failed refresh shows it again.
   const [refreshErrorDismissedFor, setRefreshErrorDismissedFor] = useState<
     string | null
   >(null);
@@ -263,6 +174,8 @@ export function ChatStateNotices({
         }
       : null,
   );
+  // The person's own click, the only way back into a paired session its
+  // computer ended (CAN-8711): it reads the scope again, tracked or not.
   const reconnectAndRetry = (): void => {
     reopenPairedSession(projectId);
     retryChatStateRefresh(projectId, worktreeId);
@@ -316,11 +229,7 @@ export function ChatStateNotices({
           intent="destructive"
           composerRank="chat-refresh-error"
           data-testid="chat-state-refresh-error"
-          title={
-            waitingForCreation
-              ? CHAT_CREATE_FAILED_TITLE
-              : CHAT_STATE_REFRESH_ERROR_HEADING
-          }
+          title={CHAT_STATE_REFRESH_ERROR_HEADING}
           onDismiss={(): void => setRefreshErrorDismissedFor(key)}
           dismissTestId="chat-state-refresh-error-dismiss"
           actions={
@@ -333,43 +242,12 @@ export function ChatStateNotices({
             </NoticeButton>
           }
         >
-          {waitingForCreation
-            ? copyMissing
-              ? UNSAVED_CHAT_NOT_KEPT_NOTICE
-              : unsavedCopy === 'kept'
-                ? UNSAVED_CHAT_KEPT_NOTICE
-                : UNSAVED_CHAT_IN_WINDOW_NOTICE
-            : CHAT_STATE_REFRESH_ERROR_HELPER}
+          {CHAT_STATE_REFRESH_ERROR_HELPER}
         </Notice>
       )}
-      {copyMissing && !(showRefreshError && waitingForCreation) && (
-        <Notice
-          intent="attention"
-          composerRank="draft-save-failed"
-          data-testid="unsaved-chat-not-kept"
-          title={CHAT_CREATE_FAILED_TITLE}
-        >
-          {UNSAVED_CHAT_NOT_KEPT_NOTICE}
-        </Notice>
-      )}
-      {chatId !== undefined && (
-        <ComposerNoticeRank kind="action-failed">
-          <ActionFailureBanner
-            place={chatFailurePlace({ projectId, worktreeId, chatId })}
-            shown={hostVisible && panelVisible}
-          />
-        </ComposerNoticeRank>
-      )}
-      {(hookTabSave === 'failed' || hookTabSave === 'refused') &&
-        chatId !== undefined && (
-          <UnsavedHookChatNotice
-            save={hookTabSave}
-            projectId={projectId}
-            worktreeId={worktreeId}
-            chatId={chatId}
-          />
-        )}
       {notice && notice.kind === 'unavailable' && (
+        // A change this chat's backend doesn't serve (CAN-6646): nothing
+        // failed, so it says what isn't available and clears by itself.
         <Notice
           intent="neutral"
           role="status"
@@ -385,6 +263,8 @@ export function ChatStateNotices({
       {notice && notice.kind !== 'unavailable' && (
         <Notice
           intent="attention"
+          // A rejected or failed change is interrupted news, so it is announced
+          // assertively even though it uses the attention look.
           announcement="assertive"
           composerRank="chat-change-failed"
           data-testid={
@@ -406,6 +286,8 @@ export function ChatStateNotices({
           dismissTestId="chat-state-notice-dismiss"
         >
           {isPaired ? (
+            // A paired computer's own words can name its files and account:
+            // kept out of session replay, under the recorded title (CAN-8345).
             <span className={POSTHOG_REPLAY_BLOCK_CLASS}>{notice.message}</span>
           ) : (
             notice.message

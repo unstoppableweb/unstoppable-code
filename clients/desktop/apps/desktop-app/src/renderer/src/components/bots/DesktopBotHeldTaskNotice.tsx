@@ -7,6 +7,12 @@ import {
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatSidebarStore } from '@/stores/chatSidebarStore';
 
+/**
+ * CAN-10290: the one quiet line at the top of a held Bot task's chat, while
+ * main holds the task for a free slot. Renders nothing otherwise, including
+ * while the held tasks can't be read. Change opens the Bot's settings at
+ * Work at once, in the Bot page's current layout.
+ */
 export function DesktopBotHeldTaskNotice({
   projectId,
   worktreeId,
@@ -16,6 +22,9 @@ export function DesktopBotHeldTaskNotice({
 }): JSX.Element | null {
   const held = useBotHeldTask({ projectId, taskId: worktreeId });
   const refresh = useBotHeldTasksRefresh();
+  // A chat of the held task started here (a person's message, or the held
+  // send landing): main no longer lists it as waiting, but that changes no
+  // held row, so ask once rather than wait for the next notice.
   const started = useChatSidebarStore(
     (state) =>
       held !== null &&

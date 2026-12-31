@@ -35,8 +35,18 @@ import type {
 } from './pipeline-agent-owners';
 import { ledgerContainerKey, type LedgerBoundScope } from './scope-bindings';
 
+/*
+ * The actor directory registers actors in each ledger (the local user "You",
+ * the calling binding's actor and the container's chats) and caches their
+ * references. It also owns owner eligibility: who may be assigned, the tokens
+ * that prove a picker offered that choice recently, and the admission fence
+ * that keeps a token check and its commit together.
+ */
+
+/** Store origin key of the local user actor, the same in every ledger. */
 export const LEDGER_USER_ACTOR_ORIGIN_KEY = 'user:local';
 export const LEDGER_USER_ACTOR_DISPLAY_NAME = 'You';
+/** How long an owner eligibility token stays valid. */
 export const LEDGER_ELIGIBILITY_TOKEN_LIFETIME_MS = 10 * 60 * 1_000;
 
 const TOKEN_VERSION = 'v1';
@@ -46,6 +56,7 @@ const OWNER_CURSOR_VERSION = 1;
 const CHAT_ORIGIN_PREFIX = 'chat:';
 const DELEGATE_ORIGIN_PREFIX = 'managed_delegation:';
 const PIPELINE_AGENT_ORIGIN_PREFIX = 'pipeline_agent:';
+/** Mirrors `validateId`: persisted workspace, worktree and entry IDs. */
 const SAFE_CONTAINER_ID = /^[a-z0-9][a-z0-9-]*$/;
 
 const DEFAULT_DISPLAY_NAMES: { readonly [Kind in LedgerActorKind]: string } = {
@@ -57,6 +68,11 @@ const DEFAULT_DISPLAY_NAMES: { readonly [Kind in LedgerActorKind]: string } = {
   ledger_sidecar: 'Feed sidecar',
 };
 
+/**
+ * The store origin key of a host actor: `<kind>:<host key>`, so a chat ID and
+ * a pipeline session ID can never collide. Every user-kind actor is the one
+ * local user, `user:local`.
+ */
 export function ledgerActorOriginKey(actor: {
   readonly kind: LedgerActorKind;
   readonly originKey: string;
@@ -66,17 +82,26 @@ export function ledgerActorOriginKey(actor: {
     : `${actor.kind}:${actor.originKey}`;
 }
 
+/** A nondeleted, nonarchived persisted chat in a container. */
 export interface LedgerLiveChat {
   readonly chatId: string;
+  /** The chat's name as people see it (see `chatDisplayLabel`); may be empty. */
   readonly title: string;
+  /** Orders owner candidates; null when unknown. */
   readonly createdAt: string | null;
+  /** Latest persisted message time, absent when the chat has no messages. */
   readonly lastActivityAt?: string;
 }
 
+/** Lists a container's live chats, idle ones included. */
 export type LedgerChatLivenessSource = (
   container: LedgerContainer,
 ) => Promise<readonly LedgerLiveChat[]>;
 
+/**
+ * The chat-state scope of a container: an entry ID fills the worktree slot.
+ * Null for a global (workflow) Ledger, which has no chats.
+ */
 function chatScopeOf(container: LedgerContainer): {
   projectId: string;
   worktreeId: string;
@@ -102,6 +127,13 @@ function chatScopeOf(container: LedgerContainer): {
   }
 }
 
+/**
+ * The container's live chats from canonical chat state. Only metadata is
+ * read: no transcript is selected. Archived chats are not live tabs, deleted
+ * ones are gone, and file tabs are not chats. Each chat is named as its tab
+ * and the archived chat list name it: its generated name before the one it
+ * was created with.
+ */
 export async function readLedgerContainerLiveChats(
   container: LedgerContainer,
 ): Promise<LedgerLiveChat[]> {
@@ -118,6 +150,7 @@ export async function readLedgerContainerLiveChats(
   return tabs.tabs
     .filter((tab) => tab.kind !== 'file')
     .map((tab): LedgerLiveChat => {
+      // Metadata only: the compatibility read may leave `messages` unloaded.
       const lastMessageAt = tab.transcript?.lastMessageAt;
       const lastActivityAt =
         typeof lastMessageAt === 'number' && Number.isFinite(lastMessageAt)
@@ -125,6 +158,7 @@ export async function readLedgerContainerLiveChats(
           : undefined;
       return {
         chatId: tab.id,
+        // An unnamed chat falls back to the Ledger's default name for chats.
         title: chatDisplayLabel({
           title: tab.title,
           customTitle: tab.customTitle,
@@ -137,30 +171,49 @@ export async function readLedgerContainerLiveChats(
     });
 }
 
+/** Invalidates outstanding owner eligibility tokens. */
 export interface LedgerOwnerEligibilityTarget {
   readonly container: LedgerContainer;
+  /**
+   * One actor, by kind and host key (for a chat, its persisted chat ID). Omit
+   * to cover every actor in the container.
+   */
   readonly actor?: {
     readonly kind: LedgerActorKind;
     readonly originKey: string;
   };
 }
 
+/** What an eligibility token vouches for. */
 export interface LedgerEligibilityClaim {
   readonly ledgerId: string;
   readonly actorId: string;
   readonly container: LedgerContainer;
+  /** The actor's store origin key. */
   readonly originKey: string;
+  /**
+   * A managed delegate's run generation when the token was issued, so a
+   * token goes stale once the delegate is continued. Absent for other actors.
+   */
   readonly runGeneration?: number;
+  /**
+   * A paused pipeline agent's checkpoint and its execution's lifecycle
+   * generation when the token was issued, so a token goes stale once the
+   * execution resumes, pauses again or is cancelled. Absent for other actors.
+   */
   readonly checkpoint?: LedgerPipelineAgentCheckpoint;
+  /** A new delegate token is valid only for the chat/delegate that spawned it. */
   readonly delegateOwner?: LedgerDelegateLineageOwner;
 }
 
+/** The checkpoint a paused pipeline agent's eligibility is bound to. */
 export interface LedgerPipelineAgentCheckpoint {
   readonly checkpointId: string;
   readonly executionGeneration: number;
 }
 
 export interface LedgerOwnerEligibilityOptions {
+  /** Epoch-millisecond clock. */
   readonly now?: () => number;
   readonly tokenLifetimeMs?: number;
 }
@@ -181,9 +234,12 @@ function tokenMacInput(
     'ledger-owner-token',
     claim.ledgerId,
     claim.actorId,
+    // The generation rides in the MAC, not the token text: a token issued
+    // for one run generation fails against any other.
     ...(claim.runGeneration === undefined
       ? []
       : [`run-generation:${String(claim.runGeneration)}`]),
+    // Likewise a paused pipeline agent's checkpoint and execution generation.
     ...(claim.checkpoint === undefined
       ? []
       : [
@@ -201,6 +257,13 @@ function tokenMacInput(
   ].join('\n');
 }
 
+/**
+ * In-memory owner eligibility state. Each actor has an eligibility revision,
+ * and each container a revision covering all of its actors; lifecycle hooks
+ * bump them when a candidate stops being assignable. Tokens are HMACs over the
+ * ledger, the actor, both revisions and a short expiry, keyed by a random
+ * secret held only in memory, so a restart invalidates every token.
+ */
 export class LedgerOwnerEligibility {
   private readonly secret: Buffer = randomBytes(32);
   private readonly now: () => number;
@@ -215,6 +278,7 @@ export class LedgerOwnerEligibility {
       options.tokenLifetimeMs ?? LEDGER_ELIGIBILITY_TOKEN_LIFETIME_MS;
   }
 
+  /** Makes every token issued so far for the target fail its check. */
   invalidate(target: LedgerOwnerEligibilityTarget): void {
     const containerKey = ledgerContainerKey(target.container);
     if (target.actor === undefined) {
@@ -236,6 +300,10 @@ export class LedgerOwnerEligibility {
     return [...fields, this.mac(tokenMacInput(claim, fields))].join('.');
   }
 
+  /**
+   * True when the token was issued here for this claim, has not expired and
+   * both of its revisions are still current.
+   */
   checkToken(claim: LedgerEligibilityClaim, token: string): boolean {
     const parts = token.split('.');
     if (parts.length !== 5) return false;
@@ -264,6 +332,12 @@ export class LedgerOwnerEligibility {
     );
   }
 
+  /**
+   * Runs `fn` while holding the ledger's owner admission fence. Owner-changing
+   * commands hold it from the eligibility check through the commit, and
+   * lifecycle hooks take it before changing eligibility, so a check can never
+   * pass against a candidate whose eligibility is changing.
+   */
   async withAdmission<T>(ledgerId: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.fences.get(ledgerId) ?? Promise.resolve();
     let release: () => void = (): void => undefined;
@@ -281,6 +355,7 @@ export class LedgerOwnerEligibility {
     }
   }
 
+  /** HMAC-SHA256 under the in-memory secret, base64url. */
   mac(input: string): string {
     return createHmac('sha256', this.secret).update(input).digest('base64url');
   }
@@ -308,17 +383,24 @@ export class LedgerOwnerEligibility {
 
 let defaultEligibility: LedgerOwnerEligibility | undefined;
 
+/** The app's owner eligibility state. */
 export function getLedgerOwnerEligibility(): LedgerOwnerEligibility {
   defaultEligibility ??= new LedgerOwnerEligibility();
   return defaultEligibility;
 }
 
+/**
+ * Called by lifecycle hooks when an owner candidate stops being assignable
+ * (a chat archived or deleted, a container archived). Take the ledger's
+ * admission fence first when the change can race an owner commit.
+ */
 export function invalidateLedgerOwnerEligibility(
   target: LedgerOwnerEligibilityTarget,
 ): void {
   getLedgerOwnerEligibility().invalidate(target);
 }
 
+/** Runs `fn` under the ledger's owner admission fence. */
 export function withLedgerOwnerAdmission<T>(
   ledgerId: string,
   fn: () => Promise<T>,
@@ -326,21 +408,34 @@ export function withLedgerOwnerAdmission<T>(
   return getLedgerOwnerEligibility().withAdmission(ledgerId, fn);
 }
 
+/** An assignable owner, with the label and order a picker shows. */
 export interface LedgerOwnerCandidateEntry {
   readonly record: LedgerActorRecord;
+  /** Current label; the record keeps the snapshot from registration. */
   readonly displayName: string;
   readonly sortKey: LedgerOwnerSortKey;
+  /** A managed delegate's current run generation; its token binds it. */
   readonly runGeneration?: number;
+  /** A paused pipeline agent's checkpoint; its token binds it. */
   readonly checkpoint?: LedgerPipelineAgentCheckpoint;
+  /** New delegates are assignable only by the owner named here. */
   readonly delegateOwner?: LedgerDelegateLineageOwner;
+  /** Exactly which pause a paused pipeline agent is, for pickers. */
   readonly pipelineAgent?: LedgerOwnerPipelineAgent;
 }
 
+/**
+ * `[group, createdAt, id]`: "You" first, then chats, retained delegates and
+ * paused pipeline agents, each oldest first.
+ */
 export type LedgerOwnerSortKey = readonly [number, string, string];
 
 export interface LedgerOwnerPageRequest {
+  /** Marks the caller's own candidate with `isSelf`. */
   readonly callerActorId: string;
+  /** Offers the caller's own not-yet-retained delegates only. */
   readonly delegateOwner?: LedgerDelegateLineageOwner;
+  /** Restricts the page to the caller's exact requested delegate, if eligible. */
   readonly delegationId?: string;
   readonly limit?: number;
   readonly cursor?: string;
@@ -351,15 +446,22 @@ export type LedgerOwnerPageResult =
   | { readonly kind: 'cursor_expired' };
 
 export interface LedgerActorDirectoryOptions {
+  /** The store client. Called only when an actor is first needed. */
   readonly store: () => LedgerStoreClient;
   readonly liveChats: LedgerChatLivenessSource;
+  /** Retained managed delegates; none when omitted. */
   readonly liveDelegates?: LedgerDelegateLivenessSource;
+  /** Paused pipeline agents; none when omitted. */
   readonly pipelineAgents?: LedgerPipelineAgentSource;
+  /** Running pipeline and delegate callers, including non-picker actors. */
   readonly callerBindings?: Pick<LedgerCallerBindingRegistry, 'listForScope'>;
+  /** Defaults to the app's eligibility state. */
   readonly eligibility?: LedgerOwnerEligibility;
+  /** Epoch-millisecond clock for owner cursors. */
   readonly now?: () => number;
 }
 
+/** The scope fields required for read-only actor labels and host resolution. */
 export type LedgerActorReadScope = Pick<
   LedgerBoundScope,
   'ledgerId' | 'container' | 'containerCreatedAt'
@@ -384,6 +486,7 @@ function actorCacheKey(ledgerId: string, key: string): string {
   return `${ledgerId}\u0000${key}`;
 }
 
+/** Plain, frozen copy of a record that crossed the storage worker boundary. */
 function copyActorRecord(record: LedgerActorRecord): LedgerActorRecord {
   return Object.freeze({
     actor: Object.freeze({
@@ -412,6 +515,11 @@ function uniqueLiveChats(chats: readonly LedgerLiveChat[]): LedgerLiveChat[] {
   });
 }
 
+/**
+ * A delegate actor's delegation and the chat its tree started from, from its
+ * live binding or else this device's delegation records; null when neither
+ * knows it.
+ */
 function delegateLineage(
   record: LedgerActorRecord,
   bindings: readonly LedgerCallerBinding[],
@@ -464,6 +572,11 @@ function latestBindingForActor(
   return latest;
 }
 
+/**
+ * Exactly which pause a paused agent is, as owner pickers show it. A pause
+ * time that is not a Ledger timestamp is left out, and a locator the
+ * contract would reject is not offered at all rather than failing the page.
+ */
 function pipelineAgentLocator(agent: LedgerPausedPipelineAgent): {
   readonly pipelineAgent?: LedgerOwnerPipelineAgent;
 } {
@@ -486,6 +599,10 @@ function pipelineAgentLocator(agent: LedgerPausedPipelineAgent): {
   return withoutTime.success ? { pipelineAgent: withoutTime.data } : {};
 }
 
+/**
+ * The delegates that are selectable: well-formed, one row per delegation, and
+ * belonging to a live chat of the container (the parent scope).
+ */
 function selectableDelegates(
   delegates: readonly LedgerLiveDelegate[],
   liveChats: readonly LedgerLiveChat[],
@@ -507,6 +624,19 @@ function selectableDelegates(
   });
 }
 
+/**
+ * Registers and caches the actors of each ledger, and decides who may own an
+ * entry. Registration is idempotent in the store, so concurrent and repeated
+ * uses are safe; this cache only saves the round trips. Nothing touches
+ * storage until an actor is first needed.
+ *
+ * Owner candidates are "You" (always selectable, LD04), the container's live
+ * chats, idle ones included, the retained managed delegates of those chats
+ * that can still accept a continuation, and the pipeline agents paused on a
+ * checkpoint their session resumes. A delegate's token binds its run
+ * generation and a paused agent's its checkpoint and execution generation,
+ * so continuing, resuming, cancelling or releasing makes the token stale.
+ */
 export class LedgerActorDirectory {
   readonly eligibility: LedgerOwnerEligibility;
   private readonly options: LedgerActorDirectoryOptions;
@@ -522,6 +652,7 @@ export class LedgerActorDirectory {
     this.now = options.now ?? ((): number => Date.now());
   }
 
+  /** The local user actor ("You") of a ledger. */
   ensureUser(scope: LedgerBoundScope): Promise<LedgerActorRecord> {
     return this.ensureRegistered(
       scope,
@@ -531,6 +662,10 @@ export class LedgerActorDirectory {
     );
   }
 
+  /**
+   * The actor a caller binding speaks for, registering "You" in the ledger
+   * as well. A user-kind binding is the local user.
+   */
   async ensureCaller(
     scope: LedgerBoundScope,
     actor: Readonly<LedgerCallerActor>,
@@ -540,6 +675,11 @@ export class LedgerActorDirectory {
     return this.ensureHostActor(scope, actor);
   }
 
+  /**
+   * The actor a caller binding speaks for, when the ledger already holds it,
+   * looked up without registering anything: for reads of a database this
+   * build may only read. Null when the ledger has no such actor.
+   */
   async findCaller(
     scope: LedgerBoundScope,
     actor: Readonly<LedgerCallerActor>,
@@ -556,6 +696,11 @@ export class LedgerActorDirectory {
     return found === undefined ? null : copyActorRecord(found);
   }
 
+  /**
+   * A host actor by kind and host key, such as the chat or delegate that
+   * spawned a managed delegate, registered under `displayName` on first use.
+   * An actor the ledger already knows keeps the name it was registered with.
+   */
   ensureHostActor(
     scope: LedgerBoundScope,
     actor: Readonly<LedgerCallerActor>,
@@ -569,6 +714,7 @@ export class LedgerActorDirectory {
     );
   }
 
+  /** The actor of a persisted chat. */
   ensureChat(
     scope: LedgerBoundScope,
     chat: LedgerLiveChat,
@@ -581,6 +727,7 @@ export class LedgerActorDirectory {
     );
   }
 
+  /** An actor registered in this ledger, or null; never another ledger's. */
   async findActor(
     scope: LedgerBoundScope,
     actorId: string,
@@ -613,6 +760,13 @@ export class LedgerActorDirectory {
     });
   }
 
+  /**
+   * The labels of the actors a read names, in the order first named. Reads
+   * the ledger's actors at most once, when any is not cached; an ID the
+   * ledger does not know gets no label. Referenced chats take their current
+   * names from canonical metadata, independently of the owner picker. The
+   * registered snapshot remains the fallback and the name other devices see.
+   */
   async labelsFor(
     scope: LedgerActorReadScope,
     actorIds: readonly string[],
@@ -647,6 +801,11 @@ export class LedgerActorDirectory {
     });
   }
 
+  /**
+   * Read labels and this-device hosts for a Feed work page. Unlike owner
+   * eligibility, host lookup includes running pipeline/delegate bindings;
+   * neither path registers actors or changes their eligibility.
+   */
   async workViewFor(
     scope: LedgerActorReadScope,
     actorIds: readonly string[],
@@ -700,6 +859,7 @@ export class LedgerActorDirectory {
             ? record.displayName
             : toLedgerDisplayName(chatName, record.displayName),
       });
+      // A global (workflow) Ledger has no chats or task to host its actors.
       if (chatScope === null) continue;
       const { projectId, worktreeId } = chatScope;
 
@@ -766,6 +926,10 @@ export class LedgerActorDirectory {
     return { actors, actorHosts };
   }
 
+  /**
+   * Every assignable owner, in picker order, registering chats and delegates
+   * as needed.
+   */
   async listOwnerCandidates(
     scope: LedgerBoundScope,
     delegateOwner?: LedgerDelegateLineageOwner,
@@ -882,6 +1046,11 @@ export class LedgerActorDirectory {
     ];
   }
 
+  /**
+   * One page of owner candidates, each with a fresh eligibility token. The
+   * cursor is signed and bound to the ledger; a tampered, foreign or expired
+   * cursor is refused.
+   */
   async pageOwnerCandidates(
     scope: LedgerBoundScope,
     request: LedgerOwnerPageRequest,
@@ -915,21 +1084,23 @@ export class LedgerActorDirectory {
     return {
       kind: 'page',
       page: {
-        candidates: page.map((candidate): LedgerOwnerCandidate => ({
-          actor: candidate.record.actor,
-          displayName: candidate.displayName,
-          eligibilityToken: this.issueEligibilityToken(
-            scope,
-            candidate.record,
-            candidate.runGeneration,
-            candidate.checkpoint,
-            candidate.delegateOwner,
-          ),
-          isSelf: candidate.record.actor.actorId === request.callerActorId,
-          ...(candidate.pipelineAgent === undefined
-            ? {}
-            : { pipelineAgent: candidate.pipelineAgent }),
-        })),
+        candidates: page.map(
+          (candidate): LedgerOwnerCandidate => ({
+            actor: candidate.record.actor,
+            displayName: candidate.displayName,
+            eligibilityToken: this.issueEligibilityToken(
+              scope,
+              candidate.record,
+              candidate.runGeneration,
+              candidate.checkpoint,
+              candidate.delegateOwner,
+            ),
+            isSelf: candidate.record.actor.actorId === request.callerActorId,
+            ...(candidate.pipelineAgent === undefined
+              ? {}
+              : { pipelineAgent: candidate.pipelineAgent }),
+          }),
+        ),
         nextCursor:
           request.delegationId === undefined &&
           remaining.length > limit &&
@@ -940,6 +1111,11 @@ export class LedgerActorDirectory {
     };
   }
 
+  /**
+   * A token for an owner candidate; a managed delegate's binds the run
+   * generation it was listed at, and a paused pipeline agent's its
+   * checkpoint and execution generation.
+   */
   issueEligibilityToken(
     scope: LedgerBoundScope,
     owner: LedgerActorRecord,
@@ -952,6 +1128,12 @@ export class LedgerActorDirectory {
     );
   }
 
+  /**
+   * True when the token is valid and current for this owner and the owner is
+   * still assignable. A managed delegate must still be retained at the run
+   * generation the token was issued for. Call it under the ledger's
+   * admission fence and commit before releasing it.
+   */
   async verifyOwnerEligibility(
     scope: LedgerBoundScope,
     owner: LedgerActorRecord,
@@ -1009,6 +1191,12 @@ export class LedgerActorDirectory {
     return this.eligibility.withAdmission(ledgerId, fn);
   }
 
+  /**
+   * Runs `fn` under the lifecycle admission fence of a paused pipeline
+   * agent's execution, shared with its resume and cancellation, so the agent
+   * cannot start running between an owner check and its commit. Other owners
+   * need no fence beyond the ledger's.
+   */
   withOwnerLifecycleAdmission<T>(
     owner: LedgerActorRecord,
     fn: () => Promise<T>,
@@ -1029,6 +1217,11 @@ export class LedgerActorDirectory {
       : source.withAdmission(agent.executionId, fn);
   }
 
+  /**
+   * Forgets every cached actor of a ledger, registered or still registering,
+   * so the next use asks the store again. Scope lifecycle changes call it
+   * once a scope was purged or moved to another container.
+   */
   forgetLedger(ledgerId: string): void {
     const prefix = actorCacheKey(ledgerId, '');
     this.registrations.forEach((_registration, key): void => {
@@ -1039,6 +1232,10 @@ export class LedgerActorDirectory {
     });
   }
 
+  /**
+   * The delegate an owner record names, while it is still selectable:
+   * reported by the delegation host and belonging to a live chat.
+   */
   private async retainedDelegate(
     scope: LedgerBoundScope,
     owner: LedgerActorRecord,
@@ -1056,6 +1253,7 @@ export class LedgerActorDirectory {
     );
   }
 
+  /** A new delegate is assignable only for the exact owner that spawned it. */
   private async newDelegateForOwner(
     scope: LedgerBoundScope,
     owner: LedgerActorRecord,
@@ -1078,6 +1276,11 @@ export class LedgerActorDirectory {
     }
   }
 
+  /**
+   * The actors on one root chat's line in this scope: the chat itself and the
+   * delegates whose tree it started, as far as this device knows their root
+   * (live bindings and delegation records). Read-only: registers nothing.
+   */
   async rootChatActorIds(
     scope: LedgerActorReadScope,
     chatId: string,
@@ -1111,6 +1314,7 @@ export class LedgerActorDirectory {
     return actorIds;
   }
 
+  /** Resolves durable delegation IDs only through their local-ledger origins. */
   async managedDelegationActorIds(
     scope: LedgerActorReadScope,
     delegationIds: readonly string[],
@@ -1137,6 +1341,7 @@ export class LedgerActorDirectory {
     );
   }
 
+  /** The scope's paused pipeline agents, one row per agent session. */
   private pausedPipelineAgents(
     scope: Pick<LedgerBoundScope, 'container' | 'containerCreatedAt'>,
   ): LedgerPausedPipelineAgent[] {
@@ -1158,6 +1363,7 @@ export class LedgerActorDirectory {
     });
   }
 
+  /** The paused agent an owner record names, while it is still paused here. */
   private pausedPipelineAgent(
     scope: LedgerBoundScope,
     owner: LedgerActorRecord,
@@ -1173,6 +1379,10 @@ export class LedgerActorDirectory {
     );
   }
 
+  /**
+   * The container's live chats. A global (workflow) Ledger has none: its
+   * owners are the person and its paused pipeline agents.
+   */
   private liveChats(
     container: LedgerContainer,
   ): Promise<readonly LedgerLiveChat[]> {
@@ -1219,6 +1429,7 @@ export class LedgerActorDirectory {
     if (cached !== undefined) return cached;
     const pending = this.register(scope, kind, originKey, displayName);
     this.registrations.set(key, pending);
+    // A failed registration is not cached, so the next use tries again.
     void pending.catch((): void => {
       if (this.registrations.get(key) === pending) {
         this.registrations.delete(key);

@@ -3,13 +3,20 @@ import { createRoot, type Root } from 'react-dom/client';
 
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
 
+/**
+ * A mounted React root for jsdom component tests, with the lookups and user
+ * gestures those tests repeat. `cleanup` unmounts and removes the container.
+ */
 export interface DomHarness {
   readonly container: HTMLElement;
   render(element: ReactElement): void;
   cleanup(): void;
+  /** The first element with `data-testid` anywhere in the document (menus portal out). */
   byTestId(testId: string): HTMLElement;
   queryTestId(testId: string): HTMLElement | null;
+  /** The first element matching `selector` anywhere in the document. */
   select(selector: string): HTMLElement;
+  /** The first button in the document whose accessible name or text is `name`. */
   button(name: string): HTMLButtonElement;
   click(element: Element): void;
   key(element: Element, key: string): void;

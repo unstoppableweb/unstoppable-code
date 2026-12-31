@@ -1,23 +1,22 @@
-import {
-  reportClientAppError,
-  resolveClientAppError,
-} from '@canopy/desktop-instrumentation/client';
+import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { formatWorktreePrepareFailure } from '@canopy/ui-shared';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
-import { hasPrivateChatWork } from './chat/local-refusal';
 import { usePipelineRunsStore } from './pipelineRunsStore';
 import type {
   ProjectsState,
   finalizeCreatedWorktree as FinalizeCreatedWorktree,
   drainPendingTaskBranchNaming as DrainPendingTaskBranchNaming,
   removeTemporaryWorkspaceFromUi as RemoveTemporaryWorkspaceFromUi,
-  discardWorkspaceRepairReservation as DiscardWorkspaceRepairReservation,
 } from './projectsStore';
 import type { RefreshableWorktreeRef } from './projectsStore.diffStats';
 
+/**
+ * A rejected create keeps recognized and structured errors; an unclassified
+ * one gets the authored next step. The rejection transport carries text only,
+ * so no source reason is parsed from it here; setup events carry that reason.
+ */
 function createFailure(appError: AppError): InlineFailure {
   const failure = inlineFailure(
     appError,
@@ -28,27 +27,13 @@ function createFailure(appError: AppError): InlineFailure {
     : failure;
 }
 
-function trackTaskWorktreeCreated(details: {
-  readonly projectType: string;
-  readonly existingBranch: boolean;
-  readonly agentInitiated: boolean;
-  readonly background: boolean;
-}): void {
-  trackProductEvent('Task worktree created', {
-    project_type: details.projectType,
-    existing_branch: details.existingBranch,
-    agent_initiated: details.agentInitiated,
-    background: details.background,
-  });
-}
-
+/** Presentation state only: execution and durable writes keep their existing host routes. */
 export function createWorktreeCreationActions({
   get,
   set,
   finalizeCreatedWorktree,
   drainPendingTaskBranchNaming,
   removeTemporaryWorkspaceFromUi,
-  discardWorkspaceRepairReservation,
   refreshDiffStatsForWorktrees,
 }: {
   get: () => ProjectsState;
@@ -56,7 +41,6 @@ export function createWorktreeCreationActions({
   finalizeCreatedWorktree: typeof FinalizeCreatedWorktree;
   drainPendingTaskBranchNaming: typeof DrainPendingTaskBranchNaming;
   removeTemporaryWorkspaceFromUi: typeof RemoveTemporaryWorkspaceFromUi;
-  discardWorkspaceRepairReservation: typeof DiscardWorkspaceRepairReservation;
   refreshDiffStatsForWorktrees: (
     worktrees: RefreshableWorktreeRef[],
     options?: { skipFetch?: boolean },
@@ -80,29 +64,21 @@ export function createWorktreeCreationActions({
   const finishAttempt = (attempt: { key: string; id: symbol }): void => {
     if (isCurrentAttempt(attempt)) latestAttempts.delete(attempt.key);
   };
-  const refusePrivateMove = (
-    projectId: string,
-    worktreeId: string,
-  ): boolean => {
-    if (!hasPrivateChatWork(projectId, worktreeId)) return false;
-    set({
-      worktreeError: {
-        error:
-          "Couldn't combine worktrees. Finish your drafts and check pending messages in the chats you're moving, then try again.",
-      },
-    });
-    return true;
-  };
   return {
     createWorktree: async (projectId, options) => {
       const item = get().projects.find((p) => p.id === projectId);
       if (!item || item.type === 'cowork') return undefined;
+      // CAN-10391: an agent's create reports to its caller. It takes no
+      // part in the person's attempt slot, so it never clears, replaces or
+      // outdates the person's error card.
       const failureToCaller = options?.failureToCaller;
       const attempt =
         failureToCaller === undefined
           ? beginAttempt(JSON.stringify(['create', projectId]))
           : null;
 
+      // Immediately uncollapse and show loading placeholder; an agent's
+      // create (CAN-9531) leaves a collapsed project collapsed.
       const expanding = get().projects.map((p) => {
         if (p.id !== projectId || options?.background) return p;
         return { ...p, collapsed: false };
@@ -138,21 +114,6 @@ export function createWorktreeCreationActions({
           const doneCreating = new Set(get().creatingWorktreeForProject);
           doneCreating.delete(projectId);
 
-          if (created.needsRepair && options?.onNeedsPerson) {
-            set({ creatingWorktreeForProject: doneCreating });
-            try {
-              await discardWorkspaceRepairReservation(
-                projectId,
-                created.id,
-                get,
-                set,
-              );
-            } catch (error) {
-              reportClientAppError(error);
-            }
-            options.onNeedsPerson('worktree_repair');
-            return undefined;
-          }
           if (created.needsRepair) {
             set({
               creatingWorktreeForProject: doneCreating,
@@ -197,13 +158,6 @@ export function createWorktreeCreationActions({
               eagerChat: !options?.existingBranch,
             },
           );
-          if (finalized)
-            trackTaskWorktreeCreated({
-              projectType: item.type,
-              existingBranch: Boolean(options?.existingBranch),
-              agentInitiated: failureToCaller !== undefined,
-              background: options?.background === true,
-            });
           return finalized
             ? {
                 id: finalized.uuid,
@@ -265,13 +219,6 @@ export function createWorktreeCreationActions({
             eagerChat: !options?.existingBranch,
           },
         );
-        if (finalized)
-          trackTaskWorktreeCreated({
-            projectType: item.type,
-            existingBranch: Boolean(options?.existingBranch),
-            agentInitiated: failureToCaller !== undefined,
-            background: options?.background === true,
-          });
         return finalized
           ? {
               id: finalized.uuid,
@@ -334,6 +281,11 @@ export function createWorktreeCreationActions({
           get,
           set,
         );
+        // A deferred-creation needs-repair detour keeps the chat state for
+        // this worktree id alive through the repair; main releases a turn it
+        // held for the setup. Completing a retained creation also emits
+        // `worktree:git-ready`; a repair without one does not, so kick the
+        // pipeline flush here too. It is idempotent once drained.
         drainPendingTaskBranchNaming(pending.workspaceId, pending.id, get);
         void usePipelineRunsStore
           .getState()
@@ -353,11 +305,6 @@ export function createWorktreeCreationActions({
       }
     },
     combineWorktreeWithWorkspace: async (request) => {
-      if (
-        request.mode === 'temporary' &&
-        refusePrivateMove(request.sourceWorkspaceId, request.sourceWorktreeId)
-      )
-        return undefined;
       const attempt = beginAttempt(
         JSON.stringify([
           'join',
@@ -367,6 +314,8 @@ export function createWorktreeCreationActions({
       );
       try {
         const response = await window.api.combineWorktreeWithWorkspace(request);
+        // Refresh the sidebar so the renderer sees the destination workspace
+        // (and the source worktree's removal, when `removedSourceWorktree`).
         await get().loadProjects({ silent: true });
         removeTemporaryWorkspaceFromUi(
           response.removedTemporaryWorkspaceId,
@@ -398,15 +347,6 @@ export function createWorktreeCreationActions({
       }
     },
     combineWorktreeWithExistingWorktree: async (request) => {
-      if (
-        (request.mode === 'temporary' &&
-          refusePrivateMove(
-            request.sourceWorkspaceId,
-            request.sourceWorktreeId,
-          )) ||
-        refusePrivateMove(request.joinWorkspaceId, request.joinWorktreeId)
-      )
-        return undefined;
       const attempt = beginAttempt(
         JSON.stringify([
           'join',
@@ -417,6 +357,8 @@ export function createWorktreeCreationActions({
       try {
         const response =
           await window.api.combineWorktreeWithExistingWorktree(request);
+        // Refresh the sidebar so the renderer sees the destination workspace
+        // and both consumed worktrees' removal.
         await get().loadProjects({ silent: true });
         removeTemporaryWorkspaceFromUi(
           response.removedTemporaryWorkspaceId,

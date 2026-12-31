@@ -7,6 +7,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Resolve only explicitly imported settings, once, using the launch environment. */
 export async function resolveOpenCodeProviderConfig(
   config: Record<string, unknown> | undefined,
   environment: NodeJS.ProcessEnv,
@@ -60,12 +61,14 @@ export async function resolveOpenCodeProviderConfig(
       }
     } catch {
       signal.throwIfAborted();
+      // Paths and referenced values can contain credentials.
       throw new Error(
         'OpenCode provider settings contain an unreadable file reference.',
       );
     }
   };
   const text = async (value: string): Promise<string> => {
+    // Match the pinned CLI's single env pass followed by a single file pass.
     const expanded = value.replace(
       /\{env:([^}]+)\}/g,
       (_match: string, key: string) =>
@@ -108,6 +111,7 @@ export async function resolveOpenCodeProviderConfig(
   return result;
 }
 
+/** The CLI substitutes raw JSON text before parsing; protect already resolved strings. */
 export function serializeOpenCodeRuntimeConfig(
   config: Record<string, unknown>,
 ): string {

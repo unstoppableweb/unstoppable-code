@@ -4,6 +4,7 @@ import { Notice, NoticeButton } from '../primitives/Notice';
 
 export { OLDER_FORMAT_CHAT_NOTICE_COPY };
 
+/** Takes the composer's place on a read-only cloud chat in the v1 format (CAN-7747). */
 export function OlderFormatChatNotice({
   onCreateChat,
   disabled = false,

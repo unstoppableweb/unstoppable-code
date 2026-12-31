@@ -48,6 +48,11 @@ interface Attempt {
 
 const attempts = new Map<string, Attempt>();
 
+/**
+ * One live desktop call owns its native folder choice and any rollback. When
+ * the daemon call fails after this attempt added a local workspace, `recover`
+ * returns a resumable result for it instead of orphaning it.
+ */
 export async function withMemberProjectAttempt<T>(
   request: CoreOrgProjectMemberMultiRepoCreateParams,
   send: (attemptId: string) => Promise<T>,
@@ -267,6 +272,11 @@ async function resumeOnce(): Promise<void> {
   await resumeSharedMultiRepoInDaemon();
 }
 
+/**
+ * The startup sweep must finish before the daemon resumes accepted work. After
+ * that, every owner reconnect resumes again, so a daemon restart or an owner
+ * epoch lost mid-setup re-drives its accepted creations.
+ */
 export async function resumeDesktopSharedMultiRepoCreations(): Promise<void> {
   if (!resumeOnOwnerOpen) {
     resumeOnOwnerOpen = true;

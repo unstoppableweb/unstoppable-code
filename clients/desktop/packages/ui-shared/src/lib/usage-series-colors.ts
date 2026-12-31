@@ -1,5 +1,6 @@
 import type { CostBillingBasis, CostSource } from '@canopy/protocol/cost-view';
 
+/** One data-viz palette for the context meter, cost bars and breakdowns (approved primitive use, DESIGN.md). */
 export const USAGE_SERIES_COLORS = {
   blue: 'var(--primitive-blue-500)',
   orange: 'var(--primitive-orange-500)',
@@ -10,11 +11,13 @@ export const USAGE_SERIES_COLORS = {
   red: 'var(--primitive-red-500)',
 } as const;
 
+/** Neutral series: plan-covered usage and figures with no dollars. */
 export const USAGE_SERIES_NEUTRALS = {
   secondary: 'var(--fg-secondary)',
   tertiary: 'var(--fg-tertiary)',
 } as const;
 
+/** The context meter's category order, unchanged from the composer popover. */
 export const CONTEXT_SERIES_COLORS: readonly string[] = [
   USAGE_SERIES_COLORS.blue,
   USAGE_SERIES_COLORS.orange,

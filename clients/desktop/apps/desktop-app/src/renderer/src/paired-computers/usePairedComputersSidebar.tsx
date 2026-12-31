@@ -21,7 +21,7 @@ import {
   pairedComputerAddress,
   useRemoteControlStore,
 } from '@/stores/remoteControlStore';
-import { useSidebarProjects } from '@/components/sidebar/sidebar-projects';
+import { useProjectsStore } from '@/stores/projectsStore';
 import { useCanopyCloudAccountId } from '@/hooks/useCanopyCloudConnected';
 import {
   pairedComputerUnavailableReason,
@@ -40,6 +40,14 @@ import {
   type PairedSidebarRows,
 } from './paired-sidebar-rows';
 
+/**
+ * Holds every online paired computer while this window shows this computer
+ * and the one-window switch is on (CAN-7766), and lets them all go when the
+ * switch turns off, the window closes, or a computer goes offline or is
+ * unpaired. Each held computer keeps a windowless session, and so a hidden
+ * bridge window, open on that computer until it is released; connecting on
+ * demand and idle closing are CAN-7771. Mount once, in the app root.
+ */
 export function usePairedComputersSidebarFollower(): void {
   const api = usePairedComputersApi();
   const [follower, setFollower] =
@@ -55,6 +63,8 @@ export function usePairedComputersSidebarFollower(): void {
       setFollower(null);
     };
   }, [api]);
+  // One line per online computer, `<device id>\t<name>`, so the list is
+  // equal while nothing in it changes (device ids hold no tab).
   const online = useRemoteControlStore(
     useShallow((store): string[] =>
       store.state.signedIn
@@ -74,16 +84,35 @@ export function usePairedComputersSidebarFollower(): void {
   }, [follower, online]);
 }
 
+/**
+ * The row overrides of a paired computer's task (CAN-7766): its live status
+ * from that computer's last snapshot, the computer icon, and the
+ * unavailable state while the computer connects or needs an update, when
+ * the status last read is not shown. Each row reads only its own task and
+ * computer, so a status change re-renders that row alone. Undefined for
+ * every other row.
+ */
 const EMPTY_REMOTE_WORKSPACES: ReadonlyMap<string, string> = new Map();
 
+/**
+ * Maps each rendered paired row (`pairedRowWorkspaceKey(workspaceLocalId, localId)`)
+ * to its owning remote workspace id so live status and approval lookups stay
+ * scoped even when two projects on the same paired computer share a task id.
+ */
 const pairedRowRemoteWorkspacesStore = createStore<{
   readonly byRowKey: ReadonlyMap<string, string>;
+  /** Each paired group's project on its own computer (CAN-8093). */
   readonly byGroupId: ReadonlyMap<string, string>;
 }>(() => ({
   byRowKey: EMPTY_REMOTE_WORKSPACES,
   byGroupId: EMPTY_REMOTE_WORKSPACES,
 }));
 
+/**
+ * The project on its own computer that a paired row or group in this
+ * sidebar project belongs to, for an edit that names that computer's ids
+ * (CAN-8093); undefined when the sidebar doesn't list it.
+ */
 export function pairedRemoteWorkspaceId(
   sidebarWorkspaceId: string,
   target: { readonly taskId: string } | { readonly groupId: string },
@@ -181,6 +210,9 @@ export function usePairedWorktreeRowOverrides(
         unavailable: reason !== undefined,
       };
     const done = live.status === 'done';
+    // desktop:session-snapshot reports task-level streaming without per-chat
+    // breakdown, so while a tool approval is waiting we suppress streaming to
+    // match local rows (orange approval dot only, not the Working spinner).
     const effectiveLive = waitingForApproval
       ? { ...live, isStreaming: false, busy: false }
       : live;
@@ -204,7 +236,14 @@ export function usePairedWorktreeRowOverrides(
 
 const NO_FACTS: Readonly<Record<string, PairedComputerLocalProjectFacts>> = {};
 
+/**
+ * This computer's facts for its projects, read from main when the project
+ * list changes and a paired computer is listed. Latest read wins; a failed
+ * read leaves them unread, so projects match by identity only until the
+ * list changes again.
+ */
 function useLocalProjectFacts(
+  /** The project ids, one per line (ids hold no line breaks). */
   projectIdLines: string,
   wanted: boolean,
 ): Readonly<Record<string, PairedComputerLocalProjectFacts>> | null {
@@ -236,6 +275,10 @@ function useLocalProjectFacts(
   return facts;
 }
 
+/**
+ * Which projects only on paired computers are collapsed, in this window
+ * only: nothing about them is saved here, so a restart opens them again.
+ */
 const pairedProjectCollapseStore = createStore<{
   readonly collapsed: ReadonlySet<string>;
 }>(() => ({ collapsed: new Set() }));
@@ -252,9 +295,14 @@ export function setPairedProjectCollapsed(
   pairedProjectCollapseStore.setState({ collapsed: next });
 }
 
+/**
+ * The rows the sidebar adds for paired computers (CAN-7766). Reused while
+ * nothing they are built from changes, so a task status change or a local
+ * sidebar update leaves them, and the list built from them, as they were.
+ */
 export function usePairedSidebarRows(): PairedSidebarRows {
   const computers = useStore(pairedSidebarStore, (state) => state.structures);
-  const localProjects = useSidebarProjects();
+  const localProjects = useProjectsStore((state) => state.projects);
   const projectIdLines = useMemo(
     () => localProjects.map((project) => project.id).join('\n'),
     [localProjects],
@@ -310,6 +358,14 @@ export function usePairedSidebarRows(): PairedSidebarRows {
   );
 }
 
+/**
+ * Collects paired computer device ids that have at least one task row
+ * currently rendered in the sidebar. When `renderedWorktreeKeys` is supplied
+ * by the mounted sidebar surface, it reflects the exact rows on screen
+ * (accounting for Projects collapse, pagination, project collapse, and
+ * expanded/closed Hidden tasks disclosures); otherwise it falls back to
+ * snapshot-level filtering.
+ */
 export function collectVisiblePairedDeviceIds(options: {
   readonly workspaces: readonly SessionViewModel['workspaces'][number][];
   readonly pairedWorktrees: readonly SessionViewModel['worktrees'][number][];
@@ -367,19 +423,33 @@ function hasProjectedTreeTask(
   );
 }
 
+/**
+ * One row for each paired computer the sidebar lists that cannot be reached:
+ * connecting with no projected tree tasks yet, whose tasks list under their
+ * projects once they arrive, or needing an update, whose tasks aren't listed
+ * until it connects again and whose row offers the update (CAN-7770).
+ */
 export interface PairedComputerStatusRowsProps {
+  /**
+   * Paired computer device ids that already have at least one visible task row
+   * in the current sidebar context. When omitted, falls back to checking the
+   * raw snapshot for any tree-layout task.
+   */
   readonly visibleDeviceIds?: ReadonlySet<string>;
 }
 
 export function PairedComputerStatusRows({
   visibleDeviceIds,
 }: PairedComputerStatusRowsProps = {}): JSX.Element | null {
+  // One line per computer, `<device id>\t<status>\t<name>`, so the rows
+  // re-render only when one of these changes, never for a task's status.
   const waiting = useStore(
     pairedSidebarStore,
     useShallow((state) =>
       Array.from(state.computers.values())
         .filter(
           (computer) =>
+            // One that needs an update lists no tasks, only this row.
             computer.status === 'needs-update' ||
             (!(visibleDeviceIds !== undefined
               ? visibleDeviceIds.has(computer.deviceId)

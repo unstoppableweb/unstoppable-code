@@ -13,16 +13,13 @@ import { eagerSeedNewWorktreeCodeGraph } from '../lib/code-graph-eager-seed';
 import { deferCodeGraphRefreshUntilPostCreateSetup } from '../lib/code-graph-scheduler';
 import {
   createDaemonWorktreeCreateRoute,
-  DESKTOP_WORKTREE_CREATE_CLIENT_ID,
   registerDaemonWorktreeCreateRoute,
   type DaemonWorktreeCreateClient,
 } from '../lib/daemon-worktree-create-route';
-import { followDeferredWorktreeSetup } from '../lib/deferred-worktree-setup';
 import { resolveProjectHooks, toHookOverrides } from '../lib/hook-resolver';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getWorktreeDir } from '../lib/paths';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { resolveProjectReferenceRepoPath } from '../lib/project-reference-repo';
 import {
   resolveProjectScripts,
   toScriptOverrides,
@@ -30,16 +27,13 @@ import {
 import {
   readWorkspaceConfigDetailed,
   readWorkspaceWorktrees,
-  readWorkspaceWorktreesUnlocked,
 } from '../lib/workspace-persistence';
 import { publishSidebarItemGroupsChangedElsewhere } from '../lib/sidebar-item-groups';
 import { publishWorktreeGitReady } from '../lib/worktree-git-ready-hooks';
-import { beginWorktreeGitSetup } from '../lib/worktree-git-setup';
 import {
   publishWorktreeListWrite,
   type WorktreeMembershipRow,
 } from '../lib/worktree-lifecycle-signals';
-import { runWorktreeSetupScriptOnce } from '../lib/worktree-setup-script-claim';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { panelLayoutModePersistenceStore } from '../panels/layout-mode-persistence';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
@@ -49,6 +43,8 @@ import {
   workspaceMainSession,
 } from './electron-daemon-workspace-metadata-access';
 import { markDesktopW5ReadCacheDirty } from './w5-read-cache-server';
+
+const WORKTREE_CREATE_CLIENT_ID = 'electron-main:worktree-create';
 
 async function readExistingWorktreeNames(
   workspaceId: string,
@@ -73,16 +69,13 @@ async function readMembershipRows(
 
 async function resolveSingleRepoEffective(
   workspaceId: string,
-  worktreeId?: string,
+  worktreeId: string,
 ): Promise<WorktreeEffectiveOverrides | undefined> {
   const { config, authority } = await readWorkspaceConfigDetailed(workspaceId);
   if (authority !== 'ok' || config.type !== 'single-repo' || !config.repoPath) {
     return undefined;
   }
-  const worktreePath =
-    worktreeId === undefined
-      ? await resolveProjectReferenceRepoPath(config.repoPath)
-      : getWorktreeDir(workspaceId, worktreeId);
+  const worktreePath = getWorktreeDir(workspaceId, worktreeId);
   const [resolvedScripts, resolvedHooks] = await Promise.all([
     resolveProjectScripts(
       { repoPath: config.repoPath, scripts: config.scripts },
@@ -104,17 +97,21 @@ async function resolveSingleRepoEffective(
   };
 }
 
+/**
+ * Registers the production `core.worktree.create` daemon route (CAN-9912 /
+ * CAN-10304): macOS, Linux, and Windows (`win32: true`) send eligible
+ * single-repository worktree creates from local desktop windows to core-daemon
+ * on main's proven peer session (`core.worktree.write`). Registering makes no
+ * daemon contact.
+ */
 export function registerDesktopDaemonWorktreeCreateRoute(
   track: (pending: Promise<unknown>) => void,
 ): () => void {
   const base = workspaceMainRouteOptions<DaemonWorktreeCreateClient>(
-    workspaceMainSession(DESKTOP_WORKTREE_CREATE_CLIENT_ID, [
-      'core.worktree.write',
-    ]),
+    workspaceMainSession(WORKTREE_CREATE_CLIENT_ID, ['core.worktree.write']),
     track,
   );
-  const following = new AbortController();
-  const unregister = registerDaemonWorktreeCreateRoute(
+  return registerDaemonWorktreeCreateRoute(
     createDaemonWorktreeCreateRoute({
       ...base,
       readMembership: readMembershipRows,
@@ -129,6 +126,8 @@ export function registerDesktopDaemonWorktreeCreateRoute(
           (context?.createdWorktreeId !== undefined
             ? next.filter((row) => row.id !== context.createdWorktreeId)
             : []);
+        // The daemon reconciled sidebar groups in another process, so notify
+        // windows unconditionally rather than relying on a process-local dirty flag.
         publishSidebarItemGroupsChangedElsewhere(workspaceId);
         scheduleDesktopStructureChanged(
           'structural.workspace-persistence.worktrees',
@@ -167,27 +166,6 @@ export function registerDesktopDaemonWorktreeCreateRoute(
         }
       },
       resolveWorktreeEffective: resolveSingleRepoEffective,
-      deferredSetup: {
-        begin: ({ workspaceId, worktreeId }) =>
-          beginWorktreeGitSetup(workspaceId, worktreeId),
-        follow: (target, onSettled) => {
-          detachedWorkCallback(() =>
-            followDeferredWorktreeSetup({
-              target,
-              read: () => {
-                markDesktopW5ReadCacheDirty([
-                  { kind: 'worktrees', workspaceId: target.workspaceId },
-                ]);
-                return readWorkspaceWorktreesUnlocked(target.workspaceId);
-              },
-              signal: following.signal,
-              onSettled,
-            }),
-          )();
-        },
-        resolvePendingEffective: (workspaceId) =>
-          resolveSingleRepoEffective(workspaceId),
-      },
       afterCheckout: async (workspaceId, worktreeId) => {
         await eagerSeedNewWorktreeCodeGraph({ workspaceId, worktreeId });
       },
@@ -203,6 +181,9 @@ export function registerDesktopDaemonWorktreeCreateRoute(
           await readWorkspaceConfigDetailed(workspaceId);
         if (authority !== 'ok') return;
         const timestamp = new Date().toISOString();
+        // Loaded lazily: worktree-service pulls in worktree-live-cleanup and
+        // the app-advisor graph, which cycles back into this module's
+        // importers at load time.
         const { buildUsageRepoScopes } =
           await import('../lib/worktree-service');
         const repos = await buildUsageRepoScopes(
@@ -226,7 +207,6 @@ export function registerDesktopDaemonWorktreeCreateRoute(
         workspaceId,
         worktreeId,
         options,
-        claim,
         onFailure,
         onSettled,
       }) => {
@@ -245,20 +225,15 @@ export function registerDesktopDaemonWorktreeCreateRoute(
                 onFailure();
                 return;
               }
-              const project = {
-                repoPath: config.repoPath,
-                scripts: config.scripts,
-              };
-              const run = (): Promise<void> =>
-                startSetup({
-                  projectId: workspaceId,
-                  worktreeId,
-                  project,
-                  getWindow: options.getWindow ?? ((): null => null),
-                });
-              if (!claim) await run();
-              else if (!(await runWorktreeSetupScriptOnce(claim, run)))
-                onFailure();
+              await startSetup({
+                projectId: workspaceId,
+                worktreeId,
+                project: {
+                  repoPath: config.repoPath,
+                  scripts: config.scripts,
+                },
+                getWindow: options.getWindow ?? ((): null => null),
+              });
             })()
               .catch(onFailure)
               .finally(onSettled),
@@ -270,8 +245,4 @@ export function registerDesktopDaemonWorktreeCreateRoute(
       },
     }),
   );
-  return () => {
-    following.abort();
-    unregister();
-  };
 }

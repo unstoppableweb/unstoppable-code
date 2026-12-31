@@ -5,6 +5,7 @@ import {
 } from '../pipelines/package';
 import type { SharedContainerRevisionPackage } from './index';
 
+/** Plugin members are carried in the package but a copy does not install them. */
 function isInstalledResourceKind(
   kind: CapabilityPackageManifestV1['resources'][number]['kind'],
 ): boolean {
@@ -26,6 +27,15 @@ function isInstalledResourceKind(
   }
 }
 
+/**
+ * Summarize what making a copy installs, from finalized resources only.
+ * Plugin skills, commands and agents are carried but not installed on the
+ * recipient's computer, so they are neither counted nor listed as runnable
+ * scripts. Child pipelines and action helpers install inside their parent
+ * pipeline's package, so they are dependencies rather than extra pipelines.
+ * Provider twins count once. Executable paths are named by their readable
+ * tree root, so a twin's copy of a script is listed once.
+ */
 export function summarizeSharedContainerCapabilityPackage(
   digest: string,
   manifest: CapabilityPackageManifestV1,

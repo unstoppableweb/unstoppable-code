@@ -20,10 +20,7 @@ import {
   interfaceToolAudience,
   interfaceToolAudienceOf,
 } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
-import type { PipelineAgentAuthor } from '@canopy/execution-engine/types/pipeline';
-import { startedWorkRecord } from '../bots/bot-mode-origins';
 import { noteAgentRequestedEditorSave } from '../pipelines/agent-editor-save';
-import { readTurnOrigin } from '../remote-control/host/remote-turn';
 import {
   interfaceToolOutcomeToRendererResponse,
   setLatestAppAdvisorUiState,
@@ -38,6 +35,11 @@ import {
 const PRESENTATION_ONLY_MESSAGE =
   'Only navigation, panel and window actions run through this tool.';
 
+/**
+ * CAN-8148: the window that took an agent's `pipeline.save` closed, reloaded
+ * or did not answer before the tool's deadline, so the editor may have saved
+ * or not. Said as unknown, never retryable: a retry could save twice.
+ */
 const PIPELINE_SAVE_UNKNOWN: AppAdvisorActionResponse = {
   requestId: '',
   ok: false,
@@ -62,6 +64,7 @@ const actionInputSchema = canopyJsonValueSchemaWithin(
   INTERFACE_TOOL_INPUT_MAX_BYTES,
 );
 
+/** The interface tools the live session of this App Advisor chat was created with. */
 export function boundAppAdvisorInterfaceTools(
   destination: AppAdvisorWatcherDestination,
 ): Promise<readonly InterfaceToolName[]> {
@@ -75,10 +78,23 @@ export function boundAppAdvisorInterfaceTools(
   );
 }
 
+/**
+ * CAN-10533: the actions that leave the window as it is (no Bot, entry,
+ * chat, tab or page change, no dialog, no focus), so a turn the person
+ * didn't start may run them. A closed list: anything else is held back for
+ * such a turn, including actions added later.
+ */
 const BACKGROUND_SAFE_ACTION_TYPES: ReadonlySet<string> = new Set<
   AppAdvisorAction['type']
 >(['cloud_chats.list']);
 
+/**
+ * CAN-10533: whether an action that would change the window is held back
+ * because the Bot or Orchestrator chat's current turn may not move the
+ * person, from the presentation turn main recorded at its send (CAN-10531's
+ * one rule). Every presentation action and the host's own window actions
+ * (`host_presentation`) ask this. Other chats keep today's behaviour.
+ */
 export function heldBackForBackgroundTurn(
   actionType: string,
   destination: AppAdvisorWatcherDestination,
@@ -101,28 +117,25 @@ function isPresentation(action: AppAdvisorAction, guarded: boolean): boolean {
   );
 }
 
-async function editorSaveAuthor({
-  projectId,
-  worktreeId,
-  chatId,
-}: AppAdvisorWatcherDestination): Promise<PipelineAgentAuthor> {
-  const chat = { projectId, worktreeId, chatId };
-  const turnOrigin = await readTurnOrigin(chat);
-  return {
-    chat,
-    recordedAt: new Date().toISOString(),
-    ...(turnOrigin === 'local' ? {} : await startedWorkRecord(chat)),
-    turnOrigin,
-  };
-}
-
+/**
+ * CAN-4133 D8: one presentation action, served by the main window's lease.
+ * A chat driven from another computer is served by that computer's window
+ * lease (CAN-5823). Unbound or without a registry: today's
+ * surface_unavailable response, no delivery.
+ */
 export async function presentAppAdvisorAction(input: {
   action: AppAdvisorAction;
   requestId?: string;
   expectedUiRevision?: number;
   destination: AppAdvisorWatcherDestination;
+  /** The calling session's or route's bound interface tools; looked up from SDK sessions when absent. */
   boundTools?: readonly InterfaceToolName[];
+  /** A core write whose guard failed (CAN-5999 D3), applied in the window instead. */
   guarded?: true;
+  /**
+   * A CAN-6008 surface request: a core write the main window hands to its
+   * mounted Settings surface. Only the local lease serves it, never a route.
+   */
   surfaceRequest?: true;
   signal?: AbortSignal;
 }): Promise<AppAdvisorActionResponse> {
@@ -137,6 +150,7 @@ export async function presentAppAdvisorAction(input: {
       ok: false,
       error: { code: 'unsupported_action', message: PRESENTATION_ONLY_MESSAGE },
     };
+  // CAN-10533: before any window, lease or editor-save note is touched.
   if (heldBackForBackgroundTurn(action.type, destination))
     return presentationDeferredResponse(requestId);
   const request: AppAdvisorRendererToolRequest = {
@@ -148,6 +162,8 @@ export async function presentAppAdvisorAction(input: {
     originChatTabId: destination.chatId,
     ...(expectedUiRevision !== undefined ? { expectedUiRevision } : {}),
   };
+  // CAN-6008: a surface request is served only by this computer's main
+  // window, never by a window lease of a computer driving this chat.
   if (surfaceRequest && interfaceToolAudience(destination.chatId) !== undefined)
     return { ...surfaceUnavailableResponse(request), requestId };
   const registry = getSessionInterfaceToolRegistry();
@@ -168,12 +184,10 @@ export async function presentAppAdvisorAction(input: {
       },
     };
   const audience = interfaceToolAudienceOf(destination.chatId);
-  const callId = randomUUID();
-  if (action.type === 'pipeline.save')
-    noteAgentRequestedEditorSave(callId, await editorSaveAuthor(destination));
+  // CAN-7228: the editor save this presses is the agent's, not the person's.
+  if (action.type === 'pipeline.save') noteAgentRequestedEditorSave();
   const outcome = await registry.invoke({
     toolName: 'ui.app_advisor.present',
-    callId,
     input: {
       action: actionInput.data,
       originWorktreeId: destination.worktreeId,
@@ -193,6 +207,8 @@ export async function presentAppAdvisorAction(input: {
     action.type === 'pipeline.save' && pipelineSaveOutcomeUnknown(outcome)
       ? { ...PIPELINE_SAVE_UNKNOWN, requestId }
       : interfaceToolOutcomeToRendererResponse(outcome, request);
+  // A controlling computer's window describes that window, not this
+  // computer's screen, so its state never becomes this computer's.
   if (response.ok && response.uiState && audience.audience === undefined)
     setLatestAppAdvisorUiState(response.uiState);
   return { ...response, requestId };

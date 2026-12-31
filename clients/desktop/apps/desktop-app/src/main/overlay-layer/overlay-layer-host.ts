@@ -30,7 +30,9 @@ export interface OverlayLayerHostOptions {
 }
 
 interface LayerRecord {
+  /** The window the layer is attached to, above its Browser views. */
   readonly window: BrowserWindow;
+  /** The trusted renderer that opened the layer and draws into it. */
   readonly opener: WebContents;
   readonly slot: OverlayLayerSlot;
   readonly view: WebContentsView;
@@ -48,18 +50,26 @@ interface LayerRecord {
   ) => void;
   unregisterZoom: () => void;
   bounds: OverlayLayerRect | null;
+  /** How the bounds move with the window; `null` keeps them where they are. */
   follow: OverlayLayerFollow | null;
   zoomFactor: number;
   disposed: boolean;
 }
 
+/** A window is still resizing this long after its last `resize` event. */
 const WINDOW_RESIZE_ACTIVE_MS = 400;
 
 interface WindowFollowState {
   resizedAt: number;
+  /**
+   * Whether the opener's viewport was the window's content size when last
+   * seen at rest. With developer tools docked it is not, and a layer moved
+   * by the window's size would land where the page never draws it.
+   */
   viewportTracksWindow: boolean;
 }
 
+/** Shifts each edge anchored to the window's end by how much that end moved. */
 export function followedOverlayBounds(
   bounds: OverlayLayerRect,
   follow: OverlayLayerFollow,
@@ -102,9 +112,17 @@ function routeExternalIfSafe(
     } else if (SAFE_EXTERNAL_SCHEMES.has(parsed.protocol)) {
       void openExternalGuarded(url).catch(() => undefined);
     }
-  } catch {}
+  } catch {
+    // Malformed URLs are not opened externally.
+  }
 }
 
+/**
+ * Returns the overlay slot for a narrowly recognized same-origin popup.
+ * The opener identity is mandatory: only a trusted renderer that hosts
+ * Browser views (the main renderer, the full Orchestrator page) may create
+ * layers, and it must be the popup's actual source.
+ */
 export function decideOverlayLayerWindowOpen(
   details: Pick<HandlerDetails, 'url' | 'frameName'>,
   sourceWebContentsId: number,
@@ -119,6 +137,12 @@ export function decideOverlayLayerWindowOpen(
   return parseOverlayLayerFrameName(details.frameName);
 }
 
+/**
+ * Owns adopted same-origin popup pages as transparent, per-slot native views
+ * above a window's Browser views. Layers belong to the renderer that opened
+ * them, so two renderers in one window (the main renderer and a hosted
+ * Orchestrator page) each keep their own.
+ */
 export class OverlayLayerHost {
   private readonly layersByOpener = new WeakMap<
     WebContents,
@@ -134,6 +158,7 @@ export class OverlayLayerHost {
 
   constructor(private readonly options: OverlayLayerHostOptions) {}
 
+  /** Installs lifecycle cleanup once for the lifetime of a host window. */
   observeWindow(window: BrowserWindow): void {
     if (window.isDestroyed() || this.observedWindows.has(window)) return;
     const onClosed = (): void => {
@@ -145,6 +170,10 @@ export class OverlayLayerHost {
     window.on('closed', onClosed);
   }
 
+  /**
+   * Installs lifecycle cleanup once for an opener renderer: its layers go
+   * when it navigates away, crashes or is destroyed.
+   */
   observeOpener(opener: WebContents): void {
     if (opener.isDestroyed() || this.observedOpeners.has(opener)) return;
     const disposeOpenerLayers = (): void => {
@@ -169,6 +198,12 @@ export class OverlayLayerHost {
     opener.once('destroyed', onDestroyed);
   }
 
+  /**
+   * Creates a narrowly allowed popup response for `opener`, whose layer is
+   * attached to `window`. Electron supplies the real guest WebContents in
+   * `options`; validating it via Electron's registry keeps untrusted
+   * callback data from being adopted as a view.
+   */
   createWindowOpenResponse(
     window: BrowserWindow,
     slot: OverlayLayerSlot,
@@ -197,6 +232,7 @@ export class OverlayLayerHost {
     };
   }
 
+  /** Applies an opener's CSS rectangle or hides the requested slot. */
   setBounds(opener: WebContents, request: OverlayLayerSetBoundsRequest): void {
     const record = this.layersByOpener.get(opener)?.get(request.slot);
     if (!record || record.disposed) return;
@@ -213,9 +249,12 @@ export class OverlayLayerHost {
     record.view.setVisible(true);
   }
 
+  /** Moves keyboard focus into the layer or back to its opener. */
   focus(opener: WebContents, request: OverlayLayerFocusRequest): void {
     const record = this.layersByOpener.get(opener)?.get(request.slot);
     if (!record || record.disposed) return;
+    // Focusing either page also focuses the window, which would bring the
+    // app in front of the one the person is working in.
     if (record.window.isDestroyed() || !record.window.isFocused()) return;
 
     if (request.target === 'layer') {
@@ -225,6 +264,7 @@ export class OverlayLayerHost {
     if (!opener.isDestroyed()) opener.focus();
   }
 
+  /** Re-adds each slot to place it above Browser views attached later. */
   raise(window: BrowserWindow): void {
     if (window.isDestroyed()) return;
     for (const record of Array.from(this.records)) {
@@ -328,6 +368,12 @@ export class OverlayLayerHost {
     );
   }
 
+  /**
+   * Where a layer sits now. The renderer measures a frame or more after the
+   * window resized, so its bounds can be for a size the window has already
+   * left; a layer pinned to a window edge is moved by how far that edge has
+   * moved since.
+   */
   private placedBounds(
     record: LayerRecord,
     bounds: OverlayLayerRect,
@@ -341,6 +387,7 @@ export class OverlayLayerHost {
       width: Math.round(content.width / zoom),
       height: Math.round(content.height / zoom),
     };
+    // A px of rounding apart at a fractional zoom is the same viewport.
     const same =
       Math.abs(viewport.width - follow.viewport.width) <= 1 &&
       Math.abs(viewport.height - follow.viewport.height) <= 1;
@@ -355,6 +402,7 @@ export class OverlayLayerHost {
     return followedOverlayBounds(bounds, follow, viewport);
   }
 
+  /** Moves this window's pinned layers in its own `resize` event. */
   private followWindowResize(record: LayerRecord): void {
     const window = record.window;
     if (window.isDestroyed() || this.followedWindows.has(window)) return;

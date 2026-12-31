@@ -756,6 +756,11 @@ export async function requireSameCheckedChain(
   if (!(await isSameCheckedFolder(holder))) throw folderNotTrusted();
 }
 
+/**
+ * Verifies that `chain` reaches the exact store folder requested in `root`
+ * (refusing incomplete ancestor prefix chains) and that every directory in the
+ * chain still matches its verified identity and ACL policy.
+ */
 export async function requireCompleteCheckedChain(
   root: CheckedRoot,
   chain: readonly CheckedFolder[],
@@ -766,6 +771,7 @@ export async function requireCompleteCheckedChain(
   await requireSameCheckedChain(root, chain);
 }
 
+/** The flush port resolves only after sync and close both succeed. */
 export async function ensureCheckedChainDurable(
   root: CheckedRoot,
   chain: readonly CheckedFolder[],

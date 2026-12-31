@@ -9,10 +9,6 @@ import type {
   PersistedChatTab,
   WorktreeData,
 } from '@canopy/desktop-shared/types';
-import {
-  listProjectTasks,
-  type ProjectTask,
-} from '@canopy/desktop-shared/lib/project-tasks';
 import { COWORK_HOME_WORKTREE_ID } from '@canopy/desktop-shared/types';
 import type { BotChatRow } from '@canopy/desktop-shared/lib/bot-discovery';
 import type { CoreChatTabFacts } from '@canopy/protocol/canopy-core';
@@ -25,7 +21,7 @@ import { projectChatTabFacts } from '@canopy/core-runtime/node/chat/state/servic
 import type { ProjectDiscoveryCaller } from './index';
 import { DiscoveryError } from './errors';
 import { requireAuthorizedProject } from './owner-policy';
-import { discoveryTaskReader } from './task-reader';
+import { readProjectEntries, readProjectWorktrees } from './sources';
 import {
   projectRuntimeEvidence,
   readTasksChatRows,
@@ -52,6 +48,8 @@ export async function listChatRows(
     : taskIds;
   if (action.taskId && selectedTaskIds.length === 0)
     throw new DiscoveryError('not_found', 'Task was not found.');
+  // CAN-10126: read through the dispatcher's route, so the listing works
+  // where the daemon agent host serves chat state.
   const tasks = await readTasksChatRows(project.projectId, selectedTaskIds);
   return selectedTaskIds.flatMap((taskId, index) =>
     (tasks[index] ?? [])
@@ -67,6 +65,12 @@ export async function listChatRows(
   );
 }
 
+/**
+ * CAN-10128: one chat's public row and turn outcomes, through the same
+ * route-following read, deadline and row builder as {@link listChatRows}.
+ * `undefined` when the task has no such chat tab. A chat tab without turn
+ * outcomes comes from a host older than this read and is unreadable.
+ */
 export async function readTaskChatRow(
   projectId: string,
   taskId: string,
@@ -87,6 +91,7 @@ export async function readTaskChatRow(
   };
 }
 
+/** CAN-10128: what a transcript read needs from a chat's stored state. */
 export type ChatRowRead = {
   row: ProjectChatRow;
   turnOutcomes: NonNullable<CoreChatTabFacts['turnOutcomes']>;
@@ -100,32 +105,24 @@ function assertSupportedFilters(action: ProjectsListTaskChatsAction): void {
     );
 }
 
+/** The discoverable tasks of an authorized project (no home or hidden rows). */
 export async function listDiscoverableTaskIds(
   projectId: string,
   projectType: ProjectType,
 ): Promise<string[]> {
-  return (await listDiscoverableTasks(projectId, projectType)).map(
-    ({ id }) => id,
-  );
+  return projectType === 'cowork'
+    ? (await readProjectEntries(projectId)).entries
+        .filter(isDiscoverableWorkEntry)
+        .map((entry) => entry.id)
+    : (await readProjectWorktrees(projectId))
+        .filter(isDiscoverableWorktree)
+        .map((worktree) => worktree.uuid);
 }
 
-export async function listDiscoverableTasks(
-  projectId: string,
-  projectType: ProjectType,
-): Promise<ProjectTask[]> {
-  const tasks = await listProjectTasks(
-    { projectId, type: projectType },
-    discoveryTaskReader,
-  );
-  return tasks.filter(isDiscoverableTask);
-}
-
-export function isDiscoverableTask(task: ProjectTask): boolean {
-  return task.runsIn === 'worktree'
-    ? isDiscoverableWorktree(task.record)
-    : isDiscoverableWorkEntry(task.record);
-}
-
+/**
+ * CAN-10126: what a chat row reads about one chat tab, from either the core
+ * snapshot or the legacy tab, through the same fact projection the hosts use.
+ */
 type ChatRowFacts = {
   chatId: string;
   title: string;
@@ -152,6 +149,7 @@ function coreRowFacts({ tab }: TaskChatRowSource): ChatRowFacts {
   };
 }
 
+/** Every provider a chat tab can name; the record keeps the list exhaustive. */
 const AGENT_PROVIDERS: Record<AgentProviderType, true> = {
   claude: true,
   codex: true,
@@ -170,6 +168,7 @@ function agentProvider(value: string | null): AgentProviderType | undefined {
   return value !== null && isAgentProvider(value) ? value : undefined;
 }
 
+/** The public row for one chat tab in a legacy task snapshot (chat targets). */
 export function projectChatRow(
   projectId: string,
   taskId: string,
@@ -193,6 +192,7 @@ export function projectChatRow(
   );
 }
 
+/** The one builder of a public chat row. */
 function chatRow(
   projectId: string,
   taskId: string,
@@ -236,6 +236,7 @@ function chatRow(
             : 'idle',
       expired,
       readOnly,
+      // The hand-off action accepts expired sessions, as the dispatcher reports.
       canHandOff: expired,
       undeliveredMessagePresent:
         droppedTextLength > 0 || droppedFileReferenceCount > 0,

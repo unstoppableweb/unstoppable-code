@@ -35,6 +35,7 @@ export type MarketplaceSourceAddSnapshot =
   | {
       readonly phase: 'input';
       readonly error?: string;
+      /** The host already recorded `error`, so its banner records nothing. */
       readonly recorded?: true;
     }
   | { readonly phase: 'registering' | 'cancelling' }
@@ -53,11 +54,13 @@ export type MarketplaceSourceAddSnapshot =
     }
   | { readonly phase: 'closed' };
 
+/** Trusted host binding; no credentials or account identifiers enter shared UI. */
 export interface MarketplaceSourceAddContext {
   readonly isCurrent: () => boolean;
   readonly canCleanup: () => boolean;
 }
 
+/** One presentation session. Construction performs no reads or writes. */
 export interface MarketplaceSourceAddSession {
   readonly mode: 'direct' | 'revision-review';
   readonly inputKind: 'github' | 'github-or-skills';

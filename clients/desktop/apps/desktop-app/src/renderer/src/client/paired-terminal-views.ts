@@ -5,10 +5,16 @@ type PairedTaskScope = {
   readonly worktreeId: string;
 };
 
+/** What terminal panels show: paired task lists, and paired terminals. */
 const lists = new Map<string, { scope: PairedTaskScope; count: number }>();
 const terminals = new Map<string, { count: number }>();
 let bound: PairedTerminalClient | null = null;
 
+/**
+ * The window's paired client reads what terminal panels show now and from
+ * now on (CAN-7779): a rebind's new client picks up the shown ones. Returns
+ * the unbind.
+ */
 export function bindPairedTerminalViews(
   client: PairedTerminalClient,
 ): () => void {
@@ -20,6 +26,7 @@ export function bindPairedTerminalViews(
   };
 }
 
+/** Counts one more view of `key`; `toggle` runs on the first and the last. */
 function show<V extends { count: number }>(
   views: Map<string, V>,
   key: string,
@@ -39,6 +46,7 @@ function show<V extends { count: number }>(
   };
 }
 
+/** A paired task's terminal panel is shown: its list is read. Returns the hide. */
 export const showPairedTaskList = (scope: PairedTaskScope): (() => void) =>
   show(
     lists,
@@ -47,6 +55,7 @@ export const showPairedTaskList = (scope: PairedTaskScope): (() => void) =>
     (on) => bound?.setListVisible(scope, on),
   );
 
+/** A paired terminal's pane is shown: its output is read. Returns the hide. */
 export const showPairedTerminal = (terminalId: string): (() => void) =>
   show(terminals, terminalId, { count: 0 }, (on) =>
     bound?.setVisible(terminalId, on),

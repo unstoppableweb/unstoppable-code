@@ -118,9 +118,11 @@ export const CatalogSourceDeleteResultSchema = z.strictObject({
   alreadyAbsent: z.boolean(),
 });
 
+/** The most sources one refresh names; `'all'` over more is refused (CAN-5866). */
 export const CATALOG_REFRESH_MAX_SOURCES = 100;
 
 export const CatalogSourceRefreshParamsSchema = z.strictObject({
+  /** `'all'` names every registered source, read when the request is admitted (CAN-5866). */
   sourceIds: z.union([
     z.literal('all'),
     z
@@ -156,6 +158,7 @@ const ProviderListSchema = z
   .refine(unique, 'Duplicate provider')
   .meta({ uniqueItems: true });
 
+/** `providers` is the request's; the two lists split it by outcome (CAN-5859). */
 export const CatalogPluginInstallResultSchema = z.strictObject({
   entryId: IdSchema,
   providers: z.array(ProviderSchema),
@@ -190,11 +193,14 @@ export const CORE_CATALOG_SOURCE_CODES = {
     'core.catalog.pluginSourceRejected',
     'core.catalog.pluginUninstallPending',
     'core.catalog.pluginInstallFailed',
+    // CAN-9911 I3: core-daemon's alias hands the install to main, before any
+    // effect (no host yet) or for that request alone (skill, Codex, curated).
     'core.catalog.pluginWrite.hostUnattached',
     'core.catalog.pluginWrite.hostDeclined',
   ],
 } as const;
 
+/** Served by the desktop dispatcher (CAN-4123) and the daemon's read-only host (CAN-9057); kept out of the composed registries. */
 export const CORE_CATALOG_SOURCE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -212,6 +218,7 @@ export const CORE_CATALOG_SOURCE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
+/** Served by the desktop dispatcher only (CAN-4123); kept out of the composed registries. */
 export const CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.catalog.source.upsert': defineCanopyInstruction({

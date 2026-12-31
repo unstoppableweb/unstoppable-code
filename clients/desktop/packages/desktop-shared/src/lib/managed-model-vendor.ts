@@ -2,6 +2,7 @@ import { getRawCopilotModelId } from '@canopy/execution-engine/lib/copilot-model
 import { getCursorModelVendor } from '@canopy/execution-engine/lib/cursor-models';
 import { getRawOpenCodeModelId } from '@canopy/execution-engine/lib/opencode-models';
 
+/** Display classification from model namespaces, never labels or account names. */
 export function getManagedModelVendor(model: string): string | undefined {
   const cursor = getCursorModelVendor(model);
   if (cursor) return cursor;

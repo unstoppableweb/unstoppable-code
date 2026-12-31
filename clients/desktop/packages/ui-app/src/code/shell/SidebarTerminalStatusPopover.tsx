@@ -13,14 +13,26 @@ export interface SidebarTerminalStatusPopoverProps {
   readonly anchorRect: DOMRect;
   readonly worktreeLocalId: string;
   readonly status: WorktreeTerminalStatus;
+  /** Lets the badge that opened it name it in `aria-describedby`. */
   readonly id?: string;
   readonly getRows?: (worktreeLocalId: string) => TerminalPopoverRow[];
+  /**
+   * The host's live row source. When present, the open popover subscribes and
+   * re-reads `getRows` on each notification, so `getRows` must return the
+   * same array until the rows change.
+   */
   readonly subscribeRows?: (
     worktreeLocalId: string,
     onChange: () => void,
   ) => () => void;
 }
 
+/**
+ * A sidebar row's terminal popover. Its rows can change while the row's
+ * aggregate status does not (another command starts, a terminal is renamed),
+ * so a host with a live source keeps the open popover current without
+ * re-rendering the sidebar.
+ */
 export function SidebarTerminalStatusPopover({
   subscribeRows,
   ...props

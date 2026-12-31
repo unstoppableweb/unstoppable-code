@@ -1,3 +1,7 @@
+// Closed classification of the filesystem and SQLite errors the code graph
+// meets. Only a missing path (ENOENT, ENOTDIR) means "vanished"; every other
+// error is a failure with a class from this closed set, never raw text.
+
 export const CODE_GRAPH_FAILURE_CLASSES = [
   'permission-denied',
   'busy',
@@ -18,20 +22,24 @@ function field(error: unknown, name: string): unknown {
 
 const ERRNO_PATTERN = /^E[A-Z0-9]{1,15}$/;
 
+/** Whether `value` has the shape of an errno code such as `EACCES`. */
 function isErrnoCode(value: unknown): value is string {
   return typeof value === 'string' && ERRNO_PATTERN.test(value);
 }
 
+/** The error's errno code (`EACCES`, `EIO`, ...), never its message or path. */
 export function errnoOf(error: unknown): string | undefined {
   const code = field(error, 'code');
   return isErrnoCode(code) ? code : undefined;
 }
 
+/** Only these mean the path is gone; anything else is not "vanished". */
 export function isMissingPathError(error: unknown): boolean {
   const code = field(error, 'code');
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
+/** Resource exhaustion: the build fails and is retried, not counted per file. */
 export function isResourceExhaustionError(error: unknown): boolean {
   const code = field(error, 'code');
   return code === 'EMFILE' || code === 'ENFILE' || code === 'ENOMEM';
@@ -75,11 +83,18 @@ export function classifyCodeGraphReadDatabaseError(
   return 'io';
 }
 
+/**
+ * The failure class of any error. Filesystem and SQLite errors (an errno or
+ * `SQLITE_*` code, or a numeric SQLite `errcode`) are classified; any other
+ * error, including Node's own `ERR_*` codes, is the code graph's own failure,
+ * `internal`.
+ */
 export function codeGraphFailureClass(error: unknown): CodeGraphFailureClass {
   if (error instanceof CodeGraphIoError) return error.failureClass;
   const code = field(error, 'code');
   const sqliteCode = field(error, 'errcode');
   if (code === 'ENOSPC' || code === 'EDQUOT') return 'no-space';
+  // SQLITE_FULL: the disk is full.
   if (typeof sqliteCode === 'number' && (sqliteCode & 255) === 13)
     return 'no-space';
   if (
@@ -91,11 +106,17 @@ export function codeGraphFailureClass(error: unknown): CodeGraphFailureClass {
   return 'internal';
 }
 
+/**
+ * - `flush`: a flush before publication failed; nothing was switched.
+ * - `durability-unverified`: the switch happened but its flush failed.
+ * - `unreadable-graph`: an existing graph could not be read, so it was kept.
+ */
 export type CodeGraphIoErrorKind =
   | 'flush'
   | 'durability-unverified'
   | 'unreadable-graph';
 
+/** A typed I/O failure: its class and errno, never a message or path. */
 export class CodeGraphIoError extends Error {
   public constructor(
     public readonly kind: CodeGraphIoErrorKind,
@@ -107,6 +128,7 @@ export class CodeGraphIoError extends Error {
   }
 }
 
+/** Wraps `cause` as a {@link CodeGraphIoError} of `kind`, keeping its class. */
 export function codeGraphIoError(
   kind: CodeGraphIoErrorKind,
   cause: unknown,

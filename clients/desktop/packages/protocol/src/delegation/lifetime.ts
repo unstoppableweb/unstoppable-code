@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+/** Local managed allowance observation; no host paths or execution authority. */
 export const managedDelegationLifetimeStatusSchema = z.discriminatedUnion(
   'kind',
   [

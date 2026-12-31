@@ -1,6 +1,5 @@
 import {
   securityToolName,
-  type BackgroundServiceOwnerRefusal,
   type BackgroundServiceSecurityTool,
   type BackgroundServiceStatus,
   type W5RecoveryStatus,
@@ -17,66 +16,43 @@ export const BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL = 'Copy diagnostics';
 export const BACKGROUND_SERVICE_COPY_IT_DETAILS_LABEL = 'Copy details for IT';
 export const BACKGROUND_SERVICE_IT_HELP_LABEL = 'What IT needs to allow';
 export const STARTUP_BACKUP_NOTICE_TITLE = "Couldn't finish the startup backup";
+// B2 keeps saves enabled, but does not repair damaged records or promise a backup.
 export const STARTUP_BACKUP_NOTICE_MESSAGE =
   'The background service is available, and workspace saves remain enabled. Some damaged records may still fail to save; the app retries the backup next launch.';
 export const STARTUP_BACKUP_NOTICE_DISMISS_LABEL =
   'Dismiss startup backup notice';
+// CAN-8237: the outbox keeps every change durably and sends it on reconnect.
 export const SETTINGS_HELD_MESSAGE =
   'Settings changes are kept and saved when the background service is ready.';
 export const SETTINGS_HELD_NOTICE_TITLE = 'Waiting for the background service';
+// Q3 (b): the app waits for the earlier version's service itself, so no Restart app.
 export const SETTINGS_HELD_NOTICE_MESSAGE = `${SETTINGS_HELD_MESSAGE} No action is needed.`;
 export const SETTINGS_HELD_NOTICE_DISMISS_LABEL =
   'Dismiss settings changes notice';
+// CAN-9518: the operation ledger's event stream is recovering on its own. The
+// impact, not a claim that the service is offline or every call fails.
 export const OPERATION_TRACKING_LOST_MESSAGE =
   'Scheduled workflows and new runs may not start while the app reconnects.';
 export const OPERATION_TRACKING_LOST_NOTICE_TITLE =
   'Restoring operation tracking';
+// No Try again: the app retries with backoff by itself.
 export const OPERATION_TRACKING_LOST_NOTICE_MESSAGE = `${OPERATION_TRACKING_LOST_MESSAGE} It will keep trying automatically.`;
 export const OPERATION_TRACKING_LOST_NOTICE_DISMISS_LABEL =
   'Dismiss operation tracking notice';
 
-export const OWNER_REFUSAL_NOTICE_COPY: Readonly<
-  Record<BackgroundServiceOwnerRefusal, BackgroundServiceNoticeCopy>
-> = {
-  another_app: {
-    title: 'Another copy of the app is open',
-    message:
-      "It controls the background service, so some features won't work here. Quit that copy, and this one takes over.",
-  },
-  not_offered: {
-    title: "Couldn't connect fully to the background service",
-    message:
-      "It was started outside this app, so some features won't work here. Quit the app, wait a minute, then open it again.",
-  },
-  not_confirmed: {
-    title: "Couldn't connect fully to the background service",
-    message:
-      "Another app may control it, so some features won't work here. Quit any other copy of the app, then restart this one.",
-  },
-};
-export const OWNER_REFUSAL_NOTICE_DISMISS_LABEL =
-  'Dismiss background service control notice';
-
-export const OWN_LOGIN_NOTICE_TITLE = "Chats use this computer's Claude login";
-export const OWN_LOGIN_NOTICE_MESSAGE =
-  "The background service was started on its own, outside the app. Until it stops, its chats use the Claude login on this computer, and organization chats can't run.";
-export const OWN_LOGIN_NOTICE_ELSEWHERE_TITLE =
-  "Chats use the paired computer's Claude login";
-export const OWN_LOGIN_NOTICE_ELSEWHERE_MESSAGE =
-  "The background service on the paired computer was started on its own, outside the app. Until it stops, its chats use the Claude login on that computer, and organization chats can't run.";
-export const SERVICE_CHATS_UNAVAILABLE_TITLE = 'Claude chats are unavailable';
-export const SERVICE_CHATS_UNAVAILABLE_MESSAGE =
-  "The background service started outside the app. It can't run Claude chats on this computer.";
-export const SERVICE_CHATS_UNAVAILABLE_ELSEWHERE_MESSAGE =
-  "The background service started outside the app. It can't run Claude chats on the paired computer.";
-export const OWN_LOGIN_NOTICE_DISMISS_LABEL = 'Dismiss Claude login notice';
-
+/** Names joined for a sentence: "A", "A or B", "A, B or C". */
 function namesOr(tools: readonly BackgroundServiceSecurityTool[]): string {
   const names = tools.map(securityToolName);
   if (names.length <= 1) return names[0] ?? '';
   return `${names.slice(0, -1).join(', ')} or ${names[names.length - 1]}`;
 }
 
+/**
+ * The copy while the computer's security policy blocks the background
+ * service. Try again or a restart can't help until IT allows the app, so the
+ * next step names IT first. A tool is named as it "appears to be" unless its
+ * own verdict, or the launch error, says so.
+ */
 export function securityPolicyNoticeCopy(input: {
   readonly retry: 'idle' | 'running' | 'failed';
   readonly recovery?: 'restart_app';
@@ -84,6 +60,11 @@ export function securityPolicyNoticeCopy(input: {
   readonly elsewhere?: boolean;
   readonly tools?: readonly BackgroundServiceSecurityTool[];
   readonly certain?: boolean;
+  /**
+   * The only evidence is a kill before ready. With no tool named the copy
+   * says a security policy is the likely cause, since memory pressure can do
+   * the same, and keeps Try again first.
+   */
   readonly likely?: boolean;
 }): BackgroundServiceNoticeCopy {
   const { elsewhere = false, tools = [] } = input;
@@ -131,6 +112,12 @@ export function securityPolicyNoticeCopy(input: {
   };
 }
 
+/**
+ * The copy while the background service refuses this computer's data folder,
+ * as after a copy or move from another install (CAN-10339). Every start
+ * refuses the same way, so the copy says a restart won't fix it and offers no
+ * Try again; Copy diagnostics names the evidence.
+ */
 export function dataFolderMismatchNoticeCopy(input: {
   readonly retry: 'idle' | 'running' | 'failed';
   readonly elsewhere?: boolean;
@@ -146,14 +133,32 @@ export function dataFolderMismatchNoticeCopy(input: {
   };
 }
 
+/**
+ * Whether Try again can help. Every start refuses a copied or moved data
+ * folder, so no screen offers it then (CAN-10339).
+ */
 export const backgroundServiceRetryHelps = (
   status: BackgroundServiceStatus,
 ): boolean => status.reason !== 'data_folder_mismatch';
 
+/** The CLI command that moves an earlier run's endpoint files aside (CAN-5957). */
 export function backgroundServiceRepairCommand(cliName: string): string {
   return `${cliName} daemon repair-endpoint`;
 }
 
+/**
+ * The copy for the card the host shows while the local background service
+ * can't be reached (CAN-5541), by the state of the latest Try again: `failed`
+ * once one ended without reaching it. Static copy only: no path, error
+ * message or authority id, so replay and autocapture stay safe.
+ *
+ * `elsewhere`: this host can't run the next step (Remote Control); the copy
+ * sends the person to the app on the computer that runs the service.
+ *
+ * `dataFolderShared`: another account can reach this computer's data folder
+ * (CAN-7917). Only the computer that runs the service gets this copy, and
+ * the host shows the folder beside it.
+ */
 export function backgroundServiceNoticeCopy(
   retry: 'idle' | 'running' | 'failed',
   recovery?: 'restart_app',
@@ -161,16 +166,14 @@ export function backgroundServiceNoticeCopy(
   repairCommand?: string,
   elsewhere = false,
   dataFolderShared = false,
-  recordsReadable = true,
 ): BackgroundServiceNoticeCopy {
   if (dataFolderShared && !elsewhere) {
+    // Removing the access comes first: a restart or retry alone repeats the refusal.
     const nextStep =
       recovery === 'restart_app'
         ? restartUnavailable
           ? 'quit and reopen the app. Save any unsaved changes first.'
-          : recordsReadable
-            ? 'restart the app. Workspace records stay read-only until then.'
-            : 'restart the app.'
+          : 'restart the app. Workspace records stay read-only until then.'
         : 'click Try again.';
     return {
       title:
@@ -202,6 +205,7 @@ export function backgroundServiceNoticeCopy(
         : `Files left by an earlier run are blocking it. Run ${repairCommand} in a terminal, then ${nextStep}.`,
     };
   }
+  // The W5 startup handoff is one-shot; only a new launch can recover it.
   if (recovery === 'restart_app')
     return {
       title: "Couldn't start the background service",
@@ -227,20 +231,22 @@ export function backgroundServiceNoticeCopy(
       };
 }
 
+/**
+ * The notice's copy for a status that can't reach the service, the one
+ * choice the shared notice and the desktop startup screen both make: the
+ * data folder copy for `data_folder_mismatch`, the security policy copy for
+ * `security_policy_blocked`, else the outage copy.
+ */
 export function backgroundServiceUnavailableCopy(
   status: BackgroundServiceStatus,
   options: {
     readonly restartUnavailable?: boolean;
+    /** Shown only for `endpoint_repair_required`. */
     readonly repairCommand?: string;
     readonly elsewhere?: boolean;
-    readonly recordsReadable?: boolean;
   } = {},
 ): BackgroundServiceNoticeCopy {
-  const {
-    restartUnavailable = false,
-    elsewhere = false,
-    recordsReadable = true,
-  } = options;
+  const { restartUnavailable = false, elsewhere = false } = options;
   if (status.reason === 'data_folder_mismatch')
     return dataFolderMismatchNoticeCopy({ retry: status.retry, elsewhere });
   if (status.reason === 'security_policy_blocked')
@@ -262,44 +268,14 @@ export function backgroundServiceUnavailableCopy(
       : undefined,
     elsewhere,
     status.reason === 'data_folder_shared',
-    recordsReadable,
   );
 }
 
-const EXPLAINED_STARTUP_REASONS: ReadonlySet<string> = new Set([
-  'data_folder_mismatch',
-  'data_folder_shared',
-  'endpoint_repair_required',
-  'security_policy_blocked',
-]);
-
-export function backgroundServiceStartupFailureMessage(input: {
-  readonly appName: string;
-  readonly status: BackgroundServiceStatus | undefined;
-  readonly recovery: 'restart' | 'retry' | 'none';
-  readonly restartUnavailable: boolean;
-  readonly repairCommand: string | undefined;
-}): string {
-  const { appName, status, recovery, restartUnavailable, repairCommand } =
-    input;
-  const explained =
-    status?.reason !== undefined &&
-    EXPLAINED_STARTUP_REASONS.has(status.reason);
-  if (explained || recovery !== 'restart') {
-    const { title, message } = status
-      ? backgroundServiceUnavailableCopy(status, {
-          restartUnavailable,
-          recordsReadable: false,
-          ...(repairCommand !== undefined && { repairCommand }),
-        })
-      : backgroundServiceNoticeCopy('idle');
-    return `${title}. ${message}`;
-  }
-  return restartUnavailable
-    ? `Couldn't start ${appName}. Quit and reopen the app to try again. Save any unsaved changes first.`
-    : `Couldn't start ${appName}. Restart the app to try again.`;
-}
-
+/**
+ * The notice's copy action: Copy details for IT while a security policy
+ * blocks the service and the host supplied its local IT text, with the
+ * diagnostics appended; else Copy diagnostics.
+ */
 export function backgroundServiceCopyAction(input: {
   readonly status: BackgroundServiceStatus;
   readonly recovery?: W5RecoveryStatus;
@@ -334,6 +310,7 @@ const RECOVERY_TARGET_CATEGORIES = [
   'commit',
 ] as const;
 
+/** The degraded handoff's closed launch facts, one line each, in a fixed order. */
 function launchLines(launch: BackgroundServiceStatus['launch']): string[] {
   if (!launch) return [];
   const facts: ReadonlyArray<readonly [string, string | number | undefined]> = [
@@ -355,9 +332,15 @@ function launchLines(launch: BackgroundServiceStatus['launch']): string[] {
   );
 }
 
+/**
+ * Copy diagnostics (CAN-7061): a bounded summary built from status the host
+ * already holds, so it works while the service is down. Codes and counts
+ * only: no error message, log line, path, id or reservation diagnostic.
+ */
 export function backgroundServiceDiagnostics(input: {
   readonly status?: BackgroundServiceStatus;
   readonly recovery?: W5RecoveryStatus;
+  /** Whether the person is on the computer that runs the service. */
   readonly place: 'this-computer' | 'remote-control';
 }): string {
   const { status, recovery } = input;
@@ -369,6 +352,7 @@ export function backgroundServiceDiagnostics(input: {
   if (status) {
     lines.push(
       `Reason: ${status.reason ?? 'none'}`,
+      // CAN-8317: a restart hold shows `start_failed` for a timeout too.
       ...(status.firstReason ? [`First reason: ${status.firstReason}`] : []),
       `Try again: ${status.retry}`,
       `Restart required: ${status.recovery === 'restart_app' ? 'yes' : 'no'}`,
@@ -379,12 +363,6 @@ export function backgroundServiceDiagnostics(input: {
         : []),
       ...(status.settingsHeld ? ['Settings changes kept: yes'] : []),
       ...(status.operationTrackingLost ? ['Operation tracking lost: yes'] : []),
-      ...(status.ownerRefusal
-        ? [`Control of the service: ${status.ownerRefusal}`]
-        : []),
-      ...(status.ownLogin
-        ? ["Answers with the computer's own login: yes"]
-        : []),
       ...(status.securityTools
         ? [
             `Security software: ${status.securityTools.join(', ')}${
@@ -416,6 +394,7 @@ export function backgroundServiceDiagnostics(input: {
           : [...counts].map(([key, count]) => `${key} ${count}`).join(', ')
       }`,
     );
+    // The startup's own result, not the current service cause (plan 7E).
     if (recovery.reason)
       lines.push(
         '',

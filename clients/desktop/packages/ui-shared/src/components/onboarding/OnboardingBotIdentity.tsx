@@ -15,33 +15,59 @@ import {
 } from '../bots/BotAvatarGenerate';
 import { botTileAvatarSvg } from '../bots/bot-tile-avatar';
 
+/** The labels of the step's own buttons, for copy checks and tests. */
 export const ONBOARDING_BOT_IDENTITY_LABELS = {
   shuffle: 'Shuffle',
   describe: 'Describe one',
 } as const;
 
 export interface OnboardingBotIdentityProps {
+  /** Where the tiles read their colors from (`useBotColorTheme`). */
   readonly rootRef: Ref<HTMLDivElement>;
+  /** The resolved theme the tiles are drawn in; null until it is read. */
   readonly theme: BotColorTheme | null;
+  /** The name in the field; empty shows "Orchestrator" as the placeholder. */
   readonly name: string;
   readonly onNameChange: (name: string) => void;
   readonly nameMaxLength: number;
+  /** The name can't be saved, or the save failed: shown under the field. */
   readonly error: string | null;
+  /** Names the chips offer; a chip fills the field. */
   readonly suggestions: readonly string[];
+  /** The seeds of the tile avatars on offer, first drawn from the name. */
   readonly tileSeeds: readonly string[];
+  /** The tile picked, or null for none (the saved avatar stays). */
   readonly selectedTile: number | null;
   readonly onSelectTile: (index: number) => void;
+  /** Draws a new set of tiles. */
   readonly onShuffle: () => void;
+  /** The host's avatar generator; absent, Describe one isn't offered. */
   readonly generateAvatar?: BotAvatarGenerator;
   readonly onUseGenerated: (glyph: BotImageGlyph) => void;
+  /** A save runs: nothing can change meanwhile. */
   readonly disabled?: boolean;
+  /**
+   * The name field's placeholder; the default Bot's name when absent, as
+   * the onboarding step shows it.
+   */
   readonly namePlaceholder?: string;
 }
 
+/** The tile's markup as an image source: drawn by the browser, not inserted. */
 function tileSource(seed: string, theme: BotColorTheme): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(botTileAvatarSvg(seed, theme))}`;
 }
 
+/**
+ * The first-run step that names the Orchestrator and picks its avatar
+ * (CAN-10443): a name field with suggestions, then tile avatars with Shuffle
+ * and, where the host can draw one from words, Describe one. It holds no
+ * state of its own beyond whether the describe popover is open; the host
+ * keeps the name, the tiles and the pick.
+ *
+ * Tile avatars show in a circle, as the saved image avatar does
+ * (`BotGlyph`), so the pick looks the same after onboarding.
+ */
 export function OnboardingBotIdentity({
   rootRef,
   theme,
@@ -119,6 +145,8 @@ export function OnboardingBotIdentity({
           <div className="flex flex-wrap gap-1">
             {tileSeeds.map((_seed, index) => (
               <Button
+                // The seed changes with the name and Shuffle; the place
+                // keeps the button, so focus stays on it.
                 key={index}
                 variant="ghost"
                 size="lg"
@@ -172,6 +200,7 @@ export function OnboardingBotIdentity({
                   aria-label="Describe an avatar"
                   width="lg"
                 >
+                  {/* Escape closes the popover before the dialog sees it. */}
                   <div data-canopy-escape-boundary="true">
                     <BotAvatarGenerate
                       generate={generateAvatar}

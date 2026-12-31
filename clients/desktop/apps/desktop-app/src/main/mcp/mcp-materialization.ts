@@ -1,8 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import {
-  CatalogSelectionUnavailableError,
-  catalogSha256,
-} from '@canopy/core-runtime/node/catalog';
+import { catalogSha256 } from '@canopy/core-runtime/node/catalog';
 import {
   mcpServerEntryId,
   type CatalogMaterializationMcpServerDescriptor,
@@ -17,24 +14,30 @@ import { isStoredSecretValue } from '@canopy/execution-engine/types/stored-secre
 import { isAccountMcpConnectionEnabled } from '@canopy/protocol/mcp-servers';
 import { accountMcpIndexEntry } from '@canopy/ui-app/capability/accountMcpRows';
 import { accountMcpConnectionUnusableReason } from '../canopy-cloud/mcp-connection-usable';
-import type { McpServerViewRead } from '../lib/daemon-mcp-server-route';
-import { getMcpServersIndexFilePath } from '../lib/paths';
+import { getMcpServerFilePath, getMcpServersIndexFilePath } from '../lib/paths';
 import {
   classifyIndexDocument,
-  McpConfigStateError,
+  classifyServerDocument,
   readDocument,
   requireMutableState,
 } from './config-repository-format';
-import { MCP_OAUTH_CLIENT_SECRET_SLOT } from './server-secret-view';
+import {
+  MCP_OAUTH_CLIENT_SECRET_SLOT,
+  projectMcpServerData,
+} from './server-secret-view';
 
 export interface DescribedMcpServer {
   readonly descriptor: CatalogMaterializationMcpServerDescriptor;
   readonly displayName: string;
+  /** The config summary's `enabled` flag from the index. */
   readonly enabled: boolean;
+  /** Before redemption: `{ binding, index, server }`, where `server` holds the projected definition and the one config (stored-secret references, no values), or null for an account binding. */
   readonly pinned: Readonly<Record<string, unknown>>;
+  /** Why an enabled account connection cannot be used right now (CAN-5871). */
   readonly unusableReason?: string;
 }
 
+/** The account connection list could not be read for an account-only selection (CAN-5871). */
 export class AccountMcpConnectionsUnavailableError extends Error {
   constructor() {
     super('Account MCP connections could not be read.');
@@ -42,10 +45,15 @@ export class AccountMcpConnectionsUnavailableError extends Error {
   }
 }
 
+/**
+ * The descriptor's revision: 'sha256:' + hex(sha256(stableStringify({ version: 1, binding, index, server[, connection] }))).
+ * Must match core-daemon's (`apps/core-daemon/src/catalog-materialization.ts`).
+ */
 export function mcpServerConfigRevision(input: {
   binding: 'device' | 'account';
   index: Readonly<Record<string, unknown>>;
   server: Readonly<Record<string, unknown>> | null;
+  /** A saved account row's connection id, route and tool allowlist (CAN-9911). */
   connection?: Readonly<Record<string, unknown>>;
 }): string {
   return catalogSha256({
@@ -57,6 +65,7 @@ export function mcpServerConfigRevision(input: {
   });
 }
 
+/** What a saved account row's revision pins of its cloud connection. */
 function savedAccountConnectionRevision(
   connection: Pick<AccountMcpConnection, 'id' | 'routeId' | 'enabledTools'>,
 ): Readonly<Record<string, unknown>> {
@@ -71,6 +80,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Rebuilds a projected server, passing every stored-secret reference through
+ * `map`. The OAuth client secret (CAN-4126) is left as its reference.
+ */
 function mapStoredSecrets(
   value: unknown,
   map: (ref: string) => unknown,
@@ -93,6 +106,12 @@ function mapStoredSecrets(
   );
 }
 
+/**
+ * An account connection described from the cloud account list, through the
+ * lookup the plugin resolver uses (CAN-5871). The index entry is the one the
+ * UI builds from the connection, so the revision follows CAN-4125 D10 and
+ * changes with anything the cloud reports about the connection.
+ */
 function describeAccountMcpConnection(
   ref: { serverId: string; configId: string },
   connection: AccountMcpConnection,
@@ -128,23 +147,35 @@ function describeAccountMcpConnection(
   };
 }
 
-export async function describeMcpServerForMaterialization(ref: {
-  serverId: string;
-  configId: string;
-}): Promise<DescribedMcpServer | null> {
-  const read = (path: string): Promise<string> => readFile(path, 'utf8');
-  const readServerView = async (serverId: string): Promise<McpServerViewRead> =>
-    (
-      await import('../lib/daemon-mcp-server-route')
-    ).readMcpServerViewFromDaemon(serverId);
-  const loadAccountConnections = async (): Promise<
-    AccountMcpConnection[] | null
-  > => {
-    const catalog = await import('./account-catalog');
-    return catalog.accountMcpConnectionsAvailable()
-      ? catalog.loadAccountMcpRefConnections()
-      : [];
-  };
+/**
+ * Strict, read-only description of one selected server configuration
+ * (CAN-4125 D9, D10). Reads the index, and for a device binding the server
+ * file, through classifyIndexDocument and classifyServerDocument with
+ * requireMutableState. Legacy and custom account refs, and refs with no index
+ * entry, are described from the account connection list (CAN-5871). Null when
+ * the server or config is absent; throws McpConfigStateError on damaged state
+ * and AccountMcpConnectionsUnavailableError when the account list cannot be
+ * read. Writes nothing.
+ */
+export async function describeMcpServerForMaterialization(
+  ref: { serverId: string; configId: string },
+  deps: {
+    readFile?: (path: string) => Promise<string>;
+    loadAccountConnections?: () => Promise<AccountMcpConnection[] | null>;
+  } = {},
+): Promise<DescribedMcpServer | null> {
+  const read =
+    deps.readFile ??
+    ((path: string): Promise<string> => readFile(path, 'utf8'));
+  // With account connections turned off there are none to describe.
+  const loadAccountConnections =
+    deps.loadAccountConnections ??
+    (async (): Promise<AccountMcpConnection[] | null> => {
+      const catalog = await import('./account-catalog');
+      return catalog.accountMcpConnectionsAvailable()
+        ? catalog.loadAccountMcpRefConnections()
+        : [];
+    });
   const fromAccount = async (): Promise<DescribedMcpServer | null> => {
     const connections = await loadAccountConnections();
     if (connections === null) throw new AccountMcpConnectionsUnavailableError();
@@ -174,6 +205,10 @@ export async function describeMcpServerForMaterialization(ref: {
   const index = { ...entry, configs: [summary] };
   let server: Readonly<Record<string, unknown>> | null = null;
   let type = entry.type;
+  // A saved account row is pinned to its cloud connection: by the saved
+  // connection id when present (a promoted server keeps its local config id
+  // while the cloud's is `default`), and its route and tool allowlist are
+  // part of the revision (CAN-9911).
   let connectionRevision: Readonly<Record<string, unknown>> | undefined;
   if (binding === 'account') {
     const connections = await loadAccountConnections();
@@ -191,30 +226,17 @@ export async function describeMcpServerForMaterialization(ref: {
     connectionRevision = savedAccountConnectionRevision(connection);
   }
   if (binding === 'device') {
-    let view: McpServerViewRead;
-    try {
-      view = await readServerView(ref.serverId);
-    } catch (error) {
-      throw new CatalogSelectionUnavailableError(error);
-    }
-    if (view.kind === 'unreadable')
-      throw new McpConfigStateError('server', 'unreadable', 'daemon view');
-    const projected = view.kind === 'found' ? view.file.server : undefined;
-    if (projected !== undefined) {
-      if (projected.definition.id !== ref.serverId)
-        throw new McpConfigStateError(
-          'server',
-          'malformed',
-          'identity mismatch',
-        );
-      const configIds = projected.configs.map((config) => config.id);
-      if (new Set(configIds).size !== configIds.length)
-        throw new McpConfigStateError(
-          'server',
-          'malformed',
-          'duplicate config ids',
-        );
-    }
+    const serverDocument = requireMutableState(
+      'server',
+      classifyServerDocument(
+        await readDocument(() => read(getMcpServerFilePath(ref.serverId))),
+        ref.serverId,
+      ),
+    );
+    const projected =
+      serverDocument === undefined
+        ? undefined
+        : projectMcpServerData(serverDocument.file.server);
     const config = projected?.configs.find(
       (candidate) => candidate.id === ref.configId,
     );
@@ -245,5 +267,21 @@ export async function describeMcpServerForMaterialization(ref: {
     displayName: entry.name,
     enabled: summary.enabled,
     pinned: { binding, index, server },
+  };
+}
+
+/** Replaces each stored-secret reference in a pinned record by its value; the OAuth client secret stays a reference. Throws when a reference has no value. */
+export function pinMcpServerSecrets(
+  pinned: Readonly<Record<string, unknown>>,
+  values: ReadonlyMap<string, string>,
+): Readonly<Record<string, unknown>> {
+  return {
+    ...pinned,
+    server: mapStoredSecrets(pinned.server, (ref) => {
+      const value = values.get(ref);
+      if (value === undefined)
+        throw new Error('An MCP server secret was not redeemed.');
+      return value;
+    }),
   };
 }

@@ -16,12 +16,20 @@ import {
 } from './skills';
 
 const empty = z.strictObject({});
+/** Matches `CATALOG_SKILL_PACKAGE_MAX_RESOURCES` (skill-store-writes). */
 const PACKAGE_PUBLISH_MAX_FOLDERS = 500;
 const count = z.int().nonnegative();
 const correlation = { parentId: count, requestId: count };
 const noSecret = (value: string): boolean =>
   findSharedTextCredentialRule(value) === null;
 const label = z.string().min(1).max(512).refine(noSecret);
+// L5 rulings (3)+(4), Dec 16: a closed character set (letters, marks, digits,
+// ASCII space, - _ . , : ; ' ( ) / + &). A scheme run at the field start or
+// after a non-letter, non-digit (a mark too) fails unless its colon is followed
+// by a space, comma, semicolon or the end (`Note: x` passes; `HTTPS:)h` and
+// `Time:10` do not). Per token (split on space , ; '): a bare lowercase scheme,
+// drive letter, `./` start, or two `/` at one ( ) level (or across levels after
+// a leading `/`) fails. `Guide (/deploy)(/review)` and `CI/CD(QA/QC)` pass.
 const DISPLAY_CHARS = /^[\p{L}\p{M}\p{N} \-_.,:;'()/+&]+$/u;
 const pathToken = (token: string): boolean => {
   const across = token.startsWith('/');
@@ -59,9 +67,13 @@ const externalId = z
   .regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
 const contentHash = z.string().regex(/^[a-f0-9]{64}$/);
 const role = z.enum(['primary', 'dependency']);
+// One logical id segment: no separator, control character, dot segment or
+// leading drive letter, so a raw Windows path never passes as an id.
 const segment = label
   .regex(/^[^/\\\p{Cc}]+$/u)
   .refine((value) => !/^(?:\.{1,2}$|[A-Za-z]:)/.test(value));
+// Local and URL source ids retain spaces and Unicode after escaping separators.
+// URL ids never pass userinfo, query strings or fragments.
 const sourceId = segment.refine((value) =>
   /^(local|url):/.test(value)
     ? !/^(?:local|url):\.{0,2}$/.test(value) && !/^url:.*[?#@]/.test(value)
@@ -131,6 +143,8 @@ const bytes = {
   contentHash,
   rawSkill: z.string().max(MAX_SHARED_SKILL_BYTES).refine(utf8Bounded),
 };
+// Not proof that skill bytes are secret-free (plan section 2, ruling 15:22):
+// main's responder screens rendered links with markdown-to-jsx before replying.
 function safeSkill(skill: { name: string; rawSkill: string }): boolean {
   return (
     scanSharedSkillForSecrets({
@@ -139,6 +153,19 @@ function safeSkill(skill: { name: string; rawSkill: string }): boolean {
     }) === null
   );
 }
+/**
+ * The AppError codes `reportInstallFailure` carries, frozen as the catalog
+ * stood when the stream shipped at version 1. Readers validate with their own
+ * build's list, so a code added to the catalog later would be refused by an
+ * older peer; writers pass every code through {@link skillHostFailureCode},
+ * which sends a newer one as `app.unexpected` and keeps the stream at v1.
+ *
+ * To extend it, do so deliberately: append the new codes at the end, in the
+ * same change that bumps the version of both `core.catalog.skillHost.requests`
+ * and `core.catalog.skillHost.respond` (and their specs' front matter). Never
+ * add a code silently or derive this list from `APP_ERROR_CODES`;
+ * check:core-protocol-versions fails a widening without the bump.
+ */
 export const SKILL_HOST_FAILURE_CODES = [
   'app.unexpected',
   'input.not_accepted',
@@ -215,6 +242,7 @@ function isSkillHostFailureCode(code: string): code is SkillHostFailureCode {
   return skillHostFailureCodes.has(code);
 }
 
+/** A code a v1 skill host peer accepts: itself, or `app.unexpected`. */
 export function skillHostFailureCode(code: AppErrorCode): SkillHostFailureCode {
   return isSkillHostFailureCode(code) ? code : 'app.unexpected';
 }
@@ -222,6 +250,7 @@ const failure = {
   code: z.enum(SKILL_HOST_FAILURE_CODES),
   retryAt: count.optional(),
 };
+// Only an external wait error carries a retry time (AppErrorSchema).
 const retryable = (value: z.output<z.ZodObject<typeof failure>>): boolean =>
   value.retryAt === undefined ||
   getAppErrorDefinition(value.code).recovery === 'wait';
@@ -230,6 +259,8 @@ const risk = z.strictObject({
   socketAlerts: count.nullable(),
 });
 
+// Build both discriminated unions from the same closed list. Keep the literal
+// method paired with its own params and result in the inferred client types.
 type Strict<S extends z.core.$ZodLooseShape> = z.ZodObject<S, z.core.$strict>;
 type Head<M extends string> = typeof correlation & { method: z.ZodLiteral<M> };
 function call<const M extends string, P extends z.ZodType, R extends z.ZodType>(
@@ -284,7 +315,12 @@ const calls = [
     empty,
   ),
   call('recordSharedItemLocalUninstallDurably', local, empty),
+  // Only the original request number crosses. Main retains the rollback closure.
   call('undoSharedSkillInstall', z.strictObject({ recordId: count }), empty),
+  // CAN-9911: once the daemon holds its write turn and has reserved a
+  // package's skill folders (empty, so never listed), and before it copies
+  // any file, main rechecks the share and records each folder's receipt.
+  // `gateId` names the main-side install that sent the materialize request.
   call(
     'approvePackagePublish',
     z.strictObject({
@@ -312,12 +348,16 @@ const calls = [
   call(
     'getSharedSkillInstallIds',
     z.strictObject({ remoteId, primaryOnly: z.boolean().optional() }),
+    // Keyed, as `risks` is: a bare list would share `result` with the
+    // snapshot tuple, and the merged bounds walk would widen the tuple's cap.
     z.strictObject({ localIds: aliases }),
   ),
   call(
     'prepareSkillUninstall',
     local.extend({
       context: context.optional(),
+      // CAN-9911: the remove request's own key, so main binds this callback
+      // to that request's admission and never to a later remove's.
       admission: z.string().min(1).max(512).optional(),
     }),
     binding.nullable(),
@@ -334,8 +374,11 @@ const calls = [
     'fetchRiskAssessment',
     z.strictObject({
       source: label.regex(/^(?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}$)[\w.-]+$/),
+      // Discovered frontmatter names, verbatim, so a display name may hold '/'.
       skillNames: z.array(display).max(CATALOG_SKILL_SOURCE_MAX_SKILLS),
     }),
+    // Keyed so the record's cap has a path no other result shares: merged
+    // union branches would otherwise leave `result` uncapped (CAN-9223).
     z.strictObject({
       risks: boundedRecord(
         z.record(display, risk),

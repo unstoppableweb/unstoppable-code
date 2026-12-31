@@ -1,3 +1,4 @@
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import type {
   CoreWorkspaceRepoRulesApplyParams,
   CoreWorkspaceRepoRulesCheckParams,
@@ -18,6 +19,12 @@ import type {
 } from '@canopy/protocol/repo-rules';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+
+/**
+ * Types of the `core.workspace.repoRules.*` daemon route
+ * (daemon-workspace-repo-rules-route.ts), which re-exports them. Types only:
+ * nothing here reaches main's bundle.
+ */
 
 export type DaemonRepoRulesQuery =
   | 'core.workspace.repoRules.scan'
@@ -68,12 +75,18 @@ export interface DaemonWorkspaceRepoRulesClient {
 }
 
 export interface DaemonWorkspaceRepoRulesRouteOptions {
+  /** Test-only; production reads the host's platform. */
+  readonly platform?: PlatformOperatingSystem | null;
+  /** False while the daemon is latched unreachable: no attach is tried. */
   readonly reachable?: () => boolean;
+  /** Main's own repo-rules session; throws an unreachable daemon as such. */
   readonly session: () => Promise<DaemonWorkspaceRepoRulesClient>;
+  /** Why an error means no daemon was reached, or null. */
   readonly unreachableReason: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
   readonly onUnreachable?: (reason: BackgroundServiceUnreachableReason) => void;
+  readonly now?: () => number;
 }
 
 export interface DaemonWorkspaceRepoRulesRoute {

@@ -9,9 +9,14 @@ export interface BrowserHandoff {
 }
 
 export interface BrowserHandoffHydration {
+  /** Monotonic process-local revision; an older hydration must not override live events. */
   revision: number;
   handoff: BrowserHandoff | null;
 }
+
+// ---------------------------------------------------------------------------
+// JavaScript dialog types
+// ---------------------------------------------------------------------------
 
 export type BrowserJavaScriptDialogType =
   | 'alert'

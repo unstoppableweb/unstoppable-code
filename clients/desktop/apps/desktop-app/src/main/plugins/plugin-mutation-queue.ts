@@ -8,6 +8,7 @@ interface MutationScope {
 }
 const active = new AsyncLocalStorage<MutationScope | undefined>();
 
+/** One cache document, one mutation queue. A composed operation holds one slot. */
 export function runSerializedPluginMutation<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
@@ -25,20 +26,7 @@ export function runSerializedPluginMutation<T>(
   });
 }
 
-export async function runInDaemonHeldPluginMutation<T>(
-  operation: () => Promise<T>,
-): Promise<T> {
-  const scope: MutationScope = { active: true, settled: new Set() };
-  try {
-    return await active.run(scope, operation);
-  } finally {
-    scope.active = false;
-    active.run(undefined, () => {
-      for (const callback of scope.settled) callback();
-    });
-  }
-}
-
+/** Detached work must leave even a still-live parent's admission. Never await it from that parent. */
 export function enqueueDetachedPluginMutation<T>(
   operation: () => Promise<T>,
 ): Promise<T> {

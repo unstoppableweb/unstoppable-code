@@ -78,6 +78,11 @@ export class CliWorktreeCoworkError extends Error {
   }
 }
 
+/**
+ * A key whose create maintenance settled as abandoned (CAN-7263) replays a
+ * refusal, never a worktree. One the stored-outcome projection refuses fails
+ * to decode. Any other saved outcome passes.
+ */
 export function refuseAbandonedWorktreeCreation(
   workspaceId: string,
   value: unknown,
@@ -111,12 +116,14 @@ function decodeWorktreeCreationOutcome(
   return decoded;
 }
 
+/** W6h1: only the reserve and promote units retry; Git is never replayed. */
 export function createRoutedCliWorktree(
   options: CreateWorktreeServiceOptions,
   context: {
     store: W5CommitLogFileStore;
     idempotencyKey: string;
     signal: AbortSignal;
+    /** Acknowledged durable outcome, before optional sidecar work. */
     onOutcome?: (outcome: WorktreeData) => void;
   },
 ): Promise<WorktreeData> {
@@ -146,6 +153,7 @@ export function createRoutedCliWorktree(
     () =>
       keyed(
         {
+          // The authority binds this source to the authenticated principal.
           caller: 'worktree-create',
           operation: 'core.worktree.create',
           idempotencyKey: context.idempotencyKey,
@@ -192,6 +200,8 @@ export function createRoutedCliWorktree(
               new CliWorktreeCoworkError(options.workspaceId),
             );
           const explicitBranch = normalizeBranchName(options.branchName);
+          // Use the workspace's checkout root, not an ID-resolved checkout path.
+          // Reading the workspace above reported the root its manifest records.
           const checkoutRoot = join(
             getCanopyDataDir(),
             'workspaces',
@@ -218,6 +228,7 @@ export function createRoutedCliWorktree(
           const { worktree, reservedWorktree } = await retry.run(
             'cli worktree reserve',
             async () => {
+              // Every attempt rereads the names held outside the list.
               const externalReservations =
                 await collectExternalWorktreeNameReservations(
                   workspace.id,
@@ -229,6 +240,7 @@ export function createRoutedCliWorktree(
                   store,
                   workspace.id,
                   async (rows) => {
+                    // H10: allocate against the authoritative image on each decision attempt.
                     const displayName = makeWorktreeId(
                       [
                         ...externalReservations,
@@ -236,6 +248,7 @@ export function createRoutedCliWorktree(
                       ],
                       explicitBranch,
                     );
+                    // The switch makes the ID a UUID; the checkout and branch keep the name.
                     const worktreeId = newWorktreeId();
                     const entries = runWithCapturedWorktreeKeys(
                       captureNewWorktreeKeys(
@@ -346,6 +359,9 @@ export function createRoutedCliWorktree(
           };
           await store.updateReservationDiagnostics(operationId, diagnostics);
           signal.throwIfAborted();
+          // Git is not a commit, so it and its no-effect proof may run under
+          // the new worktree's keys: the checkout is named by the display
+          // name without a row lookup.
           const newKeys = captureNewWorktreeKeys(
             workspace.id,
             worktree.uuid,
@@ -401,7 +417,9 @@ export function createRoutedCliWorktree(
                   ),
                 );
                 attempt.confirmEffectsAbsent(error);
-              } catch {}
+              } catch {
+                // Unconfirmed cleanup keeps the primary Git error and recovery evidence.
+              }
             }
             throw error;
           }

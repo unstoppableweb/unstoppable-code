@@ -2,6 +2,8 @@ import { isDesktopSignInProviderId } from '@canopy/protocol/canopy-server/deskto
 import type { CanopyCloudSignInRequest } from '@canopy/desktop-shared/types';
 import { isRecord } from '../lib/type-guards';
 
+// Bounds match the server's own schemas (CAN-10018); anything longer could
+// never succeed there, so it is refused before any network call.
 const MAX_EMAIL_LENGTH = 256;
 const MAX_PASSWORD_LENGTH = 128;
 const MAX_CODE_LENGTH = 64;
@@ -22,6 +24,7 @@ function readBounded(
   return value;
 }
 
+/** Validates an account screen step arriving over IPC from the renderer. */
 export function parseCanopyCloudSignInRequest(
   value: unknown,
 ): CanopyCloudSignInRequest {

@@ -14,11 +14,14 @@ export interface LinuxColdTreeEntry {
   readonly mtimeNs: bigint;
 }
 
+// Memory guard for metadata and identity indexes, not a directory-name limit.
 const LINUX_COLD_CENSUS_ENTRY_CAP = 4_000_000;
+// ~0.4 KiB/entry measured at 2M; budget 512 B and leave half the heap for the host/GC.
 const CENSUS_BYTES_PER_ENTRY = 512;
 const APPLY_METADATA_HEADROOM = 4096;
 
 export interface LinuxColdCensusOptions {
+  /** Before the first journal: reserve a second copy of every affected tree. */
   readonly predictApplyPeak?: boolean;
   readonly sourceRoot?: string;
   readonly replicaRoots?: readonly string[];
@@ -26,6 +29,7 @@ export interface LinuxColdCensusOptions {
     phase: 'census' | 'recheck',
     completed: number,
   ) => void;
+  /** Test seam: may only lower the installed memory guard. */
   readonly entryCap?: number;
 }
 
@@ -74,6 +78,7 @@ function equal(left: LinuxColdTreeEntry, right: LinuxColdTreeEntry): boolean {
   );
 }
 
+/** Complete metadata-only census; names and identities must still agree after /proc inspection. */
 export async function linuxColdMembership(
   io: LinuxColdIO,
   roots: readonly string[],
@@ -132,6 +137,7 @@ export async function linuxColdMembership(
     else otherEntries++;
     const completed = nodes.size + absent.size;
     const reached = completed + 1;
+    // Existing replicas consume the reservation; they are not another future copy.
     const applyPeak = options.predictApplyPeak
       ? sourceEntries * 2 +
         otherEntries * 2 +

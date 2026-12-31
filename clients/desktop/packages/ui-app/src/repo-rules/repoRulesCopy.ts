@@ -1,9 +1,15 @@
 import type { RepoRulesBlockedReason } from '@canopy/protocol/repo-rules';
 
+/** Shared count copy for the Cursor rules review and its result toast. */
 export function ruleCountLabel(count: number): string {
   return count === 1 ? '1 rule' : `${count} rules`;
 }
 
+/**
+ * Why new chats can't read a project's Cursor rules, for the rules status
+ * (CAN-6368). One plain sentence per reason `repoRules.check` reports,
+ * shared by desktop and web.
+ */
 export const REPO_RULES_BLOCKED_REASONS: Readonly<
   Record<RepoRulesBlockedReason, string>
 > = Object.freeze({

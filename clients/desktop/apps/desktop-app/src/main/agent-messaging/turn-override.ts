@@ -1,7 +1,13 @@
+/**
+ * Per-turn settings a trusted send commits with its message (D2): the model,
+ * runtime, model config, plan mode, approval mode and plugins one message runs
+ * with, resolved against the chat as it is when the message is sent.
+ */
+import type { McpServerRef } from '@canopy/protocol/mcp-servers';
 import {
   hasLegacyAccountMcpRefs,
+  normalizeAccountMcpSelectionRefs,
   withoutAccountsPickedOver,
-  withoutAccountsPickedOverByAccount,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
   getExecutionHarnessForModel,
@@ -17,7 +23,6 @@ import {
   type ModelHarness,
   type ProviderModelSelection,
 } from '@canopy/desktop-shared/types';
-import { modelDefaultsScope } from '@canopy/core-runtime/node/preferences/domain';
 import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type { ShareablePluginRef } from '@canopy/execution-engine/plugin-refs';
@@ -49,9 +54,12 @@ import {
 } from '../plugins/shareable-plugin-resolution';
 import type { buildExistingTabDispatchOptions } from '../services/chat-service';
 
+/** Requested per-turn settings, as a pipeline step or an automation stores them. */
 export interface ChatTurnOverrideRequest {
+  /** Aliases are resolved by the caller. */
   model?: string;
   approvalCompatibleDefault?: boolean;
+  /** Thinking effort and fast mode. */
   modelConfig?: AgentModelConfig;
   planMode?: boolean;
   approvalMode?: ApprovalMode;
@@ -59,6 +67,7 @@ export interface ChatTurnOverrideRequest {
   pluginSelections?: ChatTabPluginSelections;
 }
 
+/** The chat's own send settings, as the send reads them at dispatch. */
 export type ExistingTabDispatchOptions = Awaited<
   ReturnType<typeof buildExistingTabDispatchOptions>
 >;
@@ -75,6 +84,11 @@ export async function resolveAutomationApprovalMode(
       readApprovalPreferencesForSurface(surface),
     ]);
   return resolveApprovalMode({
+    // A scheduled activity's or pipeline step's explicit choice is
+    // authoritative like a per-tab mode, also when an agent wrote or edited
+    // the workflow or started its run (the step's declared approval mode is
+    // honored then too). Repository hook modes use `hookMode` and are clamped
+    // by `resolveApprovalMode`.
     tabMode: override,
     workspaceDefault: workspaceApprovals.defaultMode,
     canopyJsonDefault: manifestApprovals.defaultMode,
@@ -83,6 +97,14 @@ export async function resolveAutomationApprovalMode(
   });
 }
 
+/**
+ * `defaults` without the account refs `direct` picks another account of the
+ * connector over, where legacy `account:<connectionId>` refs on either side
+ * are compared as the connector and account they name (CAN-7186). Every ref
+ * it keeps is returned exactly as stored, so a queued send and a terminal
+ * chat's settings check see what the chat holds. Compared as written when
+ * the account list can't be read.
+ */
 async function withoutAccountsPickedOverCanonically(
   defaults: ChatTabPluginSelections | undefined,
   direct: ChatTabPluginSelections,
@@ -92,18 +114,35 @@ async function withoutAccountsPickedOverCanonically(
   const connections = await loadAccountMcpRefConnections();
   if (!defaults || connections === null)
     return withoutAccountsPickedOver(defaults, direct);
-  return withoutAccountsPickedOverByAccount(defaults, direct, connections);
-}
-
-export async function inheritedPluginsUnderSendAs(
-  defaults: ChatTabPluginSelections | undefined,
-  directSelections: ChatTabPluginSelections | undefined,
-): Promise<ChatTabPluginSelections | undefined> {
-  if (!directSelections) return defaults;
-  const direct = normalizePluginSelections(directSelections);
-  return hasLegacyAccountMcpRefs(defaults) || hasLegacyAccountMcpRefs(direct)
-    ? withoutAccountsPickedOverCanonically(defaults, direct)
-    : withoutAccountsPickedOver(defaults, direct);
+  // A legacy ref whose connection is gone has no connector to compare by,
+  // so it reads as itself, and the run's check still names it.
+  const canonical = (ref: McpServerRef): McpServerRef =>
+    normalizeAccountMcpSelectionRefs(
+      {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [],
+        mcpServerRefs: [ref],
+      },
+      connections,
+    ).selections.mcpServerRefs?.[0] ?? ref;
+  const picks = { mcpServerRefs: (direct.mcpServerRefs ?? []).map(canonical) };
+  const refs = defaults.mcpServerRefs ?? [];
+  const kept = refs.filter(
+    (ref) =>
+      (withoutAccountsPickedOver(
+        {
+          collectionIds: [],
+          skillRefs: [],
+          pluginRefs: [],
+          mcpServerRefs: [canonical(ref)],
+        },
+        picks,
+      )?.mcpServerRefs?.length ?? 0) > 0,
+  );
+  return kept.length === refs.length
+    ? defaults
+    : { ...defaults, mcpServerRefs: kept };
 }
 
 export async function resolveAutomationPromptPlugins(
@@ -114,9 +153,15 @@ export async function resolveAutomationPromptPlugins(
   const direct = directSelections
     ? normalizePluginSelections(directSelections)
     : undefined;
+  // The automation's own account pick of a connector stands in for the
+  // chat's (or the defaults') other account of it (CAN-6233), so a run acts
+  // as the account its Send as names. Legacy `account:<connectionId>` refs
+  // are compared as their connector, so one is still replaced (CAN-7186).
   const baseSelections = direct
     ? mergePluginSelections(
-        await inheritedPluginsUnderSendAs(defaults, direct),
+        hasLegacyAccountMcpRefs(defaults) || hasLegacyAccountMcpRefs(direct)
+          ? await withoutAccountsPickedOverCanonically(defaults, direct)
+          : withoutAccountsPickedOver(defaults, direct),
         direct,
       )
     : defaults;
@@ -136,6 +181,9 @@ export async function resolveAutomationPromptPlugins(
 
   for (const match of matches) {
     if (match.matchState !== 'matched') {
+      // Missing optional activity plugins should not stop scheduled work.
+      // The created chat still gets workspace defaults and every available
+      // selected plugin, matching hook-chat behavior.
       continue;
     }
     if (match.selection.kind === 'skill') {
@@ -154,6 +202,10 @@ export async function resolveAutomationPromptPlugins(
   return mergePluginSelections(baseSelections, extras);
 }
 
+/**
+ * The harness a turn runs on: the requested one, else the chat's, falling back
+ * to the chat's provider.
+ */
 export function selectedTurnHarness(
   tab: ExistingTabDispatchOptions,
   model: ChatModel | undefined,
@@ -168,6 +220,11 @@ export function selectedTurnHarness(
   );
 }
 
+/**
+ * Merge plugin selections the prompt's references bring. A caller that binds
+ * its prompt after resolving the override (the prompt needs the resolved
+ * runtime) adds them here.
+ */
 export function withPromptPluginSelections(
   override: ChatSendTurnOverride,
   tab: ExistingTabDispatchOptions,
@@ -181,6 +238,14 @@ export function withPromptPluginSelections(
   return { ...override, ...(pluginSelections ? { pluginSelections } : {}) };
 }
 
+/**
+ * Resolve the settings one message runs with. Fields the request leaves unset
+ * stay off the result, so an empty request returns `{ version: 1 }` and the
+ * chat's own settings apply, unless the turn would run on Cursor, which is
+ * refused even then. Errors are plain and worded for automations; another
+ * caller maps them to its own refusal. Plugin authorization stays with each
+ * caller: it needs the caller's execution context and refusal path.
+ */
 export async function resolveChatTurnOverride(
   target: { projectId: string; worktreeId: string; chatId: string },
   tab: ExistingTabDispatchOptions,
@@ -207,9 +272,7 @@ export async function resolveChatTurnOverride(
     if (isInheritedAntigravityDraft(draft)) {
       fallback = await requireLaneAwareDefaultSelection(
         await readPreferencesFile(),
-        modelDefaultsScope({
-          coworkProject: isCoworkWorkspace(target.projectId),
-        }),
+        isCoworkWorkspace(target.projectId) ? 'chat' : 'worktree',
         { workspaceId: target.projectId },
         'claude',
         false,
@@ -219,6 +282,7 @@ export async function resolveChatTurnOverride(
   const namedModel = request.model
     ? resolveKnownModel(request.model)
     : fallback?.model;
+  // Resolve inherited Agents before OpenCode admission, matching the send.
   const model =
     namedModel &&
     ((await resolveSendModelPin(target.projectId, tab.model, namedModel, {
@@ -229,6 +293,10 @@ export async function resolveChatTurnOverride(
       namedModel);
   if (request.model && !model)
     throw new Error('The workflow model is unavailable.');
+  // While the assignments are unread, naming the chat's own model keeps the
+  // chat's pin, harness and provider, instead of being refused (a gateway
+  // model's provider also follows its assignment); after the read it pins
+  // as before.
   const tabPin =
     model !== undefined &&
     model === tab.model &&
@@ -247,11 +315,16 @@ export async function resolveChatTurnOverride(
   const selectedModel = model ?? tab.model;
   const selectedHarness = selectedTurnHarness(tab, model, harness);
   if (selectedHarness === 'cursor') {
+    // Cursor's compatibility send does not bind inherited settings across
+    // asynchronous preparation; retain the shared scheduling restriction.
     throw new Error(
       'Scheduled messages are not available for Cursor chats. Choose another model.',
     );
   }
   if (selectedHarness === 'opencode') {
+    // Refuse disconnected or withdrawn models before chat dispatch can
+    // append a user message, start a timer, or open an Advisor window.
+    // The provider revalidates the connection again at execution time.
     const opencodeGeneration = getOpenCodeConnectionGeneration();
     await assertOpenCodeModelAvailable(selectedModel);
     assertOpenCodeConnectionGeneration(opencodeGeneration);
@@ -292,6 +365,7 @@ export async function resolveChatTurnOverride(
           preferences?.providerModelConfigDefaults,
         )
       : undefined;
+  // The chat's own selections apply unless the request or the prompt adds some.
   const requestedPluginSelections =
     request.plugins?.length || request.pluginSelections
       ? await resolveAutomationPromptPlugins(

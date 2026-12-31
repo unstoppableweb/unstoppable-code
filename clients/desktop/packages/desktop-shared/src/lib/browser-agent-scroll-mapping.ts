@@ -7,9 +7,15 @@ import type { BrowserElementTarget } from '@canopy/execution-engine/types/browse
 
 export interface BrowserAgentScrollMapping {
   command: Extract<BrowserAutomationCommand, { kind: 'scroll' }>;
+  /** Future bounded repeat controller stops at this direction-correct edge. */
   stopAt?: 'atStart' | 'atEnd';
 }
 
+/**
+ * Pure future specialist adapter, not an execution gateway. The host must
+ * resolve observation-bound specialist refs to shared targets. Repetition,
+ * fresh chunk IDs, outcome checks and budgets remain the controller's job.
+ */
 export function mapBrowserAgentScroll(
   args: BrowserAgentToolArguments<'scroll'>,
   resolveTarget: (target: BrowserAgentElementTarget) => BrowserElementTarget,

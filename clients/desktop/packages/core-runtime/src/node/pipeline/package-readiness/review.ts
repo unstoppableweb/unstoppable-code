@@ -29,6 +29,8 @@ function invalidReview(message: string): never {
   });
 }
 
+// Shared with the older installed-package adapter. Only the daemon interprets
+// observations for a template review.
 export function packageProbeAvailability(
   { kind, displayName }: PackageProbe,
   fact: PipelinePackageProbeFact,
@@ -107,10 +109,15 @@ export function packageProbeAvailability(
   return invalidReview('Mismatched package probe observation.');
 }
 
+/**
+ * Stateless two-pass query. Recompute the same bounded plan on both passes,
+ * so no analysis record, account snapshot or lease-spanning cache is needed.
+ */
 export function reviewPackageRequirements(
   params: PipelinePackageReviewParams,
   context: CanopyHandlerContext,
 ): Promise<PipelinePackageReviewResult> {
+  // A refusal or invalid review still settles as a rejection.
   return Promise.resolve().then(() => reviewNow(params, context));
 }
 

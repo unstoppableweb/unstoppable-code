@@ -10,6 +10,12 @@ import type {
   DataModelRelationship,
 } from '@canopy/desktop-shared/types/plan-diagrams';
 
+/**
+ * Rendered footprint of an entity node. Entity height is dynamic (driven by the
+ * field count) but clamped between a floor and `DATA_MODEL_ENTITY_MAX_LAYOUT_HEIGHT`
+ * so dagre always lays the graph out with bounded, stable dimensions; the node
+ * view itself scrolls/clips overflow via CSS.
+ */
 export const DATA_MODEL_ENTITY_WIDTH = 280;
 export const DATA_MODEL_ENTITY_BASE_HEIGHT = 72;
 export const DATA_MODEL_FIELD_ROW_HEIGHT = 20;
@@ -19,6 +25,11 @@ export const DATA_MODEL_ENTITY_MAX_LAYOUT_HEIGHT = 220;
 const RANK_SEP = 64;
 const NODE_SEP = 40;
 
+/**
+ * Stable layout height for a given field count, bounded so a wide field list
+ * never destabilizes the overall layout. Shared by dagre layout and the node
+ * view so the rendered shell matches the height dagre positioned around.
+ */
 export function dataModelEntityHeightForFieldCount(count: number): number {
   const raw =
     DATA_MODEL_ENTITY_BASE_HEIGHT + count * DATA_MODEL_FIELD_ROW_HEIGHT;
@@ -28,10 +39,15 @@ export function dataModelEntityHeightForFieldCount(count: number): number {
   );
 }
 
+/** Stable layout height for a single entity. */
 export function dataModelEntityLayoutHeight(entity: DataModelEntity): number {
   return dataModelEntityHeightForFieldCount(entity.fields.length);
 }
 
+/**
+ * Data carried on each React Flow entity node. Constrained to a string-keyed
+ * record so it satisfies React Flow's `Node<NodeData>` generic without casts.
+ */
 export interface DataModelEntityNodeData extends Record<string, unknown> {
   name: string;
   kind?: string;
@@ -39,12 +55,21 @@ export interface DataModelEntityNodeData extends Record<string, unknown> {
   fields: DataModelField[];
   files?: string[];
   planNodeIds?: string[];
+  /** Entity-level diff tone in the unified view; absent in current/planned. */
   changeType?: DataModelChangeType;
+  /** Entity-level change note for the unified diff chip/detail. */
   changeNote?: string;
+  /**
+   * Field-level diff tones for THIS entity only, keyed by field id. Built from
+   * the field changes whose `entityId` matches this node, so a field id shared
+   * across entities (e.g. `id`) is never highlighted on the wrong one.
+   */
   fieldChanges?: Record<string, DataModelChangeType>;
+  /** Search outline state merged in by the diagram search handle. */
   searchState?: 'match' | 'active';
 }
 
+/** Concrete React Flow node/edge types for the plan data model diff diagram. */
 export type DataModelFlowNode = Node<
   DataModelEntityNodeData,
   'dataModelEntity'
@@ -56,9 +81,17 @@ export interface DataModelFlowLayoutResult {
   edges: DataModelFlowEdge[];
 }
 
+/**
+ * Per-target diff annotation maps for the unified data model view.
+ *
+ * Field changes are nested by `entityId` because field ids are unique only
+ * within an entity — never key field changes globally or a shared field id
+ * (`id`, `createdAt`) lands on the wrong entity.
+ */
 export interface DataModelChangeMaps {
   entityChangeById: Map<string, DataModelChangeType>;
   entityNoteById: Map<string, string>;
+  /** entityId -> (fieldId -> change). */
   fieldChangeByEntity: Map<string, Map<string, DataModelChangeType>>;
   relationshipChangeById: Map<string, DataModelChangeType>;
 }
@@ -87,6 +120,7 @@ const CARDINALITY_LABELS: Record<DataModelCardinality, string> = {
   unknown: '',
 };
 
+/** Display label for a relationship edge: explicit label first, then cardinality. */
 function relationshipEdgeLabel(
   relationship: DataModelRelationship,
 ): string | undefined {
@@ -126,6 +160,15 @@ function toEntityNodeData(
   };
 }
 
+/**
+ * Pure dagre top-to-bottom layout for a `DataModelGraph`. Returns positioned
+ * React Flow entity nodes plus relationship edges. Relationships referencing
+ * unknown entity ids are dropped so dagre never positions phantom nodes.
+ * Returns empty arrays for an empty graph.
+ *
+ * `changeMaps` carry diff annotations into node data and edge styling so the
+ * unified view can color/chip each entity, field row, and relationship.
+ */
 export function computeDataModelLayout(
   graph: DataModelGraph | null | undefined,
   changeMaps?: DataModelChangeMaps,
@@ -207,6 +250,14 @@ export function computeDataModelLayout(
   return { nodes, edges };
 }
 
+/**
+ * Builds the unified current/planned `DataModelGraph` over the union of entity
+ * ids (planned winning on collision so name/detail reflect the projected
+ * state). For entities present in both, fields are unioned by id with planned
+ * winning, and removed fields (current-only, within the SAME entity) retained
+ * so they still render with a removed annotation. Relationships are unioned by
+ * id, planned winning, with removed relationships retained.
+ */
 export function buildUnifiedDataModelGraph(
   current: DataModelGraph,
   planned: DataModelGraph,
@@ -221,6 +272,8 @@ export function buildUnifiedDataModelGraph(
       entityById.set(entity.id, entity);
       continue;
     }
+    // Union fields within THIS entity only: planned order/data wins, then
+    // append removed (current-only) fields so they still render.
     const fieldById = new Map<string, DataModelField>();
     for (const field of entity.fields) {
       fieldById.set(field.id, field);
@@ -250,6 +303,19 @@ export function buildUnifiedDataModelGraph(
   };
 }
 
+/**
+ * Resolves the per-target change annotation maps for the unified view.
+ *
+ * Removed items are derived from current-vs-planned id diffs: removed entities
+ * and relationships by their globally-unique top-level id, and removed fields by
+ * comparing a current entity's field ids against the SAME entity's field ids in
+ * planned — never across entities. The explicit `changes` array supplies
+ * added/changed (and may also confirm removed), dispatched by `target`:
+ *   - `entity`       -> entityChangeById[entityId]
+ *   - `field`        -> fieldChangeByEntity[entityId][fieldId]
+ *   - `relationship` -> relationshipChangeById[relationshipId]
+ * A `field` change missing `entityId` cannot be scoped and is ignored.
+ */
 export function buildDataModelChangeMaps(
   current: DataModelGraph,
   planned: DataModelGraph,
@@ -276,6 +342,7 @@ export function buildDataModelChangeMaps(
     entityFields.set(fieldId, type);
   };
 
+  // Removed entities: in current, absent from planned.
   const plannedEntityById = new Map(
     planned.entities.map((entity) => [entity.id, entity] as const),
   );
@@ -285,6 +352,7 @@ export function buildDataModelChangeMaps(
       entityChangeById.set(entity.id, 'removed');
       continue;
     }
+    // Removed fields: scoped strictly within the SAME entity's planned fields.
     const plannedFieldIds = new Set(
       plannedEntity.fields.map((field) => field.id),
     );
@@ -295,6 +363,7 @@ export function buildDataModelChangeMaps(
     }
   }
 
+  // Removed relationships: in current, absent from planned.
   const plannedRelationshipIds = new Set(
     planned.relationships.map((relationship) => relationship.id),
   );
@@ -304,6 +373,7 @@ export function buildDataModelChangeMaps(
     }
   }
 
+  // Explicit changes win, dispatched by their discriminating `target`.
   for (const change of changes) {
     if (change.target === 'entity') {
       entityChangeById.set(change.entityId, change.type);
@@ -311,6 +381,7 @@ export function buildDataModelChangeMaps(
         entityNoteById.set(change.entityId, change.note);
       }
     } else if (change.target === 'field') {
+      // Field ids are entity-scoped; without entityId the change is ambiguous.
       if (!('entityId' in change) || change.entityId.length === 0) {
         continue;
       }

@@ -1,32 +1,12 @@
 import { useEffect } from 'react';
 import { useShallow } from 'zustand/shallow';
-import {
-  JIRA_ISSUE_TRACKER,
-  LINEAR_ISSUE_TRACKER,
-} from '@canopy/protocol/issue-trackers';
 import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
-import { probeGitHubConnected } from '@/lib/githubConnection';
 import {
   GITHUB_CONNECTION_CHANGED_EVENT,
   LINEAR_CONNECTION_CHANGED_EVENT,
   subscribeToConnectionChange,
 } from '@/lib/integrationConnectionEvents';
-import {
-  isProjectIssueTrackerUndecided,
-  issueTrackerOf,
-  useIsProjectIssueTrackerUndecided,
-  useProjectIssueTracker,
-} from '@/lib/projectIssueTracker';
-import {
-  isJiraOffered,
-  useJiraEnabled,
-  useJiraSites,
-  useJiraSitesStore,
-} from '@/lib/offeredIssueTrackers';
-import {
-  currentLinkSendFailure,
-  useHomeComposerStore,
-} from '@/stores/homeComposerStore';
+import { useHomeComposerStore } from '@/stores/homeComposerStore';
 import {
   HOME_LINK_RESOLVE_DEBOUNCE_MS,
   IDLE_HOME_LINK_TARGET,
@@ -48,64 +28,38 @@ import {
 } from './homeLinkTargetHost';
 import { isHomeCloudTarget, useHomeScope } from './homeScope';
 
+/**
+ * Keeps `homeComposerStore.linkTarget` in step with the draft. Module-level so
+ * the page and embedded Home surfaces share one debounce and one in-flight
+ * resolution: a surface unmounting never strands a `resolving` preview.
+ */
+
 let connectionGeneration = 0;
 let requestGeneration = 0;
 let pendingTimer: ReturnType<typeof setTimeout> | null = null;
 
-interface TrackerCheck {
-  fingerprint: string;
-  readonly apartFromTracker: string;
-}
-
-let trackerCheck: TrackerCheck | null = null;
-
-export function currentHomeLinkFingerprint(
-  key: string,
-  tracker: 'included' | 'ignored' = 'included',
-): string {
+export function currentHomeLinkFingerprint(key: string): string {
   const state = useHomeComposerStore.getState();
-  const { projects, otherScopeProjects } = splitHomeLinkProjects();
-  const known = [...projects, ...otherScopeProjects];
   return homeLinkFingerprint({
     key,
     mode: state.mode,
     workspaceId: state.workspaceId,
     workspaceSelectionExplicit: state.workspaceSelectionExplicit,
     scopeKey: homeLinkScopeKey(),
-    projectsSignature: homeLinkProjectsSignature(known),
-    issueTracker:
-      tracker === 'included'
-        ? issueTrackerOf(
-            known.find((project) => project.id === state.workspaceId),
-          )
-        : null,
-    issueTrackerUndecided:
-      tracker === 'included' &&
-      isProjectIssueTrackerUndecided(state.workspaceId),
-    jiraOffered: isJiraOffered(),
+    projectsSignature: homeLinkProjectsSignature([
+      ...splitHomeLinkProjects().projects,
+      ...splitHomeLinkProjects().otherScopeProjects,
+    ]),
     connectionGeneration,
     retryGeneration: state.linkRetryGeneration,
     draftRevision: JSON.stringify([
       state.draftGeneration,
       state.linkDraftRevision,
       state.text,
-      state.linkChoices,
+      state.chosenLinkAttachmentKey,
+      state.chosenLinkAttachmentReferenceKey,
     ]),
   });
-}
-
-function previousPlanOf(key: string): HomeLinkPlan | undefined {
-  const { linkTarget } = useHomeComposerStore.getState();
-  if (linkTarget.status === 'idle' || linkTarget.key !== key) return undefined;
-  switch (linkTarget.status) {
-    case 'ready':
-      return linkTarget.plan;
-    case 'resolving':
-    case 'blocked':
-      return linkTarget.previousPlan;
-    default:
-      return undefined;
-  }
 }
 
 function applyResolution(
@@ -126,18 +80,15 @@ function applyResolution(
     case 'inactive':
       setLinkTarget({ status: 'inactive', key, fingerprint });
       return;
-    case 'blocked': {
-      const previousPlan = previousPlanOf(key);
+    case 'blocked':
       setLinkTarget({
         status: 'blocked',
         key,
         fingerprint,
         message: resolution.message,
         actions: resolution.actions,
-        ...(previousPlan ? { previousPlan } : {}),
       });
       return;
-    }
   }
 }
 
@@ -146,20 +97,6 @@ function isStillResolving(fingerprint: string): boolean {
   return (
     linkTarget.status === 'resolving' && linkTarget.fingerprint === fingerprint
   );
-}
-
-function keepsTrackerCheck(key: string, fingerprint: string): boolean {
-  const { linkTarget, setLinkTarget } = useHomeComposerStore.getState();
-  if (
-    trackerCheck === null ||
-    linkTarget.status !== 'resolving' ||
-    linkTarget.fingerprint !== trackerCheck.fingerprint ||
-    currentHomeLinkFingerprint(key, 'ignored') !== trackerCheck.apartFromTracker
-  )
-    return false;
-  trackerCheck.fingerprint = fingerprint;
-  setLinkTarget({ ...linkTarget, fingerprint });
-  return true;
 }
 
 async function runResolution(
@@ -174,27 +111,14 @@ async function runResolution(
   }
   const state = useHomeComposerStore.getState();
   const generation = ++requestGeneration;
-  const check: TrackerCheck = {
-    fingerprint,
-    apartFromTracker: currentHomeLinkFingerprint(selection.key, 'ignored'),
-  };
-  trackerCheck = selection.bareIdentifier ? check : null;
-  const finishTrackerCheck = (): void => {
-    if (trackerCheck !== check) return;
-    keepsTrackerCheck(selection.key, currentHomeLinkFingerprint(selection.key));
-    trackerCheck = null;
-  };
   let resolution: HomeLinkResolution;
   try {
     resolution = await resolveHomeLink(
       selection,
-      {
-        ...currentHomeLinkResolveContext(
-          state.workspaceId,
-          state.workspaceSelectionExplicit,
-        ),
-        onIssueTrackerChecked: finishTrackerCheck,
-      },
+      currentHomeLinkResolveContext(
+        state.workspaceId,
+        state.workspaceSelectionExplicit,
+      ),
       createHomeLinkResolveDeps(),
     );
   } catch {
@@ -204,6 +128,7 @@ async function runResolution(
       actions: [{ kind: 'retry' }],
     };
   }
+  // Only the latest compatible request may update the preview.
   const currentState = useHomeComposerStore.getState();
   const currentSelection = selectHomeLink(
     currentState.text,
@@ -212,20 +137,26 @@ async function runResolution(
   );
   if (
     generation !== requestGeneration ||
-    !isStillResolving(check.fingerprint) ||
-    currentHomeLinkFingerprint(selection.key) !== check.fingerprint ||
+    !isStillResolving(fingerprint) ||
+    currentHomeLinkFingerprint(selection.key) !== fingerprint ||
     currentSelection.kind !== 'single' ||
     currentSelection.key !== selection.key
   )
     return;
-  applyResolution(selection.key, check.fingerprint, resolution);
+  applyResolution(selection.key, fingerprint, resolution);
 }
 
+/**
+ * Synchronizes the preview with the current draft and returns the selection.
+ * Never selects a workspace, changes a branch target, or switches context.
+ */
 export function syncHomeLinkTarget(): HomeLinkSelection {
   const store = useHomeComposerStore.getState();
+  // A cloud project takes the draft as written: links resolve only to this
+  // computer's projects, so none is proposed and the send goes where the
+  // picker shows (CAN-6757).
   if (store.mode !== 'chat' || isHomeCloudTarget(store.workspaceId)) {
     requestGeneration += 1;
-    store.clearLinkSendError();
     if (store.linkTarget.status !== 'idle') {
       store.setLinkTarget(IDLE_HOME_LINK_TARGET);
     }
@@ -238,10 +169,13 @@ export function syncHomeLinkTarget(): HomeLinkSelection {
     store.chosenLinkKey,
   );
   if (
-    store.linkChoices !== null &&
-    !initial.referenceKeys.includes(store.linkChoices.referenceKey)
+    store.chosenLinkAttachmentReferenceKey !== null &&
+    !initial.referenceKeys.includes(store.chosenLinkAttachmentReferenceKey)
   ) {
-    useHomeComposerStore.setState({ linkChoices: null });
+    useHomeComposerStore.setState({
+      chosenLinkAttachmentKey: null,
+      chosenLinkAttachmentReferenceKey: null,
+    });
   }
   const pruned = pruneDismissedHomeLinkKeys(
     store.dismissedLinkKeys,
@@ -268,22 +202,16 @@ export function syncHomeLinkTarget(): HomeLinkSelection {
   if (linkTarget.status === 'submitting') return selection;
   if (selection.kind === 'none') {
     requestGeneration += 1;
-    store.clearLinkSendError();
     if (linkTarget.status !== 'idle') {
       store.setLinkTarget(IDLE_HOME_LINK_TARGET);
     }
     return selection;
   }
-  store.clearLinkSendError(
-    ({ linkKey }) => linkKey !== undefined && linkKey !== selection.key,
-  );
 
   const fingerprint = currentHomeLinkFingerprint(selection.key);
   if (linkTarget.status !== 'idle' && linkTarget.fingerprint === fingerprint) {
     return selection;
   }
-  if (keepsTrackerCheck(selection.key, fingerprint)) return selection;
-  trackerCheck = null;
   if (selection.kind === 'ambiguous') {
     applyResolution(
       selection.key,
@@ -293,7 +221,14 @@ export function syncHomeLinkTarget(): HomeLinkSelection {
     return selection;
   }
 
-  const previousPlan = previousPlanOf(selection.key);
+  const previousPlan =
+    linkTarget.status === 'idle' || linkTarget.key !== selection.key
+      ? undefined
+      : linkTarget.status === 'resolving'
+        ? linkTarget.previousPlan
+        : linkTarget.status === 'ready'
+          ? linkTarget.plan
+          : undefined;
   store.setLinkTarget({
     status: 'resolving',
     key: selection.key,
@@ -307,60 +242,6 @@ export function syncHomeLinkTarget(): HomeLinkSelection {
     void runResolution(selection, fingerprint);
   }, HOME_LINK_RESOLVE_DEBOUNCE_MS);
   return selection;
-}
-
-async function clearGitHubSendErrorOnceConnected(): Promise<void> {
-  const failure = currentLinkSendFailure(useHomeComposerStore.getState());
-  if (!failure?.needsGitHub) return;
-  if ((await probeGitHubConnected()) !== 'connected') return;
-  useHomeComposerStore
-    .getState()
-    .clearLinkSendError((current) => current.failure === failure.failure);
-}
-
-function connectedSiteCount(sites: readonly { state: string }[]): number {
-  return sites.filter(({ state }) => state === 'connected').length;
-}
-
-let watchingConnections = false;
-
-function watchConnections(): void {
-  if (watchingConnections) return;
-  watchingConnections = true;
-  subscribeToConnectionChange(GITHUB_CONNECTION_CHANGED_EVENT, () => {
-    connectionGeneration += 1;
-    void clearGitHubSendErrorOnceConnected();
-    syncHomeLinkTarget();
-  });
-  subscribeToConnectionChange(LINEAR_CONNECTION_CHANGED_EVENT, (connected) => {
-    connectionGeneration += 1;
-    if (connected)
-      useHomeComposerStore
-        .getState()
-        .clearLinkSendError(
-          ({ connectTracker }) => connectTracker === LINEAR_ISSUE_TRACKER.id,
-        );
-    syncHomeLinkTarget();
-  });
-  useJiraSitesStore.subscribe(({ sites }, previous) => {
-    if (sites === previous.sites) return;
-    connectionGeneration += 1;
-    const connected = connectedSiteCount(sites);
-    const lostSite = previous.sites.some(
-      (before) => !sites.some(({ site }) => site === before.site),
-    );
-    if (
-      connected > 0 &&
-      connected >= connectedSiteCount(previous.sites) &&
-      !lostSite
-    )
-      useHomeComposerStore
-        .getState()
-        .clearLinkSendError(
-          ({ connectTracker }) => connectTracker === JIRA_ISSUE_TRACKER.id,
-        );
-    syncHomeLinkTarget();
-  });
 }
 
 export type HomeLinkSendGate =
@@ -397,6 +278,15 @@ function evaluateHomeLinkSend(selection: HomeLinkSelection): HomeLinkSendGate {
   };
 }
 
+/**
+ * Detects from the submitted text itself, so a send before the debounce
+ * cannot bypass a link. Only a visible, current, ready preview proceeds.
+ *
+ * Synchronous unless the draft holds a still-resolving bare identifier:
+ * `settle` resolves it immediately so the user sees either its destination
+ * or its blocker before accepting or dismissing it. Callers take their send lock
+ * before awaiting `settle`.
+ */
 export function gateHomeLinkSend():
   | HomeLinkSendGate
   | { kind: 'settle'; settle: () => Promise<HomeLinkSendGate> } {
@@ -427,6 +317,7 @@ export function gateHomeLinkSend():
   return evaluateHomeLinkSend(selection);
 }
 
+/** Mount once per Home surface; any number of mounts share one scheduler. */
 export function useHomeLinkTargetSync(): void {
   const {
     text,
@@ -449,12 +340,25 @@ export function useHomeLinkTargetSync(): void {
   );
   const homeScope = useHomeScope();
   const scopingContext = useSidebarScopingContext();
-  const issueTracker = useProjectIssueTracker(workspaceId);
-  const issueTrackerUndecided = useIsProjectIssueTrackerUndecided(workspaceId);
-  const jiraOffered = useJiraEnabled();
-  useJiraSites();
 
-  useEffect(watchConnections, []);
+  useEffect(() => {
+    const onConnectionChange = (): void => {
+      connectionGeneration += 1;
+      syncHomeLinkTarget();
+    };
+    const unsubscribeGitHub = subscribeToConnectionChange(
+      GITHUB_CONNECTION_CHANGED_EVENT,
+      onConnectionChange,
+    );
+    const unsubscribeLinear = subscribeToConnectionChange(
+      LINEAR_CONNECTION_CHANGED_EVENT,
+      onConnectionChange,
+    );
+    return (): void => {
+      unsubscribeGitHub();
+      unsubscribeLinear();
+    };
+  }, []);
 
   useEffect(() => {
     syncHomeLinkTarget();
@@ -468,8 +372,5 @@ export function useHomeLinkTargetSync(): void {
     linkRetryGeneration,
     homeScope,
     scopingContext,
-    issueTracker,
-    issueTrackerUndecided,
-    jiraOffered,
   ]);
 }

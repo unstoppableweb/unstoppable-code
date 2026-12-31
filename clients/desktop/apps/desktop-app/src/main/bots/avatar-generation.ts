@@ -1,7 +1,21 @@
+// ---------------------------------------------------------------------------
+// Generate a Bot avatar from a description (CAN-9946).
+//
+// One structured helper call on this computer's small-tasks helper model (the
+// one branch naming uses, `preferences.branchNamingModel`), over the same
+// route and under the same organization model policy (`bot-helper-call.ts`):
+// the model returns one SVG for the description. The call has no tools, no
+// MCP and no project settings; the description is data inside a fixed prompt. The renderer
+// reduces the SVG to an allow-listed subset and draws it into an image glyph
+// (`@canopy/ui-shared` `bot-avatar-svg.ts`); nothing here stores either.
+//
+// The IPC routes, one run per window and Cancel live in
+// `ipc/bot-avatar-generation.ts`, which loads this module on first use.
+// ---------------------------------------------------------------------------
+
 import { BOT_AVATAR_SVG_MAX_CHARS } from '@canopy/protocol/bot-avatar-generation';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import { isRecord } from '../lib/type-guards';
-import { isDaemonSelfCustodyHelperError } from '../canopy-runtime/daemon-agent-custody';
 import { runBotHelper } from './bot-helper-call';
 
 import { BOT_AVATAR_GENERATE_TIMEOUT_MS } from '../ipc/bot-avatar-generation';
@@ -21,6 +35,7 @@ interface SvgResponse {
 
 const XML_DECLARATION = /^<\?xml[^>]*\?>\s*/i;
 
+/** The model's SVG without one leading XML declaration, or null. */
 export function avatarSvgText(value: unknown): string | null {
   if (!isRecord(value) || typeof value.svg !== 'string') return null;
   if (value.svg.length > BOT_AVATAR_SVG_MAX_CHARS) return null;
@@ -42,6 +57,7 @@ const SYSTEM_PROMPT = [
   'Return only JSON that matches the schema, with the SVG in "svg".',
 ].join('\n');
 
+/** The description as data; it can't close its own tag. */
 export function avatarUserPrompt(description: string): string {
   return [
     '<description>',
@@ -50,18 +66,23 @@ export function avatarUserPrompt(description: string): string {
   ].join('\n');
 }
 
+/**
+ * What one helper run gave: the SVG text, `no_image` when the model answered
+ * with anything else, or `policy_blocked` when the organization's policy
+ * blocks the helper model (nothing is sent).
+ */
 export type AvatarHelperOutcome =
   | { readonly svg: string }
   | 'no_image'
-  | 'policy_blocked'
-  | 'service_login';
+  | 'policy_blocked';
 
+/** Runs the helper. Throws on no billing source, abort or provider failure. */
 export async function runAvatarHelper(
   description: string,
   abortController: AbortController,
 ): Promise<AvatarHelperOutcome> {
   const prompt = avatarUserPrompt(description);
-  const run = runBotHelper(
+  const value = await runBotHelper(
     {
       task: 'avatar',
       label: 'Bot Avatar',
@@ -73,11 +94,7 @@ export async function runAvatarHelper(
     },
     abortController,
   );
-  const value = await run.catch((error: unknown): 'service_login' => {
-    if (isDaemonSelfCustodyHelperError(error)) return 'service_login';
-    throw error;
-  });
-  if (value === 'policy_blocked' || value === 'service_login') return value;
+  if (value === 'policy_blocked') return value;
   const svg = value === null ? null : avatarSvgText(value);
   return svg === null ? 'no_image' : { svg };
 }

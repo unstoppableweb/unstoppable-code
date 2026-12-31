@@ -17,10 +17,17 @@ import {
   type WorktreeTerminalLayoutState,
 } from '@canopy/protocol/terminal';
 
+/**
+ * The worktree terminal record's codec (CAN-6983, moved for CAN-7051): the
+ * worker plane's v2 record and main's v1 presentation, composed by lineage.
+ * Portable: both main and the daemon's record authority use it.
+ */
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// Type aliases, not interfaces: the record's wire projections are JSON.
 export type TerminalMember = {
   key: string;
   terminalId: string;
@@ -120,6 +127,7 @@ export function isPresentationFile(
   );
 }
 
+/** First references win; the worker's stable arrays supply omitted occurrences. */
 function orderedByKeys<T extends { key: string }>(
   values: T[],
   keys: string[],
@@ -199,6 +207,7 @@ export function composeRecords(
   );
 }
 
+/** Legacy DTOs have no keys: match nth public-ID occurrences in the composed order. */
 export function recordsForState(
   state: PersistedWorktreeTerminalStateFile,
   lineage: string,
@@ -275,6 +284,7 @@ export function recordsForState(
     },
   };
 }
+/** Absent lists read as empty; present ones must hold only valid entries. */
 export function hasVersion1Shape(value: Record<string, unknown>): boolean {
   const { terminals, groups } = value;
   return (
@@ -418,6 +428,8 @@ function normalizeScrollbackLines(value: unknown): string[] {
   const lines = value.filter(
     (entry): entry is string => typeof entry === 'string',
   );
+  // Import preserves the legacy reader's line-only normalization. Byte caps
+  // apply to new output, never retroactively to persisted scrollback.
   return lines.slice(-TERMINAL_PERSISTED_SCROLLBACK_MAX_LINES);
 }
 
@@ -430,6 +442,7 @@ function normalizeTerminalEntry(
     return null;
   }
 
+  // A session saved before the UUID switch names its worktree by the old id.
   if (
     value.session.projectId !== projectId ||
     !isSavedWorktreeReference(projectId, worktreeId, value.session.worktreeId)
@@ -546,6 +559,7 @@ interface MeasuredScrollbackLine {
   readonly bytes: number;
 }
 
+/** A UTF-8 suffix, never starting inside a code point. */
 function utf8Tail(
   text: string,
   maxBytes: number,
@@ -561,11 +575,21 @@ function utf8Tail(
   };
 }
 
+// Weak keys release accounting with their history. The immutable line entries
+// also detect caller edits to the mutable array while the next append copies it.
 const scrollbackBytes = new WeakMap<
   readonly string[],
   { lines: MeasuredScrollbackLine[]; total: number }
 >();
 
+/**
+ * One retention rule for host reports, producer compaction and replay:
+ * newest 5,000 lines, 1 MiB per line and 4 MiB total (including newlines).
+ * The byte ceiling also keeps replacement lines within the wire char limit.
+ * `onHeadMoved` runs when the retained lines no longer start where `lines`
+ * did (the first line was evicted or clipped): only then can the result not
+ * continue an earlier unfinished line. A clipped later line keeps the join.
+ */
 export function retainScrollbackLines(
   lines: readonly string[],
   onHeadMoved?: () => void,
@@ -598,6 +622,10 @@ export function retainScrollbackLines(
   return retained;
 }
 
+/**
+ * Appends output with the shared line and UTF-8 byte retention limits;
+ * `onHeadMoved` as for {@link retainScrollbackLines}.
+ */
 export function appendScrollbackLines(
   existing: string[],
   chunk: string,
@@ -627,6 +655,9 @@ export function appendScrollbackLines(
   const previous = existing[last] ?? '';
   const fragment = parts[0] ?? '';
   const low = fragment.charCodeAt(0);
+  // Two separately encoded surrogate halves become one UTF-8 code point.
+  // Inspect the old suffix only for a low surrogate, avoiding rope flattening
+  // on ordinary small appends to a large unfinished line.
   const high =
     low >= 0xdc00 && low <= 0xdfff
       ? previous.charCodeAt(previous.length - 1)
@@ -661,6 +692,8 @@ export function appendScrollbackLines(
     total -= lineBytes[start].bytes + 1;
     start += 1;
   }
+  // The boundary line may contribute a suffix. UTF-8 rounding can leave room
+  // for an earlier tiny line, just as the full retention pass does.
   let remaining = WORKER_TERMINAL_RECORD_HISTORY_MAX_BYTES - total;
   if (remaining > 0) {
     for (let index = start - 1; index >= floor; index -= 1) {
@@ -688,6 +721,7 @@ export function appendScrollbackLines(
   return retained;
 }
 
+/** Drawer terminals: shells and scripts. Their sessions and output persist. */
 export function isDrawerOwnedTerminal(session: {
   readonly kind?: TerminalSession['kind'];
 }): boolean {
@@ -698,10 +732,12 @@ export function isDrawerOwnedTerminal(session: {
   );
 }
 
+/** Shutdown stamps are never overwritten by the exit that follows them. */
 export function isShutdownExitSignal(signal: string | null): boolean {
   return signal === 'app-quit' || signal === 'fatal-exit';
 }
 
+/** The forward fence main installs at its legacy path once imported (CAN-7051). */
 export interface TerminalStateFence {
   version: 3;
   movedTo: 'terminal-record-authority';
@@ -720,6 +756,7 @@ export function isTerminalStateFence(
   );
 }
 
+/** A v1 file's lineage: deterministic, so an interrupted import repeats it. */
 export function legacyLineage(
   projectId: string,
   worktreeId: string,
@@ -748,6 +785,8 @@ export type LegacyTerminalStateRead =
   | { kind: 'damaged'; bytes: Buffer }
   | { kind: 'newer' };
 
+/** Legacy readers accepted arbitrary exit scalars and lineages. Keep their
+ * history readable without installing a v3 image its own reader rejects. */
 function compatibleLegacyRecords(
   records: TerminalRecords,
   projectId: string,
@@ -783,6 +822,11 @@ function compatibleLegacyRecords(
   };
 }
 
+/**
+ * Reads main's legacy worker state (`terminal-state.json`) without changing
+ * it: v2 as written, v1 converted under its deterministic lineage exactly as
+ * main converted it, and the forward fence once the record moved.
+ */
 export function readLegacyTerminalState(
   bytes: Buffer | null,
   projectId: string,
@@ -802,6 +846,8 @@ export function readLegacyTerminalState(
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   if (isWorkerFile(parsed)) {
     const state = composeRecords(parsed, undefined, projectId, worktreeId);
+    // Sessions saved before the UUID switch name their worktree by the old
+    // id; the imported records carry the current one.
     const terminals = parsed.terminals
       .filter(
         (entry) =>

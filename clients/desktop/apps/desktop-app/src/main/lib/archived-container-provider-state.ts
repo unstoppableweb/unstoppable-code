@@ -15,7 +15,7 @@ import { isPathInside } from './path-safety';
 import { getArchivedContainerProviderSessionsDir } from './paths';
 import { resolveWorktreeCwd } from './resolve-worktree';
 import { validateId } from './validation';
-import { runArchiveIoRequest } from '../archive/desktop-archive-io-runner';
+import { runArchiveIoRequest } from '../archive/archive-io-runner';
 
 function isFreshTab(tab: PersistedChatTab, now: number): boolean {
   return (
@@ -35,10 +35,12 @@ export async function captureArchivedContainerProviderState(args: {
   tabs: PersistedChatTab[];
   includeClaude: boolean;
   onlyPluginCodex?: boolean;
+  strictPluginCodexCopy?: boolean;
+  now?: number;
   expectedCreatedAt?: string;
 }): Promise<string[]> {
   const warnings: string[] = [];
-  const now = Date.now();
+  const now = args.now ?? Date.now();
   for (const tab of args.tabs) {
     if (!isFreshTab(tab, now) || !tab.sdkSessionId) continue;
     const sessionId = tab.sdkSessionId;
@@ -104,7 +106,8 @@ export async function captureArchivedContainerProviderState(args: {
             },
           });
         }
-      } catch {
+      } catch (error) {
+        if (args.strictPluginCodexCopy === true) throw error;
         warnings.push(
           `Failed to preserve Codex provider state for chat ${tab.id}.`,
         );

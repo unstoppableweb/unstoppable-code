@@ -1,6 +1,7 @@
 import type { ScriptAction } from '@canopy/protocol/script-actions';
 import { SCRIPT_ACTIONS_REVIEW_BATCH_LIMIT } from '@canopy/protocol/script-actions';
 
+/** Selected pending rows: action ID to the revision the user saw. */
 export type ScriptReviewSelection = ReadonlyMap<string, string>;
 
 export interface ScriptActionGroup {
@@ -12,6 +13,7 @@ export interface ScriptActionGroup {
 export const PERSONAL_ALIASES_LABEL = 'Personal aliases';
 const ALIAS_GROUP_KEY = 'alias';
 
+/** Resolves a repository ID to the name the host shows for it. */
 export type RepositoryNameResolver = (repoId: string) => string | undefined;
 
 function repositoryLabel(
@@ -23,6 +25,10 @@ function repositoryLabel(
   return named ?? action.repoName ?? 'Project root';
 }
 
+/**
+ * Groups rows by repository and package, with personal aliases last. Groups
+ * and rows keep the service's stable order.
+ */
 export function groupScriptActions(
   actions: readonly ScriptAction[],
   resolveRepositoryName?: RepositoryNameResolver,
@@ -60,6 +66,11 @@ export function groupScriptActions(
   return result;
 }
 
+/**
+ * Keeps only selections whose row is still pending at the revision the user
+ * selected. A changed or vanished row drops out; newly arrived rows are never
+ * added.
+ */
 export function reconcileScriptSelection(
   selection: ScriptReviewSelection,
   pending: readonly ScriptAction[],
@@ -87,6 +98,7 @@ export function selectAllState(
   return selected === rows.length ? 'all' : 'some';
 }
 
+/** Selects every row when any is unselected, otherwise clears them. */
 export function toggleScriptSelection(
   selection: ScriptReviewSelection,
   rows: readonly ScriptAction[],
@@ -106,6 +118,11 @@ export interface ScriptReviewBatch {
   }[];
 }
 
+/**
+ * Splits a submission by store. The service refuses a batch that spans
+ * personal aliases and workspace rows (`mixed_stores`), and there is no
+ * cross-store atomic write, so each store is submitted and reported alone.
+ */
 export function splitScriptReviewBatches(
   selection: ScriptReviewSelection,
   pending: readonly ScriptAction[],
@@ -148,44 +165,15 @@ export function aliasCountLabel(count: number): string {
   return count === 1 ? '1 personal alias' : `${count} personal aliases`;
 }
 
+/** The post-add notice copy, shared by desktop and Portal toasts. */
 export function scriptActionsFoundMessage(
   count: number,
   targetName: string | null,
-  reviewable = true,
 ): string {
-  const found = `Found ${scriptCountLabel(count)} in ${targetName ?? 'this project'}`;
-  return reviewable
-    ? `${found} to review`
-    : `${found}. Open a worktree in this project to review ${count === 1 ? 'it' : 'them'}.`;
+  return `Found ${scriptCountLabel(count)} in ${targetName ?? 'this project'} to review`;
 }
 
-export interface ScriptReviewWorktreeOption {
-  readonly id: string;
-  readonly lastActiveAt?: string;
-}
-
-export function scriptActionsReviewWorktree(
-  receiptWorktreeId: string | null,
-  openWorktreeId: string | null,
-  worktrees: readonly ScriptReviewWorktreeOption[],
-): string | null {
-  if (receiptWorktreeId !== null) return receiptWorktreeId;
-  if (openWorktreeId !== null) return openWorktreeId;
-  let latest: ScriptReviewWorktreeOption | undefined;
-  let latestAt = Number.NEGATIVE_INFINITY;
-  for (const worktree of worktrees) {
-    const at =
-      worktree.lastActiveAt === undefined
-        ? Number.NaN
-        : Date.parse(worktree.lastActiveAt);
-    const activeAt = Number.isNaN(at) ? 0 : at;
-    if (latest !== undefined && activeAt <= latestAt) continue;
-    latest = worktree;
-    latestAt = activeAt;
-  }
-  return latest?.id ?? null;
-}
-
+/** Display path for a row's source, such as `package.json:12`. */
 export function scriptSourceLabel(action: ScriptAction): string {
   return action.source.line === null
     ? action.source.file
@@ -204,8 +192,10 @@ export function errorMessage(error: unknown, fallback: string): string {
     : fallback;
 }
 
+/** The service rejected a revision the user reviewed: the row changed. */
 export function isStaleRevisionError(error: unknown): boolean {
   if (errorCode(error) === 'stale_revision') return true;
+  // Portal relays the desktop's message without the code.
   return (
     error instanceof Error && /stale|definition changed/i.test(error.message)
   );

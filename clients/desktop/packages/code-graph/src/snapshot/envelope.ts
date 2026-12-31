@@ -17,6 +17,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
+/**
+ * Thrown when a snapshot's `schemaVersion` does not match the version this
+ * build of Canopy knows how to import. There is deliberately no
+ * cross-version migration path yet — schemaVersion 1 is the only version
+ * that exists.
+ */
 export class CodeGraphSnapshotVersionError extends Error {
   public constructor(expected: number, actual: unknown) {
     super(
@@ -26,6 +32,8 @@ export class CodeGraphSnapshotVersionError extends Error {
     this.name = 'CodeGraphSnapshotVersionError';
   }
 }
+
+// --- Validation (isRecord narrowing; every field checked, no `as` casts) ---
 
 function requireRecord(value: unknown, field: string): Record<string, unknown> {
   if (!isRecord(value)) {
@@ -55,6 +63,15 @@ function requireNullableString(value: unknown, field: string): string | null {
   return requireString(value, field);
 }
 
+// A snapshot's `relativePath` must stay a repo-relative POSIX path.
+// `toFileRecord` reconstructs an absolute path with
+// `path.join(rootPath, relativePath)`, so a `..` segment or an absolute value
+// (leading `/` or a Windows drive prefix) could escape the import target's
+// root. ANY backslash is rejected outright, not just a leading (UNC) one: a
+// legit export can never contain one (`canonicalRelativePath` normalizes `\`
+// to `/` before paths ever reach the store), and on Windows `path.join`
+// treats `\` as a separator — so e.g. `"..\\evil"` would dodge the
+// slash-split `..` check below while still traversing out of the root.
 function requireSafeRelativePath(value: unknown, field: string): string {
   const relativePath = requireString(value, field);
   if (
@@ -195,6 +212,11 @@ export function parseSnapshotEdge(
   index: number,
 ): CodeGraphSnapshotEdge {
   const row = requireRecord(value, `edges[${index}]`);
+  // Deliberately lenient (default to `{}`, never throw): unlike every other
+  // field on this shape, `evidence` is a free-form diagnostic bag (see
+  // CodeGraphEdgeRecord['evidence']) rather than identity/structural data, so
+  // a missing or malformed value degrades gracefully instead of failing the
+  // whole import over auxiliary debugging context.
   const evidence = row.evidence;
   return {
     kind: requireEnum(row.kind, CODE_GRAPH_EDGE_KINDS, `edges[${index}].kind`),
@@ -232,6 +254,22 @@ export function parseSnapshotEdge(
   };
 }
 
+/**
+ * Validates and narrows a raw parsed-JSON value into a
+ * {@link CodeGraphSnapshotEnvelope}. Rejects a wrong/missing `schemaVersion`
+ * with the typed {@link CodeGraphSnapshotVersionError}; every other shape
+ * problem throws a plain, field-named `Error` via the `require*` helpers
+ * above. Also rejects: a `files[].relativePath` that is absolute, contains a
+ * `..` segment, or contains any backslash (it would escape the import
+ * target's root on reconstruction — see `requireSafeRelativePath`); a
+ * symbol/edge that references a file not present in the
+ * snapshot's own `files` list; an edge whose non-null source/target
+ * qualifiedName is absent from the `symbols` list; and duplicate
+ * `files`/`symbols` entries (same relativePath / qualifiedName twice) — a
+ * snapshot whose facts don't agree with its own file/symbol lists, or that
+ * repeats a unique key a real export can never repeat, is malformed, not just
+ * "missing extra detail".
+ */
 export function parseCodeGraphSnapshotEnvelope(
   raw: unknown,
 ): CodeGraphSnapshotEnvelope {
@@ -252,6 +290,13 @@ export function parseCodeGraphSnapshotEnvelope(
   );
   const edges = requireArray(root.edges, 'edges').map(parseSnapshotEdge);
 
+  // Duplicate files/symbols entries are rejected loudly rather than being
+  // silently last-write-wins'd by INSERT OR REPLACE at apply time: a real
+  // export can never produce them (the operational tables have UNIQUE
+  // constraints on exactly these keys — see store/migrations.ts), so their
+  // presence means a hand-edited or corrupted snapshot, and they would also
+  // silently falsify `applyCodeGraphSnapshot`'s files/symbols counts, which
+  // are derived from these array lengths.
   const knownRelativePaths = new Set<string>();
   for (const file of files) {
     if (knownRelativePaths.has(file.relativePath)) {
@@ -283,6 +328,12 @@ export function parseCodeGraphSnapshotEnvelope(
           `snapshot's files list: "${edge.sourceFilePath}".`,
       );
     }
+    // A non-null source/target qualifiedName means the operational edge was
+    // bound to a real symbol (see CodeGraphSnapshotEdge). A legit export can
+    // only produce a qualifiedName its own symbols list carries (export maps
+    // symbol ids through that same listing), so an edge naming a symbol absent
+    // from `symbols` is malformed — reject it, consistent with the file-
+    // reference check above.
     if (
       edge.sourceQualifiedName !== null &&
       !seenQualifiedNames.has(edge.sourceQualifiedName)

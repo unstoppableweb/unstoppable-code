@@ -1,3 +1,4 @@
+/** Prefetch likely switches into the cache without changing navigation or unread. */
 import { useEffect } from 'react';
 import type { ChatInterestChatRef } from '@canopy/desktop-shared/types';
 import {
@@ -23,16 +24,22 @@ import type { ChatTab } from './types';
 import { catchUpStaleChat, isStaleChatCatchUpRunning } from './stale-catch-up';
 import { readAheadWebCoreScope } from './web-core';
 
+/**
+ * What a click would show: a chat, a worktree's active/landing chat, or a
+ * cloud task, which is read ahead through the web core alone (CAN-6774).
+ */
 export type ChatPrefetchTarget =
   | ({ kind: 'chat' } & ChatInterestChatRef)
   | {
       kind: 'worktree';
       projectId: string;
       worktreeId: string;
+      /** Resolve the implicit entry destination instead of its active tab. */
       attentionLanding?: boolean;
     }
   | { kind: 'cloudTask'; projectId: string; worktreeId: string };
 
+/** Pointer intents wait for a short dwell; keyboard focus acts at once. */
 export type ChatPrefetchSource = 'pointer' | 'focus';
 
 export interface ChatPrefetchHost {
@@ -56,15 +63,33 @@ export interface ChatPrefetchHost {
   ): Promise<void>;
   flush: () => Promise<void>;
   scheduleIdle: (callback: () => void) => () => void;
+  /**
+   * Reads a cloud task ahead through the web core: chat reads only, so its
+   * sandbox never wakes, with nothing installed, followed or sent to main
+   * (CAN-6774). Null when the web core backend is not there.
+   */
   readAheadCloudTask(
     projectId: string,
     worktreeId: string,
   ): { readonly settled: Promise<void>; readonly discard: () => void } | null;
+  /**
+   * Gets ready what the target's panel grid waits for on a first visit, so
+   * the grid can mount in the click's own frame. Read-only for a target the
+   * user points at or moves keyboard focus onto (`point`). On `press` (the
+   * pointer went down on it, and the click follows) and `activate` (Enter or
+   * Space on the focused row, which opens it at once), the visit's own state
+   * reads may start now.
+   */
   readLayoutAhead?(
     target: ChatPrefetchTarget,
     intent: WorktreeLayoutReadAheadIntent,
   ): void;
+  /** The element keyboard focus is on now. */
   focusedElement?(): unknown;
+  /**
+   * Calls `listener` with the target of each Enter or Space keydown, before
+   * the page's own handlers see it. Returns its removal.
+   */
   onActivationKey?(listener: (target: unknown) => void): () => void;
 }
 
@@ -78,6 +103,7 @@ const QUEUE_LIMIT = 8;
 let running: {
   note(target: ChatPrefetchTarget, source: ChatPrefetchSource): void;
   end(target: ChatPrefetchTarget): void;
+  /** Drops the pending intents of a torn-down paired computer (CAN-8307). */
   forget(drops: DropsPairedKey): void;
   dispose: () => void;
 } | null = null;
@@ -96,14 +122,17 @@ function targetKey(target: ChatPrefetchTarget): string {
   ]);
 }
 
+/** The pointer rests on, or focus moved onto, an element that shows `target`. */
 export const noteChatIntent: (
   target: ChatPrefetchTarget,
   source: ChatPrefetchSource,
 ) => void = (target, source) => running?.note(target, source);
 
+/** The pointer or focus left `target`: cancel its prefetch if not started. */
 export const endChatIntent: (target: ChatPrefetchTarget) => void = (target) =>
   running?.end(target);
 
+/** One scheduler per main renderer; all store/transport effects are host ports. */
 export function startChatPrefetch(host: ChatPrefetchHost): () => void {
   running?.dispose();
   let disposed = false;
@@ -111,13 +140,27 @@ export function startChatPrefetch(host: ChatPrefetchHost): () => void {
   let idleActive = false;
   let cancelIdle: (() => void) | undefined;
   const intents = new Map<string, Intent>();
+  /**
+   * The target under the pointer, if any. Focus moving onto it is the
+   * pointer pressing it (the row takes focus on pointer down, well before
+   * the click); focus arriving anywhere else came from the keyboard.
+   */
   let pointedKey: string | null = null;
+  /**
+   * The target keyboard focus last moved onto, with the element it moved
+   * onto. Enter or Space on that element opens the target in the same task:
+   * the keydown is its press.
+   */
   let focusedTarget: { target: ChatPrefetchTarget; element: unknown } | null =
     null;
   const inFlight = new Set<string>();
+  /** Cloud tasks read ahead, by target: dropped when the pointer leaves. */
   const readAheads = new Map<string, () => void>();
+  /** The cloud task read ahead now, if any: one at a time (CAN-6774). */
   let cloudInFlight: Promise<void> | null = null;
   const queue: Intent[] = [];
+  // A failed idle read must not spin on the same cached tab. A new projection
+  // can be tried again, and old projections do not remain retained here.
   const idleAttempted = new WeakSet<ChatTab>();
 
   const allowed = (): boolean => !disposed;
@@ -133,11 +176,15 @@ export function startChatPrefetch(host: ChatPrefetchHost): () => void {
     const scope = chatScopeKey(target.projectId, target.worktreeId);
     const untracked = !host.getState().chatStateSync[scope];
     if (target.kind === 'cloudTask') {
+      // One cloud task is read ahead at a time, so a pointer swept over the
+      // sidebar never sends a read per row: a row rested on meanwhile waits,
+      // and is read only if the pointer is still on it.
       const key = targetKey(target);
       while (cloudInFlight !== null) {
         await cloudInFlight;
         if (!allowed() || !intents.has(key)) return;
       }
+      // A task the store holds opens warm; nothing to read ahead.
       if (host.getState().chatStateSync[scope]) return;
       const ahead = host.readAheadCloudTask(
         target.projectId,
@@ -186,6 +233,7 @@ export function startChatPrefetch(host: ChatPrefetchHost): () => void {
     if (
       !tab ||
       tab.kind === 'file' ||
+      // A tracked chat needs a read only when stale or never loaded.
       (!untracked && !tab.transcriptStale && tab.transcriptLoaded !== false) ||
       skip(ref) ||
       inFlight.has(key)
@@ -276,6 +324,9 @@ export function startChatPrefetch(host: ChatPrefetchHost): () => void {
     cancelIdle = undefined;
   };
   const unsubscribeStore = host.subscribe(scheduleIdle);
+  // Not cleared when the target's intent ends: the pointer leaving a row that
+  // keeps keyboard focus ends it too. The element check below is what makes
+  // a key the row's own.
   const removeActivationKey = host.onActivationKey?.((keyTarget) => {
     if (
       allowed() &&
@@ -319,6 +370,8 @@ export function startChatPrefetch(host: ChatPrefetchHost): () => void {
       if (pointedKey === key) pointedKey = null;
       clearTimeout(intents.get(key)?.timer);
       intents.delete(key);
+      // A cloud task the pointer left is not opened: its reads are dropped.
+      // One a click opened meanwhile already took them.
       readAheads.get(key)?.();
       readAheads.delete(key);
     },
@@ -342,6 +395,8 @@ export function startChatPrefetch(host: ChatPrefetchHost): () => void {
     },
   };
   const enqueue = (intent: Intent): void => {
+    // Not queued behind the transcript reads: two small reads, wanted by the
+    // click whether or not the chat itself needs a prefetch.
     host.readLayoutAhead?.(intent.target, 'point');
     queue.unshift(intent);
     while (queue.length > QUEUE_LIMIT) {
@@ -386,6 +441,7 @@ const browserHost: ChatPrefetchHost = {
   readAheadCloudTask: (projectId, worktreeId) =>
     readAheadWebCoreScope({ projectId, worktreeId }),
   readLayoutAhead: (target, intent) => {
+    // A cloud task keeps its layout in this window's own storage.
     if (target.kind === 'cloudTask') return;
     readWorktreePanelLayoutAhead(
       makeWorktreePanelKey(target.projectId, target.worktreeId),
@@ -403,6 +459,7 @@ const browserHost: ChatPrefetchHost = {
         listener(event.target);
       }
     };
+    // Capture on the window: ahead of the row's own handler, which opens it.
     window.addEventListener('keydown', onKeyDown, { capture: true });
     return (): void =>
       window.removeEventListener('keydown', onKeyDown, { capture: true });

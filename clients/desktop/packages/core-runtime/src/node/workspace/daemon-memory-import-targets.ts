@@ -9,6 +9,26 @@ import {
   type WorkspaceCheckoutReads,
 } from './workspace-checkout-reads';
 
+/*
+ * CAN-9123: the folders a manual memory import reads Claude Code memory
+ * from, resolved on the daemon as Electron main resolves them, so the daemon
+ * lists the same files with the same digest main's import checks.
+ *
+ * - One project: its settings as stored, without the source overlay, as main
+ *   reads them for that project. Settings that can't be read, or are
+ *   missing, refuse the list.
+ * - Every project: the sidebar's projection, each index entry by its type,
+ *   with the source overlay, and a single-repo project without an absolute
+ *   path left out as the sidebar leaves it out. Anything the daemon can't
+ *   prove main reads the same way (an index or settings without authority,
+ *   a project the daemon's workspace list leaves out, a source checkout whose
+ *   repository root or config can't be read) refuses the whole list, and
+ *   main answers in process.
+ *
+ * Errors never carry a path.
+ */
+
+/** A folder whose Claude Code memory a manual import reads. */
 export interface MemoryImportFolderTarget {
   readonly tool: 'claude-code';
   readonly repoPath: string;
@@ -22,6 +42,7 @@ export type MemoryImportTargetsUnavailableReason =
   | 'source_config'
   | 'relative_path';
 
+/** The daemon can't prove it resolves the folders main resolves. */
 export class MemoryImportTargetsUnavailableError extends Error {
   constructor(readonly reason: MemoryImportTargetsUnavailableReason) {
     super(`The memory import folders could not be resolved here (${reason}).`);
@@ -30,32 +51,53 @@ export class MemoryImportTargetsUnavailableError extends Error {
 }
 
 export interface DaemonMemoryImportTargetOptions {
+  /** The data root Electron main keeps its projects under. */
   readonly dataRoot: string;
+  /** The manifest normalizer Electron main reads with. */
   readonly normalizer: WorkspaceConfigNormalizer;
+  /**
+   * The checkout reads the source overlay needs. Its `repoRoot` is called
+   * directly: a throw, a timeout or an empty answer refuses the list.
+   */
   readonly checkout?: WorkspaceCheckoutReads;
+  /** Every project the daemon's own workspace list names. */
   readonly workspaceIds: () => Promise<readonly string[]>;
+  /** How long a source checkout's repository root read may take. */
   readonly repoRootTimeoutMs?: number;
 }
 
 export interface DaemonMemoryImportTargets {
+  /** One listed project's folders, from its stored settings. */
   project(workspaceId: string): Promise<MemoryImportFolderTarget[]>;
+  /** Every project's folders, as the sidebar projects them. */
   all(): Promise<MemoryImportFolderTarget[]>;
+  /** {@link project}'s folders with their repository IDs (CAN-9905). */
   projectRepos(workspaceId: string): Promise<MemoryImportProjectRepo[]>;
+  /**
+   * {@link all}'s folders, by project, with their repository IDs (CAN-9905).
+   * With `skip`, a project whose folders can't be resolved is left out and
+   * named to it instead of refusing every project; a damaged index still
+   * refuses.
+   */
   allProjects(options?: {
     readonly skip?: (workspaceId: string) => void;
   }): Promise<MemoryImportProjectFolders[]>;
 }
 
+/** One repository folder a project imports from (CAN-9905). */
 export interface MemoryImportProjectRepo {
   readonly repoPath: string;
+  /** The project's own root (`__workspace_root__`) or the repository's ID. */
   readonly repoId?: string;
 }
 
+/** A project's folders, in sidebar order (CAN-9905). */
 export interface MemoryImportProjectFolders {
   readonly workspaceId: string;
   readonly repos: readonly MemoryImportProjectRepo[];
 }
 
+/** The project's own root, as Electron main tags its imports. */
 const WORKSPACE_ROOT_REPO_ID = '__workspace_root__';
 
 const DEFAULT_REPO_ROOT_TIMEOUT_MS = 10_000;
@@ -66,6 +108,7 @@ function unavailable(
   return new MemoryImportTargetsUnavailableError(reason);
 }
 
+/** Every folder must be absolute: a relative one resolves per process. */
 function checkedRepos(
   repos: readonly MemoryImportProjectRepo[],
 ): MemoryImportProjectRepo[] {
@@ -113,6 +156,7 @@ export function createDaemonMemoryImportTargets(
   const index = readers.index(() => undefined);
   const timeoutMs = options.repoRootTimeoutMs ?? DEFAULT_REPO_ROOT_TIMEOUT_MS;
 
+  /** The reference checkout, read directly; anything but a path refuses. */
   async function repositoryRoot(sourceRepoPath: string): Promise<string> {
     const read = options.checkout?.repoRoot;
     if (!read) throw unavailable('source_root');
@@ -137,6 +181,7 @@ export function createDaemonMemoryImportTargets(
     }
   }
 
+  /** The repositories after the source overlay, as the sidebar reads them. */
   async function overlaidRepos(
     config: WorkspaceConfigFile,
     sourceRepoPath: string,
@@ -158,6 +203,7 @@ export function createDaemonMemoryImportTargets(
     }
   }
 
+  /** Main's import targets for a project of `type`, before the overlay. */
   function storedRepos(
     workspaceId: string,
     type: WorkspaceConfigFile['type'],
@@ -187,6 +233,8 @@ export function createDaemonMemoryImportTargets(
   async function projectRepos(
     workspaceId: string,
   ): Promise<MemoryImportProjectRepo[]> {
+    // Settings that can't be read, or are missing, are refused: main then
+    // answers from its own read of them.
     const read = await manifests.read(workspaceId);
     if (read.authority !== 'ok') throw unavailable('settings');
     const detail = normalizer.normalizeWorkspaceConfig(read);
@@ -195,6 +243,7 @@ export function createDaemonMemoryImportTargets(
     return checkedRepos(storedRepos(workspaceId, config.type, config));
   }
 
+  /** One index entry's folders; null for an entry the sidebar leaves out. */
   async function resolveEntry(
     entry: { id: string; type: WorkspaceConfigFile['type'] },
     listed: ReadonlySet<string>,
@@ -276,6 +325,7 @@ export function createDaemonMemoryImportTargets(
         mode.skip(entry.id);
       }
     }
+    // Every path is checked, as the flat list always was.
     checkedRepos(projects.flatMap((project) => project.repos));
     return projects;
   }

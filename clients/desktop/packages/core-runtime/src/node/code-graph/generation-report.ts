@@ -11,6 +11,15 @@ import {
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyControlReplyFit } from '../daemon/control-plane';
 
+/*
+ * One worktree generation's telemetry context and local build diagnostic
+ * (CAN-5627). Electron main and the core daemon observe their generations
+ * through the same reporter, so both describe a generation identically; the
+ * daemon returns the report with its answer and the requesting interface
+ * records it. The structural types mirror `@canopy/code-graph`'s, which this
+ * package may not import.
+ */
+
 type Report = WorkerCodeGraphGenerationReport;
 type Diagnostic = Report['diagnostic'];
 type Timings = NonNullable<Diagnostic['timings']>;
@@ -19,6 +28,7 @@ export type CodeGraphGenerationFailureReason = NonNullable<
 >['reason'];
 export type CodeGraphGenerationTelemetryValue = Report['telemetry'][string];
 
+/** The completed build's counts, as the build host reports them. */
 export interface CodeGraphGenerationBuildResult {
   readonly filesScanned: number;
   readonly filesParsed: number;
@@ -39,6 +49,7 @@ export interface CodeGraphGenerationBuildResult {
   readonly derivedDeferred?: true;
 }
 
+/** Mirrors `@canopy/code-graph`'s `CODE_GRAPH_FAILURE_CLASSES`. */
 const FAILURE_CLASSES = [
   'permission-denied',
   'busy',
@@ -49,6 +60,7 @@ const FAILURE_CLASSES = [
   'internal',
 ] as const;
 
+/** Mirrors `@canopy/code-graph`'s `CodeGraphColdFallbackReason`. */
 const COLD_FALLBACK_REASONS = [
   'no-seed-source',
   'no-canonical-source',
@@ -66,6 +78,7 @@ export type CodeGraphGenerationFailureClass = (typeof FAILURE_CLASSES)[number];
 export type CodeGraphGenerationColdFallbackReason =
   (typeof COLD_FALLBACK_REASONS)[number];
 
+/** `value` when it is one of `allowed`; anything else is not reported. */
 function closed<const T extends string>(
   allowed: readonly T[],
   value: string | undefined,
@@ -73,6 +86,7 @@ function closed<const T extends string>(
   return allowed.find((candidate) => candidate === value);
 }
 
+/** Why a repository built cold, as the build host reports it. */
 interface CodeGraphGenerationColdFallback {
   readonly reason: string;
   readonly failureClass?: string;
@@ -83,16 +97,20 @@ export interface CodeGraphGenerationResultContextInput {
   readonly fusionDurationMs?: number;
   readonly seededRepositoryCount?: number;
   readonly coldFallbackRepositoryCount?: number;
+  /** The first cold fallback; only its closed reason and class are kept. */
   readonly coldFallback?: CodeGraphGenerationColdFallback;
   readonly reusedRepositoryCount?: number;
   readonly preparationFailed?: boolean;
   readonly generationPublished?: boolean;
 }
 
+/** The result values a successful generation's telemetry operation reports. */
 export function codeGraphGenerationResultContext(
   input: CodeGraphGenerationResultContextInput,
 ): Record<string, CodeGraphGenerationTelemetryValue> {
   const { result } = input;
+  // A build that published before its derived analysis has no derived
+  // counts yet: report them as unknown rather than zero.
   const derivedKnown = result.derivedDeferred !== true;
   const values: Record<string, CodeGraphGenerationTelemetryValue | undefined> =
     {
@@ -153,6 +171,7 @@ function isNamed(error: unknown, name: string): boolean {
   return error instanceof Error && error.name === name;
 }
 
+/** A build scheduler failure's reason; anything else is `unknown`. */
 export function codeGraphGenerationFailureReason(
   error: unknown,
 ): CodeGraphGenerationFailureReason {
@@ -175,6 +194,7 @@ const READ_FAILURES = [
   'database-error',
 ] as const;
 
+/** Mirrors `@canopy/code-graph/host`'s failure causes. */
 export type CodeGraphGenerationFailureCause =
   | { readonly kind: 'unavailable' }
   | {
@@ -184,6 +204,7 @@ export type CodeGraphGenerationFailureCause =
     }
   | { readonly kind: 'error'; readonly error: unknown };
 
+/** A failed worker response's closed class and allowlisted errno, if any. */
 function failureTelemetry(
   cause: CodeGraphGenerationFailureCause,
 ): Record<string, CodeGraphGenerationTelemetryValue> {
@@ -203,6 +224,7 @@ function failureReasons(cause: CodeGraphGenerationFailureCause): {
   if (cause.kind !== 'error')
     return { generation: cause.kind, diagnostic: cause.kind };
   const generation = codeGraphGenerationFailureReason(cause.error);
+  // A read failure keeps its own classification in the local diagnostic.
   const readFailure = isNamed(cause.error, 'CodeGraphReadFailureError')
     ? READ_FAILURES.find(
         (candidate) => candidate === errorField(cause.error, 'readFailure'),
@@ -240,6 +262,7 @@ const TIMING_KEYS = [
   'timeToFirstGraphMs',
 ] as const;
 
+/** The timings the wire carries, whatever else a newer build host adds. */
 function portableTimings(timings: Timings): Timings {
   const portable: Timings = {
     prepareMs: timings.prepareMs,
@@ -268,6 +291,7 @@ function portableTimings(timings: Timings): Timings {
   return portable;
 }
 
+/** Mirrors `@canopy/code-graph/host`'s `CodeGraphWorktreeBuildObservation`. */
 export interface CodeGraphGenerationObservation {
   setRepositoryCount(count: number): void;
   succeeded(input: {
@@ -296,6 +320,10 @@ export interface CodeGraphGenerationObservation {
   }): void;
 }
 
+/**
+ * Observes one generation and hands its report to `settled` once, when it
+ * succeeds or fails.
+ */
 export function createCodeGraphGenerationReporter(
   trigger: Report['trigger'],
   settled: (report: Report) => void,
@@ -305,6 +333,8 @@ export function createCodeGraphGenerationReporter(
   const settle = (report: Report): void => {
     if (done) return;
     done = true;
+    // Reporting never affects the generation: a report the wire would
+    // refuse is dropped.
     const parsed = WorkerCodeGraphGenerationReportSchema.safeParse(report);
     if (parsed.success) settled(parsed.data);
   };
@@ -363,6 +393,7 @@ export function createCodeGraphGenerationReporter(
     },
     failed: (input): void => {
       const reasons = failureReasons(input.cause);
+      // A busy build that never reached the queue is deferred, not failed.
       const deferred =
         reasons.diagnostic === 'busy' && input.attemptId === undefined;
       settle({
@@ -387,6 +418,7 @@ export function createCodeGraphGenerationReporter(
   };
 }
 
+/** A generation's I/O facts, for its local build diagnostic. */
 export interface CodeGraphGenerationIoFacts {
   failureClass?: CodeGraphGenerationFailureClass;
   errno?: string;
@@ -399,6 +431,10 @@ function telemetryText(report: Report, key: string): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+/**
+ * The failure class, errno and cold-fallback reason a report's telemetry
+ * carries: closed enums and an allowlisted errno only, anything else dropped.
+ */
 export function codeGraphGenerationIoFacts(
   report: Report,
 ): CodeGraphGenerationIoFacts {
@@ -425,6 +461,7 @@ export function codeGraphGenerationIoFacts(
   };
 }
 
+/** A build refusal that also carries how its generation went, if known. */
 export function withCodeGraphGenerationReport(
   error: CanopyOperationError,
   report: Report | undefined,
@@ -443,6 +480,7 @@ export function withCodeGraphGenerationReport(
   );
 }
 
+/** The generation report a `worker.codeGraph.build` refusal carries, if any. */
 export function codeGraphGenerationReportOf(details: unknown): Report | null {
   const parsed = WorkerCodeGraphBuildFailureDetailsSchema.safeParse(details);
   return parsed.success ? (parsed.data.generation ?? null) : null;
@@ -456,6 +494,11 @@ function without(value: object, key: string): Record<string, unknown> {
   );
 }
 
+/**
+ * Leaves generation reports out of `worker.codeGraph.build` replies to a
+ * client that did not announce it decodes them: an older client's strict
+ * result and error schemas refuse the field.
+ */
 export const codeGraphGenerationReportFit: CanopyControlReplyFit = {
   result: (method, result, capabilities) =>
     method === BUILD &&
@@ -479,6 +522,7 @@ export const codeGraphGenerationReportFit: CanopyControlReplyFit = {
     const rest: Record<string, CanopyJsonValue> = {};
     for (const [key, value] of Object.entries(details))
       if (key !== 'generation') rest[key] = value;
+    // The older details schema requires `failure` whenever details exist.
     if (Object.keys(rest).length > 0) return { ...error, details: rest };
     return {
       kind: error.kind,
@@ -491,6 +535,11 @@ export const codeGraphGenerationReportFit: CanopyControlReplyFit = {
 
 const FIRST_GRAPH_REQUEST_LIMIT = 256;
 
+/**
+ * The earliest request for each worktree graph that has never completed, so
+ * the build that completes it can report time to first graph. Bounded: the
+ * oldest entry goes first.
+ */
 export class CodeGraphFirstGraphRequests {
   private readonly requests = new Map<string, number>();
 

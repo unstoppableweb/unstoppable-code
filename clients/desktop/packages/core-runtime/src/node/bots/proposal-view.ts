@@ -13,15 +13,33 @@ import { wakeCheckCommandSha256 } from './wake-check';
 
 export interface BotProposalViewDependencies {
   readVisibleBots: () => Promise<BotRecord[]>;
+  /** Display names of projects the proposer may see, by project ID. */
   projectNames: (proposer: BotProposer) => Promise<ReadonlyMap<string, string>>;
+  /**
+   * A routine's name and check now, for a wake check card (CAN-9816);
+   * null when it is gone.
+   */
   wakeCheckRoutine?: (
     automationId: string,
   ) => Promise<{ name: string; ifCommand: string | null } | null>;
-  browserProfileName?: (profileId: string) => Promise<string | null>;
+  /** CAN-9953: whether what a proposal saved can be, or was, undone. */
   undoState?: (proposalId: string) => Promise<'available' | 'undone' | null>;
+  /** CAN-9953: whether an open card offers Always allow. */
   offersAlwaysAllow?: (proposalId: string) => Promise<boolean>;
 }
 
+/**
+ * The check a wake check proposal replaces, as its card shows it (rule S,
+ * CAN-9816). The proposal keeps only its digest, so the text is the
+ * routine's check now: shown only while it is the one the proposal read and
+ * passes the secret screen; otherwise the card says it is not shown. Rule D:
+ * the person's own check with invisible characters is shown escaped. Rule
+ * V: "changed" means someone else changed the check, so it is computed
+ * only for an open proposal whose own change has not landed. A closed card,
+ * or an open one whose interrupted Apply already wrote the proposed check
+ * (the same test as `wakeCheckWriteOutcome`'s already applied), shows no
+ * replaced check.
+ */
 function previousWakeCheck(
   state: BotProposalRecord['state'],
   baseSha256: string | null,
@@ -46,19 +64,30 @@ function previousWakeCheck(
   };
 }
 
+/**
+ * Rule E: what the card shows in place of a proposed check the screen
+ * refuses now (a record an older build saved). Fixed text, so no part of
+ * the command is shown.
+ */
 export const WAKE_CHECK_HIDDEN_DISPLAY = {
   secret: '<wake check hidden: it may hold a secret>',
   invisible: '<wake check hidden: it has hidden characters>',
 } as const;
 
+/** The proposed check as the card shows it: only when the screen allows it. */
 function proposedWakeCheck(command: string | null): string | null {
   if (command === null) return null;
   const screen = screenWakeCheckCommand(command);
   return screen.allowed ? command : WAKE_CHECK_HIDDEN_DISPLAY[screen.reason];
 }
 
+/** Shown for a pinned project whose name can't be read now. */
 const UNNAMED_PROJECT = 'A project';
 
+/**
+ * The card's view of one proposal record (CAN-8133). State comes from the
+ * record alone, so a reopened chat shows what actually happened.
+ */
 export async function buildBotProposalView(
   record: BotProposalRecord,
   dependencies: BotProposalViewDependencies,
@@ -77,7 +106,9 @@ export async function buildBotProposalView(
   if (pins.length > 0) {
     try {
       names = await dependencies.projectNames(record.proposer);
-    } catch {}
+    } catch {
+      // Names are display only; the card still shows how many projects.
+    }
   }
   const label = (projectId: string): string =>
     names.get(projectId) ?? UNNAMED_PROJECT;
@@ -99,24 +130,8 @@ export async function buildBotProposalView(
   ) {
     try {
       routine = await dependencies.wakeCheckRoutine(change.automationId);
-    } catch {}
-  }
-  let browserProfileName: string | null = null;
-  let browserProfileUnchecked = false;
-  if (change.kind === 'browser_profile') {
-    const choice = change.browserProfile;
-    if (choice.kind === 'new') browserProfileName = choice.displayName;
-    else if (choice.kind === 'named') {
-      if (dependencies.browserProfileName === undefined)
-        browserProfileUnchecked = true;
-      else
-        try {
-          browserProfileName = await dependencies.browserProfileName(
-            choice.profileId,
-          );
-        } catch {
-          browserProfileUnchecked = true;
-        }
+    } catch {
+      // Display only; the card names "a routine" and shows no old check.
     }
   }
   const fields =
@@ -129,9 +144,12 @@ export async function buildBotProposalView(
   if (botProposalOffersUndo(record)) {
     try {
       undo = (await dependencies.undoState?.(record.proposalId)) ?? null;
-    } catch {}
+    } catch {
+      // The line still says what changed, without Undo.
+    }
   }
   let createdBotId: BotRecord['botId'] | null = null;
+  // Any accepted create: without a card, on Apply, or set up (CAN-10626).
   if (
     change.kind === 'create' &&
     record.state === 'accepted' &&
@@ -139,17 +157,23 @@ export async function buildBotProposalView(
   ) {
     const { botId } = record.result;
     try {
+      // A Bot deleted since has no settings to open.
       const bots = await dependencies.readVisibleBots();
       if (bots.some((bot) => bot.botId === botId)) createdBotId = botId;
-    } catch {}
+    } catch {
+      // The line still names the Bot, without Open settings.
+    }
   }
   let offersAlwaysAllow = false;
   if (record.state === 'open') {
     try {
       offersAlwaysAllow =
         (await dependencies.offersAlwaysAllow?.(record.proposalId)) ?? false;
-    } catch {}
+    } catch {
+      // The card still takes an answer, without Always allow.
+    }
   }
+  // A refusal stays shown until the next answer; an archived chat is final.
   const refusal =
     record.lastRefusal &&
     (record.state === 'open' || record.lastRefusal.reason === 'chat_archived')
@@ -203,6 +227,8 @@ export async function buildBotProposalView(
       ? {
           wakeCheck: {
             routineName: routine?.name ?? null,
+            // Screened at propose and accept; a record that fails the
+            // screen now (an older build's) shows only its display.
             command: proposedWakeCheck(change.ifCommand),
             replacesCheck: change.base.ifCommandSha256 !== null,
             ...previousWakeCheck(
@@ -211,20 +237,6 @@ export async function buildBotProposalView(
               change.ifCommand,
               routine?.ifCommand ?? null,
             ),
-          },
-        }
-      : {}),
-    ...(change.kind === 'browser_profile'
-      ? {
-          browserProfile: {
-            choice: change.browserProfile.kind,
-            profileName: browserProfileName,
-            ...(browserProfileUnchecked
-              ? { profileUnchecked: true as const }
-              : {}),
-            ...(record.state === 'open' && record.browserProfileMade === true
-              ? { newProfileKept: true as const }
-              : {}),
           },
         }
       : {}),

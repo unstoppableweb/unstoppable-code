@@ -81,19 +81,21 @@ export function JobCard({
 
   return (
     <WorkflowEditorJob ref={setSortableRef} style={style} selected={isSelected}>
+      {/* Job header */}
       <WorkflowEditorJobHeader onClick={() => onSelectJob(jobId)}>
+        {/* Drag handle */}
         {!readonly && (
           <ControlButton
             {...attributes}
             {...listeners}
-            presentation="workspace-drag-handle"
-            appearance={{ mark: 'grip' }}
+            presentation="workflow-job-handle"
             onClick={(e) => e.stopPropagation()}
           >
             <DragHandleIcon size="sm" />
           </ControlButton>
         )}
 
+        {/* Collapse toggle */}
         <Button
           variant="ghost"
           size="compact"
@@ -111,12 +113,15 @@ export function JobCard({
           />
         </Button>
 
+        {/* Job name */}
+        {/* Job names are authored, as in the Designer: never recorded. */}
         <span
           className={`text-s font-medium fg-primary truncate flex-1 ${REPLAY_BLOCK_CLASS}`}
         >
           {job.name || jobId}
         </span>
 
+        {/* Dependency pills */}
         {needs.length > 0 && (
           <div className="flex items-center gap-1 shrink-0">
             {needs.map((dep: string) => (
@@ -125,8 +130,10 @@ export function JobCard({
           </div>
         )}
 
+        {/* Step count badge */}
         <Count value={job.steps.length} className="shrink-0" />
 
+        {/* Add step button */}
         {!readonly && (
           <Button
             variant="ghost"
@@ -143,7 +150,9 @@ export function JobCard({
         )}
       </WorkflowEditorJobHeader>
 
+      {/* Job body (steps) */}
       {!collapsed && (
+        // 2px inside the job's 12px corners keeps the 10px rows concentric.
         <div ref={setDropRef} className="flex flex-col p-0.5 min-h-10">
           {job.steps.length === 0 ? (
             <EmptyStateRow title="No steps yet" />

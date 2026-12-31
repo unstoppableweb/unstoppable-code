@@ -12,6 +12,11 @@ import {
 } from '@canopy/ui-shared/components/settings/SettingsCard';
 import { SettingsCardHeader } from './settings-card-header';
 
+/**
+ * The Model access card's loading state, light so the organization Settings
+ * route skeleton can draw it before the page's sections load.
+ */
+
 export const MODEL_POLICY_TITLE = 'Model access';
 export const MODEL_POLICY_SUBTITLE =
   'Choose which AI models your members may use.';
@@ -21,6 +26,11 @@ export const MODEL_POLICY_ENFORCE_DESCRIPTION =
 
 const noop = (): void => undefined;
 
+/**
+ * The card body while the policy loads: its enforcement switch inside
+ * `Skeleton`. Most organizations don't enforce a policy, which shows the
+ * switch alone; an enforcing one adds its model list below once loaded.
+ */
 export function ModelPolicySkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -44,6 +54,7 @@ export function ModelPolicySkeleton(): JSX.Element {
   );
 }
 
+/** The whole card before the page loads. */
 export function ModelPolicyCardSkeleton(): JSX.Element {
   return (
     <section className={SETTINGS_CARD_CLASS}>

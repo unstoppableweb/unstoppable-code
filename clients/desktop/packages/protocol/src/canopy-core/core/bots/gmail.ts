@@ -17,6 +17,7 @@ import {
 } from '../../definitions';
 import { BotIdSchema } from './record';
 
+// Durable v1 poll state is separate from the peer exchange.
 const SearchStateSchema = z.strictObject({
   cursor: z.iso.datetime().nullable(),
   lastGoodPollAt: z.iso.datetime(),
@@ -27,6 +28,10 @@ export const BotGmailCursorFileSchema = z.strictObject({
   searches: z.record(z.string().min(1).max(100), SearchStateSchema),
 });
 
+/**
+ * The status file as `runPoll` writes it. A thrown poll's status has no
+ * `skipped`, `labelsOverLimit` or `searchFailed`: they read as false.
+ */
 export const BotGmailStatusFileSchema = z.strictObject({
   version: z.literal(1),
   outcome: GmailTriggerOutcomeSchema,
@@ -40,6 +45,9 @@ export const BotGmailStatusFileSchema = z.strictObject({
 const token = z.string().max(4096).nullable();
 const tools = z.array(z.string().max(1024)).max(500);
 const key = z.string().min(1).max(512);
+// The reader limits a page to 50 threads, each with multiple messages.
+// Its 2,000,000-character input cap and at least 64 characters of required
+// JSON fields per valid message bound the page. A poll reads up to 3 pages.
 const messagesPerPage = Math.floor(2_000_000 / 64);
 const messagesPerSearch = 3 * messagesPerPage;
 const keys = z.array(key).max(messagesPerSearch);

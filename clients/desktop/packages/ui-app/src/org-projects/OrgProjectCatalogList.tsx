@@ -1,5 +1,9 @@
 'use client';
 
+// ---------------------------------------------------------------------------
+// Desktop and web share the sidebar project picker and confirmation.
+// Hosts provide catalog data, available destinations and setup operations.
+
 import { useMemo, useState, type JSX, type ReactNode } from 'react';
 import { Button, EmptyState, ErrorBanner, Notice } from '@canopy/ui-shared';
 import {
@@ -37,11 +41,16 @@ import {
   OrgProjectCatalogSetupSkeleton,
 } from './org-project-catalog-skeletons';
 
+/** GitHub's last update as a sortable time; unknown sorts last. */
 function updatedTime(project: OrgProjectSummary): number {
   const time = Date.parse(project.repository?.updatedAt ?? '');
   return Number.isFinite(time) ? time : Number.NEGATIVE_INFINITY;
 }
 
+/**
+ * Most recently updated first, as GitHub lists repositories. Ties, including
+ * rows GitHub has not dated yet (last), keep the catalog's order.
+ */
 function byLastUpdate(a: OrgProjectSummary, b: OrgProjectSummary): number {
   const later = updatedTime(b);
   const earlier = updatedTime(a);
@@ -49,6 +58,13 @@ function byLastUpdate(a: OrgProjectSummary, b: OrgProjectSummary): number {
   return later > earlier ? 1 : -1;
 }
 
+/**
+ * A project the host already has: a workspace is bound to it or a Personal
+ * checkout of its repository is linked to it (the host's ids, CAN-3469). A
+ * READY instance is also sufficient for Code, but Cowork must be present in
+ * the host's own index: its server instance can become READY before the
+ * staged workspace is published.
+ */
 export function isOrgProjectAdded(
   project: OrgProjectSummary,
   addedProjectIds: ReadonlySet<string>,
@@ -59,6 +75,11 @@ export function isOrgProjectAdded(
   );
 }
 
+/**
+ * Case-insensitive match on the project name and the repository name, never
+ * the owner (CAN-3469): every project of one organization usually shares the
+ * owner, so matching it made a short query match them all.
+ */
 function matchesSearch(project: OrgProjectSummary, query: string): boolean {
   if (query === '') return true;
   return [project.name, project.repository?.name ?? ''].some((value): boolean =>
@@ -66,6 +87,11 @@ function matchesSearch(project: OrgProjectSummary, query: string): boolean {
   );
 }
 
+/**
+ * Whether a project's own state lets Add run, before the host says whether it
+ * can add at all. The row's button and a host that runs Add for the member
+ * (the portal's organization owner nudge) share this one rule.
+ */
 export function isOrgProjectAddAllowed(
   project: OrgProjectSummary,
   stale: boolean,
@@ -82,6 +108,7 @@ export function isOrgProjectAddAllowed(
   );
 }
 
+/** The catalog projects a member can add in this organization. */
 export function selectOrgProjectCatalogProjects(
   projects: readonly OrgProjectSummary[],
   organizationId: string,
@@ -92,18 +119,28 @@ export function selectOrgProjectCatalogProjects(
       project.organizationId === organizationId &&
       project.capabilities.use &&
       project.state === 'ACTIVE' &&
+      // The organization's default Chats is provisioned automatically, never
+      // added from here.
       project.purpose !== 'default-chats' &&
+      // A converted multi-repo project (CAN-3532) cannot be set up from the
+      // catalog: it is listed only where the host already has it.
       (isOrgProjectCatalogSetupSupported(project) ||
         isOrgProjectAdded(project, addedProjectIds)),
   );
 }
 
+/**
+ * What the host knows of the organization's GitHub connection (CAN-3984).
+ * `unavailable` is a check that did not succeed, or a host that cannot ask:
+ * it is not a confirmed connection, but Choose projects handles setup too.
+ */
 export type OrgProjectCatalogGithubConnection =
   | 'checking'
   | 'connected'
   | 'not-connected'
   | 'unavailable';
 
+/** A single-repository Code project with a repository can run in the cloud. */
 export function isOrgProjectCloudAddSupported(
   project: OrgProjectSummary,
 ): boolean {
@@ -115,13 +152,17 @@ export function isOrgProjectCloudAddSupported(
   );
 }
 
+/** A host's cloud copies of catalog projects (REG-3091). */
 export interface OrgProjectCatalogCloud {
+  /** False while the host cannot take an Add to Cloud (one in flight). */
   readonly available: boolean;
+  /** Ids of the projects the host already has a cloud copy of. */
   readonly copies: ReadonlySet<string>;
   readonly onAdd: (project: OrgProjectSummary) => void;
   readonly onOpen: (project: OrgProjectSummary) => void;
 }
 
+/** Setup actions an owner or admin gets on an empty catalog (CAN-3984). */
 export interface OrgProjectCatalogManagement {
   readonly connection: OrgProjectCatalogGithubConnection;
   readonly onConnectGithub: () => void;
@@ -137,6 +178,8 @@ export interface OrgProjectSelection {
   readonly close: () => void;
 }
 
+// Sidebar opens are anchored. An explicit handoff or a keyboard shortcut
+// without a trigger can still browse in the dialog.
 export function OrgProjectChooser({
   anchor,
   initialProjectId,
@@ -155,6 +198,8 @@ export function OrgProjectChooser({
   readonly children: (selection: OrgProjectSelection) => ReactNode;
 }): JSX.Element {
   const anchorRef = useMemo(() => ({ current: anchor ?? null }), [anchor]);
+  // A handoff already chose its project. Switching from the picker wrapper
+  // after setup starts would remount the catalog and lose the in-flight add.
   const [projectId, select] = useState<string | null>(initialProjectId ?? null);
   const catalog = children({
     projectId,
@@ -199,22 +244,43 @@ export function OrgProjectChooser({
 export interface OrgProjectCatalogListProps {
   readonly selection: OrgProjectSelection;
   readonly organizationId: string;
+  /** Display name for the empty state; `undefined` reads "your organization". */
   readonly organizationName: string | undefined;
+  /** The host's catalog, or `undefined` until its first read lands. */
   readonly projects: readonly OrgProjectSummary[] | undefined;
+  /** The list is the cached one: rows stay visible, Add is unavailable. */
   readonly stale: boolean;
+  /** The member's access to the catalog changed; no rows are shown. */
   readonly unauthorized: boolean;
   readonly onRetry: () => void;
   readonly retrying: boolean;
+  /** The open's GitHub re-read failed or ran long (CAN-3489). */
   readonly githubRefreshFailed?: boolean;
+  /** The host's failure for the last Add, or '' when there is none. */
   readonly error?: string;
+  /** Projects already bound on this device. Cloud copies are tracked separately. */
   readonly addedProjectIds: ReadonlySet<string>;
+  /** Awaiting an Add result, before cancellable setup progress takes over. */
   readonly adding?: boolean;
+  /** Host readiness, optionally per project when setup capabilities differ. */
   readonly addAvailable: boolean | ((project: OrgProjectSummary) => boolean);
+  /**
+   * False hides Add and Added: the host has nowhere to set a project up
+   * right now (the portal with no paired desktop but with `cloud`). Rows the
+   * cloud cannot take then say Desktop only. Defaults to true.
+   */
   readonly addOffered?: boolean;
+  /** A setup the host is running for this project, shown in place of Add. */
   readonly setupProgress?: Readonly<Record<string, OrgProjectSetupProgress>>;
   readonly onCancelSetup?: (projectId: string) => void;
+  /** When supplied, ready repositories can clone directly to this folder. */
   readonly destination?: ReactNode;
+  /**
+   * Present only for someone who can manage the organization's projects:
+   * the empty catalog then offers setup instead of waiting on admins.
+   */
   readonly management?: OrgProjectCatalogManagement;
+  /** Present only where the host can add projects to the cloud. */
   readonly cloud?: OrgProjectCatalogCloud;
   readonly onAdd: (
     project: OrgProjectSummary,
@@ -244,6 +310,7 @@ export function OrgProjectCatalogList({
   cloud,
   onAdd,
 }: OrgProjectCatalogListProps): JSX.Element {
+  // The picker highlights its first result before the user navigates.
   const [keyboardNavigation, setKeyboardNavigation] = useState(false);
   const projects = selectOrgProjectCatalogProjects(
     catalog ?? [],
@@ -322,6 +389,8 @@ export function OrgProjectCatalogList({
         : project.repository
           ? [project.repository]
           : [];
+    // Setup can be stopped after confirmation. Keep its progress and completion
+    // on the same compact surface with just the action for the current state.
     if (running || (added && !cloudAction)) {
       return (
         <DialogModal
@@ -565,7 +634,7 @@ export function OrgProjectCatalogList({
                   <span className={REPLAY_MASK_CLASS}>{project.name}</span>
                 </PickerOptionLabel>
               </PickerOptionContent>
-              <PickerOptionTrailing tone="tertiary" className="relative">
+              <PickerOptionTrailing tone="tertiary">
                 {action === 'desktop-only' ? (
                   'Desktop only'
                 ) : alreadyAdded ? (
@@ -628,6 +697,7 @@ export function OrgProjectCatalogList({
   );
 }
 
+/** An owner's or admin's empty catalog: set the organization's projects up. */
 function OrgProjectCatalogSetup({
   management,
   organizationLabel,

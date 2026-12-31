@@ -5,6 +5,12 @@ import {
   CORE_AUTOMATION_RUN_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 
+/*
+ * Daemon module for automation run archive reads (`core.automation.run.list`,
+ * CAN-9910 S8). Reads `<data>/automation-runs/<activityId>.jsonl` read-only
+ * while AutomationsService stays in Electron main until Lanes 2/3 land.
+ */
+
 export const CORE_AUTOMATION_RUN_READ_CALLER_GRANTS = [
   AUTOMATION_GRANTS.read,
 ] as const;

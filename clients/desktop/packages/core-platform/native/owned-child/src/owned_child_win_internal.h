@@ -1,3 +1,6 @@
+// Shared internal ownership, concurrency, and teardown helpers for the Windows
+// core-owned-child addon (used by owned_child_win.c and upcoming helper launch
+// translation units).
 #ifndef OWNED_CHILD_WIN_INTERNAL_H
 #define OWNED_CHILD_WIN_INTERNAL_H
 
@@ -11,10 +14,15 @@
 #include <stdint.h>
 
 #define DEADLINE_MS 2000
+// Exit code of every process this addon terminates. observe() reports it as
+// SIGKILL only once the addon has terminated the job.
 #define TERMINATED_CODE 0x4F430009u
 #define SIGKILL_NUMBER 9
+// An execution child's stdin, stdout and stderr.
 #define STDIO_COUNT 3
+// libuv's stdio pipe buffers.
 #define PIPE_BUFFER 65536
+// Hex digits of the caller's pipe-name nonce.
 #define NONCE_CHARS 32
 
 typedef enum { OWNED, COMMITTED } handle_state;
@@ -33,6 +41,9 @@ typedef enum {
 typedef enum { ROOT_LOST, ROOT_RUNNING, ROOT_EXITED } root_state;
 
 typedef struct record {
+  // Per-record reference count: one ref for the instance list, plus one for any
+  // active lookup, worker thread, or reaper. Only the final decrement closes
+  // handles and frees the struct.
   volatile LONG ref_count;
   uint64_t serial;
   HANDLE process;
@@ -42,19 +53,25 @@ typedef struct record {
   DWORD pid;
   handle_state state;
   bool delivered;
+  // Set before the first job termination this addon requests.
   bool terminated;
+  // Ephemeral verified-helper launch isolation from daemon/execution records.
   bool helper_mode;
   bool orphaned;
   helper_phase_state helper_phase;
   HANDLE image_pin;
   HANDLE cancel_event;
   HANDLE worker_thread;
+  // An execution child created suspended keeps its initial thread and the
+  // server ends of its stdio pipes here until resume().
   HANDLE thread;
   HANDLE pipes[STDIO_COUNT];
+  // Monotonic pass tag for allocation-free rollback_undelivered traversal.
   uint64_t last_rollback_pass;
   struct record *next;
 } record;
 
+// One list per load: a handle from another load or env is unrelated.
 typedef struct {
   SRWLOCK lock;
   volatile LONG ref_count;

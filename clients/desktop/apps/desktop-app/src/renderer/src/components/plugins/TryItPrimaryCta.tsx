@@ -1,4 +1,3 @@
-import { raiseActionFailure } from '@/stores/actionFailureStore';
 import {
   useCallback,
   useEffect,
@@ -33,28 +32,47 @@ import {
 import { useChatStore } from '@/stores/chatStore';
 import { useGitHubStore } from '@/stores/githubStore';
 
+/** Shown when the Try it chat could not be opened; the launch stays recoverable. */
 export const TRY_IT_START_ERROR = "Couldn't open the chat. Try again.";
 
 export interface TryItPrimaryCtaProps {
   capability: TryItCapability;
   prompt: string;
+  /** Host installation semantics; `pending` while a connect is in flight. */
   installation: 'loading' | 'pending' | 'installed' | 'not-installed';
   runtimeSelections?: TryItChatRequest['runtimeSelections'];
+  /**
+   * The capability's Harness rows. Try it starts on a harness that supports
+   * it, retaining the chat before harness sign-in. Absent means every
+   * harness is supported.
+   */
   harnessSupport?: TryItHarnessSupport;
+  /** The host's existing Add/connect flow. */
   onInstall: () => void;
   installLabel?: string;
   installBusyLabel?: string;
   installBusy?: boolean;
   installDisabled?: boolean;
+  /**
+   * The host's existing install action, kept as a secondary beside Try it for
+   * a signed-out viewer: the desktop installs locally without an account, so
+   * Try it must not take that path away.
+   */
   guestInstallAction?: ReactNode;
 }
 
 const DEFAULT_RUNTIME: TryItRuntime = { status: 'default' };
 
+/**
+ * One Try it launch, shared by every place a detail presents it (CAN-5306):
+ * the header's primary CTA, or a ⋯ menu item when another action is primary.
+ */
 export interface TryItLaunchController {
   readonly state: DetailPrimaryCtaState;
+  /** A launch is in flight; another activation is ignored until it settles. */
   readonly launching: boolean;
   readonly onTry: () => void;
+  /** The primary CTA, with a signed-out viewer's install action beside it. */
   readonly primary: JSX.Element;
 }
 
@@ -62,6 +80,11 @@ interface TryItLaunchProps extends TryItPrimaryCtaProps {
   children: (controller: TryItLaunchController) => ReactNode;
 }
 
+/**
+ * Resolves and runs Try it for a detail page, rendering its presentation
+ * through `children`. Keeping one mounted launch per detail keeps an
+ * in-flight launch's state when the detail moves Try it between slots.
+ */
 export function TryItLaunch(props: TryItLaunchProps): JSX.Element {
   return props.harnessSupport ? (
     <HarnessAwareTryItLaunch {...props} harnessSupport={props.harnessSupport} />
@@ -70,10 +93,17 @@ export function TryItLaunch(props: TryItLaunchProps): JSX.Element {
   );
 }
 
+/**
+ * Desktop host for the shared detail-page CTA (CAN-4359): resolves Try it /
+ * Install from the live account and the host's installation state, and
+ * stages the starter prompt, unsent, in the current worktree's chat
+ * (CAN-5218); see `startTryItChat`.
+ */
 export function TryItPrimaryCta(props: TryItPrimaryCtaProps): JSX.Element {
   return <TryItLaunch {...props}>{(launch) => launch.primary}</TryItLaunch>;
 }
 
+/** Reads the same sign-in facts as `PluginHarnessStatus`. */
 function HarnessAwareTryItLaunch(
   props: TryItLaunchProps & { harnessSupport: TryItHarnessSupport },
 ): JSX.Element {
@@ -113,6 +143,8 @@ function TryItLaunchView({
 }: TryItLaunchProps & { runtime: TryItRuntime }): JSX.Element {
   const account = useTryItAccount();
   const [launching, setLaunching] = useState(false);
+  // Guards a second activation from another presentation before the
+  // launching state re-renders either of them.
   const launchingRef = useRef(false);
   const state = resolveDetailPrimaryCta({
     account: account.status,
@@ -124,16 +156,17 @@ function TryItLaunchView({
   });
   const accountId = account.accountId;
   const model = runtime.status === 'model' ? runtime.selection : undefined;
+  // A launch is fenced to the account that started it.
   const accountRef = useRef(accountId);
   useEffect(() => {
     accountRef.current = accountId;
   }, [accountId]);
 
-  const onTry = useCallback(async (): Promise<void> => {
+  const onTry = useCallback((): void => {
     if (accountId === null || launchingRef.current) return;
     launchingRef.current = true;
     setLaunching(true);
-    await startTryItChat({
+    void startTryItChat({
       accountId,
       capability,
       prompt,
@@ -152,13 +185,11 @@ function TryItLaunchView({
           });
       })
       .catch((error: unknown): void => {
+        // A launch whose destination changed is dropped quietly.
         if (error instanceof TryItStageCancelledError) return;
-        raiseActionFailure('page:customize', {
-          source: 'try-it-start',
-          message: TRY_IT_START_ERROR,
-          caught: error,
-          retry: onTry,
-        });
+        useGitHubStore
+          .getState()
+          .addToast(TRY_IT_START_ERROR, 'error', undefined, { caught: error });
       })
       .finally((): void => {
         launchingRef.current = false;

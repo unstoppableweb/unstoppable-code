@@ -1,3 +1,9 @@
+/**
+ * Copy for Claude's `system`/`session_writes_lost` event: the CLI could not
+ * save its session transcript, its ~/.claude.json changes, or both. Today the
+ * CLI sends it only for `ENOSPC` (no space left) and `EDQUOT` (quota used up);
+ * the SDK says more codes and kinds may come, so an unknown one names no cause.
+ */
 export function claudeSessionWritesLostMessage(
   data: Record<string, unknown>,
 ): string {
@@ -22,6 +28,7 @@ export function claudeSessionWritesLostMessage(
       : data.error_code === 'EDQUOT'
         ? 'Free up space or ask for a larger quota'
         : '';
+  // Settings alone never cost the conversation, so say nothing about it.
   const memory =
     settings && !history
       ? ''

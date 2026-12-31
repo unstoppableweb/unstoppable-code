@@ -3,12 +3,19 @@ import type { AgentWatcherTriggerType } from '@canopy/protocol/app-advisor-watch
 
 export type { AgentWatcherTriggerType };
 
+/**
+ * The provider tool a watcher trigger is created through. GitHub workflow-run
+ * watchers are created exclusively via `watch_github_items`; every other
+ * trigger is created via `setup_watchers`. Carried on every catalog result so
+ * discovery never implies `setup_watchers` accepts GitHub targets.
+ */
 export type AgentWatcherSetupTool =
   | 'schedule_wakeup'
   | 'watch_command'
   | 'setup_watchers'
   | 'watch_github_items';
 
+/** Watcher target discriminants the catalog describes. */
 export type AgentWatcherTargetKind =
   | 'project_task_chat'
   | 'project_chat_scope'
@@ -26,25 +33,47 @@ export type AgentWatcherTargetKind =
   | 'github_workflow_runs'
   | 'github_pull_requests';
 
+/** A hook trigger a host offers to `worktree_hook_triggered` watchers. */
 export interface AgentWatcherHookTrigger {
   triggerName: string;
   title: string;
   keywords: readonly string[];
 }
 
+/**
+ * One trigger in the watcher catalog the `setup_watchers` /
+ * `search_watchers` tools expose. `usageGuidance` is sent back to the model
+ * verbatim so it knows how to discover the id fields it must supply.
+ */
 export interface AgentWatcherCatalogEntry<
   THook extends AgentWatcherHookTrigger = AgentWatcherHookTrigger,
 > {
   trigger: AgentWatcherTriggerType;
+  /** Accepted compatibility adapter, never advertised in catalog search. */
   hidden?: boolean;
+  /** Human-friendly title shown in catalog responses. */
   title: string;
+  /** Discriminant of the watcher target for this trigger. */
   targetKind: AgentWatcherTargetKind;
+  /**
+   * The provider tool this trigger is created through. Carried on every row so
+   * discovery never implies `setup_watchers` accepts GitHub targets.
+   */
   setupTool: AgentWatcherSetupTool;
+  /** Required `target.*` field names for this trigger. */
   requiredFields: readonly string[];
+  /** Optional `target.*` field names for this trigger. */
   optionalFields: readonly string[];
+  /** Optional watcher-entry fields that are siblings of `target`. */
   optionalEntryFields?: readonly string[];
+  /**
+   * Free-form guidance the model uses to discover required ids before
+   * calling `setup_watchers`. Returned verbatim in catalog responses.
+   */
   usageGuidance: string;
+  /** Keywords used for catalog query scoring (in addition to title/usageGuidance/trigger). */
   keywords: readonly string[];
+  /** Specific hook triggerName values supported by worktree_hook targets. */
   hookTriggers?: readonly THook[];
 }
 
@@ -52,6 +81,10 @@ export interface AgentWatcherCatalogSearchInput {
   query?: string;
   trigger?: AgentWatcherTriggerType;
   limit?: number;
+  /**
+   * `"minimal"` (default) returns bounded rows; `"standard"` adds usage
+   * guidance and hook-trigger details.
+   */
   detailLevel?: 'minimal' | 'standard';
 }
 
@@ -70,9 +103,16 @@ export interface AgentWatcherCatalogSearchRow<
   score: number;
 }
 
+/**
+ * Soft cap on the number of catalog rows {@link searchAgentWatcherCatalog}
+ * returns when the caller does not specify a `limit`. The catalog itself is
+ * intentionally short, so the default is generous; the cap exists to keep
+ * server-side responses bounded if the catalog grows.
+ */
 const DEFAULT_CATALOG_LIMIT = 25;
 const MAX_CATALOG_LIMIT = 100;
 
+/** Legacy chat rows keep host-neutral discovery text; other hosts still offer them. */
 const LEGACY_TARGET_DISCOVERY_GUIDANCE =
   'Discover target ids via the Orchestrator actions: `get_current_ui_state` for the active selection, `workspace.list` / `workspace.list_worktrees` for project worktree ids, `worktree-chat.list_tabs` for worktree chat tabs, `standalone-chat.list_projects` / `standalone-chat.list_chats` for cowork project and chat ids, and the `pipeline.execution_list` / `pipeline.execution_get` actions for pipeline executions. Copy chat row `id` values into `target.chatId`; copy pipeline execution row `id` values into `target.executionId`. Confirm the target is still awaiting a future transition before calling `setup_watchers`: completion watchers observe future transitions only, so setup rejects chats that are already idle unless the watcher entry sets `armForNextCompletion: true`; exact pipeline executions that are already terminal remain rejected. New-chat-started watchers watch future newly tracked chats in the supplied worktree or cowork project. Pipeline pause notifications must be armed before the pause transition. Do not invent ids, use titles/descriptions as ids, pass display metadata, pass session keys, pass destination chat ids, or reuse the Orchestrator sentinel project/worktree as a target.';
 
@@ -83,6 +123,10 @@ const COMPLETION_GUIDANCE =
 const START_GUIDANCE =
   'Fires on the first submitted input in a newly tracked chat, not empty-tab creation. Omit taskId for the whole project or bot, or supply taskId to restrict the scope. Never supply chatId or armForNextCompletion. The destination root chat’s own start is excluded; sibling starts still match.';
 
+/**
+ * Build the watcher catalog with the host's hook triggers. The row order is
+ * the catalog's tie-break order in search results.
+ */
 export function buildAgentWatcherCatalog<
   THook extends AgentWatcherHookTrigger,
 >(options: {
@@ -418,6 +462,16 @@ export function buildAgentWatcherCatalog<
   ];
 }
 
+/**
+ * Catalog search for the `search_watchers` provider tool. Tokens are matched
+ * case-insensitively against each entry's title, usageGuidance, trigger key,
+ * and keywords.
+ *
+ *  - Hidden compatibility rows are never advertised, even by exact trigger.
+ *  - `trigger` filters the visible catalog to that trigger only.
+ *  - `limit` clamps the catalog row count; defaults to `DEFAULT_CATALOG_LIMIT`.
+ *  - `detailLevel: "standard"` adds usage guidance and ranked hook triggers.
+ */
 export function searchAgentWatcherCatalog<
   THook extends AgentWatcherHookTrigger,
 >(
@@ -430,6 +484,7 @@ export function searchAgentWatcherCatalog<
   const detailLevel = input.detailLevel ?? 'minimal';
   const tokens = tokenize(rawQuery);
 
+  // Hidden compatibility rows are never advertised, even by exact trigger.
   const filtered = catalog.filter(
     (entry) =>
       !entry.hidden && (!triggerFilter || entry.trigger === triggerFilter),
@@ -478,6 +533,8 @@ function scoreCatalogEntry(
   entry: AgentWatcherCatalogEntry<AgentWatcherHookTrigger>,
   tokens: string[],
 ): number {
+  // Catalog is short, so when there is no query we surface every entry with
+  // a baseline score so the caller can render the full set.
   if (tokens.length === 0) {
     return 1;
   }

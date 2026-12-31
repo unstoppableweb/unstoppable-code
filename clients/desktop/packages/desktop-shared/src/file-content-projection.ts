@@ -1,8 +1,14 @@
 import type { WorkerFilesystemFileReadResult } from '@canopy/protocol/canopy-core';
 import type { FileContentCanonicalRead, FileContentResponse } from './types';
 
+/**
+ * Projections of `worker.filesystem.file.read` onto the legacy
+ * `file:read-content` shapes the Files panel and viewer take. Browser-safe, so
+ * Electron main and the renderer's cloud file source project one way.
+ */
 export interface FileContentRead {
   readonly result: WorkerFilesystemFileReadResult;
+  /** The file's modification time in ms; main passes its handle's exact `mtimeMs`. */
   readonly modifiedAtMs: number;
 }
 
@@ -17,6 +23,7 @@ export function missingFileContent(filename: string): FileContentResponse {
   };
 }
 
+/** The legacy `file:read-content` response for one engine read. */
 export function projectLegacyFileContent(
   read: FileContentRead,
 ): FileContentResponse {
@@ -43,6 +50,7 @@ export function projectLegacyFileContent(
   };
 }
 
+/** The canonical read the Files panel consumes, without its content. */
 export function canonicalFileContent(
   result: WorkerFilesystemFileReadResult,
 ): FileContentCanonicalRead {

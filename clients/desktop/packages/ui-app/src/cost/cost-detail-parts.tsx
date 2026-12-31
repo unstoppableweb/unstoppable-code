@@ -18,6 +18,7 @@ export interface CostDetailSectionProps {
   readonly testId?: string;
 }
 
+/** A sentence-case section heading with an optional tabular value. */
 export function CostDetailSection({
   title,
   aside,
@@ -41,6 +42,7 @@ export function CostDetailSection({
   );
 }
 
+/** The list cost and usage figures sit in: Settings rows with no box. */
 export const CostValueRows = ValueRows;
 
 export interface CostValueRowProps {
@@ -49,6 +51,10 @@ export interface CostValueRowProps {
   readonly note?: string;
 }
 
+/**
+ * One labeled cost or usage figure: a Settings row in a `ValueRows` list,
+ * its note under the label (design call 1C).
+ */
 export function CostValueRow({
   label,
   value,
@@ -57,6 +63,10 @@ export function CostValueRow({
   return <ValueRow label={label} value={value} note={note} />;
 }
 
+/**
+ * The shared estimate qualification for plan-covered and AI Credits usage,
+ * and account proxy usage when there is some.
+ */
 export function CostEstimateNote({
   includesAccountProxy = false,
 }: {
@@ -81,11 +91,13 @@ type CostBillingSectionProps =
       readonly label: string;
     };
 
+/** The shared billing split and its API-price estimate note. */
 export function CostBillingSection(
   props: CostBillingSectionProps,
 ): JSX.Element {
   const byBilling =
     'totals' in props ? props.totals.byBilling : props.byBilling;
+  // A basis paid with no dollars (an organization gateway) still gets a row.
   const segments = costBillingSegments(
     byBilling,
     'totals' in props ? props.totals.notPricedByBilling : undefined,

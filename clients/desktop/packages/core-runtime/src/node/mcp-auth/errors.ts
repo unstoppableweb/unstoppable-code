@@ -1,3 +1,4 @@
+/** Fixed text; never carries the owner's error. */
 export class McpAuthorizationUnavailableError extends Error {
   constructor() {
     super('MCP authorization is temporarily unavailable. Try again shortly.');

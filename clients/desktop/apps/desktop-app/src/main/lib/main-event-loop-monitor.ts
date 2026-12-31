@@ -1,38 +1,72 @@
 import { stat } from 'node:fs';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 
+/**
+ * Low-overhead responsiveness signals for the Electron main process.
+ *
+ * A libuv timer ticks every `resolutionMs`. When anything occupies the main
+ * thread — JavaScript, synchronous I/O, or native work on the same UI thread —
+ * the next tick runs late and the histogram records the gap. macOS shows the
+ * spinning wait cursor after roughly two seconds without event processing, so
+ * a beachball appears here as a `maxDelayMs` of at least that long. Process CPU
+ * averages cannot show these stalls.
+ *
+ * Two samplers describe the load a window was under, so a reported stall says
+ * what the process was doing:
+ *
+ * - Utilization, the share of the window the main thread was busy. It catches
+ *   "busy but not frozen", which the delay thresholds miss. Node's
+ *   `performance.eventLoopUtilization()` needs Node to drive the libuv loop,
+ *   and Electron's main process never does: Electron runs libuv without
+ *   waiting from its own message pump, `nodeTiming.loopStart` stays -1, and
+ *   the function reports zeros. There, the main thread's CPU time over wall
+ *   time (`process.threadCpuUsage()`) stands in; `source` says which was used.
+ * - A thread-pool probe: a trivial asynchronous `fs.stat` every few seconds.
+ *   Main's asynchronous file work shares libuv's four pool threads, so a rising
+ *   probe latency shows full syncs (`F_FULLFSYNC` on macOS) starving them.
+ */
+
+/** The subset of Node's `IntervalHistogram` this monitor reads. */
 export interface EventLoopDelaySampler {
   enable(): boolean;
   disable(): boolean;
   reset(): void;
+  /** Nanoseconds between timer ticks, including the resolution period. */
   readonly max: number;
   percentile(percentile: number): number;
 }
 
 export interface MainThreadUtilization {
+  /** Share of the elapsed wall time the thread was busy, from 0 to 1. */
   utilization: number;
+  /** `libuv`: Node's loop accounting. `main-thread-cpu`: thread CPU time. */
   source: 'libuv' | 'main-thread-cpu';
 }
 
+/** Reports utilization since the previous call (or since creation). */
 export interface UtilizationSampler {
   sample(): MainThreadUtilization | undefined;
 }
 
 export interface ThreadPoolProbeStats {
+  /** Probes that completed in the window. */
   count: number;
   p50Ms?: number;
   p99Ms?: number;
   maxMs?: number;
+  /** Age of a probe still unfinished when the window closed. */
   pendingMs?: number;
 }
 
 export interface MainEventLoopStall {
   windowMs: number;
+  /** Longest delay beyond the sampling interval, in milliseconds. */
   maxDelayMs: number;
   p99DelayMs: number;
   p50DelayMs: number;
   utilization?: MainThreadUtilization;
   threadPoolProbe?: ThreadPoolProbeStats;
+  /** Chat-storage commits published during the window. */
   chatStorageCommitCount?: number;
 }
 
@@ -40,12 +74,22 @@ export interface MainEventLoopMonitorOptions {
   onStall: (stall: MainEventLoopStall) => void;
   windowMs?: number;
   resolutionMs?: number;
+  /** A single delay at least this long is reported. */
   maxDelayThresholdMs?: number;
+  /** Sustained jank: a 99th percentile at least this long is reported. */
   p99DelayThresholdMs?: number;
+  createSampler?: (resolutionMs: number) => EventLoopDelaySampler;
   createUtilizationSampler?: () => UtilizationSampler;
+  /**
+   * A trivial asynchronous call that runs on libuv's thread pool. Its latency
+   * is recorded whether it resolves or rejects: either way it crossed the pool.
+   */
   threadPoolProbe?: () => Promise<unknown>;
+  /** Milliseconds between probes; zero disables probing. */
   threadPoolProbeIntervalMs?: number;
+  /** Monotonic clock, in milliseconds, for probe latency. */
   now?: () => number;
+  /** Monotonic count of chat-storage commits, read at window boundaries. */
   readCommitCount?: () => number;
 }
 
@@ -55,6 +99,7 @@ const DEFAULT_RESOLUTION_MS = 20;
 const DEFAULT_MAX_DELAY_THRESHOLD_MS = 1_000;
 const DEFAULT_P99_DELAY_THRESHOLD_MS = 200;
 export const DEFAULT_THREAD_POOL_PROBE_INTERVAL_MS = 2_000;
+/** Latencies kept per window; the default cadence produces fifteen. */
 const MAX_PROBE_SAMPLES_PER_WINDOW = 256;
 
 function createDefaultSampler(resolutionMs: number): EventLoopDelaySampler {
@@ -71,10 +116,13 @@ function clampUtilization(value: number): number {
 }
 
 export interface ThreadCpuUtilizationSources {
+  /** Cumulative CPU time of the calling thread, in microseconds. */
   threadCpuMicros: () => number;
+  /** Monotonic wall clock, in milliseconds. */
   now: () => number;
 }
 
+/** Utilization as the calling thread's CPU time over elapsed wall time. */
 export function createThreadCpuUtilizationSampler(
   sources: ThreadCpuUtilizationSources,
 ): UtilizationSampler {
@@ -104,10 +152,16 @@ interface EventLoopUtilizationReading {
 }
 
 export interface UtilizationSources extends ThreadCpuUtilizationSources {
+  /** `performance.nodeTiming.loopStart`: at most zero when Node never ran its loop. */
   loopStart: () => number;
   eventLoopUtilization: () => EventLoopUtilizationReading;
 }
 
+/**
+ * Node's own event-loop utilization when Node drives the libuv loop (a plain
+ * Node host, such as a future daemon); main-thread CPU time otherwise, which
+ * is always the case in Electron's main process.
+ */
 export function createUtilizationSampler(
   sources: UtilizationSources,
 ): UtilizationSampler {
@@ -149,10 +203,12 @@ function createDefaultUtilizationSampler(): UtilizationSampler {
       now: () => performance.now(),
     });
   } catch {
+    // A runtime without per-thread CPU accounting reports no utilization.
     return UNAVAILABLE_UTILIZATION;
   }
 }
 
+/** Runs a diagnostic read; a failing reader yields no value, never a throw. */
 function safely<T>(read: (() => T) | undefined): T | undefined {
   if (read === undefined) return undefined;
   try {
@@ -162,12 +218,14 @@ function safely<T>(read: (() => T) | undefined): T | undefined {
   }
 }
 
+/** `fs.stat` of the running executable: always present, never large. */
 function defaultThreadPoolProbe(): Promise<void> {
   return new Promise((resolve, reject) => {
     stat(process.execPath, (error) => (error ? reject(error) : resolve()));
   });
 }
 
+/** Nearest-rank percentile of an ascending array. */
 function percentileOf(sorted: readonly number[], percentile: number): number {
   const index = Math.ceil((percentile / 100) * sorted.length) - 1;
   return sorted[Math.min(sorted.length - 1, Math.max(0, index))] ?? 0;
@@ -189,6 +247,7 @@ function summarizeProbe(
   return stats;
 }
 
+/** Starts sampling and returns an idempotent stop function. */
 export function startMainEventLoopMonitor(
   options: MainEventLoopMonitorOptions,
 ): () => void {
@@ -199,7 +258,7 @@ export function startMainEventLoopMonitor(
   const p99DelayThresholdMs =
     options.p99DelayThresholdMs ?? DEFAULT_P99_DELAY_THRESHOLD_MS;
   const now = options.now ?? ((): number => performance.now());
-  const sampler = createDefaultSampler(resolutionMs);
+  const sampler = (options.createSampler ?? createDefaultSampler)(resolutionMs);
   const utilization = (
     options.createUtilizationSampler ?? createDefaultUtilizationSampler
   )();
@@ -207,6 +266,8 @@ export function startMainEventLoopMonitor(
   const probeIntervalMs =
     options.threadPoolProbeIntervalMs ?? DEFAULT_THREAD_POOL_PROBE_INTERVAL_MS;
   const readCommitCount = options.readCommitCount;
+  // Node's histogram includes the timer period in every sample; report only
+  // the delay beyond it.
   const netDelayMs = (nanoseconds: number): number =>
     Math.max(0, Math.round(nanoseconds / NS_PER_MS - resolutionMs));
 
@@ -216,6 +277,8 @@ export function startMainEventLoopMonitor(
   let windowCommitBase = safely(readCommitCount);
 
   const finishProbe = (startedAt: number): void => {
+    // A probe that settles after its window closed still belongs to the pool
+    // pressure of the window it completes in; only the current probe counts.
     if (stopped || probeStartedAt !== startedAt) return;
     probeStartedAt = undefined;
     const finishedAt = safely(now);
@@ -227,6 +290,7 @@ export function startMainEventLoopMonitor(
     }
   };
   const runProbe = (): void => {
+    // One probe at a time: a starved pool must not accumulate queued probes.
     if (probeStartedAt !== undefined) return;
     const startedAt = safely(now);
     if (startedAt === undefined) return;
@@ -253,6 +317,8 @@ export function startMainEventLoopMonitor(
       p50DelayMs: netDelayMs(sampler.percentile(50)),
     };
     sampler.reset();
+    // Every window consumes its readings, reported or not, so the next window
+    // describes only itself.
     const busy = safely(() => utilization.sample());
     const pendingStartedAt = probeStartedAt;
     const probeStats = summarizeProbe(
@@ -286,7 +352,9 @@ export function startMainEventLoopMonitor(
     }
     try {
       options.onStall(stall);
-    } catch {}
+    } catch {
+      // Diagnostics must never disturb sampling.
+    }
   }, windowMs);
   timer.unref?.();
   const probeTimer =

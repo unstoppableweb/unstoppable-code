@@ -1,3 +1,10 @@
+/**
+ * Open an apps/web page already signed in. Main exchanges the desktop cloud
+ * credential for a one-time code and opens the authenticated URL; when that
+ * hand-off is unavailable (flag off, no cloud token, offline, mint failure, or
+ * an older build without the handler) this falls back to a plain,
+ * unauthenticated open. Failing to open the browser is never surfaced.
+ */
 export function openAuthenticatedCloudPage(path: string): void {
   const openUnauthenticated = (): void => {
     void window.api
@@ -6,9 +13,13 @@ export function openAuthenticatedCloudPage(path: string): void {
         if (!base) return;
         void window.api.browser
           .openExternal({ url: `${base}${path}` })
-          .catch(() => {});
+          .catch(() => {
+            // No-op: failing to open the browser should not surface an error.
+          });
       })
-      .catch(() => {});
+      .catch(() => {
+        // No-op: base URL unavailable, nothing to open.
+      });
   };
 
   try {
@@ -18,6 +29,12 @@ export function openAuthenticatedCloudPage(path: string): void {
   }
 }
 
+/**
+ * Open an apps/web page already signed in, reporting whether it opened.
+ * Resolves `false` when the signed-in hand-off is unavailable or fails;
+ * unlike {@link openAuthenticatedCloudPage} there is no unauthenticated
+ * fallback, so callers can show that the page could not open.
+ */
 export async function openAuthenticatedCloudPageReported(
   path: string,
 ): Promise<boolean> {
@@ -28,6 +45,11 @@ export async function openAuthenticatedCloudPageReported(
   }
 }
 
+/**
+ * Open a full URL on the account's cloud already signed in, through
+ * {@link openAuthenticatedCloudPage}. A URL that is not under the cloud base
+ * goes to `openOther` instead, so no other site is ever opened signed in.
+ */
 export function openAuthenticatedCloudUrl(
   url: string,
   openOther: () => void,

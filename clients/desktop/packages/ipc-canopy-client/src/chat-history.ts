@@ -1,3 +1,22 @@
+/**
+ * `chat.history` over `chat:get-transcript-page`.
+ *
+ * The host pages a chat's persisted transcript newest-first by message
+ * ordinal: each page carries `before` (the exclusive upper ordinal of the next
+ * older page, absent at the start) and the `transcriptRevision` it was read
+ * at. The opaque {@link RemoteControlTranscriptCursor} this module returns encodes
+ * both, so the next request reads the same transcript revision; a host whose
+ * transcript has since been rewritten rejects it, and the caller restarts
+ * from `before: null` (the newest page). Messages are projected exactly as
+ * the Portal transcript projects persisted rows (delegation cards bounded,
+ * tool family through the injected resolver); consumers merge by
+ * `messageId`, so overlap with the live tail is harmless.
+ *
+ * Differences from the Portal relay, recorded in the parity map: there is no
+ * live-tail watermark (a `before: null` request returns the newest persisted
+ * page), `limitTurns` is advisory (the host's page size applies; pages are
+ * not split by this module), and turn timers keep their persisted ids.
+ */
 import type {
   RemoteControlChatHistoryChunk,
   RemoteControlChatHistoryRequest,
@@ -21,6 +40,7 @@ const CURSOR_PREFIX = 'ipc-transcript-v1:';
 
 export const CHAT_HISTORY_INVALID_CURSOR_CODE = 'chat_history_invalid_cursor';
 
+/** The cursor was not issued by this adapter; restart from the newest page. */
 export class ChatHistoryCursorError extends Error {
   readonly code = CHAT_HISTORY_INVALID_CURSOR_CODE;
   constructor() {
@@ -60,10 +80,12 @@ export function decodeChatHistoryCursor(
   return { before, transcriptRevision };
 }
 
+/** `TranscriptPage` fields this module reads. */
 interface WireTranscriptPage {
   readonly messages: readonly PersistedChatMessage[];
   readonly before?: number;
   readonly transcriptRevision: number;
+  /** How the page's turns ended, by prompt id. */
   readonly turnEnds?: Readonly<
     Record<string, { outcome: 'completed' | 'failed' | 'cancelled' }>
   >;
@@ -91,6 +113,7 @@ const isTranscriptPage = reply<WireTranscriptPage>(
     (value.turnEnds === undefined || isTurnEnds(value.turnEnds)),
 );
 
+/** The `(projectId, worktreeId)` a chat's transcript is keyed by. */
 function transcriptTarget(args: RemoteControlChatHistoryRequest): {
   projectId: string;
   worktreeId: string;
@@ -107,6 +130,8 @@ function transcriptTarget(args: RemoteControlChatHistoryRequest): {
     }
     return { projectId: args.workspaceLocalId, worktreeId };
   }
+  // Standalone chats: a cowork workspace keys by its own id, a chat outside
+  // any workspace by the standalone project id (the `chat.message` inverse).
   return {
     projectId: args.workspaceLocalId ?? STANDALONE_CHAT_PROJECT_ID,
     worktreeId,
@@ -146,6 +171,7 @@ export async function readChatHistory(
     chatId: args.chatId,
   };
   const roots = delegationRootMessages(visible);
+  // Each completed timer carries its own end, as the projection gives it.
   const messages: RemoteControlChatMessage[] = withTurnTimerEnds(
     roots,
     roots.map((message) =>

@@ -23,6 +23,13 @@ export const SPLIT_PR_PHASE_LABELS: Record<SplitPrPhase, string> = {
   cancelled: 'Cancelled',
 };
 
+/**
+ * A one-line "what is currently running" status for the sidebar split badge
+ * tooltip: the label (with child progress suffix) of the most recent
+ * non-terminal phase event, or `null` when the feed has no in-flight phase yet.
+ * Mirrors the row-label derivation in {@link buildSplitProgressView} so the
+ * tooltip and the execute checklist read the same phase names.
+ */
 export function buildSplitRunningStatusLine(
   events: SplitPrProgressEvent[],
 ): string | null {
@@ -52,6 +59,16 @@ export interface SplitProgressView {
   errorText?: string;
 }
 
+/**
+ * Builds checklist rows from the ordered split progress event feed. Per-child
+ * phases repeat once per child, so rows are keyed by phase + child index and
+ * grow as the run advances (mirroring the event feed) rather than being a
+ * fixed phase list. The last row reflects the live state: active while the
+ * run is in flight, error when the run failed.
+ *
+ * Shared by `PullRequestSection`'s progress overlay and `SplitWorkflowView`'s
+ * embedded execute step so the per-child checklist is derived from one place.
+ */
 export function buildSplitProgressView(
   events: SplitPrProgressEvent[],
   isSplitting: boolean,

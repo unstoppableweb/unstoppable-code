@@ -7,8 +7,10 @@ import {
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { resolveRealPathInside } from '../lib/path-safety';
 
+/** A scope's file roots, as a root-relative reference resolves against. */
 export type ReferenceRoots = readonly { id: string; absolutePath: string }[];
 
+/** A scope's roots, read with only the filesystem read grant (CAN-8398). */
 export async function readReferenceRoots(
   dispatcher: DesktopCanopyDispatcher,
   caller: CanopyCallerDescriptor,
@@ -25,6 +27,14 @@ export async function readReferenceRoots(
   }));
 }
 
+/**
+ * A browser's root-relative mention, resolved against its scope's roots
+ * (CAN-8398 R-a2). An unsafe path is the caller's to refuse: `'unsafe'`. An
+ * unknown root, a missing file, or one whose real path leaves its root is
+ * `null`, so the caller drops that mention alone. Otherwise `absolutePath`
+ * is the path inside the root as named, a link below it included; containment is checked here,
+ * at resolve time.
+ */
 export async function resolveRootRelativeReference(
   roots: ReferenceRoots,
   fileRootId: string,

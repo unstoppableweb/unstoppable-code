@@ -26,6 +26,14 @@ import {
   SpecimenPanel,
 } from './componentsLabParts';
 
+/**
+ * Sheets for the shared components whose states were not on the lab yet:
+ * action menus, the active items summary, agent state glyphs, the AI credits
+ * lines, the project agent access control, the appearance select, the
+ * archived chats card, the pipeline automation target and the background
+ * service notice.
+ */
+
 const NO_ITEMS: ActiveInstalledItemCounts = {
   plugins: 0,
   skills: 0,
@@ -33,6 +41,7 @@ const NO_ITEMS: ActiveInstalledItemCounts = {
   collections: 0,
 };
 
+/** Web's synced fallback sets this; desktop never does (CAN-6037). */
 const SYNCED_AT = new Date(Date.now() - 5 * 60_000).toISOString();
 
 export function ActiveItemsSheet(): JSX.Element {
@@ -106,6 +115,7 @@ export function ActiveItemsSheet(): JSX.Element {
   );
 }
 
+/** The picker describes additions to this context, never global activation. */
 export function OrchestratorPluginsSheet(): JSX.Element {
   const [selected, setSelected] = useState<Set<string>>(new Set(['review']));
   return (
@@ -476,6 +486,7 @@ function ArchivedCardCell({
   );
 }
 
+/** An ISO time `days` calendar days and `minutes` before now. */
 function labAgo(days: number, minutes = 0): string {
   const date = new Date();
   date.setDate(date.getDate() - days);

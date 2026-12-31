@@ -13,6 +13,12 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
+/**
+ * What a page learned about one lease request. `refused` is definite: the
+ * backend answered and applied nothing, so a registration key stays unspent.
+ * `unknown` means the request may have landed (a lost or unusable reply), so
+ * only the same key may repeat a registration.
+ */
 export type InterfaceToolsAck<Result> =
   | ({ status: 'acknowledged' } & Result)
   | { status: 'refused'; kind: CanopyErrorPayload['kind']; code?: string }
@@ -41,11 +47,13 @@ async function send(
     });
     const typed = asReply(reply);
     if (typed && !typed.ok && reportRefusal)
+      // A static message and the typed kind only: no tool names or keys.
       reportClientAppError(
         new Error(`Interface tool registration refused: ${typed.error.kind}`),
       );
     return typed;
   } catch (cause) {
+    // The outcome is unknown: the request may have landed.
     reportClientAppError(cause);
     return undefined;
   }
@@ -57,12 +65,15 @@ function asReply(reply: unknown): Reply {
   if (reply.ok === true && 'value' in reply)
     return { ok: true, value: reply.value };
   if (reply.ok === false && 'error' in reply) {
+    // The preload relay already types every error; reading it again keeps a
+    // malformed reply from throwing. An unreadable error is an unknown outcome.
     const parsed = CanopyErrorPayloadSchema.safeParse(reply.error);
     if (parsed.success) return { ok: false, error: parsed.data };
   }
   return undefined;
 }
 
+/** Registers the catalog tools this page implements on its own lease. */
 export async function registerInterfaceTools(
   names: readonly InterfaceToolName[],
   idempotencyKey: string,
@@ -78,10 +89,12 @@ export async function registerInterfaceTools(
   return acknowledge(reply, CoreClientToolsRegisterResultSchema);
 }
 
+/** Removes every tool this page registered. */
 export function unregisterAllInterfaceTools(): Promise<InterfaceToolRemovalAck> {
   return removeTools({ all: true });
 }
 
+/** Removes the named tools from this page's lease. */
 export function unregisterInterfaceTools(
   names: readonly InterfaceToolName[],
 ): Promise<InterfaceToolRemovalAck> {
@@ -92,6 +105,8 @@ async function removeTools(
   params: Record<string, unknown>,
 ): Promise<InterfaceToolRemovalAck> {
   const reply = await send(CORE_CLIENT_TOOLS_UNREGISTER, params, false);
+  // Inherent removals can finish before the relay times out or closes. Its
+  // same-request recovery is uncertain, unlike a keyed write's refusal.
   if (
     reply &&
     reply !== 'unavailable' &&
@@ -121,12 +136,34 @@ function acknowledge<Result extends object>(
           kind: reply.error.kind,
           ...(reply.error.code === undefined ? {} : { code: reply.error.code }),
         };
+  // An answered success we cannot read still applied: the same key replays it.
   const parsed = schema.safeParse(reply.value);
   return parsed.success
     ? { ...parsed.data, status: 'acknowledged' }
     : { status: 'unknown' };
 }
 
+/*
+ * A page has one lease, and a registration replaces its whole set, so every
+ * bridge on the page contributes here and the page registers the union
+ * (CAN-5822). One reconcile loop runs at a time, so additions and removals are
+ * strictly ordered and a late acknowledgement can only update bookkeeping,
+ * never revive a withdrawn tool. Removing tools uses unregister, which spends
+ * none of the lease's registration keys.
+ *
+ * Bookkeeping follows what the backend acknowledged, not what was asked:
+ * - `acked`: the names the last acknowledged registration left on the lease.
+ * - `maybeServed`: `acked` plus the names of a registration whose outcome is
+ *   unknown. Removal covers this set, so a lost reply that applied is still
+ *   withdrawn.
+ * - `unknownAttempt`: the key and names of the last unknown registration. The
+ *   backend replays a known key without applying it again and refuses it for
+ *   other tools, so the key repeats only for the same names with no applied
+ *   or uncertain removal since; anything else mints a new key.
+ * A refusal is not retried on its own: the next contribution or withdrawal
+ * tries again. Unknown outcomes and failed removals retry a few times with
+ * backoff that a new contribution or withdrawal cuts short.
+ */
 const RETRY_DELAYS_MS: readonly number[] = [250, 1_000, 4_000];
 const MAX_ATTEMPTS = RETRY_DELAYS_MS.length + 1;
 
@@ -175,16 +212,22 @@ async function runStep(step: Step): Promise<Outcome> {
       ack.kind === 'not_found' &&
       ack.code === 'core.client.tools.notFound'
     ) {
+      // Only this refusal proves the lease is absent. Forget the whole served
+      // set so a lost initial registration cannot block the remaining tools.
       unknownAttempt = undefined;
       acked = new Set();
       maybeServed = acked;
       return 'done';
     }
+    // A definite refusal cannot invalidate the earlier registration receipt.
     if (ack.status === 'refused') return 'refused';
     unknownAttempt = undefined;
     const keep = (name: InterfaceToolName): boolean =>
       !step.all && !step.names.includes(name);
     if (ack.status === 'unknown') {
+      // The removal may have applied: these names are no longer known to be
+      // registered, so a re-add registers them again under a new key. They
+      // stay in `maybeServed` until a removal is acknowledged.
       acked = new Set([...acked].filter(keep));
       return 'unknown';
     }
@@ -208,6 +251,8 @@ async function runStep(step: Step): Promise<Outcome> {
     unknownAttempt = { key, names: step.names };
     return 'unknown';
   }
+  // This dispatch's refusal cannot resolve a previous unknown registration.
+  // Preserve its key so a later contribution can recover the original receipt.
   return 'refused';
 }
 
@@ -229,6 +274,7 @@ async function reconcile(): Promise<void> {
     const step = nextStep();
     if (!step) return;
     const outcome = await runStep(step);
+    // A change that arrived meanwhile restarts from the current desired set.
     if (triggered) return;
     if (outcome === 'done') {
       failures = 0;
@@ -260,11 +306,17 @@ function scheduleSync(): void {
   wake?.();
   if (running) return;
   running = true;
+  // Combine root bridge contributions made in the same commit before sending.
   queueMicrotask((): void => {
     void drain();
   });
 }
 
+/**
+ * Adds the catalog tools one bridge implements to this page's lease and
+ * returns the function that withdraws them. A failure leaves the tools absent
+ * until the next retry or change; it never marks them registered.
+ */
 export function contributeInterfaceTools(
   names: readonly InterfaceToolName[],
 ): () => void {

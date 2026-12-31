@@ -2,6 +2,14 @@ import { brandText } from '@/lib/brand';
 import { openInAppFound } from './search-facts';
 import type { DesktopSettingsSearchEntry } from './types';
 
+/**
+ * Search entries for the Git, Linear, terminal, files, browser, Code Graph
+ * tabs.
+ * `scrollTo` names the row's control (or the row, for a list) on the tab.
+ * Rows that show only in some states (the GitHub app row, the token field,
+ * Code Graph behind its flag, apps not on this computer) open the tab at its
+ * top when their control is not there.
+ */
 export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'git-github-device',
@@ -23,6 +31,8 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'GitHub app',
     tabId: 'git',
     keywords: 'install cloud projects',
+    // The app row shows only while an install is pending: land on the
+    // account card that holds it.
     scrollTo: 'github-cloud-account',
     shown: (facts) => facts.hostedAccount,
   },
@@ -31,6 +41,8 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'AI review approvals',
     tabId: 'git',
     keywords: 'code reviews approve pull requests minimum score',
+    // The switch shows only once GitHub is connected and reviews are
+    // offered: land on the account card that holds it.
     scrollTo: 'github-cloud-account',
     shown: (facts) => facts.hostedAccount,
   },
@@ -46,6 +58,8 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Personal access token',
     tabId: 'git',
     keywords: 'github pat api key token',
+    // The token field shows only for the token method: land on the
+    // method.
     scrollTo: 'auth-panel-github-method-select',
   },
   {
@@ -61,22 +75,6 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     tabId: 'linear',
     keywords: 'agents mcp issues tickets connect',
     scrollTo: 'settings-linear-agent-access',
-  },
-  {
-    id: 'jira-sites',
-    label: 'Jira sites',
-    tabId: 'jira',
-    keywords: 'atlassian api token connect reconnect disconnect issues tickets',
-    scrollTo: 'settings-jira-sites-section',
-    shown: (facts) => facts.jira,
-  },
-  {
-    id: 'jira-agent-access',
-    label: 'Atlassian MCP server',
-    tabId: 'jira',
-    keywords: 'jira rovo agents mcp issues tickets connect',
-    scrollTo: 'settings-jira-agent-access',
-    shown: (facts) => facts.jira,
   },
   {
     id: 'git-clone-protocol',
@@ -97,6 +95,7 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Custom prefix',
     tabId: 'git',
     keywords: 'Repositories and branches branch name prefix',
+    // The field shows only for a custom prefix: land on the choice.
     scrollTo: 'settings-git-branch-prefix-mode',
   },
   {
@@ -174,6 +173,7 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Split PR threshold',
     tabId: 'git',
     keywords: 'Commits and pull requests changed lines',
+    // The field shows only while Split PR is on: land on that switch.
     scrollTo: 'split-pr-enabled-toggle',
   },
   {

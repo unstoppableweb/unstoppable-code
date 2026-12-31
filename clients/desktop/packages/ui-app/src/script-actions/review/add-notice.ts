@@ -7,10 +7,12 @@ import type {
   ScriptActionsReceiptRequest,
 } from '@canopy/protocol/script-actions';
 
+/** Bound on how long an add flow waits for its scan receipt. */
 export const SCRIPT_ACTIONS_RECEIPT_DEADLINE_MS = 60_000;
 const INITIAL_DELAY_MS = 1_000;
 const MAX_DELAY_MS = 8_000;
 
+/** One post-add notice per completed operation that found pending scripts. */
 export function shouldNotifyScriptActionsReceipt(
   receipt: ScriptActionsAddReceipt | null,
 ): receipt is ScriptActionsAddReceipt {
@@ -21,6 +23,11 @@ export function shouldNotifyScriptActionsReceipt(
   );
 }
 
+/**
+ * Remembers operation IDs that already produced a notice, so a duplicate
+ * delivery (a replayed event, a second poll) never toasts twice. Bounded so a
+ * long session does not grow it without limit.
+ */
 export function createScriptActionsNoticeDeduper(
   limit = 200,
 ): (operationId: string) => boolean {
@@ -61,6 +68,12 @@ export interface PollScriptActionsReceiptOptions {
   readonly now?: () => number;
 }
 
+/**
+ * Polls `scriptActions.receipt` with exponential backoff (1s, 2s, 4s, then
+ * every 8s) until the scan completes or fails, the deadline passes, or the
+ * signal aborts. Resolves to the settled receipt, or null when there is
+ * nothing to report. A failed request is retried until the deadline.
+ */
 export async function pollScriptActionsReceipt(
   client: CanopyClient,
   request: ScriptActionsReceiptRequest,
@@ -89,6 +102,7 @@ export async function pollScriptActionsReceipt(
 }
 
 export interface ScriptActionsAddNoticeRequest extends ScriptActionsReceiptRequest {
+  /** Repository or project name for the notice copy. */
   readonly targetName: string | null;
 }
 
@@ -98,11 +112,19 @@ export interface ScriptActionsAddNotice {
 }
 
 export interface UseScriptActionsAddNoticesOptions {
+  /** The client the add ran through; null disables tracking. */
   readonly client: CanopyClient | null;
+  /** Changing it cancels every poll, for example on a target switch. */
   readonly scopeKey?: string;
   readonly onNotice: (notice: ScriptActionsAddNotice) => void;
 }
 
+/**
+ * For hosts without a found event (Portal): `track` an add operation's
+ * receipt and report one notice when its scan completes with pending
+ * scripts. Polls stop on unmount and scope changes, and move to a new client
+ * for the same scope; timeouts and failed scans report nothing.
+ */
 export function useScriptActionsAddNotices({
   client,
   scopeKey = '',
@@ -144,6 +166,8 @@ export function useScriptActionsAddNotices({
 
   useEffect(() => {
     const active = controllers.current;
+    // The Portal rebuilds its client as capabilities and its event cursor
+    // settle; scans still running in the same scope move to the new client.
     const resumed =
       carried.current.scopeKey === scopeKey ? carried.current.requests : [];
     carried.current = { scopeKey, requests: [] };

@@ -29,6 +29,7 @@ interface AgentAliasModelFieldsProps {
   modelError?: string;
 }
 
+/** Host supplies catalog data and the concrete-model picker; no Agent store authority here. */
 export function AgentAliasModelFields({
   value,
   agents,

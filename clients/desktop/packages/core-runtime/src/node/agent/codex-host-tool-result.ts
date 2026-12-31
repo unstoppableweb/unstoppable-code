@@ -14,9 +14,13 @@ export type CodexDynamicToolResultClass =
   | { readonly kind: 'ok'; readonly normalized: DynamicToolCallResponse }
   | { readonly kind: 'denied'; readonly text: string };
 
+/**
+ * The single bound for every host tool result: what the dispatcher would send,
+ * or the denial it would send instead. Callers that shape a result to fit
+ * (delegation output paging) classify with this same rule.
+ */
 export function classifyCodexDynamicToolResult(
   response: DynamicToolCallResponse,
-  maxBytes = MAX_RESULT_BYTES,
 ): CodexDynamicToolResultClass {
   if (
     !Array.isArray(response.contentItems) ||
@@ -34,10 +38,10 @@ export function classifyCodexDynamicToolResult(
           : item.type === 'inputAudio'
             ? item.audioUrl
             : undefined;
-    if (typeof value !== 'string' || value.length > maxBytes)
+    if (typeof value !== 'string' || value.length > MAX_RESULT_BYTES)
       return { kind: 'denied', text: 'Invalid or oversized host tool result.' };
     bytes += Buffer.byteLength(value, 'utf8');
-    if (bytes > maxBytes)
+    if (bytes > MAX_RESULT_BYTES)
       return {
         kind: 'denied',
         text: 'Host tool result exceeds the output limit.',
@@ -54,7 +58,7 @@ export function classifyCodexDynamicToolResult(
     }
   });
   const result = { success: response.success, contentItems };
-  if (Buffer.byteLength(JSON.stringify(result), 'utf8') > maxBytes)
+  if (Buffer.byteLength(JSON.stringify(result), 'utf8') > MAX_RESULT_BYTES)
     return {
       kind: 'denied',
       text: 'Host tool result exceeds the output limit.',

@@ -7,6 +7,8 @@ import type {
 type Writer = (command: CodexPluginCommand) => Promise<CodexPluginOutcome>;
 const writer = new AsyncLocalStorage<Writer | undefined>();
 
+/** Scope the choice to the admitted session. A lost session can never
+ * redispatch the same provider operation on the desktop connection. */
 export function withCodexInstallRoute<T>(
   route: Writer | undefined,
   operation: () => Promise<T>,

@@ -1,3 +1,6 @@
+// Portable execution observability (CAN-4136): record sanitization, usage
+// aggregation and the ports a host supplies. Pure and host-neutral; the host
+// owns storage and stays the single writer.
 export { normalizeAuditEntry } from './audit-entry-parser';
 export {
   buildAuditDayWindow,
@@ -55,7 +58,6 @@ export type {
   AgentObservabilityHostTypes,
   AgentObservabilityIngest,
   CanonicalChatTurnDuration,
-  ChatTurnAuditOwner,
   ExecutionObservabilityIngest,
   ObservabilityAccountProvider,
   ObservabilityBillingAccountKind,

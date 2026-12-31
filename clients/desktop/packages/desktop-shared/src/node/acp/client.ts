@@ -1,36 +1,37 @@
 import path from 'node:path';
-import type {
-  AgentRequestMethod,
-  AgentRequestParamsByMethod,
-  AgentRequestResponsesByMethod,
-  AuthenticateRequest,
-  AuthenticateResponse,
-  ClientConnection,
-  ClientRequestContext,
-  CloseSessionResponse,
-  ForkSessionResponse,
-  DeleteSessionResponse,
-  InitializeResponse,
-  ListSessionsRequest,
-  ListSessionsResponse,
-  LoadSessionRequest,
-  LoadSessionResponse,
-  NewSessionRequest,
-  NewSessionResponse,
-  PromptRequest,
-  PromptResponse,
-  PromptSuggestion,
-  RequestPermissionRequest,
-  RequestPermissionResponse,
-  ResumeSessionResponse,
-  SessionNotification,
-  SetSessionConfigOptionRequest,
-  SetSessionConfigOptionResponse,
-} from '@agentclientprotocol/sdk/unstable';
+import {
+  AGENT_METHODS,
+  PROTOCOL_METHODS,
+  client,
+  type AgentRequestMethod,
+  type AgentRequestParamsByMethod,
+  type AgentRequestResponsesByMethod,
+  type AuthenticateRequest,
+  type AuthenticateResponse,
+  type ClientConnection,
+  type ClientRequestContext,
+  type CloseSessionResponse,
+  type ForkSessionResponse,
+  type DeleteSessionResponse,
+  type InitializeResponse,
+  type ListSessionsRequest,
+  type ListSessionsResponse,
+  type LoadSessionRequest,
+  type LoadSessionResponse,
+  type NewSessionRequest,
+  type NewSessionResponse,
+  type PromptRequest,
+  type PromptResponse,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type ResumeSessionResponse,
+  type SessionNotification,
+  type SetSessionConfigOptionRequest,
+  type SetSessionConfigOptionResponse,
+} from '@agentclientprotocol/sdk';
 import { redactSecrets } from '@canopy/execution-engine/lib/redaction';
 import { acpSupportsAdditionalDirectories } from './capabilities';
 import { AcpClientError } from './errors';
-import { loadAcpSdk } from './sdk';
 import { AcpUpdatePressure, createAcpStream } from './stream';
 import type {
   AcpClient,
@@ -43,9 +44,9 @@ interface ActiveTurn {
   controller: AbortController;
   done: Promise<void>;
   cancel?: Promise<void>;
-  acceptsSuggestions: boolean;
 }
 
+/** Numeric JSON-RPC codes carry no provider content and keep failures triageable. */
 function rpcCodeOf(error: unknown): number | undefined {
   return typeof error === 'object' &&
     error !== null &&
@@ -57,16 +58,28 @@ function rpcCodeOf(error: unknown): number | undefined {
 
 const PROVIDER_MESSAGE_MAX_CHARS = 500;
 
+/** Bounds the agent-controlled text before the redaction passes run over it. */
 const PROVIDER_MESSAGE_SCAN_CHARS = 4_000;
 
+/**
+ * The SDK's bare JSON-RPC wrappers carry no information. A bare "Invalid
+ * request" is also how the SDK itself rejects a malformed response.
+ */
 const JSON_RPC_BOILERPLATE =
-  /^(?:Internal error|Invalid request|Invalid params|Parse error)(?::\s*|$)/;
+  /^(?:Internal error|Invalid request|Parse error)(?::\s*|$)/;
 
-const URL_QUERY = /(https?:\/\/[^\s?#]+)[?#][^\s]*/g;
-
+/** Node, Python and Go stack traces start on a line of their own. */
 const STACK_TRACE_START =
   /\n\s*(?:at\s|Traceback \(most recent call last\)|goroutine \d+ \[)/;
 
+/**
+ * The agent's own explanation of a failed request, such as "Insufficient
+ * account funds", bounded for display in a chat. Agents built on the ACP SDK
+ * report an uncaught error as "Internal error: <text>" or as "Internal error"
+ * with the text in `data.details`. Only JSON-RPC errors qualify, so transport
+ * faults never read as the agent's explanation. Stack traces are dropped,
+ * secrets are redacted, and the text is capped, because the agent controls it.
+ */
 function providerMessageOf(error: unknown): string | undefined {
   if (
     typeof error !== 'object' ||
@@ -78,25 +91,23 @@ function providerMessageOf(error: unknown): string | undefined {
     'message' in error && typeof error.message === 'string'
       ? error.message.trim().replace(JSON_RPC_BOILERPLATE, '').trim()
       : '';
-  const data =
-    'data' in error && typeof error.data === 'object' && error.data !== null
-      ? error.data
-      : {};
   const details =
-    'details' in data && typeof data.details === 'string' && data.details
-      ? data.details
-      : 'message' in data && typeof data.message === 'string'
-        ? data.message
-        : '';
+    'data' in error &&
+    typeof error.data === 'object' &&
+    error.data !== null &&
+    'details' in error.data &&
+    typeof error.data.details === 'string'
+      ? error.data.details
+      : '';
   const text = redactSecrets(
     (message || details)
       .slice(0, PROVIDER_MESSAGE_SCAN_CHARS)
       .split(STACK_TRACE_START, 1)[0]
-      .replace(URL_QUERY, '$1')
       .replace(/\s+/g, ' ')
       .trim(),
   );
   if (!text) return undefined;
+  // Count code points so the cut never splits a surrogate pair.
   const characters = Array.from(text);
   return characters.length > PROVIDER_MESSAGE_MAX_CHARS
     ? `${characters
@@ -106,32 +117,21 @@ function providerMessageOf(error: unknown): string | undefined {
     : text;
 }
 
-let reservedMethodNames: ReadonlySet<string> | undefined;
+/** Core methods go through the typed calls that track sessions and turns. */
+const RESERVED_METHODS: ReadonlySet<string> = new Set([
+  ...Object.values(AGENT_METHODS),
+  ...Object.values(PROTOCOL_METHODS),
+]);
 
-function isReservedMethod(method: string): boolean {
-  if (!reservedMethodNames) {
-    const { AGENT_METHODS, PROTOCOL_METHODS } = loadAcpSdk();
-    reservedMethodNames = new Set([
-      ...Object.values(AGENT_METHODS),
-      ...Object.values(PROTOCOL_METHODS),
-    ]);
-  }
-  return reservedMethodNames.has(method);
-}
-
+/**
+ * Deadlines must fit a Node timer. A null prompt deadline is validated
+ * separately below and disables the prompt bound in prompt() and bounded().
+ */
+/** The host's update handler failed; its error stays local (CAN-7117). */
 function updateHandlerFailure(error: unknown): AcpClientError {
   return new AcpClientError('handler-failed', 'ACP update handler failed', {
     runtimeCause: error,
   });
-}
-
-function isThenable(value: unknown): value is PromiseLike<unknown> {
-  return (
-    (typeof value === 'object' || typeof value === 'function') &&
-    value !== null &&
-    'then' in value &&
-    typeof value.then === 'function'
-  );
 }
 
 function invalidDeadline(ms: number): boolean {
@@ -147,7 +147,6 @@ class AcpClientConnection implements AcpClient {
   private readonly turns = new Map<string, ActiveTurn>();
   private readonly transitioning = new Set<string>();
   private creating?: { updates: SessionNotification[]; bytes: number };
-  private readonly suggestionArrivals: Array<ActiveTurn | undefined> = [];
   private readonly maxBytes: number;
   private readonly maxPendingUpdates: number;
   private readonly updatePressure = new AcpUpdatePressure();
@@ -190,8 +189,7 @@ class AcpClientConnection implements AcpClient {
         'Invalid ACP generation, message limit, or timeout',
       );
     }
-    this.connection = loadAcpSdk()
-      .client({ name: options.clientInfo.name })
+    this.connection = client({ name: options.clientInfo.name })
       .onRequest('session/request_permission', (context) =>
         this.permission(context),
       )
@@ -199,15 +197,6 @@ class AcpClientConnection implements AcpClient {
         const release = this.updatePressure.take();
         if (this.failure) {
           release();
-          return;
-        }
-        if (params.update.sessionUpdate === 'prompt_suggestions_update') {
-          release();
-          this.deliverPromptSuggestions(
-            params.sessionId,
-            params.update.suggestions,
-            this.suggestionArrivals.shift(),
-          );
           return;
         }
         if (this.sessions.has(params.sessionId)) {
@@ -232,6 +221,8 @@ class AcpClientConnection implements AcpClient {
           } else {
             this.creating.updates.push(params);
           }
+          // The existing creation buffer has its own count and byte limits;
+          // release wire credit so session/new's response can arrive.
           release();
         } else {
           release();
@@ -243,8 +234,6 @@ class AcpClientConnection implements AcpClient {
           maxBytes,
           (error) => this.fail(error),
           this.updatePressure,
-          (sessionId) =>
-            this.suggestionArrivals.push(this.turns.get(sessionId)),
         ),
       );
     this.connection.signal.addEventListener(
@@ -267,12 +256,10 @@ class AcpClientConnection implements AcpClient {
         {
           protocolVersion: 1,
           clientInfo: this.options.clientInfo,
+          // File/terminal access and elicitation remain host-adapter work.
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
-            ...(this.options.onPromptSuggestions
-              ? { session: { promptSuggestions: {} } }
-              : {}),
             ...(this.options.clientCapabilityMeta
               ? { _meta: structuredClone(this.options.clientCapabilityMeta) }
               : {}),
@@ -547,13 +534,17 @@ class AcpClientConnection implements AcpClient {
       done: new Promise<void>((resolve) => {
         settle = resolve;
       }),
-      acceptsSuggestions: true,
     };
     this.turns.set(params.sessionId, turn);
     const abort = (): void => {
       void this.cancel(params.sessionId).catch(() => {});
     };
     signal?.addEventListener('abort', abort, { once: true });
+    // A prompt past its deadline is cancelled through the same session/cancel
+    // ladder a user stop uses. The connection closes only if the turn ignores
+    // that cancellation for turnCancelMs, so sibling sessions stay usable. A
+    // null deadline leaves the turn open until the agent finishes, the host
+    // cancels, or the connection drops; cancel() keeps its own wind-down grace.
     const { promptMs, turnCancelMs, cancelMs } = this.timeout;
     let expired = false;
     const deadline =
@@ -572,7 +563,8 @@ class AcpClientConnection implements AcpClient {
           ? null
           : Math.min(promptMs + turnCancelMs + cancelMs, 2_147_483_647),
       );
-      turn.acceptsSuggestions = false;
+      // A turn that still completes normally after the deadline is returned;
+      // only a turn the agent reports as cancelled becomes a timeout.
       if (expired && response.stopReason === 'cancelled') {
         throw new AcpClientError(
           'timeout',
@@ -615,7 +607,7 @@ class AcpClientConnection implements AcpClient {
     timeoutMs: number = this.timeout.requestMs,
   ): Promise<unknown> {
     this.ready();
-    if (isReservedMethod(method) || invalidDeadline(timeoutMs))
+    if (RESERVED_METHODS.has(method) || invalidDeadline(timeoutMs))
       throw new AcpClientError(
         'invalid-input',
         'Invalid ACP extension method or deadline',
@@ -688,39 +680,6 @@ class AcpClientConnection implements AcpClient {
     }
   }
 
-  private deliverPromptSuggestions(
-    sessionId: string,
-    suggestions: PromptSuggestion[],
-    arrivalTurn: ActiveTurn | undefined,
-  ): void {
-    const handler = this.options.onPromptSuggestions;
-    if (
-      !handler ||
-      !arrivalTurn?.acceptsSuggestions ||
-      arrivalTurn !== this.turns.get(sessionId) ||
-      this.transitioning.has(sessionId)
-    )
-      return;
-    try {
-      const result: unknown = handler(
-        sessionId,
-        structuredClone(suggestions),
-        this.options.resourceGeneration,
-      );
-      if (isThenable(result)) {
-        Promise.resolve(result).catch(() => undefined);
-        this.fail(
-          new AcpClientError(
-            'handler-failed',
-            'ACP prompt suggestion handler must be synchronous',
-          ),
-        );
-      }
-    } catch (error) {
-      this.fail(updateHandlerFailure(error));
-    }
-  }
-
   private observeUpdateAdmission(
     admission: Promise<void>,
     release: () => void,
@@ -777,6 +736,10 @@ class AcpClientConnection implements AcpClient {
       throw new AcpClientError('cancelled', 'ACP prompt cancelled');
     let abort = (): void => undefined;
     const cancelled = new Promise<void>((_resolve, reject): void => {
+      // fail() records its failure before aborting the turn, so a connection
+      // failure (handler-failed, closed, ...) is reported as itself. Read it
+      // when the abort fires: a user cancel aborts first, and a close() that
+      // follows it must not replace the cancellation.
       abort = (): void =>
         reject(
           this.failure ??
@@ -842,6 +805,7 @@ class AcpClientConnection implements AcpClient {
     this.validateSessionParams(params);
     if (this.sessions.has(params.sessionId))
       throw new AcpClientError('busy', 'ACP session is already attached');
+    // Load can replay updates before its response, so establish ownership first.
     this.sessions.add(params.sessionId);
     this.transitioning.add(params.sessionId);
     try {
@@ -882,6 +846,8 @@ class AcpClientConnection implements AcpClient {
           () => controller.abort(),
           this.timeout.permissionMs,
         );
+        // Function declarations are hoisted, so neither callback depends on
+        // the other's initialization order.
         function cancel(): void {
           finish('cancelled');
         }
@@ -994,6 +960,8 @@ class AcpClientConnection implements AcpClient {
                   ? error
                   : new AcpClientError(
                       'provider',
+                      // The reason is agent-authored, so only Copy details
+                      // may expose it. Keep the headline in our own copy.
                       "Couldn't finish this reply.",
                       {
                         method,
@@ -1023,7 +991,9 @@ class AcpClientConnection implements AcpClient {
     this.connection.close(error);
     try {
       this.options.transport.close();
-    } catch {}
+    } catch {
+      /* Host cleanup must not expose provider data. */
+    }
   }
 }
 
@@ -1043,7 +1013,6 @@ export async function connectAcp(
       maxMessageBytes: options.maxMessageBytes,
       maxPendingUpdates: options.maxPendingUpdates,
       onUpdate: options.onUpdate.bind(options),
-      onPromptSuggestions: options.onPromptSuggestions?.bind(options),
       onPermission: options.onPermission?.bind(options),
       timeouts: { ...options.timeouts },
       transport: {
@@ -1055,7 +1024,9 @@ export async function connectAcp(
   } catch (error) {
     try {
       options.transport.close();
-    } catch {}
+    } catch {
+      /* Preserve the original failure. */
+    }
     throw error;
   }
   await connection.initialize();

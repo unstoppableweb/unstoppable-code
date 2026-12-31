@@ -1,5 +1,4 @@
 import { BOT_ICON_NAMES } from '@canopy/protocol/bot-glyph';
-import { BOT_DECISION_LIMITS } from '@canopy/protocol/canopy-core';
 import { ORCHESTRATOR_AGENT_NAME } from '@canopy/protocol/ui-labels';
 import type {
   AgentActionCatalogEntry,
@@ -14,11 +13,6 @@ import {
   botsListActionSchema,
   botsListTaskChatsActionSchema,
   botsListTasksActionSchema,
-  botsDecisionListActionSchema,
-  botsDecisionOpenActionSchema,
-  botsDecisionReplaceActionSchema,
-  botsDecisionUpdateActionSchema,
-  botsDecisionWithdrawActionSchema,
   botsMonitorListActionSchema,
   botsMonitorStartActionSchema,
   botsMonitorStopActionSchema,
@@ -27,8 +21,6 @@ import {
   botWriteActionSchema,
   type BotAction,
   type BotActionType,
-  type BotDecisionAction,
-  type BotDecisionType,
 } from './actions';
 
 const BOT_ID_FIELD = field(
@@ -118,7 +110,6 @@ const BOT_PROPOSE_NOTES: readonly string[] = [
   'kind undo_instructions takes botId and the changeId a saved change returned, and restores the instructions as they were before it. Only the person can undo, from their own message in the chat that made the change, and only while nothing else changed the instructions since; otherwise it is refused and the person can edit them in Bot settings.',
   'Names, pins and limits are checked now and again on accept. Pins name only projects this caller may discover. Read the Bot first with bots.get and pass its revision unchanged as expectedRevision, never a guess. An update that changes name, description or glyph is refused now with validation_failed when that revision is stale, and the message names the current revision: read the Bot again and propose in the same turn. An update that changes only pins, showInSidebar or pinnedToTop applies over the Bot as it is when accepted, so a later revision does not refuse it.',
   "kind wake_check adds, changes or removes the wake check of a routine this Bot owns (one it made, or one that runs this Bot), so the routine skips a run when there is nothing to do without a model call: automationId (from automation.list) and ifCommand, the shell command verbatim, or null to remove the check. The command runs before each run of the routine; exit 0 runs it, any other exit skips it. Only a Bot's own chat can propose it, for its own routines; it always waits for the person's card and is never applied without asking. A command that holds a secret (a token, key or password) is refused, in any quoting; reference it as an environment variable ($NAME) or call a script file that reads it. Until the person accepts, the routine runs without the check. automation.update cannot set a wake check.",
-  "kind browser_profile sets which in-app browser profile all of a Bot's chats use, so it stays logged in to the sites it works on: botId and browserProfile { kind: own } (the Bot's own profile, the default), { kind: named, profileId } (an existing Named profile from browser.profile.list), { kind: new, displayName } (a new Named profile made for the Bot) or { kind: per_task } (a profile for each task, as before Bots shared one). A Named profile a Bot uses must allow agents: a named choice is refused when it doesn't, and a new profile is made with agent access on, so every agent in that Bot's chats can use its logins. It always returns { proposalId } and waits for the person to confirm on the card, even when they asked for it in this Bot's own chat. Desktop only.",
   'Proposals expire after 24 hours or when this chat is archived. Each chat may hold at most 5 open proposals (quota_exceeded). An unknown, deleted or unavailable Bot returns unknown_bot. Project agents need the Orchestrator access setting; available only while the Bots experiment is on.',
 ];
 const BOT_MONITOR_NOTES: readonly string[] = [
@@ -140,43 +131,6 @@ const MONITOR_TARGET_FIELDS: readonly AgentActionField[] = [
     'Canonical task ID from projects.list_tasks.',
   ),
 ];
-const BOT_DECISION_NOTES: readonly string[] = [
-  `Bot agents only, for this Bot's own decisions; other callers get unsupported_action. Available only while Bot decisions are on. A Bot keeps at most ${BOT_DECISION_LIMITS.openPerBot} open decisions; open returns quota_exceeded past that.`,
-  "A decision asks the person to choose, in the app, between options you lay out. Only the person answers it; no action answers a decision. Their answer arrives in the chat that opened it as a new message and starts a turn there, even when the chat is idle: approve_recommended (go with every recommended option), approve_with_changes (their picks per question, and maybe a note), hold (keep it open, don't act) or snooze (it comes back later). Act on the answer then, not before.",
-  'Open one when you are blocked on a choice the person must make, and keep working on anything it does not block. Write it for someone skimming: a short title, a one-line summary, what it blocks, the context they need, and your recommendation with why. Every question needs 2 to 8 options with exactly one marked recommended: true.',
-  "Reading an answer the person gave on another device, or an older answer that doesn't say where it was given, blocks browser actions and other steps a message from another device can't take, in this chat until the person's next message here at this computer. So does a change refused because a decision with such an answer closed or changed. Finish browser work first when you can.",
-];
-const BOT_DECISION_CONTENT_FIELD = field(
-  'decision',
-  'object',
-  true,
-  `{ title (≤${BOT_DECISION_LIMITS.titleChars}), summary (≤${BOT_DECISION_LIMITS.summaryChars}), blocks (≤${BOT_DECISION_LIMITS.blocksChars}): what waits on it, context (≤${BOT_DECISION_LIMITS.contextChars}), recommendation (≤${BOT_DECISION_LIMITS.recommendationChars}), questions: 1 to ${BOT_DECISION_LIMITS.questions} of { id, prompt, options: [{ id, label, detail?, recommended?: true }] }, artifacts?: [{ kind: file, path (relative), label? } | { kind: pull_request, url, label? }], links?: { ticket?: { url, label? }, worktree?: { projectId, taskId } } }. IDs are short letters, digits, - or _.`,
-);
-const BOT_DECISION_ID_FIELD = field(
-  'decisionId',
-  'string',
-  true,
-  'The decisionId bots.decision.open or bots.decision.list returned.',
-);
-const BOT_DECISION_EXAMPLE_CONTENT = {
-  title: 'Which database for the cache?',
-  summary: 'Pick the store for the new cache before I wire it in.',
-  blocks: 'The cache layer and its tests.',
-  context: 'Both work locally; Redis needs a new service in production.',
-  recommendation: 'SQLite: no new service, and the load is small.',
-  questions: [
-    {
-      id: 'store',
-      prompt: 'Which store?',
-      options: [
-        { id: 'sqlite', label: 'SQLite', recommended: true },
-        { id: 'redis', label: 'Redis' },
-      ],
-    },
-  ],
-} as const;
-const BOT_DECISION_EXAMPLE_ID =
-  'bot_decision_00000000-0000-4000-8000-000000000000';
 const BOT_REGISTRY_LIST_FIELDS: readonly AgentActionField[] = [
   field(
     'pinnedToProjectId',
@@ -195,12 +149,12 @@ const BOT_READ_NOTES: readonly string[] = [
   'Read-only explicit address from bots.list, bots.list_tasks, and bots.list_task_chats. No UI fields or expectedUiRevision; archived or unknown task/chat targets return not_found.',
   BOT_PRIMARY_ADDRESS_NOTE,
   'Visible user/assistant text and basename-only file references only; no tool calls, tool results, thinking, hidden context, system/hook/info blocks, or child agents. Empty visible projections are excluded. Each message is capped at 8,000 characters with truncation marked.',
-  "Reading a decision answer the person gave on another device, or one whose origin isn't known, blocks browser actions and other steps a message from another device can't take, in this chat until the person's next message here at this computer. Finish browser work first when you can.",
 ];
 
+/** The bot actions' catalog rows: discovery, reads and writes. */
 export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
-  Exclude<BotActionType, BotDecisionType>,
-  Exclude<BotAction, BotDecisionAction>
+  BotActionType,
+  BotAction
 >[] = [
   {
     type: 'bots.list',
@@ -241,11 +195,11 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     type: 'bots.propose',
     category: 'bots',
     summary:
-      'Propose a new Bot or a change to one, such as its browser profile, for the person to accept, or change a Bot\'s instructions when the person asks in its chat, including a standing rule such as "from now on, always…", or propose a wake check for one of its own routines.',
+      'Propose a new Bot or a change to one for the person to accept, or change a Bot\'s instructions when the person asks in its chat, including a standing rule such as "from now on, always…", or propose a wake check for one of its own routines.',
     fields: [
       field(
         'kind',
-        'create | update | instructions | undo_instructions | wake_check | browser_profile',
+        'create | update | instructions | undo_instructions | wake_check',
         true,
         'What the proposal does.',
       ),
@@ -259,7 +213,7 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
         'botId',
         'string',
         false,
-        'Required for update, instructions, undo_instructions and browser_profile: canonical bot ID from bots.list.',
+        'Required for update, instructions and undo_instructions: canonical bot ID from bots.list.',
       ),
       field(
         'edit',
@@ -296,12 +250,6 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
         'string',
         false,
         'Required for wake_check: the wake check command verbatim, or null to remove it.',
-      ),
-      field(
-        'browserProfile',
-        'object',
-        false,
-        'Required for browser_profile: { kind: own }, { kind: named, profileId }, { kind: new, displayName } or { kind: per_task }.',
       ),
     ],
     example: botsProposeActionSchema.parse({
@@ -719,6 +667,7 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
   },
 ];
 
+/** The registry-enabled catalog; the legacy constant above stays unchanged. */
 export const BOT_REGISTRY_ACTION_CATALOG: readonly AgentActionCatalogEntry<
   BotActionType,
   BotAction
@@ -731,122 +680,3 @@ export const BOT_REGISTRY_ACTION_CATALOG: readonly AgentActionCatalogEntry<
       }
     : entry,
 );
-
-export const BOT_DECISION_ACTION_CATALOG: readonly AgentActionCatalogEntry<
-  BotDecisionType,
-  BotDecisionAction
->[] = [
-  {
-    type: 'bots.decision.list',
-    category: 'bots',
-    summary: "List this Bot's decisions and the person's answers.",
-    fields: [
-      field(
-        'status',
-        'open | closed | all',
-        false,
-        'open (open or held, the default), closed (answered, withdrawn or replaced) or all.',
-      ),
-    ],
-    example: botsDecisionListActionSchema.parse({ type: 'bots.decision.list' }),
-    keywords: ['bots', 'decision', 'decisions', 'inbox', 'list', 'answers'],
-    notes: [
-      'Read-only. Returns { decisions: [{ decisionId, state, revision, content, openedIn, openedAt, updatedAt, closedAt, snoozedUntil, replaces, replacedBy, withdrawReason, answers, waitedMs }], more }, newest first and at most 25. more is true when older decisions were left out. state is open, held, answered, withdrawn or replaced. Each answer is { answer, revision, answeredAt }, where revision is the decision revision the answer created; the person answered the revision before it.',
-      ...BOT_DECISION_NOTES,
-    ],
-  },
-  {
-    type: 'bots.decision.open',
-    category: 'bots',
-    summary: 'Ask the person to make a decision this Bot is blocked on.',
-    fields: [BOT_DECISION_CONTENT_FIELD],
-    example: botsDecisionOpenActionSchema.parse({
-      type: 'bots.decision.open',
-      decision: BOT_DECISION_EXAMPLE_CONTENT,
-    }),
-    keywords: [
-      'bots',
-      'decision',
-      'ask',
-      'approval',
-      'choose',
-      'blocked',
-      'question',
-      'inbox',
-    ],
-    notes: [
-      'Returns { decision } with its decisionId and revision 1. The answer reaches this chat later; do not wait for it in this turn.',
-      ...BOT_DECISION_NOTES,
-    ],
-  },
-  {
-    type: 'bots.decision.update',
-    category: 'bots',
-    summary: 'Change an open decision before the person answers it.',
-    fields: [
-      BOT_DECISION_ID_FIELD,
-      field(
-        'patch',
-        'object',
-        true,
-        'At least one of the decision fields: title, summary, blocks, context, recommendation, questions, artifacts, links. questions replaces the whole list.',
-      ),
-      field(
-        'expectedRevision',
-        'integer',
-        false,
-        'The revision you last read; a stale one returns validation_failed with the current revision.',
-      ),
-    ],
-    example: botsDecisionUpdateActionSchema.parse({
-      type: 'bots.decision.update',
-      decisionId: BOT_DECISION_EXAMPLE_ID,
-      patch: { context: 'Production already runs Redis for sessions.' },
-    }),
-    keywords: ['bots', 'decision', 'update', 'edit', 'change'],
-    notes: [
-      'Returns { decision } with the next revision. Only an open or held decision changes; an answered, withdrawn or replaced one returns validation_failed. Use replace when the question itself changed.',
-      ...BOT_DECISION_NOTES,
-    ],
-  },
-  {
-    type: 'bots.decision.withdraw',
-    category: 'bots',
-    summary: 'Withdraw a decision that is no longer needed.',
-    fields: [
-      BOT_DECISION_ID_FIELD,
-      field(
-        'reason',
-        'string',
-        false,
-        `Why it is no longer needed, up to ${BOT_DECISION_LIMITS.withdrawReasonChars} characters.`,
-      ),
-    ],
-    example: botsDecisionWithdrawActionSchema.parse({
-      type: 'bots.decision.withdraw',
-      decisionId: BOT_DECISION_EXAMPLE_ID,
-      reason: 'The person chose in chat.',
-    }),
-    keywords: ['bots', 'decision', 'withdraw', 'cancel', 'close'],
-    notes: [
-      'Returns { decision } in state withdrawn. The person can no longer answer it.',
-      ...BOT_DECISION_NOTES,
-    ],
-  },
-  {
-    type: 'bots.decision.replace',
-    category: 'bots',
-    summary: 'Replace an open decision with a new one.',
-    fields: [BOT_DECISION_ID_FIELD, BOT_DECISION_CONTENT_FIELD],
-    example: botsDecisionReplaceActionSchema.parse({
-      type: 'bots.decision.replace',
-      decisionId: BOT_DECISION_EXAMPLE_ID,
-      decision: BOT_DECISION_EXAMPLE_CONTENT,
-    }),
-    keywords: ['bots', 'decision', 'replace', 'supersede', 'reopen'],
-    notes: [
-      'Opens the new decision and closes the old one as replaced, in one step. Returns { decision, replaced }. An answer the person gave the old one before it was replaced still arrives.',
-      ...BOT_DECISION_NOTES,
-    ],
-  },
-];

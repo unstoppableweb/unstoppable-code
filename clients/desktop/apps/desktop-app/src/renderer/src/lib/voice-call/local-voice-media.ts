@@ -4,8 +4,15 @@ import type { VoiceMediaCommand } from '@canopy/desktop-shared/voice-call/media-
 import { toAppError } from '@canopy/protocol/app-errors';
 import { microphoneFailureStage } from './voice-mode-state';
 
+/** Matches the preload's `VOICE_CALL_PORTS_MESSAGE`. */
 const PORTS_MESSAGE = 'canopy-voice-call-ports';
 
+/**
+ * Microphone constraints for talking with the computer out loud: the
+ * platform's echo cancellation keeps the computer's own voice from its
+ * speakers out of what recognition hears (the call's echo guard catches
+ * what is left), with noise suppression and gain control.
+ */
 export const VOICE_MODE_AUDIO: MediaTrackConstraints = {
   echoCancellation: true,
   noiseSuppression: true,
@@ -15,16 +22,26 @@ export const VOICE_MODE_AUDIO: MediaTrackConstraints = {
 
 export interface LocalVoiceMediaOptions {
   readonly api: Pick<VoiceCallApi, 'onMediaCommand' | 'reportMedia'>;
+  /** Opens the microphone; injected in tests. */
   readonly getUserMedia?: (
     constraints: MediaStreamConstraints,
   ) => Promise<MediaStream>;
+  /** Where speech plays; this computer's speakers by default. */
   readonly output?: 'speakers' | 'stream';
+  /** The microphone the person chose in Settings, or null for the default. */
   readonly microphoneId?: () => Promise<string | null>;
+  /** The microphone's level changed (0 to 1), while it is open. */
   readonly onLevel?: (level: number) => void;
 }
 
+/** How often the microphone's level is read for the composer's meter. */
 const LEVEL_INTERVAL_MS = 80;
 
+/**
+ * Reads a microphone's loudness for the composer's level meter: the RMS of
+ * its waveform, scaled so ordinary speech fills most of the meter. Its own
+ * small audio graph, closed with the microphone.
+ */
 class LevelMeter {
   private readonly context: AudioContext;
   private readonly timer: ReturnType<typeof setInterval>;
@@ -50,14 +67,27 @@ class LevelMeter {
   }
 }
 
+/**
+ * This window's side of desktop voice mode. Main tells it when to open the
+ * microphone and when to stop; it plays the call's speech on this
+ * computer's speakers and sends the microphone to recognition. Stopping
+ * ends every track (the microphone light goes out) and closes the audio
+ * context at once.
+ */
 export class LocalVoiceMedia {
   private engine: VoiceAudioEngine | null = null;
   private microphone: MediaStream | null = null;
   private pendingPorts: [MessagePort, MessagePort] | null = null;
   private meter: LevelMeter | null = null;
+  /**
+   * Bumped by every start and stop. A start that finds it changed after an
+   * await was stopped or superseded meanwhile, so it releases what it
+   * opened instead of leaving the microphone on with no call.
+   */
   private generation = 0;
   private readonly off: () => void;
   private readonly onWindowMessage = (event: MessageEvent<unknown>): void => {
+    // Only this window's own preload posts the ports.
     if (event.source !== window) return;
     const data = event.data;
     if (
@@ -78,6 +108,7 @@ export class LocalVoiceMedia {
     this.off = options.api.onMediaCommand((command) => this.handle(command));
   }
 
+  /** Whether the microphone is open now. */
   get capturing(): boolean {
     return (
       this.microphone?.getAudioTracks().some((t) => t.readyState === 'live') ??
@@ -85,14 +116,17 @@ export class LocalVoiceMedia {
     );
   }
 
+  /** The speech output as a stream (the `stream` output, for tests). */
   get outputStream(): MediaStream | null {
     return this.engine?.stream ?? null;
   }
 
+  /** The call's speech playing now, from 0 to 1; 0 while nothing plays. */
   outputLevel(): number {
     return this.engine?.outputLevel() ?? 0;
   }
 
+  /** Stops audio and listens no more (the window is going away). */
   dispose(): void {
     this.stop();
     this.off();
@@ -131,6 +165,8 @@ export class LocalVoiceMedia {
     try {
       const deviceId = (await this.options.microphoneId?.()) ?? null;
       microphone = await getUserMedia({
+        // `ideal`: a chosen microphone that was unplugged falls back to
+        // the default instead of failing.
         audio:
           deviceId === null
             ? VOICE_MODE_AUDIO

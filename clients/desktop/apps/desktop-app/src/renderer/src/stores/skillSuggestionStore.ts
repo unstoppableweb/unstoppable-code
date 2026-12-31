@@ -7,6 +7,13 @@ import {
   type SkillSuggestionOrigin,
 } from '@canopy/desktop-shared/lib/skill-suggestions';
 
+/**
+ * Renderer state for repeat-task skill suggestions (CAN-385). Main owns the
+ * suggestions and their throttles; this keeps the open list for the Settings
+ * badge and modal, and the resolutions the user has decided but main has not
+ * acknowledged yet, so a remount never re-shows a dismissed banner.
+ */
+
 interface ResolutionIntent {
   request: ResolveSkillSuggestionRequest;
   acknowledged: boolean;
@@ -14,8 +21,11 @@ interface ResolutionIntent {
 }
 
 interface SkillSuggestionState {
+  /** Open suggestions across owners; `null` until the first read. */
   suggestions: readonly SkillSuggestion[] | null;
+  /** Keyed by banner pending id or `modal:<suggestion id>`. */
   resolutions: Readonly<Record<string, ResolutionIntent>>;
+  /** Whether the suggestions modal is open (Settings or App Advisor). */
   modalOpen: boolean;
   setModalOpen: (open: boolean) => void;
 }
@@ -33,6 +43,7 @@ function resolutionKey(request: ResolveSkillSuggestionRequest): string {
     : request.pendingId;
 }
 
+/** Send once at a time and retry failed saves even when the composer unmounts. */
 export function reportSkillSuggestionResolution(
   request: ResolveSkillSuggestionRequest,
 ): void {
@@ -46,6 +57,7 @@ export function reportSkillSuggestionResolution(
   const intent: ResolutionIntent = { request, acknowledged: false };
   useSkillSuggestionStore.setState((state) => ({
     resolutions: { ...state.resolutions, [key]: intent },
+    // A decided suggestion leaves the list at once; main confirms it later.
     suggestions:
       request.resolution === 'shown' || state.suggestions === null
         ? state.suggestions
@@ -74,9 +86,12 @@ export function reportSkillSuggestionResolution(
           retry();
           return;
         }
+        // data=false is a stale id: main already resolved or cleared it.
         intent.acknowledged = true;
       },
       () => {
+        // Main rejects only a request it refuses (validation or sender), which
+        // a resend cannot fix; a failed save returns success: false instead.
         if (isCurrent()) intent.acknowledged = true;
       },
     );
@@ -84,6 +99,7 @@ export function reportSkillSuggestionResolution(
   send(1);
 }
 
+/** The banner resolution decided for a chat's pending entry, if any. */
 export function useBannerResolutionIntent(
   pendingId: string | null,
 ): ResolveSkillSuggestionRequest['resolution'] | undefined {
@@ -92,6 +108,7 @@ export function useBannerResolutionIntent(
   );
 }
 
+/** Release acknowledged banner intents once a read moves past them. */
 export function forgetAcknowledgedSkillSuggestionResolutions(
   origin: SkillSuggestionOrigin,
   pendingId: string | null,
@@ -117,6 +134,7 @@ export function forgetAcknowledgedSkillSuggestionResolutions(
   });
 }
 
+/** Drop open suggestions this window already decided but main still lists. */
 function withoutDecided(
   suggestions: readonly SkillSuggestion[],
   resolutions: Readonly<Record<string, ResolutionIntent>>,
@@ -129,6 +147,7 @@ function withoutDecided(
   return suggestions.filter((suggestion) => !decided.has(suggestion.id));
 }
 
+/** Acknowledged modal decisions are released once main stops listing them. */
 function withoutReleasedModalIntents(
   listed: readonly SkillSuggestion[],
   resolutions: Readonly<Record<string, ResolutionIntent>>,
@@ -156,6 +175,9 @@ function loadSuggestionList(): void {
       if (sequence !== listSequence) return;
       const state = useSkillSuggestionStore.getState();
       if (!result.success) {
+        // A refresh main could not serve (core-daemon unreachable, CAN-9911)
+        // fails closed: rows it may have dropped since (a left organization,
+        // a deleted workspace) are never kept on screen.
         useSkillSuggestionStore.setState({ suggestions: [] });
         return;
       }
@@ -172,6 +194,10 @@ function loadSuggestionList(): void {
   );
 }
 
+/**
+ * Keeps the open suggestion list current while any surface shows it. Main
+ * emits `changed` on every scan, match and resolution; each one refetches.
+ */
 export function useOpenSkillSuggestions(
   active: boolean,
 ): readonly SkillSuggestion[] | null {
@@ -180,6 +206,8 @@ export function useOpenSkillSuggestions(
     listSubscribers += 1;
     if (listSubscribers === 1) {
       unsubscribeChanged = window.skillSuggestions.onChanged((event) => {
+        // A global change can revoke membership. Hide the previous rows
+        // before waiting for a daemon that may still be reconnecting.
         if (!event.origin)
           useSkillSuggestionStore.setState({ suggestions: null });
         loadSuggestionList();
@@ -189,6 +217,8 @@ export function useOpenSkillSuggestions(
     return (): void => {
       listSubscribers -= 1;
       if (listSubscribers === 0) {
+        // Membership changes can go unobserved while the modal is closed.
+        // Discard both the cached list and any reply still in flight.
         listSequence += 1;
         useSkillSuggestionStore.setState({ suggestions: null });
         unsubscribeChanged?.();

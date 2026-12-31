@@ -1,3 +1,9 @@
+// Display rows for an Edit or Write approval request (CAN-5165). The input is
+// structurally compatible with `ApprovalFileChange` in `@canopy/desktop-shared`
+// without importing it, so this stays a browser-safe display helper. The rows
+// describe the supplied request text, not a patch verified against the file.
+
+/** The proposed change carried on a file-write approval request. */
 export type ApprovalFileChangeInput =
   | {
       kind: 'edit';
@@ -12,23 +18,37 @@ export type ApprovalFileChangeInput =
       truncated?: boolean;
     };
 
+/** How a line ended in the supplied text. */
 export type ApprovalFileChangeLineEnding = 'lf' | 'crlf' | 'none';
 
+/**
+ * A line-ending note for a row whose difference would otherwise be invisible:
+ * `crlf` when one side uses CRLF and the other a bare LF, `no-final-newline`
+ * when only one side ends with a newline.
+ */
 export type ApprovalFileChangeEndingMarker = 'crlf' | 'no-final-newline';
 
 export type ApprovalFileChangeRow =
   | {
       kind: 'context' | 'deleted' | 'added' | 'content';
       text: string;
+      /** The text was cut to the row character limit. */
       shortened: boolean;
       endingMarker?: ApprovalFileChangeEndingMarker;
     }
   | {
       kind: 'omitted';
+      /** Which block the hidden lines belong to. */
       block: 'deleted' | 'added' | 'content';
       count: number;
     };
 
+/**
+ * `changes`: rows to show. `empty`: a Write with no content. `unchanged`: an
+ * Edit whose complete old and new text are equal. `indeterminate`: the
+ * available text is equal, but it was capped upstream, so the full change may
+ * still differ.
+ */
 export type ApprovalFileChangeRowsState =
   | 'changes'
   | 'empty'
@@ -38,18 +58,24 @@ export type ApprovalFileChangeRowsState =
 export interface ApprovalFileChangeRows {
   state: ApprovalFileChangeRowsState;
   rows: ApprovalFileChangeRow[];
+  /** The display limits hid lines or shortened a line of the supplied text. */
   previewTruncated: boolean;
+  /** The request text was capped before it reached the UI. */
   sourceTruncated: boolean;
 }
 
 export interface ApprovalFileChangeRowLimits {
+  /** Line rows to show; omission rows do not count. */
   maxRows: number;
+  /** UTF-16 units per row before it is shortened. */
   maxRowChars: number;
 }
 
+/** Limits for the inline card preview. */
 export const APPROVAL_FILE_CHANGE_COMPACT_LIMITS: ApprovalFileChangeRowLimits =
   { maxRows: 8, maxRowChars: 200 };
 
+/** No display limits: the expanded view, bounded by the upstream cap. */
 export const APPROVAL_FILE_CHANGE_EXPANDED_LIMITS: ApprovalFileChangeRowLimits =
   { maxRows: Number.POSITIVE_INFINITY, maxRowChars: Number.POSITIVE_INFINITY };
 
@@ -58,6 +84,7 @@ interface SourceLine {
   ending: ApprovalFileChangeLineEnding;
 }
 
+/** Splits losslessly: joining each line's text and ending restores the input. */
 function splitLines(text: string): SourceLine[] {
   const lines: SourceLine[] = [];
   let start = 0;
@@ -87,6 +114,7 @@ function sameLine(
   );
 }
 
+/** Cuts to `max` units without splitting a surrogate pair. */
 function shorten(
   text: string,
   max: number,
@@ -186,6 +214,11 @@ function buildWriteRows(
   };
 }
 
+/**
+ * Splits the row budget so neither side of a replacement can hide the other:
+ * when both have lines, each gets at least half before the other takes the
+ * remainder.
+ */
 function allocate(
   deleted: number,
   added: number,
@@ -238,6 +271,8 @@ function buildEditRows(
   const before = prefix > 0 ? oldLines[prefix - 1] : undefined;
   const after = suffix > 0 ? oldLines[oldLines.length - suffix] : undefined;
 
+  // Mark endings only where the two sides disagree, so an ordinary CRLF file
+  // or a snippet without a trailing newline does not add noise to every row.
   const crlfDiffers =
     deleted.some(
       (line, index) =>
@@ -299,6 +334,12 @@ function buildEditRows(
   };
 }
 
+/**
+ * Builds display rows for a proposed change. An Edit drops the common leading
+ * and trailing lines, keeps one context line on each side, and lists the
+ * deleted then added lines: a compact replacement view, not a minimal diff.
+ * Runs in linear time in the supplied text.
+ */
 export function buildApprovalFileChangeRows(
   change: ApprovalFileChangeInput,
   limits: ApprovalFileChangeRowLimits = APPROVAL_FILE_CHANGE_COMPACT_LIMITS,
@@ -309,6 +350,7 @@ export function buildApprovalFileChangeRows(
     : buildEditRows(change.oldText, change.newText, sourceTruncated, limits);
 }
 
+/** Copy for opening the expanded view, by whether the source was capped. */
 export function approvalFileChangeExpansionCopy(sourceTruncated: boolean): {
   action: string;
   title: string;

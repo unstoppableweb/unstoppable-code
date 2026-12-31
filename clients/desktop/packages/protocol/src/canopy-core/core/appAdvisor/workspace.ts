@@ -19,6 +19,19 @@ import {
   keyedOperationErrorSchema,
 } from '../shared';
 
+/*
+ * `core.appAdvisor.instructions.*` and `core.appAdvisor.settings.save`
+ * (CAN-9910): the Orchestrator (App Advisor) managed home instruction pair
+ * (`<data>/app-workspaces/app-advisor/home/{AGENTS.md,CLAUDE.md}` +
+ * `instruction-save.json`) and workspace settings (`settings.json`).
+ *
+ * core-daemon is the sole writer of `app_advisor_instruction_save`,
+ * `app_advisor_settings`, and the managed instruction pair in
+ * `app_advisor_home`, on macOS, Linux, and Windows. Grants are issued only
+ * to the launching desktop's proven peer — never to windows, Remote Control,
+ * Portal, or ordinary connections.
+ */
+
 export const CORE_APP_ADVISOR_WORKSPACE_GRANTS = {
   instructionsRead: 'core.appAdvisor.instructions.read',
   instructionsWrite: 'core.appAdvisor.instructions.write',
@@ -51,6 +64,9 @@ export const CoreAppAdvisorInstructionsLoadResultSchema = z.strictObject({
   revision: z.string().min(1),
 });
 
+// Content has no artificial size bound beyond V8 string limits: today's
+// editor saves any string the renderer sends, and a low cap would refuse
+// valid edits that succeed today (matching core.workspace.instructions.update).
 export const CoreAppAdvisorInstructionsSaveParamsSchema = z.strictObject({
   content: z.string(),
   revision: z.string().min(1).max(256),
@@ -76,6 +92,11 @@ export const CoreAppAdvisorSettingsSaveParamsSchema = z.strictObject({
     .max(MAX_ARCHIVE_RETENTION_DAYS)
     .nullable()
     .optional(),
+  /**
+   * Optional `core.config` revision guard (`catalogContentRevision` of the
+   * `{ archiveRetentionDays, autoArchiveDays }` projection), checked
+   * atomically under the daemon's settings lock before writing.
+   */
   expectedConfigRevision: z.number().int().nonnegative().optional(),
 });
 
@@ -101,6 +122,8 @@ export const CoreAppAdvisorSettingsSaveResultSchema = z.strictObject({
 export const CoreAppAdvisorSettingsReadResultSchema =
   CoreAppAdvisorSettingsSaveResultSchema;
 
+// Loading runs retention. Only a legacy chat owner receives commit work,
+// never the renderer. The caller cannot choose a scope or a cutoff.
 export const CoreAppAdvisorSettingsLoadParamsSchema = z.strictObject({});
 export const CoreAppAdvisorSettingsLoadResultSchema = z.strictObject({
   settings: CoreAppAdvisorSettingsReadResultSchema,
@@ -115,6 +138,14 @@ export type CoreAppAdvisorSettingsLoadResult = z.output<
   typeof CoreAppAdvisorSettingsLoadResultSchema
 >;
 
+/*
+ * `core.appAdvisor.fileIndex.get` (CAN-9909): the Orchestrator home's file
+ * index for the configuration composer (`configuration-composer:advisor-environment`),
+ * walked on core-daemon as desktop main walked it: the managed home as one
+ * Git-aware root (its attachments root is not part of the composer index),
+ * paged below one frame. The cursor is kept 60 s for the caller that opened
+ * it. Peer-only, under the instructions read grant.
+ */
 const appAdvisorFileIndexCursor = z.string().min(1).max(512);
 export const CoreAppAdvisorFileIndexGetParamsSchema = z.strictObject({
   cursor: appAdvisorFileIndexCursor.optional(),
@@ -123,6 +154,7 @@ export const CoreAppAdvisorFileIndexRepoSchema =
   CoreWorkspaceBaselineFileIndexGetResultSchema.shape.repos.element.extend({
     repoId: z.literal(APP_ADVISOR_PROJECT_ID),
     rootKind: z.literal('git-repo'),
+    /** True when the walk stopped at main's mentions entry cap. */
     truncated: z.boolean(),
   });
 export const CoreAppAdvisorFileIndexGetResultSchema = z.strictObject({

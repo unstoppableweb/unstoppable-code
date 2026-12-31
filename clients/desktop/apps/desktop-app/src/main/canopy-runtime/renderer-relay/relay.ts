@@ -43,10 +43,13 @@ import {
 } from './surface-allowlist';
 
 export interface RendererRelayLimits {
+  /** UTF-8 bytes of a JSON-encoded request input. */
   readonly maxFrameBytes: number;
+  /** UTF-8 bytes of a JSON-encoded reply value or stream frame. */
   readonly maxReplyBytes: number;
   readonly maxConcurrentCalls: number;
   readonly maxOpenStreams: number;
+  /** Bounds connection setup plus each request, stream open, and stream read. */
   readonly deadlineMs: number;
 }
 
@@ -58,6 +61,7 @@ export const RENDERER_RELAY_LIMITS: RendererRelayLimits = {
   deadlineMs: CANOPY_CORE_RELAY_DEADLINE_MS,
 };
 
+/** Structurally satisfied by Electron's `WebContents`. */
 export interface RendererRelaySender extends DesktopIpcSender {
   on(
     event: 'destroyed' | 'render-process-gone' | 'did-navigate',
@@ -75,15 +79,28 @@ export interface RendererRelayEvent extends DesktopIpcEvent {
 
 export interface RendererRelaySurfaceResolution {
   readonly surface: RendererRelaySurface;
+  /** The trusted host caller; its grants bound the renderer principal's grants. */
   readonly caller: CanopyCallerDescriptor;
 }
 
+/**
+ * The minor schema revisions main reads for one method (protocol rule 5):
+ * `revision` is the highest, `minimum` the lowest, `revision` when unset.
+ * Main asks for the highest of them the connection's manifest advertises,
+ * and for none when it advertises none of them (CAN-6841).
+ *
+ * For a request, a `revision` the renderer sends lower is raised to that
+ * one. One it sends with none is raised only when `whenAbsent` is
+ * `'raise'`, for a method whose revision 1 takes no `revision`; the default
+ * `'keep'` sends it as is. A stream always opens at it.
+ */
 export interface RevisionPolicy {
   readonly revision: number;
   readonly minimum?: number;
   readonly whenAbsent?: 'raise' | 'keep';
 }
 
+/** The highest revision both main and the manifest read, if any. */
 function negotiatedRevision(
   policy: RevisionPolicy,
   advertised: number,
@@ -96,26 +113,54 @@ function negotiatedRevision(
 
 export interface RendererRelayOptions {
   readonly bindingProvider: RelayBindingProvider;
+  /** Runs on every invocation; throws for an untrusted sender or main-frame URL. */
   readonly resolveSurface: (
     event: RendererRelayEvent,
   ) => RendererRelaySurfaceResolution;
   readonly accessMode?: InterfaceRelayAccessMode;
+  /** What this relay can reach; defaults to the local core's `RELAY_DEFINITIONS`. */
   readonly definitions?: RelayDefinitions;
+  /**
+   * Replaces the generated interface allowlist (and `accessMode`) for an
+   * authority that is not the local core. Admin methods stay refused.
+   */
   readonly allows?: RendererRelayAllows;
+  /**
+   * Narrows what an allowed request may carry: a message refuses it as
+   * `invalid_argument` before it leaves main; `null` lets it through.
+   */
   readonly refuseParams?: (
     method: string,
     params: Readonly<Record<string, unknown>>,
   ) => string | null;
+  /**
+   * The params an allowed request is sent with, after `refuseParams`: drops
+   * what main cannot honour for the renderer.
+   */
   readonly narrowParams?: (method: string, params: RelayParams) => RelayParams;
+  /**
+   * Refuses an allowed call with this payload, or lets it through with
+   * `null`. Unlike `allows` it is read on every call, never cached in a
+   * session's definitions, so it can follow a flag that changes.
+   */
   readonly refuseCall?: (method: string) => CanopyErrorPayload | null;
+  /** The revisions main reads, by stream; see `RevisionPolicy`. */
   readonly streamRevisions?: Readonly<Record<string, RevisionPolicy>>;
+  /** The revisions main reads, by request method; see `RevisionPolicy`. */
   readonly requestRevisions?: Readonly<Record<string, RevisionPolicy>>;
   readonly host?: RendererRelayHostOptions;
   readonly clientVersion?: string;
   readonly limits?: Partial<RendererRelayLimits>;
 }
 
+/**
+ * What an authority needs from the host beyond relaying (the web core):
+ * operations only the host calls on the session's client, a client lease
+ * held for the session's life, and acknowledgement of each stream item once
+ * its frame is handed to the renderer.
+ */
 export interface RendererRelayHostOptions {
+  /** Never renderer-callable: the renderer's requests resolve only against `definitions`. */
   readonly definitions: RelayDefinitions;
   readonly lease?: {
     readonly label: string;
@@ -135,6 +180,11 @@ export interface RendererRelay {
     event: RendererRelayEvent,
     input: unknown,
   ): Promise<CanopyCoreRelayReply>;
+  /**
+   * Whether the main window that sent `event` has an open `method` stream
+   * whose params `matches`: what it follows right now, on its own session.
+   * Never opens a session; any other surface follows nothing.
+   */
   follows(
     event: RendererRelayEvent,
     method: string,
@@ -169,6 +219,8 @@ const RelayRequestSchema = z.discriminatedUnion('kind', [
     subscriptionId: SubscriptionIdSchema,
   }),
   z.strictObject({ kind: z.literal('close') }),
+  // The session's account and advertised revisions, for a client that must
+  // decide what a request may carry before it sends it (CAN-6828).
   z.strictObject({ kind: z.literal('describe') }),
 ]);
 type RelayRequest = z.output<typeof RelayRequestSchema>;
@@ -184,6 +236,7 @@ class RelayFailure extends Error {
 }
 
 const NEVER: CanopyRetryDirective = { kind: 'never' };
+/** Proposal only; the core's replies set the actual renewal timing. */
 const LEASE_RENEWAL_MS = 30_000;
 const failure = (
   kind: CanopyErrorKind,
@@ -193,6 +246,11 @@ const failure = (
 const connectionClosed = (retry: CanopyRetryDirective = NEVER): RelayFailure =>
   failure('unavailable', 'The renderer relay connection closed.', retry);
 
+/**
+ * Typed payloads keep kind, message, code, and retry, and of `details` only
+ * what {@link relayableErrorDetails} allows; other `details` and untyped
+ * errors never reach the renderer.
+ */
 function toPayload(error: unknown): CanopyErrorPayload {
   if (error instanceof RelayFailure) return error.payload;
   if (typeof error === 'object' && error !== null && 'payload' in error) {
@@ -230,6 +288,7 @@ const deadlineExceeded = (
 ): RelayFailure =>
   failure('deadline_exceeded', 'The relay deadline passed.', retry);
 
+/** Settles with `work`, or rejects at the deadline or when `signal` aborts; `work` keeps running. */
 function raceDeadline<T>(
   work: Promise<T>,
   signal: AbortSignal,
@@ -267,6 +326,11 @@ function raceDeadline<T>(
 
 type RelayFrame = CanopyClientStreamFrame<unknown, unknown>;
 
+/**
+ * A stream's pending pull. It holds one settlement handler; each read waits
+ * through its own waiter and removes it when it gives up, so a quiet stream
+ * read past many deadlines keeps one reaction on the pull.
+ */
 interface PendingPull {
   outcome: PromiseSettledResult<IteratorResult<RelayFrame>> | null;
   readonly waiters: Set<
@@ -290,6 +354,7 @@ function startPull(iterator: AsyncIterator<RelayFrame>): PendingPull {
   return pull;
 }
 
+/** Waits for `pull` within the read's deadline; the pull itself stays pending. */
 async function awaitPull(
   pull: PendingPull,
   signal: AbortSignal,
@@ -316,16 +381,19 @@ async function awaitPull(
   }
 }
 
+/** A reply value, and what runs once the reply carrying it is handed over. */
 interface Dispatched {
   readonly value: unknown;
   readonly onDelivered?: () => void;
 }
 
 interface RelayStream {
+  /** The stream's operation and the params it was opened with. */
   readonly method: string;
   readonly params: Readonly<Record<string, unknown>>;
   readonly handle: CanopyClientStreamHandle<unknown, unknown>;
   readonly iterator: AsyncIterator<RelayFrame>;
+  /** A read that passed its deadline leaves its pull here for the next read. */
   next: PendingPull | null;
   reading: boolean;
 }
@@ -367,12 +435,14 @@ class RelaySession {
     this.client = null;
   }
 
+  /** Forgets a stream whose end was delivered; the hook, when present, also frees a locally ended one. */
   endStream(id: string, stream: RelayStream): void {
     if (this.streams.get(id) === stream) this.streams.delete(id);
     this.connection?.releaseStream?.(stream.handle.openResult.subscriptionId);
     stream.handle.close();
   }
 
+  /** Abandons a stream the core may still be serving. */
   cancelStream(id: string, stream: RelayStream): void {
     if (this.streams.get(id) === stream) this.streams.delete(id);
     this.releaseHandle(stream.handle);
@@ -391,6 +461,11 @@ class RelaySession {
   }
 }
 
+/**
+ * Relays renderer calls to a core connection owned per sender. Each
+ * connection authenticates as `local-desktop-renderer:<surface>` with a fresh
+ * client instance id and the trusted caller's grants narrowed to the surface.
+ */
 export function createRendererRelay(
   options: RendererRelayOptions,
 ): RendererRelay {
@@ -441,6 +516,7 @@ export function createRendererRelay(
     return definitions;
   }
 
+  /** The renderer's surface definitions plus the host-only ones. */
   function clientDefinitions(surface: RendererRelaySurface): RelayDefinitions {
     const surfaceDefinitions = definitionsFor(surface);
     const host = options.host?.definitions;
@@ -506,6 +582,7 @@ export function createRendererRelay(
     );
     sender.on('destroyed', onGone);
     sender.on('render-process-gone', onGone);
+    // Navigation start can be cancelled; only a committed new document retires identity.
     sender.on('did-navigate', onGone);
     sessions.set(sender, session);
     return session;
@@ -518,6 +595,7 @@ export function createRendererRelay(
       webContentsId: session.webContentsId,
       signal,
     });
+    // A binding that settles after disconnect is closed on arrival.
     signal.addEventListener(
       'abort',
       () =>
@@ -559,6 +637,7 @@ export function createRendererRelay(
     return client;
   }
 
+  /** Acquires right after the handshake; the session ends with the lease. */
   async function holdLease(
     session: RelaySession,
     client: CanopyClient,
@@ -566,6 +645,7 @@ export function createRendererRelay(
   ): Promise<void> {
     const lease = createCanopyClientLease({
       client,
+      // The session never replaces its client: a dropped connection ends it.
       attach: () => Promise.reject(connectionClosed()),
       identity: {
         clientInstanceId: session.caller.clientInstanceId,
@@ -584,6 +664,10 @@ export function createRendererRelay(
     await lease.acquire();
   }
 
+  /**
+   * One lazy setup per connection, shared by concurrent calls. A failure is
+   * retried by the next call; a setup past the deadline closes the session.
+   */
   function clientFor(session: RelaySession): Promise<CanopyClient> {
     if (session.closed) return Promise.reject(connectionClosed());
     if (!session.client) {
@@ -601,6 +685,7 @@ export function createRendererRelay(
     return session.client;
   }
 
+  /** Splits renderer `_meta` from params; requests carry the relay deadline unless the renderer's is sooner. */
   function splitMetadata(
     params: RelayParams,
     withDeadline: boolean,
@@ -624,6 +709,7 @@ export function createRendererRelay(
     return { params: rest, metadata: { ...parsed.data, deadlineAt } };
   }
 
+  /** Reserves a call slot synchronously; the returned release is idempotent. */
   function reserveCall(session: RelaySession): () => void {
     if (session.calls >= limits.maxConcurrentCalls)
       throw failure('resource_exhausted', 'Too many concurrent relay calls.', {
@@ -680,6 +766,7 @@ export function createRendererRelay(
     const { metadata } = split;
     const release = reserveCall(session);
     const callOptions = { metadata, signal: session.signal };
+    // The slot is held until the client settles the call, at its deadline at the latest.
     const work = clientFor(session).then((client) => {
       const sent = withRequestRevision(client, method, params);
       return kind === 'query'
@@ -695,6 +782,7 @@ export function createRendererRelay(
     );
   }
 
+  /** A request's params raised to the revision main asks for, when advertised. */
   function withRequestRevision(
     client: CanopyClient,
     method: string,
@@ -719,6 +807,7 @@ export function createRendererRelay(
     return raises ? { ...params, revision } : params;
   }
 
+  /** The stream's params at the highest revision both sides read, if any. */
   function withStreamRevision(
     client: CanopyClient,
     revisions: Readonly<Record<string, RevisionPolicy>> | undefined,
@@ -739,6 +828,11 @@ export function createRendererRelay(
     return revision === undefined ? params : { ...params, revision };
   }
 
+  /**
+   * Reservations are held until the open settles, so abandoned opens stay
+   * counted. An open that settles after its caller gave up is released on
+   * arrival; adoption is decided in that same callback.
+   */
   function openStream(
     session: RelaySession,
     method: string,
@@ -819,6 +913,7 @@ export function createRendererRelay(
     });
   }
 
+  /** Acks an item once its reply is handed over, unless the stream was released meanwhile. */
   function ackOnDelivery(
     session: RelaySession,
     subscriptionId: string,
@@ -869,6 +964,7 @@ export function createRendererRelay(
           limits.deadlineMs,
         );
       } catch (error) {
+        // Deadline and close keep the pending pull; a failed pull ends the stream.
         if (!(error instanceof RelayFailure)) {
           stream.next = null;
           session.cancelStream(subscriptionId, stream);
@@ -902,6 +998,11 @@ export function createRendererRelay(
     }
   }
 
+  /**
+   * The account the session's connection serves, as the runtime's
+   * `core.runtime.initialize` named it, and the schema revisions it
+   * advertises for the operations this surface may call or open.
+   */
   async function describe(session: RelaySession): Promise<{
     readonly principalId: string | null;
     readonly schemaRevisions: Readonly<Record<string, number>>;
@@ -919,6 +1020,8 @@ export function createRendererRelay(
       ...Object.keys(relayDefinitions.instructions).map(
         (method) => ['instruction', method] as const,
       ),
+      // A stream's too: the renderer reads from it whether a chat's events
+      // carry sandbox.changed (CAN-6841).
       ...Object.keys(relayDefinitions.streams).map(
         (method) => ['stream', method] as const,
       ),
@@ -990,6 +1093,8 @@ export function createRendererRelay(
         const request = parseRequest(input);
         if (request.kind === 'request') method = request.method;
         const { value, onDelivered } = await dispatch(session, request);
+        // Results never cross an identity change: a closed connection drops
+        // them. Close requests carry no result and may close it themselves.
         const closes =
           request.kind === 'close' || request.kind === 'closeStream';
         const recovery =
@@ -1010,6 +1115,7 @@ export function createRendererRelay(
         onDelivered?.();
         return { ok: true, value: value ?? null };
       } catch (error) {
+        // One exit for every layer's failure: dispatcher, binding and relay.
         const payload = toPayload(error);
         return {
           ok: false,

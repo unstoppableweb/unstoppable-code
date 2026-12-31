@@ -21,6 +21,7 @@ interface MemberRow {
   key: string;
   name: string;
   description?: string;
+  /** Shows the name and description as code, for paths. */
   code?: boolean;
 }
 
@@ -33,6 +34,7 @@ function MemberSection({
   title: string;
   rows: MemberRow[];
   status?: ReactNode;
+  /** A line between the heading and the list. */
   note?: ReactNode;
 }): JSX.Element {
   return (
@@ -85,6 +87,7 @@ function InertStatus({ children }: { children: ReactNode }): JSX.Element {
   return <Badge tone="warning">{children}</Badge>;
 }
 
+/** Pure member-inventory display shared by cloud now and desktop later. */
 export function PluginMemberDetails({
   inventory,
   hooksStripped = true,

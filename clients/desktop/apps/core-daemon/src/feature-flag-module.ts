@@ -10,7 +10,6 @@ import {
   type FeatureFlagLaunchDarklyStart,
 } from '@canopy/core-runtime/node/feature-flag';
 import {
-  CORE_FEATURE_FLAG_CUSTODY_GUEST_REVISION,
   CORE_FEATURE_FLAG_INSTRUCTION_DEFINITIONS,
   CORE_FEATURE_FLAG_QUERY_DEFINITIONS,
   CORE_FEATURE_FLAG_STREAM_DEFINITIONS,
@@ -18,22 +17,27 @@ import {
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import type { DaemonEgressPolicy } from './egress-policy';
-import {
-  startDaemonAccountTargeting,
-  type DaemonAccountTargeting,
-  type DaemonAccountTargetingOptions,
-} from './feature-flag-account-targeting';
 
 declare const __CANOPY_E2E__: boolean | undefined;
 
+/**
+ * Every caller reads the core view of the flags (the flags core owns or
+ * shares, as the web core serves them to any interface).
+ */
 export const DAEMON_FEATURE_FLAG_READ_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [FEATURE_FLAG_GRANTS.read];
 
+/**
+ * Only the launching desktop's proven peer (Electron main) publishes
+ * targeting, refreshes the context, asks for an early retry and reads the
+ * whole evaluator state for its mirror (CAN-9905).
+ */
 export const DAEMON_FEATURE_FLAG_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [FEATURE_FLAG_GRANTS.desktop];
 
+/** E2E builds only: non-secret fixture inputs Electron main passes on. */
 const E2E_FEATURE_FLAGS_ENV = 'CANOPY_E2E_CLIENT_FEATURE_FLAGS';
 const E2E_LAUNCHDARKLY_BASE_URL_ENV = 'CANOPY_E2E_LAUNCHDARKLY_BASE_URL';
 
@@ -62,11 +66,13 @@ function stderrLine(message: string): void {
   process.stderr.write(`[feature-flags] ${message}\n`);
 }
 
+/** The bundled LaunchDarkly Node client-side SDK. */
 export const startBundledLaunchDarkly: FeatureFlagLaunchDarklyStart = (
   clientSideId,
   context,
   options,
 ): FeatureFlagLaunchDarklyClient => {
+  // The SDK's offline cache lives under the daemon's data root.
   mkdirSync(options.localStoragePath, { recursive: true, mode: 0o700 });
   const client = initializeLaunchDarkly(clientSideId, context, {
     logger: {
@@ -95,6 +101,7 @@ export const startBundledLaunchDarkly: FeatureFlagLaunchDarklyStart = (
 export interface DaemonFeatureFlagModuleOptions {
   readonly dataRoot: string;
   readonly egress: Pick<DaemonEgressPolicy, 'profile'>;
+  /** Tests replace the SDK. */
   readonly startLaunchDarkly?: FeatureFlagLaunchDarklyStart;
   readonly random?: () => number;
   readonly diagnostic?: (record: FeatureFlagAppDiagnostic) => void;
@@ -103,14 +110,14 @@ export interface DaemonFeatureFlagModuleOptions {
 export interface DaemonFeatureFlagModule {
   readonly module: RuntimeModule;
   readonly evaluator: FeatureFlagEvaluator;
-  readonly startAccountTargeting: (
-    options: Omit<
-      DaemonAccountTargetingOptions,
-      'evaluator' | 'desktopAttached'
-    >,
-  ) => void;
 }
 
+/**
+ * The one feature flag evaluator (CAN-9905): core-daemon holds the
+ * LaunchDarkly client and every flag value; Electron main holds none and
+ * mirrors this state read-only. Nothing is evaluated until the launching
+ * desktop publishes targeting (fail closed).
+ */
 export function createDaemonFeatureFlagModule(
   options: DaemonFeatureFlagModuleOptions,
 ): DaemonFeatureFlagModule {
@@ -127,19 +134,10 @@ export function createDaemonFeatureFlagModule(
       ((record): void => stderrLine(JSON.stringify(record))),
     warn: stderrLine,
   });
-  let desktopAttached = false;
-  let accountTargeting: DaemonAccountTargeting | undefined;
-  const handlers = createDaemonFeatureFlagHandlers(evaluator, (attached) => {
-    desktopAttached = attached;
-    accountTargeting?.desktopPresence(attached);
-  });
+  const handlers = createDaemonFeatureFlagHandlers(evaluator);
   const module = defineRuntimeModule({
     name: 'core.featureFlag',
     plane: 'core',
-    schemaRevisions: {
-      'core.featureFlag.targeting.publish':
-        CORE_FEATURE_FLAG_CUSTODY_GUEST_REVISION,
-    },
     definitions: {
       queries: CORE_FEATURE_FLAG_QUERY_DEFINITIONS,
       instructions: CORE_FEATURE_FLAG_INSTRUCTION_DEFINITIONS,
@@ -151,30 +149,10 @@ export function createDaemonFeatureFlagModule(
         name: 'core.featureFlag.evaluator',
         plane: 'core',
         stop: {
-          3: (): Promise<void> => {
-            accountTargeting?.stop();
-            return evaluator.dispose();
-          },
+          3: (): Promise<void> => evaluator.dispose(),
         },
       },
     ],
   });
-  return {
-    module,
-    evaluator,
-    startAccountTargeting: (targeting): void => {
-      if (
-        accountTargeting ||
-        evaluator.isDisposed() ||
-        options.egress.profile !== 'default' ||
-        !targeting.clientSideId.trim()
-      )
-        return;
-      accountTargeting = startDaemonAccountTargeting({
-        ...targeting,
-        evaluator,
-        desktopAttached,
-      });
-    },
-  };
+  return { module, evaluator };
 }

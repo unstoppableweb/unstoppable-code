@@ -272,6 +272,12 @@ function inlineDestinationEnd(markdown: string, index: number): number | null {
   return markdown.length;
 }
 
+/**
+ * Where each closed image label (`![…]`) ends, keyed by its `!`. One pass
+ * matches brackets with a stack: a backslash escapes the next character and
+ * a newline drops every open label. Scanning ahead from each `![` instead
+ * made a line of unclosed labels quadratic.
+ */
 function buildImageLabelEnds(markdown: string): ReadonlyMap<number, number> {
   const ends = new Map<number, number>();
   const open: number[] = [];
@@ -529,6 +535,8 @@ function findClosingDelimiter(
       !isEscaped(markdown, cursor) &&
       delimiter.isOpeningValid(markdown, cursor)
     ) {
+      // If this delimiter can open but not close, let the later opening take
+      // precedence (for example, a price before a separate inline formula).
       return { closingIndex: -1, nextOpeningIndex: cursor };
     }
     cursor += 1;
@@ -621,6 +629,14 @@ const DELIMITERS: readonly Delimiter[] = [
   },
 ];
 
+/**
+ * Protect TeX delimiters from CommonMark escape handling by replacing them
+ * with opaque inline-code AST nodes. Fenced code and inline code are skipped,
+ * and fenced `math`, `tex`, or `latex` blocks remain intact for renderRule.
+ *
+ * The scanner is bounded and linear in document size for each fixed delimiter
+ * kind. Oversized or excessive expressions stay as readable source.
+ */
 export function prepareMarkdownMath(
   markdown: string,
   options: { readonly singleDollar?: boolean } = {},
@@ -649,6 +665,8 @@ export function prepareMarkdownMath(
   let copyFrom = 0;
   let index = 0;
   let hasMath = false;
+  // Every start inside [boundaryFrom, boundary] ends at the same paragraph
+  // boundary, so repeated `$` retries in one paragraph stay linear.
   let boundaryFrom = -1;
   let boundary = -1;
   const inlineBoundary = (from: number): number => {

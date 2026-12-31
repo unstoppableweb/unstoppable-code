@@ -44,7 +44,9 @@ export function createCoreCatalogMcpCuratedEventHub(): CoreCatalogMcpCuratedEven
       for (const listener of Array.from(listeners)) {
         try {
           listener(event);
-        } catch {}
+        } catch {
+          // A failing listener never blocks delivery to other subscribers.
+        }
       }
     },
     subscribe(listener): () => void {

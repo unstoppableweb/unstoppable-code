@@ -22,6 +22,7 @@ export type {
   ProjectChatAddress,
 } from '@canopy/agent-transcript/chat-state/project-discovery';
 
+// The schemas moved to the shared projects action family.
 export {
   PROJECT_DISCOVERY_TYPES as PROJECT_DISCOVERY_ACTION_TYPES,
   PROJECT_DISCOVERY_CURSOR_MAX,
@@ -65,6 +66,10 @@ export type CodeProjectDetails = {
     name: string;
     source: string;
     manifestUrl?: string;
+    /**
+     * `owner/name` of the repository's GitHub.com origin, for `gh -R` and
+     * GitHub tools when the caller has no checkout of its own.
+     */
     githubRepository?: string;
   }[];
   alwaysShow: boolean;
@@ -118,6 +123,12 @@ export type WorktreeTaskDetails = {
   > | null;
 };
 
+/**
+ * Resource-policy-authorized projection only: keeps the run ID, canonical
+ * share scope, share timestamp, and comment counters. Excludes team/org display
+ * identities, collaborator identities, tokens, and host paths. The service
+ * must authorize the run before projecting these fields.
+ */
 export type AuthorizedSharedRunSummary = Pick<
   SharedRunMetadata,
   | 'externalId'
@@ -148,6 +159,7 @@ type ProjectTaskRowMetadata = {
   lastActivityAt?: string;
   chatCount: number;
   hasRunningChats: boolean | null;
+  /** BOTS-21: the Bot that created the task, when a Bot did. */
   createdBy?: TaskCreator;
 };
 
@@ -215,6 +227,7 @@ export type ProjectsListTaskChatsResult = PageResult<ProjectChatRow> & {
   taskId?: string;
 };
 
+/** The service calls this after resolving and authorizing the project type. */
 export function incompatibleTaskFilter(
   input: { pinned?: boolean; branchName?: string },
   projectType: ProjectType,

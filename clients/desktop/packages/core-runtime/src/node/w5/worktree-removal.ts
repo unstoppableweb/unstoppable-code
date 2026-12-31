@@ -36,52 +36,89 @@ import type {
   WorktreeRecordTarget,
 } from './lifecycle-ports';
 
+/*
+ * Core orchestration of a worktree's removal (CAN-4098 L6b-1). Core owns the
+ * order of each removal's steps, its refusals, its journal steps and its
+ * fences; the host members it calls do one step's host work each.
+ */
+
+/** The live chat queue's deletion of the worktree, as the envelope hands it on. */
 export interface W5QueueDeletion {
+  /** The worktree's agent sessions are destroyed; a rollback keeps them gone. */
   readonly markSessionsDestroyed: () => void;
+  /** Commits the queue deletion; later calls do nothing. */
   readonly commit: () => void;
 }
 
+/**
+ * The removal envelope's host members. Each wraps `work` with one concern of
+ * the envelope; core composes them in a fixed order inside the fence holder.
+ * Members that admit (storage, scope deletion, the archive drain) refuse with
+ * their own errors before `work` runs.
+ */
 export interface W5RemovalEnvelopeHost<O> {
+  /** Reports an archive failure's telemetry, under `options`' parent. */
   withFailureTelemetry<R>(
     target: WorktreeRecordTarget,
     options: O,
     work: () => Promise<R>,
   ): Promise<R>;
+  /** Admits the worktree list storage for the removal. */
   withWorktreeListStorageAdmission<R>(work: () => Promise<R>): Promise<R>;
+  /**
+   * Hides the row from every projection before `work` waits on anything, and
+   * shows it again (or publishes its removal) once `work` settles.
+   */
   withRemovalPending<R>(
     target: WorktreeRecordTarget,
     work: () => Promise<R>,
   ): Promise<R>;
+  /** Tracks the processes that write into the checkout while `work` runs. */
   withWriterTracking<R>(
     target: WorktreeRecordTarget,
     work: () => Promise<R>,
   ): Promise<R>;
+  /** The removal's diagnostic context and its browser retirement deadline. */
   withDiagnosticScope<R>(work: () => Promise<R>): Promise<R>;
+  /** Admits the scope's deletion: no new chat state or activity is recorded. */
   withScopeDeletion<R>(
     target: WorktreeRecordTarget,
     work: () => Promise<R>,
   ): Promise<R>;
+  /** Begins the chat queue's deletion; rolls it back unless it was committed. */
   withQueueDeletion<R>(
     target: WorktreeRecordTarget,
     work: (queue: W5QueueDeletion) => Promise<R>,
   ): Promise<R>;
+  /**
+   * Prepares the browser profile's retirement before `work` unless deferred,
+   * and settles a prepared one when `work` fails.
+   */
   withBrowserRetirementPrepared<R>(
     target: WorktreeRecordTarget,
     deferPreparation: boolean,
     work: (prepare: () => Promise<void>) => Promise<R>,
   ): Promise<R>;
+  /** Waits for, or refuses, the target's in-flight work. */
   withArchiveDrain<R>(
     target: WorktreeRecordTarget,
     work: () => Promise<R>,
   ): Promise<R>;
 }
 
+/** What runs inside the envelope: the removal's own work. */
 export type W5RemovalEnvelopeWork<R> = (
   onLiveSessionsDestroyed: () => void,
   onArchiveDeletionCommitted: () => void,
   prepareBrowserRetirement: () => Promise<void>,
 ) => Promise<R>;
 
+/**
+ * Runs a worktree removal's work inside its envelope: telemetry, the list
+ * storage admission and one fence holder for every fence the work raises,
+ * then the host's removal envelope members in today's order.
+ */
+/** What the envelope itself reads of its options. */
 export interface W5RemovalEnvelopeOptions {
   deferBrowserRetirementPreparation?: boolean;
 }
@@ -123,10 +160,18 @@ export function withRemovalEnvelope<O extends W5RemovalEnvelopeOptions, R>(
   );
 }
 
+// ---------------------------------------------------------------------------
+// Finalize: the cleanup every worktree removal ends with
+// ---------------------------------------------------------------------------
+
+/** What core reads of a removal's finalize inputs; every field is path-free. */
 export interface W5FinalizeView {
+  /** Where the worktree's archive artifacts sit. */
   containerId: string;
+  /** The reserved incarnation a create left, removed instead of the row. */
   setupRef?: WorktreeRecordTarget & { createdAt: string };
   hasPersistedRow: boolean;
+  /** The canonical row removal runs in the host's commit scope. */
   hasCommitScope: boolean;
   remainingWorktreeOrder?: readonly string[];
   expectedRemainingWorktreeOrder?: readonly string[];
@@ -136,20 +181,30 @@ export interface W5FinalizeView {
   }>;
   turnDiffCleanupFailed: boolean;
   teardownWarnings: readonly string[];
+  /** Present when the removal keeps an archive. */
   archive?: {
     manifestVersion: number;
     createdAt: string;
     warnings: readonly string[];
+    /** A cleanup recovery after the manifest committed. */
     alreadyCommitted: boolean;
   };
 }
 
+/**
+ * Finalize's host members. `context` is the host's own per-removal state,
+ * opaque to core. Each member does one step's host work; core journals the
+ * steps, raises and commits the fences and removes the row.
+ */
 export interface W5FinalizeHost<C> {
   setPhase(context: C, phase: 'commit-cleanup'): void;
   countArchivedExecutions(context: C): Promise<number>;
+  /** Refuses when the archived source's incarnation changed. */
   assertSourceGeneration(context: C): Promise<void>;
+  /** Commits the archive's manifest with its execution count. */
   commitManifest(context: C, executionCount: number): Promise<void>;
   notifyArchived(context: C): void;
+  /** Commits the browser profile's retirement; its warnings. */
   commitBrowserRetirement(
     context: C,
     kind?: 'git_quarantine',
@@ -159,12 +214,21 @@ export interface W5FinalizeHost<C> {
     chatSearchDisposition: 'container-archived' | 'delete',
   ): Promise<string[]>;
   cleanupCompatibilitySymlinks(context: C): Promise<string[]>;
+  /** Chat search indexing, the archive list broadcast and disk usage; best effort. */
   publishArchivedContainer(context: C): Promise<string[]>;
+  /** Refuses as recovery-required unless the row list reads authoritatively. */
   refuseUnlessListAuthoritative(context: C): Promise<void>;
+  /** Runs the canonical row removal in the host's commit scope and list lock. */
   withCommitScope<R>(context: C, work: () => Promise<R>): Promise<R>;
   consumeSetupCancellation(context: C): void;
+  /** Ends the removed worktree's Git and post-create setup. */
   endSetups(context: C): void;
   notifyRemovalCommitted(context: C): void;
+  /**
+   * Retires a deferred browser profile. `cleanupRequired` keeps the removal's
+   * cleanup marker until the profile is retired, which a timeout also leaves
+   * without a warning; the spine marks it.
+   */
   retireDeferredBrowserProfile(
     context: C,
   ): Promise<{ warnings: string[]; cleanupRequired: boolean }>;
@@ -196,6 +260,12 @@ export interface W5FinalizeResult {
   removedTemporaryWorkspaceName?: string;
 }
 
+/**
+ * Finishes a worktree's removal: an archive's manifest commit and its notices,
+ * the persisted data cleanup, the canonical row removal, then the watcher
+ * fence commit and the browser and temporary workspace cleanups. Until the row
+ * is removed, a failure releases this removal's fence.
+ */
 export async function finalizeWorktreeRemoval<C>(
   ports: W5FinalizePorts<C>,
   target: WorktreeRecordTarget,
@@ -232,6 +302,9 @@ export async function finalizeWorktreeRemoval<C>(
       );
     }
 
+    // Git teardown has already crossed its verified quarantine commit point.
+    // Publish the manifest before destroying auxiliary live metadata; a commit
+    // failure preserves the staged descriptor and refs for an idempotent retry.
     if (archive) {
       if (!archive.alreadyCommitted) {
         const executionCount = await host.countArchivedExecutions(context);
@@ -240,7 +313,11 @@ export async function finalizeWorktreeRemoval<C>(
           host.commitManifest(context, executionCount),
         );
       }
+      // The archive has committed, so its scope becomes read-only now and a
+      // restore can rebind it even if the cleanup below fails.
       host.notifyArchived(context);
+      // Git quarantine has crossed its commit point; browser profile metadata
+      // can no longer fail the archive.
       warnings.push(
         ...(await steps.step('browser-retirement', () =>
           host.commitBrowserRetirement(context, 'git_quarantine'),
@@ -320,7 +397,10 @@ export async function finalizeWorktreeRemoval<C>(
     worktreeRecordRemoved = true;
     host.endSetups(context);
     if (!archive) {
+      // The deletion has committed: the worktree record is gone.
       host.notifyRemovalCommitted(context);
+      // Commit only after the worktree record is irreversibly removed; earlier
+      // deletion phases must remain side-effect free.
       warnings.push(
         ...(await steps.step('browser-retirement', () =>
           host.commitBrowserRetirement(context),
@@ -333,6 +413,9 @@ export async function finalizeWorktreeRemoval<C>(
     if (deferred.cleanupRequired) steps.markCleanupRequired();
     warnings.push(...deferred.warnings);
 
+    // Persisted chat state and the worktree record are now irreversibly gone.
+    // Discard frozen prompts before optional temporary-workspace bookkeeping so
+    // a later failure cannot restart work against the deleted scope.
     await steps.step('watcher-commit', () => live.commitWorktreeFence(target));
     onArchiveDeletionCommitted?.();
 
@@ -359,6 +442,10 @@ export async function finalizeWorktreeRemoval<C>(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Worktree discard (CAN-5334)
+// ---------------------------------------------------------------------------
+
 export interface W5DiscardPorts<
   T extends W5WorktreeRemovalHostTypes,
   O extends W5RemovalEnvelopeOptions,
@@ -384,6 +471,10 @@ interface DiscardOutcome extends W5FinalizeResult {
   gitCleanup: WorktreeDiscardGitCleanup[];
 }
 
+/**
+ * Settles every promise, then rejects with the first rejection, so no
+ * started step outlives the caller.
+ */
 async function settleAll(values: readonly Promise<unknown>[]): Promise<void> {
   let failure: { reason: unknown } | undefined;
   await Promise.all(
@@ -410,6 +501,7 @@ function refusedWith<T extends W5WorktreeRemovalHostTypes>(
   });
 }
 
+/** The split, live-delegate and background-work safeguards archive applies. */
 function admissionRefusal<T extends W5WorktreeRemovalHostTypes>(
   host: W5WorktreeRemovalHostPort<T>,
   inspection: W5DiscardInspection<T>,
@@ -420,6 +512,7 @@ function admissionRefusal<T extends W5WorktreeRemovalHostTypes>(
     : null;
 }
 
+/** The refusal for a description that no longer matches the confirmation. */
 function bindingRefusal<T extends W5WorktreeRemovalHostTypes>(
   inspection: W5DiscardInspection<T>,
   confirmation: string,
@@ -443,6 +536,10 @@ function bindingRefusal<T extends W5WorktreeRemovalHostTypes>(
   return null;
 }
 
+/**
+ * The user-only discard (CAN-5334). Resolves with a typed refusal instead of
+ * throwing one; an unexpected failure still rejects.
+ */
 export async function discardWorktreeInCore<
   T extends W5WorktreeRemovalHostTypes,
   O extends W5RemovalEnvelopeOptions,
@@ -452,26 +549,23 @@ export async function discardWorktreeInCore<
     workspaceId: string;
     worktreeId: string;
     confirmation: string;
+    /** CAN-5338: the confirmed description lists a retained archive. */
     retainedArchives?: boolean;
-    admit?: () => Promise<void>;
   },
 ): Promise<WorktreeDiscardResult> {
   const { host } = ports;
-  const { workspaceId, worktreeId, confirmation, admit } = request;
+  const { workspaceId, worktreeId, confirmation } = request;
   const target = { workspaceId, worktreeId };
   const options =
     request.retainedArchives === true ? { retainedArchives: true } : {};
   const attentionGenerations = await host.captureAttention(workspaceId);
+  // Refuse before the envelope when nothing could match; a refusal inside it
+  // is reported as an archive failure, so only a race reaches one there.
   const first = await host.inspectDiscard(target, options);
   if (first.retained) {
     const unbound = bindingRefusal(first, confirmation);
     if (unbound) return unbound.result;
-    const result = await discardRetainedArchive(
-      ports,
-      target,
-      confirmation,
-      admit,
-    );
+    const result = await discardRetainedArchive(ports, target, confirmation);
     if (result.status === 'discarded')
       await host.resolveAttention(
         target,
@@ -483,7 +577,6 @@ export async function discardWorktreeInCore<
   const early =
     bindingRefusal(first, confirmation) ?? admissionRefusal(host, first);
   if (early) return early.result;
-  await admit?.();
   try {
     const outcome = await withRemovalEnvelope(
       ports.envelope.host,
@@ -500,6 +593,7 @@ export async function discardWorktreeInCore<
           const { plan } = fresh;
           if (!plan) throw refusedWith(host, fresh, 'no-broken-removal');
           if (fresh.description.verifyAtDiscard) {
+            // Verify before any journal write; repair is the redo's own step.
             const verdict = await host.verifyQuarantineSnapshots(
               target,
               plan.ref,
@@ -509,21 +603,17 @@ export async function discardWorktreeInCore<
                 host,
                 fresh,
                 'retry-available',
-                plan.view.supersede?.parentOperation === undefined
-                  ? 'remove-worktree'
-                  : 'delete-project',
+                'delete-project',
               );
             if (verdict === 'error')
               throw refusedWith(host, fresh, 'source-unverified');
           }
-          await admit?.();
           return executeDiscard(
             ports,
             target,
             plan,
             onLiveSessionsDestroyed,
             onArchiveDeletionCommitted,
-            admit,
           );
         }),
     );
@@ -547,6 +637,12 @@ export async function discardWorktreeInCore<
   }
 }
 
+/**
+ * CAN-5338: the retained archive's discard. No row, so no deletion envelope:
+ * the container operation lock (inside the workspace archive lock, the
+ * order the ordinary deletion takes) serializes it with restore, retention
+ * and the ordinary deletion. It re-describes and binds under that lock.
+ */
 async function discardRetainedArchive<
   T extends W5WorktreeRemovalHostTypes,
   O extends W5RemovalEnvelopeOptions,
@@ -554,7 +650,6 @@ async function discardRetainedArchive<
   ports: W5DiscardPorts<T, O>,
   target: WorktreeRecordTarget,
   confirmation: string,
-  admit?: () => Promise<void>,
 ): Promise<WorktreeDiscardResult> {
   const { host } = ports;
   let committed: { retained: T['retainedArchive'] } | undefined;
@@ -567,7 +662,6 @@ async function discardRetainedArchive<
       if (refusal) throw refusal;
       if (fresh.retained === undefined)
         throw refusedWith(host, fresh, 'no-broken-removal');
-      await admit?.();
       const result = await host.discardRetainedArchive(fresh.retained);
       committed = { retained: fresh.retained };
       return result;
@@ -592,10 +686,10 @@ async function executeDiscard<
   plan: { view: W5DiscardPlanView; ref: T['discardPlan'] },
   onLiveSessionsDestroyed: () => void,
   onArchiveDeletionCommitted: () => void,
-  admit?: () => Promise<void>,
 ): Promise<DiscardOutcome> {
   const { host, journal } = ports;
   const { view, ref } = plan;
+  // A retry reports the whole discard: earlier attempts' journaled effects too.
   const removed = new Set<WorktreeDiscardTargetKind>(
     view.resume
       ? removedByEarlierAttempts(
@@ -635,6 +729,7 @@ async function executeDiscard<
                 outcome.removedTemporaryWorkspaceName,
             }
           : {}),
+        // Zod strips this from every archive outcome parse (§1.1).
         discard: { removed: outcome.removed, gitCleanup: outcome.gitCleanup },
       }),
     },
@@ -646,7 +741,6 @@ async function executeDiscard<
         onLiveSessionsDestroyed,
         onArchiveDeletionCommitted,
         removeTargets: async () => {
-          await admit?.();
           for (const kind of REMOVAL_ORDER.filter(
             (candidate) => candidate !== 'files-only-recovery',
           ))
@@ -662,6 +756,7 @@ async function executeDiscard<
           else
             gitCleanup = await steps.step('discard:git-cleanup', async () => {
               const results = await host.cleanUpDiscardGitMetadata(target, ref);
+              // Journaled before the step is done, so a retry reports them.
               for (const result of results)
                 await steps.step(
                   `${GIT_RESULT_PHASE_PREFIX}${result.outcome}:${result.repoId}`,
@@ -673,6 +768,7 @@ async function executeDiscard<
           for (const [index, targetKind] of view.targets.entries()) {
             if (targetKind !== 'files-only-recovery') continue;
             await steps.step('discard:target:files-only-recovery', async () => {
+              // A manifest committed since describe makes it a retained archive.
               if (await host.retainedManifestExists(target, view.containerId))
                 throw new Error(
                   'A retained archive appeared; its files were preserved.',
@@ -702,6 +798,12 @@ async function executeDiscard<
   );
 }
 
+/**
+ * CAN-5334: a confirmed discard's effects, inside its discard lifecycle, the
+ * deletion envelope and the archive lock. Live state goes first, then
+ * `removeTargets` (the discard's own steps), then the existing no-retention
+ * tail: best-effort pipeline and turn diff cleanup, then finalize.
+ */
 async function discardTail<
   T extends W5WorktreeRemovalHostTypes,
   O extends W5RemovalEnvelopeOptions,
@@ -731,6 +833,7 @@ async function discardTail<
   }
   let warnings: string[];
   try {
+    // The fence is held before its fallible store and scheduler steps.
     await live.fenceWorktree(target);
     host.setPhase('teardown');
     warnings = await host.withRemovalVerification(

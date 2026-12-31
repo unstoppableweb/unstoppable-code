@@ -14,6 +14,16 @@ import type {
 } from './proposal-store';
 import { stringifyBotWatcherPayload } from './monitors';
 
+/**
+ * CAN-8133: tells the proposing chat how the person answered its Bot
+ * proposal, once. Each notice is written with the answer it reports, then
+ * delivered through the generated watcher message route under its own ID as
+ * the chat message ID. That route answers `already_delivered` for an ID the
+ * chat already holds, so a retry after a crash or a lost mark never posts
+ * twice; the mark only stops further tries.
+ */
+
+/** The watcher title the chat shows above the message. */
 export const BOT_PROPOSAL_NOTICE_KIND = 'Bot proposal';
 
 export type BotProposalNoticeDeliveryOutcome =
@@ -32,6 +42,10 @@ export interface BotProposalNoticeMessage {
   watcherFired: { kind: string };
 }
 
+/**
+ * CAN-9952: one new Bot's brief, as it is sent: from the proposing chat to
+ * the Bot's Primary chat, under IDs fixed by the proposal.
+ */
 export interface BotProposalBrief {
   proposalId: string;
   proposer: BotProposer;
@@ -40,8 +54,17 @@ export interface BotProposalBrief {
   ids: { commandId: string; userMessageId: string };
 }
 
+/** How a brief reaches a Bot's Primary chat (CAN-9952). */
 export interface BotProposalBriefPort {
+  /**
+   * Sends the brief under its fixed IDs. `refused`: a typed refusal, which
+   * may still follow a commit. Throws when the outcome is unknown.
+   */
   send(brief: BotProposalBrief): Promise<'sent' | 'refused'>;
+  /**
+   * Whether the Bot's Primary scope holds the brief: its command receipt, or
+   * the message in the chat's queue or transcript. Throws when it can't tell.
+   */
   held(brief: BotProposalBrief): Promise<boolean>;
 }
 
@@ -50,20 +73,24 @@ export interface BotProposalNoticeDeliveryDependencies {
   deliver: (
     message: BotProposalNoticeMessage,
   ) => Promise<BotProposalNoticeDeliveryOutcome>;
+  /** CAN-9952: sends accepted new Bots' briefs before their notices. */
   briefs: BotProposalBriefPort;
   brand: { displayName: string; toolNamespace: string };
   log: (message: string, error: unknown) => void;
+  /** One brief attempt's bound; 60 seconds unless a test sets it. */
   briefAttemptMs?: number;
-  briefRetryMs?: number;
 }
 
+/** Ambiguous brief attempts in one flush before it waits for the next. */
 const BRIEF_ATTEMPTS_PER_FLUSH = 3;
 const BRIEF_ATTEMPT_MS = 60_000;
-const BRIEF_RETRY_MS = 60_000;
+/** A brief still owed this long after the accept is not sent any more. */
 export const BOT_PROPOSAL_BRIEF_DEADLINE_MS = 24 * 60 * 60 * 1000;
 
+// Fixed, so a proposal's brief IDs are the same in every build.
 const BRIEF_ID_NAMESPACE = 'canopy-bot-proposal-brief-v1';
 
+/** A UUID-shaped ID fixed by `name` (RFC 4122 version-5 layout). */
 function fixedUuid(name: string): string {
   const bytes = createHash('sha256')
     .update(BRIEF_ID_NAMESPACE)
@@ -77,6 +104,11 @@ function fixedUuid(name: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/**
+ * The send IDs of a proposal's brief (CAN-9952): every attempt, in every
+ * process, uses these, so the target's receipt or transcript can tell
+ * whether an earlier attempt already landed.
+ */
 export function botProposalBriefIds(proposalId: string): {
   commandId: string;
   userMessageId: string;
@@ -87,6 +119,7 @@ export function botProposalBriefIds(proposalId: string): {
   };
 }
 
+/** The brief an accepted create owes, or null when it owes none. */
 function owedBrief(record: BotProposalRecord): BotProposalBrief | null {
   if (
     record.state !== 'accepted' ||
@@ -106,8 +139,8 @@ function owedBrief(record: BotProposalRecord): BotProposalBrief | null {
 }
 
 export interface BotProposalNoticeDelivery {
+  /** Delivers every notice not yet delivered. Never throws. */
   flush(): Promise<void>;
-  dispose(): void;
 }
 
 const REFUSAL_TEXT: Record<BotProposalRefusalReason, string> = {
@@ -128,14 +161,7 @@ const REFUSAL_TEXT: Record<BotProposalRefusalReason, string> = {
   wake_check_invisible: 'the wake check holds hidden characters',
   wake_check_blank: 'the wake check is empty',
   wake_check_too_long: 'the wake check is too long',
-  unknown_browser_profile: 'the shared browser profile was deleted',
-  browser_profile_agent_access_off:
-    "agents can't use the shared browser profile",
-  browser_profile_not_created: "the new browser profile couldn't be made",
 };
-
-const BROWSER_PROFILE_KEPT =
-  ' The new browser profile was made and kept; the person can delete it in Settings.';
 
 function proposedName(record: BotProposalRecord): string | undefined {
   const change = record.change;
@@ -146,6 +172,7 @@ function proposedName(record: BotProposalRecord): string | undefined {
       : undefined;
 }
 
+/** What a half-applied change saved (CAN-9969), as its card says it. */
 function savedSentence(record: BotProposalRecord): string | null {
   const part = botProposalSavedPart(record);
   return part === null ? null : botProposalSavedSentence(part);
@@ -169,17 +196,19 @@ function visibleText(
         ? 'Bot instructions changed'
         : record.change.kind === 'wake_check'
           ? 'Wake check applied'
-          : record.change.kind === 'browser_profile'
-            ? 'Bot browser profile changed'
-            : `Bot changes applied${suffix}`;
-  const kept = record.browserProfileMade === true ? BROWSER_PROFILE_KEPT : '';
-  if (notice.outcome === 'declined')
-    return `Bot proposal declined${suffix}${kept === '' ? '' : `.${kept}`}`;
+          : `Bot changes applied${suffix}`;
+  if (notice.outcome === 'declined') return `Bot proposal declined${suffix}`;
   return `Bot proposal not applied: ${
     notice.reason === null ? 'it was refused' : REFUSAL_TEXT[notice.reason]
-  }${kept === '' ? '' : `.${kept}`}`;
+  }`;
 }
 
+/**
+ * CAN-9952: after an accepted create, the proposal's own brief is already
+ * the Bot's first job, sent before this notice; the chat only reports where
+ * it is. The CAN-8700 offer to hand over a brief is gone: a create without
+ * one (an older agent's) only names the Bot.
+ */
 const CREATED_GUIDANCE: Record<BotProposalBriefState | 'none', string> = {
   sent: 'accepted create: the new Bot exists now (botId in the payload), and your brief was sent from this chat as the first message in its Primary chat, where it is working on it now. Do not send the brief again. Reply in one short line: name the Bot and say it started on the brief. Do not list capabilities and do not ask anything.',
   not_delivered:
@@ -191,6 +220,7 @@ const CREATED_GUIDANCE: Record<BotProposalBriefState | 'none', string> = {
   none: 'accepted create: the new Bot exists now (botId in the payload). Reply in one short line: name the Bot and say the person can give it a first job in its chat. Do not ask anything. Next time, include a brief in the proposal.',
 };
 
+/** The message one notice delivers; pure, for its golden. */
 export function botProposalNoticeMessage(
   record: BotProposalRecord,
   notice: BotProposalNotice,
@@ -249,26 +279,16 @@ export function createBotProposalNoticeDelivery(
   dependencies: BotProposalNoticeDeliveryDependencies,
 ): BotProposalNoticeDelivery {
   let tail: Promise<void> = Promise.resolve();
+  /** Brief sends still running, by proposal: never two at once for one. */
   const briefsInFlight = new Map<string, Promise<unknown>>();
   const attemptMs = dependencies.briefAttemptMs ?? BRIEF_ATTEMPT_MS;
-  const briefsWaiting = new Set<string>();
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let disposed = false;
-
-  function retryWaitingBriefs(): void {
-    clearTimeout(retryTimer);
-    if (disposed || briefsWaiting.size === 0) return;
-    retryTimer = setTimeout(
-      () => void delivery.flush(),
-      dependencies.briefRetryMs ?? BRIEF_RETRY_MS,
-    );
-    retryTimer.unref?.();
-  }
 
   function log(message: string, error: unknown): void {
     try {
       dependencies.log(message, error);
-    } catch {}
+    } catch {
+      // Logging must not change delivery.
+    }
   }
 
   async function mark(
@@ -299,6 +319,7 @@ export function createBotProposalNoticeDelivery(
     });
   }
 
+  /** Whether the target holds the brief; null when it can't tell. */
   async function briefHeld(brief: BotProposalBrief): Promise<boolean | null> {
     try {
       return await dependencies.briefs.held(brief);
@@ -308,6 +329,7 @@ export function createBotProposalNoticeDelivery(
     }
   }
 
+  /** By the store's clock now; null when the store can't be read. */
   async function pastDeadline(deadline: number): Promise<boolean | null> {
     try {
       return await dependencies.store.run((tx) =>
@@ -318,10 +340,18 @@ export function createBotProposalNoticeDelivery(
     }
   }
 
+  /**
+   * One brief's outcome this flush (CAN-9952). Decided by the target, never
+   * by the error alone: a typed refusal can follow a commit, so the target
+   * is read before each attempt and after any failure. The deadline is
+   * checked right before each send, since earlier briefs and attempts take
+   * time. `pending` waits for the next flush.
+   */
   async function deliverBrief(
     brief: BotProposalBrief,
     deadline: number,
   ): Promise<BotProposalBriefState> {
+    // An earlier attempt still runs: until the deadline, wait for it.
     if (
       briefsInFlight.has(brief.proposalId) &&
       (await pastDeadline(deadline)) !== true
@@ -332,7 +362,9 @@ export function createBotProposalNoticeDelivery(
       if (before === true) return 'sent';
       const expired = await pastDeadline(deadline);
       if (expired === true) return 'unknown';
+      // The store can't be read now, as when Bots are off.
       if (expired === null) return 'pending';
+      // Unreadable: sending could post it a second time.
       if (before === null) continue;
       const sending = dependencies.briefs.send(brief);
       const settled = sending.then(
@@ -352,12 +384,12 @@ export function createBotProposalNoticeDelivery(
       try {
         outcome = await Promise.race([sending, timedOut]);
       } catch (error) {
-        if (!briefsWaiting.has(brief.proposalId))
-          log("A new Bot's brief may not have arrived", error);
+        log("A new Bot's brief may not have arrived", error);
         outcome = 'unknown';
       } finally {
         clearTimeout(timer);
       }
+      // Still running: once it settles, a flush reads the target first.
       if (outcome === 'timed_out') {
         void settled.then(() => delivery.flush());
         return 'pending';
@@ -365,9 +397,7 @@ export function createBotProposalNoticeDelivery(
       if (outcome === 'sent') return 'sent';
       const after = await briefHeld(brief);
       if (after === true) return 'sent';
-      if (after !== false) continue;
-      if (outcome === 'refused') return 'not_delivered';
-      briefsWaiting.add(brief.proposalId);
+      if (outcome === 'refused' && after === false) return 'not_delivered';
     }
     return 'pending';
   }
@@ -388,6 +418,7 @@ export function createBotProposalNoticeDelivery(
     });
   }
 
+  /** Sends every brief still owed, before any notice is read (CAN-9952). */
   async function flushBriefs(): Promise<void> {
     let owed: { brief: BotProposalBrief; deadline: number }[];
     try {
@@ -409,15 +440,16 @@ export function createBotProposalNoticeDelivery(
         ),
       );
     } catch {
+      // Bots off or the file unreadable: the briefs wait for the next try.
       return;
     }
     for (const { brief, deadline } of owed) {
       const state = await deliverBrief(brief, deadline);
       if (state === 'pending') continue;
-      briefsWaiting.delete(brief.proposalId);
       try {
         await settleBrief(brief.proposalId, state);
       } catch (error) {
+        // Still pending: the next flush finds it held and marks it.
         log("Could not record where a new Bot's brief is", error);
       }
     }
@@ -425,9 +457,9 @@ export function createBotProposalNoticeDelivery(
 
   async function flushOnce(): Promise<void> {
     await flushBriefs();
-    retryWaitingBriefs();
     let owed: { record: BotProposalRecord; notice: BotProposalNotice }[];
     try {
+      // Read again: a notice reports the brief as the phase above left it.
       owed = await dependencies.store.run((tx) =>
         Promise.resolve(
           tx.records.flatMap((record) =>
@@ -435,6 +467,7 @@ export function createBotProposalNoticeDelivery(
               .filter(
                 (notice) =>
                   notice.deliveredAt === null &&
+                  // An accepted create waits until its brief is settled.
                   !(
                     notice.outcome === 'accepted' &&
                     record.brief?.state === 'pending'
@@ -445,6 +478,7 @@ export function createBotProposalNoticeDelivery(
         ),
       );
     } catch {
+      // Bots off or the file unreadable: the notices wait for the next try.
       return;
     }
     for (const { record, notice } of owed) {
@@ -464,6 +498,7 @@ export function createBotProposalNoticeDelivery(
           outcome === 'parent_gone' || outcome === 'terminal_presenter',
         );
       } catch (error) {
+        // The chat holds it; the next try finds it there and marks it.
         log('Could not record a delivered Bot proposal notice', error);
       }
     }
@@ -471,13 +506,10 @@ export function createBotProposalNoticeDelivery(
 
   const delivery: BotProposalNoticeDelivery = {
     flush(): Promise<void> {
+      // One flush at a time, so two never deliver the same notice together.
       const next = tail.then(flushOnce, flushOnce);
       tail = next.catch(() => undefined);
       return tail;
-    },
-    dispose(): void {
-      disposed = true;
-      clearTimeout(retryTimer);
     },
   };
   return delivery;

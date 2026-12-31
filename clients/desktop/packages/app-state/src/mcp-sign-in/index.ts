@@ -290,6 +290,9 @@ export function createMcpSignInSessions<Input>(
       return hadWork;
     };
 
+    // The last lease closing only detaches observers. Leaving the page must not
+    // cancel a browser sign-in, so a running attempt keeps the owner, which a
+    // returning lease reattaches to, until the attempt settles.
     const release = (): void => {
       closed = true;
       clearExpiry();
@@ -675,6 +678,7 @@ export function createMcpSignInSessions<Input>(
       }
     },
     open(scope: McpSignInScope): McpSignInLease<Input> {
+      // A detached attempt belongs to the account that started it.
       for (const owner of new Set(owners.values()))
         owner.retireDetached(scope.accountId);
       const key = scopeKey(scope);

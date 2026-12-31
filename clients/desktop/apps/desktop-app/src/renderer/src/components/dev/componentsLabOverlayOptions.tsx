@@ -146,6 +146,7 @@ function SelectionPillSheet(): JSX.Element {
   );
 }
 
+/** The pill of actions a text selection offers, in a pane or over the window. */
 export function OverlayOptionsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

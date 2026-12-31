@@ -4,6 +4,7 @@ import { DiscoveryError } from '../errors';
 export const READ_CURSOR_TTL_MS = 15 * 60 * 1000;
 const MAX_HANDLES = 128;
 
+/** Offset is measured newest-first within the raw page at `before`. */
 export interface ReadLocator {
   before?: number;
   offset: number;
@@ -15,6 +16,7 @@ export interface ReadCursor {
   expiresAt: number;
 }
 
+/** Replay-safe locator handles; never retains transcript text or all-row IDs. */
 export class ReadCursorStore {
   private readonly handles = new Map<string, ReadCursor>();
 

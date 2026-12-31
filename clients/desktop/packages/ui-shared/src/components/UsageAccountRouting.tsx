@@ -4,6 +4,12 @@ import { ChoiceField } from '../primitives/Choice';
 import { Notice } from '../primitives/Notice';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 
+/**
+ * The Automatic choice above a usage popover's account cards (CAN-10365): on
+ * while no account is pinned to the chat and it doesn't use its Claude
+ * sign-in. Choosing it clears the chat's choice; each card's Pin action pins
+ * its account instead.
+ */
 export function UsageAccountRoutingChoice({
   automatic,
   busy = false,
@@ -12,6 +18,7 @@ export function UsageAccountRoutingChoice({
 }: {
   readonly automatic: boolean;
   readonly busy?: boolean;
+  /** What Automatic uses for this chat now. */
   readonly description?: string;
   readonly onChooseAutomatic: () => void;
 }): JSX.Element {
@@ -31,6 +38,12 @@ export function UsageAccountRoutingChoice({
   );
 }
 
+/**
+ * The device's own Claude login as a choice beside the proxy's accounts
+ * (CAN-10320): the chat then runs on that account directly, for this chat
+ * only. When it can't be used, the choice is off and says why, with the
+ * action that fixes it.
+ */
 export function UsageAccountNativeSignInChoice({
   chosen,
   busy = false,
@@ -41,9 +54,12 @@ export function UsageAccountNativeSignInChoice({
 }: {
   readonly chosen: boolean;
   readonly busy?: boolean;
+  /** The signed-in account, usually its email; absent until known. */
   readonly account?: string;
+  /** Why it can't be chosen now. */
   readonly blockedReason?: string;
   readonly onChoose: () => void;
+  /** The action that removes the block, such as signing in. */
   readonly fix?: { readonly label: string; readonly onClick: () => void };
 }): JSX.Element {
   const blocked = blockedReason !== undefined && !chosen;
@@ -93,10 +109,16 @@ export function UsageAccountNativeSignInChoice({
   );
 }
 
+/**
+ * The line over the proxy's account cards when the popover also offers the
+ * Claude login: whose accounts they are, and which connections their chats
+ * get (CAN-10320).
+ */
 export function UsageAccountProxyGroupLabel({
   label,
   appName,
 }: {
+  /** The proxy's name, as its Settings page calls it. */
   readonly label: string;
   readonly appName: string;
 }): JSX.Element {
@@ -111,11 +133,17 @@ export function UsageAccountProxyGroupLabel({
   );
 }
 
+/**
+ * Which connectors the chat's route lets it load (CAN-10320). It says what
+ * the route permits, never that a connector works: only the chat's launch
+ * can tell that.
+ */
 export function UsageAccountConnectorNote({
   nativeSignIn,
   account,
   appName,
 }: {
+  /** The chat uses, or will next use, its Claude login. */
   readonly nativeSignIn: boolean;
   readonly account?: string;
   readonly appName: string;
@@ -145,6 +173,7 @@ export function UsageAccountConnectorNote({
   );
 }
 
+/** A choice waiting for the chat's reply to end, as the status names it. */
 export type UsageAccountRoutingPending =
   | { readonly kind: 'automatic' }
   | { readonly kind: 'native-sign-in' }
@@ -156,6 +185,11 @@ function pendingName(pending: UsageAccountRoutingPending): ReactNode {
   return <span className={REPLAY_BLOCK_CLASS}>{pending.account}</span>;
 }
 
+/**
+ * What the chat's requests use now, under the account cards: Automatic, the
+ * Claude login, or the pinned account, for this chat only; or the choice
+ * that applies after the running reply. A failed change says so instead.
+ */
 export function UsageAccountRoutingStatus({
   pinnedAccount,
   nativeSignIn = false,
@@ -163,9 +197,13 @@ export function UsageAccountRoutingStatus({
   lastUsedAccount,
   error,
 }: {
+  /** The pinned account's name; absent in Automatic. */
   readonly pinnedAccount?: string;
+  /** The chat uses its Claude login. */
   readonly nativeSignIn?: boolean;
+  /** A choice that applies when the running reply ends. */
   readonly pending?: UsageAccountRoutingPending;
+  /** In Automatic, the account that served the chat last. */
   readonly lastUsedAccount?: string;
   readonly error?: string;
 }): JSX.Element {

@@ -15,9 +15,15 @@ export interface UnresolvedTopicLink {
 export interface MemoryLinkHealth {
   unresolvedLinks: UnresolvedTopicLink[];
   orphanTopics: string[];
+  /** Existing targets whose reference spelling still needs canonicalization. */
   pendingRepairCount?: number;
 }
 
+/**
+ * Reconcile canonical occurrences and saved retries without adding their
+ * counts together. Maximum multiplicity preserves repeated real references
+ * and legacy sidecar-only targets while keeping unchanged passes stable.
+ */
 export function mergeUnresolvedMemoryLinks(
   ...lists: (readonly UnresolvedTopicLink[])[]
 ): MemoryLinkHealth['unresolvedLinks'] {
@@ -44,6 +50,7 @@ function alias(filename: string): string {
     .replace(/[-_.\s]+/g, '');
 }
 
+/** Exact identity first, then an unambiguous spelling/heading alias only. */
 function topicResolver(
   topics: NonNullable<ConsolidationOutput['topicFiles']>,
 ): (filename: string) => string | undefined {
@@ -52,6 +59,8 @@ function topicResolver(
   );
   const aliases = new Map<string, Set<string>>();
   for (const topic of topics) {
+    // Share the explorer's linear ATX parser: literal title hashes,
+    // indented code and non-Markdown whitespace must not invent aliases.
     const heading = titleFromProbeHead(topic.content, { inbox: false });
     for (const name of [topic.filename, ...(heading ? [heading] : [])]) {
       const key = alias(name);
@@ -144,6 +153,10 @@ export function repairMemoryLinks(tree: ConsolidationOutput): {
       const start = span.offsets[index];
       const filename = reference.filename ?? reference.aliasFilename;
       const canonical = filename === null ? undefined : resolve(filename);
+      // Canonical documents are the retry state shared by every host. Keep
+      // the destination (and label) until it can resolve, even when this pair
+      // was omitted from the model's bounded Link health section. Unlinking
+      // here would leave a fresh cloud or desktop replica no target to retry.
       if (canonical === undefined) continue;
       const text =
         span.destination && sourceFileKey.startsWith('topics/')
@@ -171,6 +184,8 @@ export function repairMemoryLinks(tree: ConsolidationOutput): {
     }
     if (edits.length === 0) return source;
     const replacements = new Map(edits.map((edit) => [edit.start, edit]));
+    // Walk forward once and join disjoint original slices once. No destination
+    // rescans, edit sorting or repeated document rebuilding.
     const pieces: string[] = [];
     let copied = 0;
     let index = 0;

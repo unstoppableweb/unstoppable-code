@@ -40,6 +40,7 @@ export interface MigrationStorage {
     draft: VaultIntentDraft,
   ): VaultMigrationUpdate | undefined;
   resolve(id: string): MigrationImportOutcome;
+  /** Repository history remains accessible after cancellation retires selection eligibility. */
   resolveExact(id: string): MigrationImportOutcome;
   reconcile(id: string, epoch: number): MigrationImportOutcome;
   select(id: string, epoch: number): void;
@@ -52,6 +53,7 @@ export interface MigrationStorage {
     generation: string,
     completionId: string | null,
   ): void;
+  /** Trusted retirement owner only; never admits a late ordinary deletion response. */
   retiredDeletionReceipt(
     id: string,
     epoch: number,
@@ -60,12 +62,15 @@ export interface MigrationStorage {
     completionId: string,
   ): void;
   supersede(epoch: number, reason: string): void;
+  /** The slot family's committed entry, which a copy slot's next generation replaces. */
   entryPin(): VaultSecretPin | null;
 }
 
+/** The slot a storage journals; `copy` marks an ADR 7 copy slot. */
 export interface MigrationStorageSlot {
   readonly id: string;
   readonly copy: boolean;
+  /** Tells the live write path a superseded import can never land. */
   readonly forgetImport?: (family: string, idempotencyKey: string) => void;
 }
 const COPILOT: MigrationStorageSlot = {
@@ -73,6 +78,7 @@ const COPILOT: MigrationStorageSlot = {
   copy: false,
 };
 
+/** Inert trusted repository seam. No session, recipient, source writer or production composition. */
 export function createMigrationStorage(
   store: VaultStore,
   keys: VaultSubkeys,
@@ -82,6 +88,7 @@ export function createMigrationStorage(
   const copilot = family === COPILOT_MIGRATION_SLOT;
   if (copilot && slot.copy) throw new Error('Copilot is not a copy slot.');
   const prefix = migrationImportPrefix(family);
+  // Copilot's journal row and update shape stay exactly as before.
   const row = copilot ? undefined : family;
   const copyFlag = slot.copy ? ({ copy: true } as const) : {};
   function load(): {
@@ -103,6 +110,8 @@ export function createMigrationStorage(
         : decodeMigrationJournal(keys, stored, family);
     const intents = store.listIntents();
     for (const intent of intents) {
+      // The store reserves an import prefix only within its own family, so
+      // another family's ordinary put may reuse it; it never binds here.
       if (intent.family !== family || !intent.idempotencyKey.startsWith(prefix))
         continue;
       const attempt = journal.attempts.find(
@@ -138,11 +147,13 @@ export function createMigrationStorage(
   function importKey(id: string): string {
     return `${prefix}${id}`;
   }
+  /** The revision an import commits at: a create at 0, a copy replace one past its base. */
   function importRevision(intent: {
     readonly expectedRevision: number | null;
   }): number {
     return intent.expectedRevision === null ? 0 : intent.expectedRevision + 1;
   }
+  /** A copy generation superseded before its import landed; prepare removed its intent. */
   function retiredCopy(attempt: MigrationAttempt): boolean {
     return (
       slot.copy &&
@@ -222,6 +233,7 @@ export function createMigrationStorage(
       return { kind: 'retired' };
     if (intent.state === 'pending') {
       const entry = store.readEntry(intent.entryId);
+      // A copy replace that never landed leaves the entry at its base revision.
       if (
         entry !== null &&
         (intent.expectedRevision === null ||
@@ -310,6 +322,7 @@ export function createMigrationStorage(
         }
       : null;
   }
+  /** The entry's current bytes are this slot's own committed import or replace. */
   function ownsCurrent(
     journal: MigrationJournal,
     entry: { readonly entryId: string; readonly revision: number },
@@ -347,6 +360,8 @@ export function createMigrationStorage(
     prepare(identityInput: MigrationIdentity, epoch: number): MigrationAttempt {
       const identity = migrationIdentity(identityInput, family);
       const { stored, journal } = load();
+      // A copy slot's new source generation supersedes the current attempt in
+      // the same epoch, once that attempt has settled (ADR 7).
       const previous = journal.attempts.find(
         (item) => item.id === journal.head.attemptId,
       );
@@ -367,11 +382,15 @@ export function createMigrationStorage(
       const entries = store
         .listEntries()
         .filter((item) => item.family === family);
+      // Only an entry whose current bytes this slot wrote may stay behind,
+      // even when the latest superseded generation never imported.
       const replaceable =
         supersedes &&
         entries.length === 1 &&
         entries[0] !== undefined &&
         ownsCurrent(journal, entries[0]);
+      // The superseded generation's stopped import is removed in the same
+      // write, so it can never land over this one.
       const stopped =
         supersedes && previous?.destination
           ? store.findIntent(family, importKey(previous.id))
@@ -416,6 +435,9 @@ export function createMigrationStorage(
                 ? {
                     ...item,
                     disposition: 'cancelled' as const,
+                    // build-superseded only for another build's attempt that
+                    // never committed (CAN-9055 Q9); a new generation over a
+                    // committed copy is a generation supersede.
                     cancellationReason:
                       item.identity.build !== identity.build &&
                       item.state === 'not_started'
@@ -429,10 +451,13 @@ export function createMigrationStorage(
         },
         retire,
       );
+      // Retired here, or its intent never landed (then its bind rolled back
+      // too); a lost intent is never rewritten, so that put can never land.
       if (supersedes && previous && (retire !== undefined || stopped === null))
         slot.forgetImport?.(family, importKey(previous.id));
       return attempt;
     },
+    /** Called only at the repository's mint/intent seam, before any await. */
     bindIntent(draft: VaultIntentDraft): VaultMigrationUpdate | undefined {
       if (draft.family !== family || !draft.idempotencyKey.startsWith(prefix))
         return undefined;
@@ -442,6 +467,8 @@ export function createMigrationStorage(
         draft.idempotencyKey.slice(prefix.length),
         journal.head.epoch,
       );
+      // A copy replace names the family's one entry at its current revision,
+      // and only when this slot wrote that revision's bytes.
       const pin = slot.copy ? entryPin() : null;
       const admissible =
         draft.expectedRevision === null
@@ -515,6 +542,7 @@ export function createMigrationStorage(
         outcome(attempt).kind !== 'committed'
       )
         throw new Error('Migration import is not committed.');
+      // Recovery runs on every start; a done slot's journal stays as it is.
       if (journal.head.authority === 'vault') return;
       write(stored, {
         ...journal,
@@ -541,6 +569,7 @@ export function createMigrationStorage(
       );
     },
     authorizeDeletion(id: string, epoch: number, operationId: string): void {
+      // A copy slot's legacy source stays in use; it is never deleted (ADR 7).
       if (slot.copy) throw new Error('Migration deletion is not authorized.');
       const { stored, journal } = load();
       const attempt = current(journal, id, epoch);

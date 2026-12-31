@@ -14,6 +14,15 @@ import {
 } from '../../errors';
 import { defineCanopyQuery, defineCanopyQueryRegistry } from '../shared';
 
+/*
+ * Portable chat transfer (CAN-4113): the desktop's version 1 session export
+ * and import, account-private cloud exports. The desktop dispatcher serves
+ * these in process. Like CORE_ARCHIVE_COMMAND_INSTRUCTION_DEFINITIONS, the
+ * instructions stay out of CORE_INSTRUCTION_DEFINITIONS, whose daemon
+ * dispatcher requires a handler for every definition. No params or result
+ * carries a local filesystem path.
+ */
+
 const id = z.string().min(1).max(512);
 const cursor = z.string().min(1).max(4096);
 const name = z.string().max(1024);
@@ -36,6 +45,7 @@ export const CoreChatTransferSummarySchema = z.strictObject({
   transferId: id,
   title: longText,
   workspaceName: name,
+  /** The cloud record's workspace type, as stored. */
   workspaceType: z.string().max(64),
   repos: z.array(CoreChatTransferRepoSchema).max(1000),
   sizeBytes: count,
@@ -130,21 +140,15 @@ export const CoreChatTransferImportParamsSchema = z.strictObject({
   transferId: id,
   workspaceId: id,
   installMissing: z.boolean().optional(),
-  worktreeId: id.optional(),
   _meta: keyedMetadata,
-});
-export const CoreChatTransferDesktopDestinationSchema = z.object({
-  reason: z.literal('desktop-destination-required'),
-  existingBranch: name.optional(),
-  warnings: z.array(warning).max(1000),
 });
 export const CoreChatTransferImportResultSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
   chatId: id,
   warnings: z.array(warning).max(1000),
+  /** Whether temporary import data remains for cleanup or patch recovery. */
   stagingRetained: z.boolean(),
-  revision: z.number().int().nonnegative().optional(),
 });
 
 export const CoreChatTransferImportDiscardParamsSchema = z.strictObject({
@@ -164,6 +168,7 @@ export const CoreChatTransferErrorSchema = CanopyErrorPayloadSchema.extend({
     .optional(),
   retry: CanopyKeyedRetryDirectiveSchema,
 });
+/** Import writes into a scope, so a read-only scope refuses it (S6c-1). */
 export const CoreChatTransferImportErrorSchema =
   CoreChatTransferErrorSchema.extend({
     code: z

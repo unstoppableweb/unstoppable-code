@@ -6,7 +6,6 @@ import {
 } from '@canopy/desktop-shared/node/antigravity/runtime';
 import { authorizeAntigravityToolCall } from '@canopy/desktop-shared/node/antigravity/tool-approval';
 import { antigravityHostPort } from '@canopy/core-runtime/node/agent/providers/antigravity';
-import { GOOGLE_RUNS_NO_BOTS } from '@canopy/core-runtime/node/agent/worker-turn-surface';
 import type {
   ProviderApprovalSessionHandle,
   ProviderManagedDelegationSession,
@@ -43,7 +42,7 @@ import type {
   NewSessionResponse,
   ResumeSessionResponse,
   SessionUpdate,
-} from '@agentclientprotocol/sdk/unstable';
+} from '@agentclientprotocol/sdk';
 import type {
   ApprovalMode,
   PlanExitRequestEvent,
@@ -109,11 +108,8 @@ import { createOwnedTurnState } from '../../session/owned-turn-state';
 import { observeRoutedTurnBinding } from '../../session/session-event-router';
 import { registerSession } from '../../session/session-manager';
 import { CursorEventBuffer } from '@canopy/desktop-shared/node/agent/cursor-event-buffer';
-import {
-  acpChatTurnSuggestions,
-  type AcpChatTurnSuggestions,
-} from '@canopy/desktop-shared/node/agent/acp-prompt-suggestions';
 
+/** How long a finished turn waits for capability discovery before stopping it. */
 const SNAPSHOT_GRACE_MS = 250;
 
 const NOTICE_HISTORY_SCHEMA_VERSION = 1;
@@ -127,7 +123,9 @@ interface AntigravityNoticeSnapshot {
 }
 
 const noticeHistoryLock = new KeyedAsyncLock();
+// Retain unsaved notice receipts across session recreations during a storage outage.
 const pendingNoticeHistory = new Map<string, AntigravityNoticeSnapshot>();
+// Retain last-known receipts across read failures after earlier writes succeeded.
 const lastKnownNoticeHistory = new Map<string, AntigravityNoticeSnapshot>();
 
 function noticeDigest(value: string): string {
@@ -191,6 +189,13 @@ function rememberBoundedNoticeEntry<T>(
   }
 }
 
+/** Personal Google subscriptions execute only inside the existing worker turn. */
+
+/**
+ * The folders this chat's earlier uploads may be in, for a history restore.
+ * A custom Bot's folders sit in its own home (CAN-7410): its entry guard
+ * runs before any of them is read.
+ */
 async function guardedAttachmentDirectories(
   projectId: string,
   worktreeId: string,
@@ -241,7 +246,6 @@ export class AntigravityProvider implements AgentProvider {
     let planMode = opts.planMode === true;
     let approvalMode: ApprovalMode = opts.approvalMode ?? 'ask';
     let active: { abort: AbortController; done: Promise<void> } | undefined;
-    let finishing: AbortController | undefined;
     let approval: ProviderApprovalSessionHandle | undefined;
     let runtime: AntigravityRuntime | undefined;
     const toolLists: AntigravityToolListCache = new Map();
@@ -357,6 +361,7 @@ export class AntigravityProvider implements AgentProvider {
                   dirty = true;
                 } catch {
                   assertCurrent();
+                  // Keep this ID for the next turn and check the remaining receipts.
                   antigravityHostPort().logging.warn(
                     `[antigravity-session] Could not confirm extension notice ${messageId} in the transcript.`,
                   );
@@ -432,6 +437,8 @@ export class AntigravityProvider implements AgentProvider {
           );
 
           if (messageId === undefined) return;
+          // Use the shared system transcript notice, so desktop and Portal
+          // persist the explanation without attributing it to the model.
           await emit(
             {
               type: 'canopy_assistant_patch',
@@ -455,10 +462,14 @@ export class AntigravityProvider implements AgentProvider {
         abort.signal,
       );
     }
+    // Default-mode worktree chats only, as for OpenCode and Copilot.
     const codeGraphToolsAdvertised =
       !host.workspace.isCoworkWorkspace(opts.projectId) &&
       (!opts.assistantMode || opts.assistantMode === 'default') &&
       opts.codeGraphToolsAdvertised === true;
+    // Feed tools are decided once per session, when the first turn registers
+    // the app route: later turns neither add nor drop them, and each call
+    // re-checks the flag and the setting.
     const ledgerTarget: LedgerChatTarget = {
       projectId: opts.projectId,
       worktreeId: opts.worktreeId,
@@ -506,7 +517,6 @@ export class AntigravityProvider implements AgentProvider {
       buffer: CursorEventBuffer,
       updateFailure: { message?: string },
       requested: AgentSessionTurnSettings,
-      suggestions: AcpChatTurnSuggestions | undefined,
     ): Promise<Record<string, unknown>> => {
       const assertCurrent = (): void => {
         if (lifetime.signal.aborted || !turnState.ownsKeyResources())
@@ -536,7 +546,9 @@ export class AntigravityProvider implements AgentProvider {
       )
         throw new Error('Choose a Google subscription model for this chat.');
       if (opts.assistantMode && opts.assistantMode !== 'default')
-        throw new Error(GOOGLE_RUNS_NO_BOTS);
+        throw new Error(
+          'Google subscription models are currently available in workspace chats.',
+        );
       if (opts.inheritedCapabilityOverlay)
         throw new Error(
           'Google does not support inherited agent capabilities yet.',
@@ -546,6 +558,8 @@ export class AntigravityProvider implements AgentProvider {
         abort.signal,
       );
       assertCurrent();
+      // Advertised route name -> the server's original name, filled once this
+      // turn's routes are known; tool calls cannot arrive before then.
       const routeNames = new Map<string, string>();
       const routes: AntigravityToolRoutes = {
         canonicalNameFor: (
@@ -558,7 +572,11 @@ export class AntigravityProvider implements AgentProvider {
             : { server: original, tool };
         },
       };
+      // Why each native call this turn was denied, by ACP tool call id: the
+      // runtime reports a denial as an empty failure, and ACP cannot carry it.
       const deniedTools = new Map<string, string>();
+      // What an artifact write's row says if the runtime fails it empty. Kept
+      // apart from real denials, so a completed write never reads as denied.
       const artifactMessages = new Map<string, string>();
       let lastToolCallId: string | undefined;
       const projection = createAntigravityEventProjection({
@@ -567,13 +585,17 @@ export class AntigravityProvider implements AgentProvider {
         deniedToolResult: (toolCallId) =>
           deniedTools.get(toolCallId) ?? artifactMessages.get(toolCallId),
       });
+      // The ACP plans a plan-mode turn reports, for its proposal.
       const planUpdates: SessionUpdate[] = [];
+      // The last plan Gemini handed in as an artifact write this turn: plan
+      // mode never writes the file, so the call's content is the plan.
       let planArtifact: { toolCallId: string; content: string } | undefined;
       const currentApproval = host.interfaceAdapter.createApprovalSession(
         interfacePort,
         {
           sessionKey: key,
           ...scope,
+          // Workspace chats only (checked above), as its route declares.
           chatTurn: true,
           provider: 'antigravity',
           workspaceRoot: opts.cwd,
@@ -586,6 +608,7 @@ export class AntigravityProvider implements AgentProvider {
       approval = currentApproval;
       let appTools: AntigravityAppTools | undefined;
       let extensions: AntigravityExtensions | undefined;
+      // Settles this turn's snapshot; runs in finally, before routes close.
       let finishSnapshot: (() => Promise<void>) | undefined;
       try {
         if (
@@ -605,6 +628,9 @@ export class AntigravityProvider implements AgentProvider {
               thinkingLevel: thinking,
               approvalMode,
               planMode,
+              // The parent projection is not a complete child capability snapshot.
+              // Withhold automatic inheritance until its content, MCP schemas
+              // and permissions can be bound to the child execution.
               pluginSelections: undefined,
               packageOverlay: undefined,
               applyGlobalPluginDefaults: false,
@@ -642,6 +668,7 @@ export class AntigravityProvider implements AgentProvider {
         });
         assertCurrent();
         const appToolServers = antigravityAppToolServerNames();
+        // Built once: the native gate and the delivered servers must agree.
         const routedMcpServers = [
           appToolServers.main,
           appToolServers.ui,
@@ -649,12 +676,10 @@ export class AntigravityProvider implements AgentProvider {
         ];
         for (const name of routedMcpServers)
           routeNames.set(name, normalizeCanopyMcpServerDisplayName(name));
-        const offerSuggestions =
-          suggestions !== undefined && (await suggestions.advertise());
-        assertCurrent();
         const opened = await host.connection.openAntigravityRuntime({
           cwd: opts.cwd,
           owner: { kind: worker.kind, id: worker.runId },
+          // The native tool gate admits MCP tools only from these routes.
           mcpServerNames: routedMcpServers,
           onUpdate: async (update): Promise<void> => {
             if (
@@ -671,6 +696,7 @@ export class AntigravityProvider implements AgentProvider {
               const artifact = antigravityPlanArtifact(update.update);
               if (artifact !== undefined) {
                 if (planMode) planArtifact = artifact;
+                // The runtime reports the unwritten file as an empty failure.
                 artifactMessages.set(
                   artifact.toolCallId,
                   planMode
@@ -702,6 +728,7 @@ export class AntigravityProvider implements AgentProvider {
               stopTurn: () => abort.abort(),
             });
             const toolCallId = request.request.toolCall.toolCallId;
+            // In plan mode the plan artifact's row explains its review instead.
             if (
               authorization.message !== undefined &&
               !(planMode && planArtifact?.toolCallId === toolCallId)
@@ -713,19 +740,6 @@ export class AntigravityProvider implements AgentProvider {
               ? 'deny'
               : authorization.decision;
           },
-          ...(offerSuggestions && suggestions
-            ? {
-                onPromptSuggestions: (_sessionId, update): void => {
-                  if (
-                    abort.signal.aborted ||
-                    lifetime.signal.aborted ||
-                    !turnState.ownsKeyResources()
-                  )
-                    return;
-                  suggestions.offer(update);
-                },
-              }
-            : {}),
         });
         runtime = opened;
         abort.signal.addEventListener('abort', () => opened.client.close(), {
@@ -745,6 +759,8 @@ export class AntigravityProvider implements AgentProvider {
           );
         if (!ledger.decided) {
           ledger.decided = true;
+          // A failed open leaves this session without Feed tools rather than
+          // failing the turn. Cowork routes never list them.
           const opened =
             !host.workspace.isCoworkWorkspace(opts.projectId) &&
             host.tools.mayExposeLedgerTools(ledgerTarget)
@@ -800,7 +816,10 @@ export class AntigravityProvider implements AgentProvider {
               }
             : {}),
         });
+        // Evidence of what this turn was given (CAP-09). Discovery runs beside
+        // the native turn and never delays the prompt; it authorizes nothing.
         const stopSnapshot = new AbortController();
+        // Filled in once the native conversation is known.
         const snapshotTarget: { sessionId?: string } = {};
         const snapshotPending: Promise<
           | { ok: true; snapshot: EffectiveCapabilitySnapshot }
@@ -822,6 +841,10 @@ export class AntigravityProvider implements AgentProvider {
           (error: unknown) => ({ ok: false, error }),
         );
         finishSnapshot = async (): Promise<void> => {
+          // A short grace, then whatever has not finished is recorded as
+          // unavailable: evidence never holds the end of the turn. Until the
+          // turn is bound to its native conversation nothing will be saved,
+          // so stop at once.
           if (snapshotTarget.sessionId) {
             let grace: ReturnType<typeof setTimeout> | undefined;
             await Promise.race([
@@ -833,6 +856,7 @@ export class AntigravityProvider implements AgentProvider {
             clearTimeout(grace);
           }
           stopSnapshot.abort();
+          // Closing a stopped stdio child is bounded too.
           let closing: ReturnType<typeof setTimeout> | undefined;
           const captured = await Promise.race([
             snapshotPending,
@@ -850,6 +874,7 @@ export class AntigravityProvider implements AgentProvider {
             }),
           ]);
           clearTimeout(closing);
+          // No native conversation: nothing to bind the evidence to.
           const nativeId = snapshotTarget.sessionId;
           if (!nativeId) return;
           try {
@@ -860,6 +885,9 @@ export class AntigravityProvider implements AgentProvider {
               AbortSignal.timeout(5_000),
             );
           } catch (error) {
+            // A missing record means nothing may inherit from this turn; the
+            // turn itself keeps its own live grants and approvals. A cancelled
+            // turn leaves no record by design and is not worth a warning.
             if (!abort.signal.aborted)
               antigravityHostPort().logging.warn(
                 '[antigravity-session] Capability snapshot unavailable',
@@ -867,6 +895,8 @@ export class AntigravityProvider implements AgentProvider {
               );
           }
         };
+        // Other repositories of a multi-repo worktree, sent only when the
+        // runtime advertised additional workspace roots.
         const additionalDirectories = await antigravityAdditionalDirectories({
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
@@ -877,6 +907,8 @@ export class AntigravityProvider implements AgentProvider {
           additionalDirectories,
           opened.client.supportsAdditionalDirectories(),
         );
+        // The host delivers AGENTS.md and GEMINI.md, not native discovery,
+        // from exactly the roots the runtime receives.
         const workspaceRoots = [
           opts.cwd,
           ...(sentDirectories.additionalDirectories ?? []),
@@ -896,6 +928,7 @@ export class AntigravityProvider implements AgentProvider {
           appTools.instructions,
           managedDelegation?.systemPromptGuidance,
           extensions.instructions,
+          // Last, so it sits next to the turn it opens.
           ledgerHint,
         ]
           .filter(Boolean)
@@ -906,6 +939,8 @@ export class AntigravityProvider implements AgentProvider {
           mcpServers: [...appTools.servers, ...extensions.servers],
           _meta: { antigravity: { systemPrompt: { append } } },
         };
+        // New and resumed sessions use these params. Both lists come from the
+        // same sources, so this is a tripwire against future drift.
         assertAntigravityMcpServersRouted(params.mcpServers, routedMcpServers);
         assertCurrent();
         let recovery: TranscriptContext | undefined;
@@ -929,6 +964,8 @@ export class AntigravityProvider implements AgentProvider {
                 abort.signal,
               ).catch((inventoryError: unknown) => {
                 assertCurrent();
+                // Inventory failure cannot prove absence or authorize replay.
+                // Retain the original provider resume refusal as an optional offer.
                 throw (
                   antigravityResumeFailure(error, resumeId) ?? inventoryError
                 );
@@ -953,6 +990,10 @@ export class AntigravityProvider implements AgentProvider {
           throw new Error(
             'This Google model is unavailable on your account. Refresh models and choose an available model.',
           );
+        // The catalog holds the levels the picker showed for this model; the
+        // live entry cannot, because session options describe only the
+        // current model. Without a catalog entry (for example before the first
+        // discovery), the live levels are the only declared set.
         const catalogEntry = getAntigravityModelEntries().find(
           (candidate) => candidate.rawModelId === rawModel,
         );
@@ -962,6 +1003,9 @@ export class AntigravityProvider implements AgentProvider {
             : sessionId;
         if (!nativeSessionId)
           throw new Error('Google did not create a conversation.');
+        // Native current-session options are authoritative. Each step is
+        // fenced, and a setting the runtime does not confirm fails the turn
+        // before the prompt is sent.
         const applied = await applyAntigravitySessionConfig(
           opened.client,
           nativeSessionId,
@@ -977,6 +1021,8 @@ export class AntigravityProvider implements AgentProvider {
           },
           { signal: abort.signal, assertCurrent },
         ).catch((error: unknown) => {
+          // Only a missing model or level suggests catalog drift. Read-back
+          // mismatches do not, and must not force a rediscovery each turn.
           if (
             error instanceof AntigravitySessionConfigError &&
             (error.code === 'model' || error.code === 'thinking-unsupported')
@@ -984,6 +1030,8 @@ export class AntigravityProvider implements AgentProvider {
             host.connection.markAntigravityCatalogStale();
           throw error;
         });
+        // The reverse drift is not an error: nothing was sent, as the picker
+        // showed. Rediscover so the picker can offer the new levels.
         if (applied.thinkingControlAdded)
           host.connection.markAntigravityCatalogStale();
         projection.observeMode(applied.mode);
@@ -1010,6 +1058,8 @@ export class AntigravityProvider implements AgentProvider {
           );
           sessionId = nativeSessionId;
         };
+        // A failed or cancelled replacement must leave the missing ID saved.
+        // Otherwise a reload could resume the new session without its history.
         if (recovery === undefined) await publishSession();
         const profile = antigravityProfileDirectory();
         const inherited =
@@ -1020,6 +1070,10 @@ export class AntigravityProvider implements AgentProvider {
             send?.userMessageId,
           ));
         assertCurrent();
+        // Replayed history names earlier attachments. Restore the ones still in
+        // this chat's attachment folder (the one uploads are saved to), and
+        // say which ones were not. Files the new message attaches again are
+        // sent once, with it.
         const resent = new Set(
           (send?.attachments?.paths ?? []).map((path) => resolve(path)),
         );
@@ -1113,6 +1167,8 @@ export class AntigravityProvider implements AgentProvider {
         assertCurrent();
         if (updateFailure.message !== undefined)
           throw new Error(updateFailure.message);
+        // ACP flattens this native challenge to text. It is only a lookup
+        // hint; the terminal error step in this turn must confirm it.
         if (
           result.stopReason !== 'cancelled' &&
           /(?:^|\n)⚠\uFE0F? Verification Required\s*$/u.test(
@@ -1157,6 +1213,9 @@ export class AntigravityProvider implements AgentProvider {
                 planArtifact?.content,
               )
             : null;
+        // Gemini ends the turn silently once a native call is denied; say so
+        // rather than leave the chat on a bare error count. A proposal
+        // replaces the notice.
         const stoppedAfterDenial =
           proposal === null &&
           result.stopReason === 'end_turn' &&
@@ -1165,7 +1224,10 @@ export class AntigravityProvider implements AgentProvider {
           projection.getFinalResponseText().trim() === '';
         if (stoppedAfterDenial)
           await buffer.push(projection.notice(ANTIGRAVITY_DENIED_STOP_MESSAGE));
+        // The plan's own text reaches the transcript before its review.
         if (proposal !== null) await buffer.flush();
+        // A turn stopped by then commits no review: a committed one would
+        // stay pending without ever being presented.
         if (proposal !== null && !abort.signal.aborted) {
           const event: PlanExitRequestEvent = {
             requestId: randomUUID(),
@@ -1184,7 +1246,9 @@ export class AntigravityProvider implements AgentProvider {
               : {}),
           };
           await host.workspace.commitPendingPlanExit(event);
+          // Once committed, the review is shown even if the turn stops now.
           host.interfaceAdapter.presentPlanExit(interfacePort, event);
+          // A plan awaiting review blocks on a human (CAN-3195).
           host.workspace.getAttentionTracker().mark({
             projectId: opts.projectId,
             worktreeId: opts.worktreeId,
@@ -1196,6 +1260,7 @@ export class AntigravityProvider implements AgentProvider {
         }
         const isError =
           result.stopReason !== 'end_turn' && result.stopReason !== 'cancelled';
+        // Explain native refusal or turn limits instead of repeating streamed text.
         const stopMessage =
           result.stopReason === 'refusal'
             ? "Couldn't complete the request because Google declined it. Rephrase your request or choose another model."
@@ -1207,6 +1272,7 @@ export class AntigravityProvider implements AgentProvider {
           ...(result.stopReason === 'cancelled'
             ? { subtype: 'cancelled' }
             : {}),
+          // Audit and worker consumers use the shared cancellation result text.
           result:
             result.stopReason === 'cancelled'
               ? 'Turn cancelled'
@@ -1217,6 +1283,7 @@ export class AntigravityProvider implements AgentProvider {
                   : projection.getResponseText(),
         };
       } finally {
+        // Discovery reads this turn's routes, so settle it before they close.
         await finishSnapshot?.();
         appTools?.close();
         currentApproval.invalidatePending?.();
@@ -1226,6 +1293,8 @@ export class AntigravityProvider implements AgentProvider {
         runtime = undefined;
         try {
           await opened?.close();
+          // Reported for diagnosis only: `none` and `reaped` cover recorded
+          // descendants, never every process the turn started (CAN-6738).
           void opened
             ?.descendantCleanup?.()
             .then((cleanup) => {
@@ -1293,23 +1362,10 @@ export class AntigravityProvider implements AgentProvider {
         });
         const updateFailure: { message?: string } = {};
         turnSettings = undefined;
-        const suggestions = acpChatTurnSuggestions(send, interfacePort, {
-          projectId: opts.projectId,
-          worktreeId: opts.worktreeId,
-          chatId: opts.chatId,
-        });
-        const done = run(
-          text,
-          abort,
-          send,
-          buffer,
-          updateFailure,
-          {
-            model,
-            thinkingLevel: thinking,
-          },
-          suggestions,
-        )
+        const done = run(text, abort, send, buffer, updateFailure, {
+          model,
+          thinkingLevel: thinking,
+        })
           .catch((error: unknown): Record<string, unknown> => {
             if (abort.signal.aborted)
               return {
@@ -1356,7 +1412,6 @@ export class AntigravityProvider implements AgentProvider {
             };
           })
           .then(async (value: Record<string, unknown>): Promise<void> => {
-            let outcome: 'completed' | 'cancelled' | 'failed' = 'failed';
             try {
               await buffer.flush();
               await drainChatSessionEvents(
@@ -1382,15 +1437,14 @@ export class AntigravityProvider implements AgentProvider {
                           : { usage: value.usage }),
                       }
                     : value;
-              outcome = result.is_error
-                ? 'failed'
-                : result.subtype === 'cancelled'
-                  ? 'cancelled'
-                  : 'completed';
               lifecycle.turnEnded({
                 ...binding,
                 endedAtMs: Date.now(),
-                outcome,
+                outcome: result.is_error
+                  ? 'failed'
+                  : result.subtype === 'cancelled'
+                    ? 'cancelled'
+                    : 'completed',
                 source: 'result',
                 ...(sessionId ? { providerSessionId: sessionId } : {}),
               });
@@ -1432,7 +1486,6 @@ export class AntigravityProvider implements AgentProvider {
                   : result,
                 send?.userMessageId,
               );
-              if (suggestions) finishing = abort;
             } finally {
               currentTurn = undefined;
               currentMessage = undefined;
@@ -1440,27 +1493,6 @@ export class AntigravityProvider implements AgentProvider {
               active = undefined;
               turnState.markTurnIdle();
             }
-            if (!suggestions) return;
-            const terminalDelivered = await drainChatSessionEvents(
-              opts.projectId,
-              opts.worktreeId,
-              opts.chatId,
-            ).then(
-              () => true,
-              () => false,
-            );
-            await suggestions
-              .finish(
-                terminalDelivered ? outcome : 'failed',
-                () =>
-                  !abort.signal.aborted &&
-                  !lifetime.signal.aborted &&
-                  turnState.ownsKeyResources() &&
-                  (currentTurn === undefined || currentTurn === turnId),
-              )
-              .finally(() => {
-                if (finishing === abort) finishing = undefined;
-              });
           })
           .catch((error: unknown): void => {
             antigravityHostPort().logging.warn(
@@ -1476,7 +1508,6 @@ export class AntigravityProvider implements AgentProvider {
       getAppliedApprovalRules: () => opts.sessionApprovalRules ?? [],
       cancel: async (): Promise<void> => {
         active?.abort.abort();
-        if (!active) finishing?.abort();
         approval?.invalidatePending?.();
         managedDelegation?.retireTurn();
         await active?.done;

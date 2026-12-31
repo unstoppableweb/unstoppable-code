@@ -17,14 +17,17 @@ import { useChatStore } from '@/stores/chatStore';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import { normalizeChatCustomTitle } from '@/lib/chatTabLabel';
 
+/** The chat a rename dialog edits, captured when the dialog opens. */
 export interface ChatTabRenameTarget {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly tabId: string;
   readonly ownerDocument?: Document;
+  /** The tab element to refocus on close, when the host knows it. */
   readonly returnFocusElement?: HTMLElement | null;
 }
 
+/** Restore focus to the originating chat tab if it is still on screen. */
 function tabFocusFallback(
   target: ChatTabRenameTarget,
 ): RefObject<HTMLElement | null> {
@@ -42,6 +45,8 @@ function tabFocusFallback(
         doc.querySelector<HTMLElement>('[role="tab"][data-active="true"]'),
         doc.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]'),
       ];
+      // Panel tabs are adopted from the opener into auxiliary documents;
+      // their constructor realm can differ from their current ownerDocument.
       for (const candidate of candidates) {
         if (
           candidate !== null &&
@@ -66,6 +71,7 @@ function ChatTabRenameDialog({
 }): JSX.Element | null {
   const key = `${target.projectId}/${target.worktreeId}`;
   const readOnly = useWorkspaceIsReadOnly();
+  // Primitive fields only, so a streaming reply does not re-render the dialog.
   const tab = useChatStore(
     useShallow((state) => {
       const found = state.worktreeChats[key]?.tabs.find(
@@ -85,6 +91,7 @@ function ChatTabRenameDialog({
   const renameTab = useChatStore((state) => state.renameTab);
   const [busy, setBusy] = useState(false);
   const submittingRef = useRef(false);
+  // Keep the draft stable if the chat title changes while the dialog is open.
   const [initialValue] = useState(() => tab?.customTitle ?? '');
   const restoreFocusRef = useMemo(() => tabFocusFallback(target), [target]);
   const available = tab !== null;
@@ -104,6 +111,7 @@ function ChatTabRenameDialog({
       }
       submittingRef.current = true;
       setBusy(true);
+      // Failures surface through the chat-state notice and canonical refresh.
       void renameTab(target.tabId, normalized, {
         projectId: target.projectId,
         worktreeId: target.worktreeId,
@@ -133,6 +141,10 @@ function ChatTabRenameDialog({
   );
 }
 
+/**
+ * Rename state for a chat tab host: `open` captures the target, and `dialog`
+ * renders the shared rename dialog for it.
+ */
 export function useChatTabRename(): {
   open: (target: ChatTabRenameTarget) => void;
   dialog: JSX.Element | null;

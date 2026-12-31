@@ -8,6 +8,7 @@ export interface ChatRepairRequest {
   readonly workspaceLocalId?: string;
   readonly worktreeLocalId?: string;
   readonly trigger: 'semantic';
+  /** Release the consumed signature when transport dispatch does not queue. */
   readonly onDispatchFailure: () => void;
 }
 

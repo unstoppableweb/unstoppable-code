@@ -14,6 +14,11 @@ import { prefersReducedMotion } from '../../lib/reduced-motion';
 import { ThinkingSpinner } from '../../primitives/ThinkingSpinner';
 import { Tooltip } from '../../primitives/Tooltip';
 
+/**
+ * How far in from a strip edge a tab must sit to clear the "N running" hint
+ * on that edge (the width it publishes on the strip's wrapper) and the fade
+ * after it. 0 when no hint shows there.
+ */
 export function edgeHintClearance(
   strip: HTMLElement,
   side: 'start' | 'end',
@@ -35,22 +40,32 @@ export function edgeHintClearance(
 }
 
 export interface HiddenBusyTabs {
+  /** Busy tabs scrolled out past the strip's start, nearest last. */
   readonly start: readonly HTMLElement[];
+  /** Busy tabs scrolled out past the strip's end, nearest first. */
   readonly end: readonly HTMLElement[];
+  /** Scrolls the nearest hidden busy tab on that side into view. */
   readonly reveal: (side: 'start' | 'end') => void;
+  /** The strip's visible width when last measured. */
   readonly width: number;
 }
 
 interface HiddenLists {
   readonly start: readonly HTMLElement[];
   readonly end: readonly HTMLElement[];
+  /** The strip's visible width when last measured. */
   readonly width: number;
 }
 
 const NONE: HiddenLists = { start: [], end: [], width: 0 };
 
+/** A tab counts as out of view once more than half of it is clipped. */
 function measureHidden(strip: HTMLElement, busyAttribute: string): HiddenLists {
   const box = strip.getBoundingClientRect();
+  // A tab under a hint (or its fade) is out of view too, not just one past
+  // the strip's edge.
+  // Not at a scroll limit, though: a tab at the very start or end is in
+  // view there, so that side's hint goes away instead of covering it.
   const atStart = strip.scrollLeft <= 0;
   const atEnd = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 1;
   const left = box.left + (atStart ? 0 : edgeHintClearance(strip, 'start'));
@@ -77,6 +92,10 @@ function sameTabs(
   return a.length === b.length && a.every((tab, index) => tab === b[index]);
 }
 
+/**
+ * The busy tabs (those whose icon carries `busyAttribute`) scrolled out of an
+ * overflowing strip, per side. Watches only while the strip overflows.
+ */
 export function useHiddenBusyTabs(
   stripRef: RefObject<HTMLElement | null>,
   overflowing: boolean,
@@ -95,6 +114,9 @@ export function useHiddenBusyTabs(
     const measure = (): void => {
       frame = null;
       const next = measureHidden(strip, busyAttribute);
+      // The width only sizes the hints, so with nothing hidden on either
+      // side a new width changes nothing: a window resize would otherwise
+      // render the whole tab bar on every step.
       setHidden((previous) =>
         sameTabs(previous.start, next.start) &&
         sameTabs(previous.end, next.end) &&
@@ -109,6 +131,7 @@ export function useHiddenBusyTabs(
     };
     measure();
     strip.addEventListener('scroll', schedule, { passive: true });
+    // Work starts and stops inside the tabs' icons without the strip moving.
     const mutations =
       view && 'MutationObserver' in view
         ? new view.MutationObserver(schedule)
@@ -117,8 +140,12 @@ export function useHiddenBusyTabs(
       subtree: true,
       childList: true,
       attributes: true,
+      // Selecting a tab changes tab widths (the selected tab keeps a wider
+      // floor), which can move a running tab in or out of view.
       attributeFilter: [busyAttribute, 'data-active'],
     });
+    // A hint publishes its width on the wrapper; a new width moves the edge
+    // a tab counts as hidden past.
     if (strip.parentElement) {
       mutations?.observe(strip.parentElement, {
         attributes: true,
@@ -148,7 +175,11 @@ export function useHiddenBusyTabs(
       if (strip === null || tab === undefined) return;
       const box = strip.getBoundingClientRect();
       const rect = tab.getBoundingClientRect();
+      // Clear of the edge fade and of any hint still on that edge, so the
+      // tab lands fully readable.
       const margin = Math.max(48, edgeHintClearance(strip, side));
+      // The hint clicked sets the direction: a tab under the start hint can
+      // still be inside the strip.
       const delta =
         side === 'start'
           ? rect.left - box.left - margin
@@ -168,13 +199,30 @@ function hiddenRunningLabel(count: number, where: string): string {
   return `${count} running ${count === 1 ? 'tab' : 'tabs'} ${where}`;
 }
 
+/** The hint's 2px offset from the strip edge plus a 2px gap after it. */
 const EDGE_HINT_CLEARANCE = 4;
 
+/**
+ * One edge's hint. It sizes to its text like a tab, and publishes its width
+ * (`--canopy-panel-tab-edge-count-<side>-width`) on the strip wrap, which
+ * clears the strip's mask under it.
+ */
+/**
+ * Room a hint takes from its edge, with its fade and gap: the full "N
+ * running" tile and the compact one (spinner and count), at the tabs' 13px.
+ */
 const FULL_HINT_CLEARANCE = 126;
 const COMPACT_HINT_CLEARANCE = 78;
 
 type EdgeHintSize = 'full' | 'compact';
 
+/**
+ * How the hints draw in a strip `width` wide that must still show a tab of
+ * `minTabWidth` between them: spelled out while they fit, compact (spinner
+ * and count) when only that fits, and not at all in a strip too narrow even
+ * for that (its running tabs stay in the ⌄ list). The masks follow the
+ * hints' own widths, so the tab is never left under either.
+ */
 function edgeHintSize(
   width: number,
   sides: number,
@@ -242,6 +290,10 @@ function EdgeHint({
           onClick={onReveal}
         >
           <span className="canopy-panel-tab-edge-count-icon">
+            {/* Deliberate deviation from DESIGN.md "run states use the intent
+              roles": the accent, like the fill tabs' own running spinner and the
+              sidebar's running worktree spinner it counts, so the hint matches
+              the tabs. Moving all three to the info intent is separate work. */}
             <ThinkingSpinner sizePx={10} tone="accent" />
           </span>
           <span>{size === 'full' ? `${count} running` : count}</span>
@@ -251,12 +303,20 @@ function EdgeHint({
   );
 }
 
+/**
+ * `edge-count`: a spinner and "N running" on the edge of the strip that
+ * running tabs are scrolled past, drawn as a sibling tab. Spelled out, so it
+ * does not read as one more tab; compact or left out where the strip is too
+ * narrow (see {@link edgeHintSize}). Clicking it scrolls to the nearest of
+ * them.
+ */
 export function PanelTabEdgeHints({
   hidden,
   minTabWidth,
   testIdPrefix = 'panel-tab-edge-hint',
 }: {
   readonly hidden: HiddenBusyTabs;
+  /** The narrowest tab the strip must still show between its hints. */
   readonly minTabWidth: number;
   readonly testIdPrefix?: string;
 }): JSX.Element | null {

@@ -13,9 +13,14 @@ import {
 
 export interface LedgerEntryTypeLabelProps {
   readonly type: LedgerEntryType;
+  /**
+   * False names the type without its glyph, where the glyph already shows:
+   * on a row, whose avatar is the type. Defaults to true.
+   */
   readonly icon?: boolean;
 }
 
+/** An entry's type: its glyph, then its name, in the surrounding text style. */
 export function LedgerEntryTypeLabel({
   type,
   icon = true,
@@ -37,6 +42,12 @@ export interface LedgerEntryTypeAvatarProps {
   readonly size: LedgerActorAvatarSize;
 }
 
+/**
+ * A main entry's avatar: its type's glyph in the shared avatar shell, so a
+ * column of rows reads by what kind of entry each is. A resting row shows no
+ * type name, so the avatar carries it: as its accessible name and in a hover
+ * card.
+ */
 export function LedgerEntryTypeAvatar({
   type,
   size,
@@ -55,7 +66,11 @@ export function LedgerEntryTypeAvatar({
         size={avatarSize}
         testId="ledger-entry-type-avatar"
         data-type={type}
-        glyph={<LedgerEntryTypeIcon type={type} size="sm" />}
+        glyph={
+          // Both ledger avatar sizes draw the type glyph at Lucide's compact
+          // 14px tier, which also catches 16px requests.
+          <LedgerEntryTypeIcon type={type} size="sm" />
+        }
       />
     </HoverCard>
   );

@@ -13,6 +13,7 @@ import { webCoreChatId } from '@/stores/chat/web-core';
 import { worktreeKey } from '@/stores/chat/utils';
 import { useChatStore, type ChatMessage } from '@/stores/chatStore';
 
+/** The chat whose delegates a stop reads or targets, by its local ids. */
 export interface CloudDelegationChatTarget {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -23,8 +24,13 @@ export type CloudDelegationStopResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly error: string };
 
+/** One store for the window: every view of a chat shares its read loop. */
 const store = createCloudManagedDelegationStore();
 
+/**
+ * One invoker for the window: the store reads a chat afresh whenever its
+ * invoker changes, so every caller hands it the same one.
+ */
 let relayInvoker: CoreCoworkInvoker | null = null;
 
 function invoker(): CoreCoworkInvoker | null {
@@ -34,6 +40,7 @@ function invoker(): CoreCoworkInvoker | null {
   return relayInvoker;
 }
 
+/** A cloud chat's web core ids, or null for any other chat (CAN-7245). */
 export function cloudDelegationChatScope(
   target: CloudDelegationChatTarget,
 ): CloudDelegationChatScope | null {
@@ -44,6 +51,10 @@ export function cloudDelegationChatScope(
   return { workspaceId, worktreeId, chatId };
 }
 
+/**
+ * The delegates on a chat's own cards: its messages' delegate blocks, not a
+ * delegate's own delegates shown in a card's pages. Only these are stopped.
+ */
 export function chatsOwnDelegationIds(
   messages: readonly ChatMessage[],
 ): ReadonlySet<string> {
@@ -54,6 +65,7 @@ export function chatsOwnDelegationIds(
   return ids;
 }
 
+/** Whether `delegationId` is on a delegate card in that chat's transcript. */
 function isChatsOwnDelegate(
   target: CloudDelegationChatTarget,
   delegationId: string,
@@ -72,6 +84,11 @@ function isChatsOwnDelegate(
 const NOT_THIS_CHATS_DELEGATE = "That helper agent isn't part of this chat.";
 const NOT_A_CLOUD_CHAT = "This chat's helper agents can't be stopped here.";
 
+/**
+ * Stops one of a cloud chat's own delegates and the tasks it started, as the
+ * user, through the web core. Only a delegate whose card is in that chat is
+ * asked for; anything else is refused with no request.
+ */
 export async function stopCloudDelegation(
   target: CloudDelegationChatTarget,
   delegationId: string,
@@ -86,6 +103,7 @@ export async function stopCloudDelegation(
     await store.stop(relay, scope, delegationId);
     return { ok: true };
   } catch (error: unknown) {
+    // The web core's refusal, in its own words; anything else is a defect.
     if (error instanceof CloudDelegationStopError)
       return { ok: false, error: error.message };
     reportClientAppError(error);
@@ -93,6 +111,7 @@ export async function stopCloudDelegation(
   }
 }
 
+/** Stops every live delegate of a cloud chat, as the user. */
 export async function stopAllCloudDelegations(
   target: CloudDelegationChatTarget,
 ): Promise<CloudDelegationStopResult> {
@@ -104,6 +123,7 @@ export async function stopAllCloudDelegations(
     await store.stopAll(relay, scope);
     return { ok: true };
   } catch (error: unknown) {
+    // The web core's refusal, in its own words; anything else is a defect.
     if (error instanceof CloudDelegationStopError)
       return { ok: false, error: error.message };
     reportClientAppError(error);
@@ -111,6 +131,11 @@ export async function stopAllCloudDelegations(
   }
 }
 
+/**
+ * The live snapshots the window already holds for a cloud chat's delegates,
+ * read by whichever view watches it, or null for any other chat. Never
+ * starts a read (CAN-7133).
+ */
 export function heldCloudDelegationSnapshots(
   target: CloudDelegationChatTarget,
 ): ReadonlyMap<string, AgentDelegationSnapshot> | null {
@@ -118,14 +143,20 @@ export function heldCloudDelegationSnapshots(
   return scope === null ? null : store.view(scope).snapshots;
 }
 
+/** Calls `listener` whenever any cloud chat's held live state changes. */
 export function subscribeHeldCloudDelegations(
   listener: () => void,
 ): () => void {
   return store.subscribe(listener);
 }
 
+/** A cloud chat's delegates as the web core last read them. */
 export interface CloudDelegationLiveState {
   readonly snapshots: ReadonlyMap<string, AgentDelegationSnapshot>;
+  /**
+   * Per delegate, bumps whenever its lifecycle changes: its open child pages
+   * read the newest page again, as the web's do.
+   */
   readonly epochs: ReadonlyMap<string, number>;
 }
 
@@ -134,11 +165,22 @@ const NO_LIVE_STATE: CloudDelegationLiveState = {
   epochs: new Map(),
 };
 
+/**
+ * The live state of a cloud chat's delegates, as the web core reads them,
+ * while the caller is mounted; null for no target. `delegationIds` are the
+ * chat's own cards: the store keeps a delegate it read once the list stops
+ * returning it.
+ */
 export function useCloudDelegationLiveState(
   target: CloudDelegationChatTarget | null,
   delegationIds: readonly string[],
   options: {
+    /**
+     * The parent's turn is running: its agent may start a new run on a
+     * settled delegate, so the chat is read while it does.
+     */
     readonly parentActive: boolean;
+    /** Changes with the chat's transcript: a new card or turn re-reads. */
     readonly changeKey: string;
   },
 ): CloudDelegationLiveState | null {

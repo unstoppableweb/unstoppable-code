@@ -1,3 +1,9 @@
+/**
+ * Main's "Update available" checker for shared Bot copies (CAN-9529): the
+ * share reads, settings and the copy's own files behind `bot-update.ts`,
+ * and Update's writes behind `bot-update-apply.ts` (S7b). Workflow routines
+ * (CAN-9550 slice 3b) are written here too, while their option is on.
+ */
 import { createHash } from 'node:crypto';
 import { createSharedBotUpdateReporter } from '@canopy/core-runtime/node/bots/bot-home';
 import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
@@ -24,7 +30,6 @@ import {
 import { PERSON_WORKFLOW_ACTOR } from '@canopy/protocol/pipelines';
 import { firesLocally } from '../../automations/cloud-schedules';
 import {
-  markUserPipelineInstalledCopy,
   readUserPipelineMetadata,
   readUserPipelineMetadataEntries,
   type PipelineLocalMetadata,
@@ -68,7 +73,9 @@ import {
   sharedWorkflowStores,
 } from './main-bot-share-import';
 
+/** U5, the one filter: the copy's chat routines an Add or Update wrote. */
 async function listCopyRoutines(botId: BotId): Promise<CopyRoutine[]> {
+  // Loaded on use: the service's module graph imports the Bot hosts.
   const { getAutomationsService } = await import('../../automations/service');
   const { activities } = await getAutomationsService().list();
   const routines: CopyRoutine[] = [];
@@ -89,6 +96,7 @@ async function listCopyRoutines(botId: BotId): Promise<CopyRoutine[]> {
   return routines;
 }
 
+/** U6′: Bots on in Labs and the Bot active, checked at the routine's write. */
 async function routineWriteGate(botId: BotId): Promise<boolean> {
   try {
     await assertCustomBotHomeAvailable(botId);
@@ -98,6 +106,7 @@ async function routineWriteGate(botId: BotId): Promise<boolean> {
   }
 }
 
+/** U6: still this copy's chat routine, at the write. */
 function isCopyRoutine(
   botId: BotId,
   activity: { readonly action: { readonly type: string; botId?: string } },
@@ -108,6 +117,7 @@ function isCopyRoutine(
   );
 }
 
+/** The writes of a copy's own parts and of its chat routines. */
 const chatDependencies: Omit<
   SharedBotApplyDependencies,
   'listRoutines' | 'workflows' | 'provenance'
@@ -174,6 +184,7 @@ const chatDependencies: Omit<
       refused = !(await routineWriteGate(botId));
       return !refused;
     });
+    // A routine already gone is done; a refused gate or a run is not.
     return deleted.ok || (!refused && deleted.error === 'Activity not found.');
   },
   now: () => new Date(),
@@ -183,6 +194,7 @@ function textHash(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+/** What this computer records for a user workflow; throws when unreadable. */
 async function workflowMetadata(
   pipelineId: string,
 ): Promise<PipelineLocalMetadata> {
@@ -191,11 +203,13 @@ async function workflowMetadata(
   return metadata;
 }
 
+/** W5: whether `pipelineId` is stored with the text hashing to `hash`. */
 function holdsText(pipelineId: string, hash: string): boolean {
   const stored = inspectStoredPipelineDocument(pipelineId);
   return stored.kind === 'stored' && textHash(stored.rawContent) === hash;
 }
 
+/** Loaded on use, as the automations service is. */
 async function workflowWriter(): Promise<
   Pick<typeof PipelineDispatch, 'saveUserPipeline' | 'deleteUserPipeline'> & {
     readonly caller: CanopyCallerDescriptor;
@@ -208,6 +222,11 @@ async function workflowWriter(): Promise<
   return { ...dispatch, caller: AUTOMATION_PIPELINE_CALLER };
 }
 
+/**
+ * W2: the workflow of `activity` while it is `botId`'s shared workflow
+ * routine: its key's routine, still running that routine's own pipeline. A
+ * chat routine the person converted, or one they pointed elsewhere, isn't.
+ */
 function copyWorkflowId(
   botId: BotId,
   { action, sharedBotImport: key }: ScheduledActivity,
@@ -217,6 +236,7 @@ function copyWorkflowId(
   return runsWorkflow({ action }, pipelineId) ? pipelineId : undefined;
 }
 
+/** Whether a record may run the user pipeline, as the claim rule reads it. */
 function runsWorkflow(
   { action }: Pick<ScheduledActivity, 'action'>,
   pipelineId: string,
@@ -228,6 +248,7 @@ function runsWorkflow(
   );
 }
 
+/** W3: off and held here; a cloud schedule's record can't hold it. */
 function isParked(activity: ScheduledActivity): boolean {
   return (
     !activity.enabled &&
@@ -236,6 +257,7 @@ function isParked(activity: ScheduledActivity): boolean {
   );
 }
 
+/** W2: the copy's workflow routines, each with its stored text and owner. */
 async function listCopyWorkflows(botId: BotId): Promise<CopyRoutine[]> {
   const { getAutomationsService } = await import('../../automations/service');
   const routines: CopyRoutine[] = [];
@@ -271,6 +293,7 @@ async function listCopyWorkflows(botId: BotId): Promise<CopyRoutine[]> {
   return routines;
 }
 
+/** W3: turns off and holds every record that may run `pipelineId`. */
 async function parkSchedules(
   botId: BotId,
   pipelineId: string,
@@ -291,6 +314,11 @@ async function parkSchedules(
   return true;
 }
 
+/**
+ * W5: stores `rawContent` as `pipelineId` by compare-and-set on the revision
+ * read here, or anew when there is none. The stored text decides, whatever
+ * the save answered. The person's description, icon and owner stay.
+ */
 async function writeSharedWorkflowText(
   pipelineId: string,
   name: string,
@@ -299,6 +327,7 @@ async function writeSharedWorkflowText(
   const before = inspectStoredPipelineDocument(pipelineId);
   if (before.kind === 'unreadable') return false;
   if (before.kind === 'stored' && before.rawContent === rawContent) return true;
+  // W9: what a delete that died part way left; nothing lists it.
   if (
     before.kind === 'unlisted' &&
     !removeUnlistedStoredPipelineDocument(
@@ -309,7 +338,6 @@ async function writeSharedWorkflowText(
     return false;
   try {
     if (before.kind === 'stored') {
-      if (!(await markUserPipelineInstalledCopy(pipelineId))) return false;
       const { saveUserPipeline, caller } = await workflowWriter();
       const info = getStoredPipelineIndexEntry(pipelineId, 'user');
       await saveUserPipeline(
@@ -330,10 +358,13 @@ async function writeSharedWorkflowText(
       );
     } else
       await sharedWorkflowStores.savePipeline({ pipelineId, name, rawContent });
-  } catch {}
+  } catch {
+    // Read back below.
+  }
   return holdsText(pipelineId, textHash(rawContent));
 }
 
+/** CAN-9550 slice 3b: a workflow routine's writes, as the person. */
 const workflowDependencies: SharedBotWorkflowApplyDependencies = {
   clearLeftover: async (botId, sharedRoutineId, writtenHashes, wantedHash) => {
     if (!(await routineWriteGate(botId))) return false;
@@ -351,6 +382,7 @@ const workflowDependencies: SharedBotWorkflowApplyDependencies = {
       const activities = await getAutomationsService().allActivities();
       const isLeftover =
         writtenHashes.includes(hash) &&
+        // None yet when the save stopped before recording its owner.
         (metadata.owner === undefined ||
           metadata.owner === SHARED_WORKFLOW_OWNER) &&
         metadata.ownerAutomationId === undefined &&
@@ -367,6 +399,7 @@ const workflowDependencies: SharedBotWorkflowApplyDependencies = {
   install: (botId, importKey, routine) =>
     installSharedBotWorkflowRoutine(botId, importKey, routine, {
       ...sharedWorkflowStores,
+      // W5: as stored, so a document that doesn't parse is the person's too.
       readPipeline: async (pipelineId) => {
         const metadata = await workflowMetadata(pipelineId);
         const stored = inspectStoredPipelineDocument(pipelineId);
@@ -379,6 +412,7 @@ const workflowDependencies: SharedBotWorkflowApplyDependencies = {
             }
           : null;
       },
+      // W13: a schedule may still name a workflow deleted under it.
       savePipeline: async (write) => {
         if (
           (await routineWriteGate(botId)) &&
@@ -409,6 +443,8 @@ const workflowDependencies: SharedBotWorkflowApplyDependencies = {
       undefined,
       {
         sharedBotUpdate: true,
+        // W3: inside the queue, so no schedule turns on before the text is
+        // written. A run that is still starting refuses it.
         writesHeldWorkflow: async (activities, isRunning) => {
           if (holdsText(pipelineId, pipelineContentHash)) return true;
           const schedules = activities.filter((activity) =>
@@ -442,6 +478,8 @@ const workflowDependencies: SharedBotWorkflowApplyDependencies = {
       activity.id === id &&
       copyWorkflowId(botId, activity) === pipelineId &&
       (await routineWriteGate(botId));
+    // Read in the queue, as the claim rule reads it: the service leaves out
+    // a schedule whose project it can't tell.
     const authorizeBoth = async (
       activity: ScheduledActivity,
     ): Promise<boolean> => {
@@ -450,7 +488,9 @@ const workflowDependencies: SharedBotWorkflowApplyDependencies = {
       );
       return !shared && (await authorize(activity));
     };
+    // W10: the workflow goes first, so a stop leaves the routine to find.
     let deleted = await service.delete({ id, workflow: true }, authorizeBoth);
+    // Another schedule runs it: the routine goes, the workflow stays.
     if (!deleted.ok && shared)
       deleted = await service.delete({ id }, authorize);
     return (
@@ -470,11 +510,13 @@ const applyDependencies: SharedBotApplyDependencies = {
   provenance,
 };
 
+/** The copy's routines an Add wrote, by shared routine id. */
 async function readCopyRoutines(
   botId: BotId,
 ): Promise<Pick<LocalBotCopy, 'routines' | 'bothKinds'>> {
   const routines: Record<string, ProjectedRoutineFields> = {};
   const bothKinds = new Set<string>();
+  // Chat routines come first, so a workflow routine is kept over its old one.
   for (const {
     sharedRoutineId: id,
     fields,
@@ -515,6 +557,11 @@ function failureContext(error: unknown): Record<string, unknown> {
     : { kind: error instanceof Error ? error.name : typeof error };
 }
 
+/**
+ * Tells the windows when a copy's state differs from the last one main
+ * reported (`createSharedBotUpdateReporter`), so a check or a Not now in one
+ * window reaches the others.
+ */
 function withChangeNotices(
   checker: SharedBotUpdateChecker,
   notify: () => void,
@@ -531,6 +578,10 @@ function withChangeNotices(
       record(states);
       return states;
     },
+    // In-process Review (no core-daemon) reads the share into main's own
+    // reads: a newer version than the windows show reaches them, so Not now
+    // dismisses the version Review listed. With core-daemon, Review is
+    // `reviewRead`, and the daemon records it and tells the windows.
     review: async (botId) => {
       const result = await checker.review(botId);
       if (result.status === 'ready')
@@ -553,6 +604,7 @@ function withChangeNotices(
     apply: async (botId, expectedLatestContentHash) => {
       const result = await checker.apply(botId, expectedLatestContentHash);
       if (result.status === 'applied') record({ [botId]: null });
+      // An unfinished Update stays offered (rule A), even after a Not now.
       else record({ [botId]: await checker.check(botId) });
       return result;
     },
@@ -565,12 +617,18 @@ export function createMainSharedBotUpdateChecker(): SharedBotUpdateChecker {
   return withChangeNotices(createMainChecker(), notifyBotUpdatesChanged);
 }
 
+/** An opaque reader key: core-daemon only compares readers (rule R2). */
 function readerKey(account: string): string {
   return createHash('sha256').update(account, 'utf8').digest('hex');
 }
 
 const SHARE_CONTENT_HASH = /^[0-9a-f]{64}$/;
 
+/**
+ * The owner cloud transport's account (`owner.bots.share.account`, CAN-9910
+ * B4b): the signed-in account as an opaque key, or null. The credential
+ * stays here.
+ */
 export async function sharedBotShareAccountKey(): Promise<string | null> {
   const account = await currentPersonAccount();
   return account === null ? null : readerKey(account);
@@ -588,6 +646,14 @@ export type SharedBotShareReadAnswer =
       readonly login: boolean;
     };
 
+/**
+ * The owner cloud transport's one read (`owner.bots.share.read`, CAN-9910
+ * B4b): main reads, with the person's credential, the share `botId` was
+ * added from, and answers its content hash and reader key. It reads only
+ * the source the copy's own settings record, so the daemon can't have main
+ * read another share. The cloud's text never crosses; only its status.
+ * Null when `source` isn't that copy's share.
+ */
 export async function readSharedBotShareForDaemon(
   botId: BotId,
   source: SharedBotSource,
@@ -622,6 +688,7 @@ export async function readSharedBotShareForDaemon(
       login: error.code === 'missing-api-key' || error.status === 401,
     };
   }
+  // The daemon's check refuses any other hash too (rule R1).
   if (!SHARE_CONTENT_HASH.test(fetched.contentHash))
     return { outcome: 'failed', status: null, login: false };
   return {
@@ -644,12 +711,19 @@ export interface SharedBotReviewAnswer {
     | null;
 }
 
+/**
+ * Review update for core-daemon (`owner.bots.sharedUpdates.review`, CAN-9910
+ * B4b): main reads the share, with the person's credential, and answers the
+ * review and what its read found, with the reader as an opaque key. Main
+ * records none of it: the daemon's update check does.
+ */
 export async function reviewSharedBotUpdateForDaemon(
   botId: BotId,
 ): Promise<SharedBotReviewAnswer> {
   const { review, read } =
     await getMainSharedBotUpdateChecker().reviewRead(botId);
   if (read === null) return { review, read: null };
+  // `public` names a public share's reader (rule R2), never an account.
   const key = read.reader === 'public' ? null : readerKey(read.reader);
   return {
     review,
@@ -670,6 +744,12 @@ export interface SharedBotApplyAnswer {
   readonly read: SharedBotReviewAnswer['read'];
 }
 
+/**
+ * Apply update for core-daemon (`owner.bots.sharedUpdates.apply`, CAN-9910):
+ * runs the update (including main-owned routines) and returns the result plus
+ * what its read found so core-daemon updates its cache and announces
+ * `updates_changed`.
+ */
 export async function applySharedBotUpdateForDaemon(
   botId: BotId,
   expectedLatestContentHash: string,
@@ -698,6 +778,11 @@ export async function applySharedBotUpdateForDaemon(
 
 let mainChecker: SharedBotUpdateChecker | null = null;
 
+/**
+ * Main's one checker: its cache is what this computer read from the shares,
+ * so the adapter's checks and core-daemon's `owner.bots.sharedUpdates.seen`
+ * answer from the same instance (rule R3, CAN-9910 B4a).
+ */
 export function getMainSharedBotUpdateChecker(): SharedBotUpdateChecker {
   return (mainChecker ??= createMainSharedBotUpdateChecker());
 }
@@ -708,6 +793,7 @@ function createMainChecker(): SharedBotUpdateChecker {
     currentAccount: currentPersonAccount,
     fetch: fetchSharedBot,
     checkInstallable: checkSharedBotDocumentInstallable,
+    // Active custom Bots only: an archived copy is not checked.
     listBotIds: async () =>
       (await readVisibleBots())
         .filter(

@@ -6,7 +6,9 @@ import { displayVersion } from '@canopy/ui-shared/lib/display-version';
 interface PluginAlternativesProps {
   alternatives?: readonly UnifiedEntryAlternative[];
   onOpenEntryId?: (entryId: string) => void;
+  /** `plugin-detail-also-available` or a surface-specific prefix. */
   testIdPrefix: string;
+  /** Only the links, for a host that labels them itself. */
   linksOnly?: boolean;
 }
 
@@ -64,6 +66,11 @@ export function PluginVariantDifferences({
   );
 }
 
+/**
+ * "Also available from …" on a plugin page: the same app published by other
+ * catalogs, each a link to that copy's page (CAN-3653). Nothing without
+ * alternatives.
+ */
 export function PluginAlternatives({
   alternatives,
   onOpenEntryId,

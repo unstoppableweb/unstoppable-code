@@ -19,6 +19,28 @@ import {
   WEBHOOK_MANAGE_LABEL,
 } from './workflow-webhook-copy';
 
+// ---------------------------------------------------------------------------
+// The rows of Settings → Connections → Webhooks and of a workflow's Trigger
+// tab (approved UX, December 5, 2026). Two kinds of row:
+//
+// - A type row (Message webhooks, Workflow webhooks): its mark, its title
+//   and what it does, and Add on the trailing edge. Both type rows are built
+//   here so they share the mark column, spacing and the Add button.
+// - Its defined webhooks, beneath it: a compact inset group on the subtle
+//   surface, each row with a smaller unframed icon, smaller metadata and a
+//   quiet Manage. Every defined webhook uses the same Manage label, including
+//   a binding that needs review; its badge carries the state.
+//
+// Design deviation (named per DESIGN.md): Add is an `outline` compact
+// button although docs/design/buttons.md keeps `outline` for an action
+// beside a `primary` on a bare page surface, and a Settings row's secondary
+// draws as ghost (forms.md, "Row actions are ghost buttons"). On this
+// surface the approved design gives Add more emphasis than the many Manage
+// buttons beneath it, so a person scanning the section finds where to create
+// a webhook at once while each defined webhook's Manage stays quiet. Only the
+// two type rows here use it.
+// ---------------------------------------------------------------------------
+
 export type WebhookTypeKind = 'message' | 'workflow';
 
 function TypeMark({ kind }: { readonly kind: WebhookTypeKind }): JSX.Element {
@@ -54,6 +76,7 @@ export function WebhookAddButton({
   );
 }
 
+/** A webhook type: its mark, title, what it does and Add. */
 export function WebhookTypeRow({
   kind,
   title,
@@ -67,6 +90,7 @@ export function WebhookTypeRow({
   readonly description: string;
   readonly action: ReactNode;
   readonly testIdPrefix: string;
+  /** Its defined webhooks and any notice about them. */
   readonly children?: ReactNode;
 }): JSX.Element {
   return (
@@ -90,6 +114,7 @@ export function WebhookTypeRow({
   );
 }
 
+/** The inset group of a type's defined webhooks. */
 export function WebhookItems({
   testId,
   children,
@@ -98,6 +123,7 @@ export function WebhookItems({
   readonly children: ReactNode;
 }): JSX.Element {
   return (
+    // Indented under its type row's title, past the type's mark column.
     <div className="pl-8">
       <Surface
         variant="subtle"
@@ -111,6 +137,7 @@ export function WebhookItems({
   );
 }
 
+/** One defined webhook: a token or a workflow binding. */
 export function WebhookItemRow({
   kind,
   title,
@@ -124,6 +151,7 @@ export function WebhookItemRow({
 }: {
   readonly kind: 'token' | 'workflow';
   readonly title: string;
+  /** Whether the title is something the person named, for replay privacy. */
   readonly privateTitle?: boolean;
   readonly meta: string;
   readonly badge?: {
@@ -132,7 +160,9 @@ export function WebhookItemRow({
   };
   readonly onManage: () => void;
   readonly testIdPrefix: string;
+  /** The host's replay privacy classes. */
   readonly privacy: { readonly blockClassName: string };
+  /** A notice about this webhook, under it. */
   readonly children?: ReactNode;
 }): JSX.Element {
   return (

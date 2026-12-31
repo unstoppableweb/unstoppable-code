@@ -63,6 +63,10 @@ const SCOPE_AND_TRIGGER_DIMENSIONS: readonly PipelineFilterDimension[] = [
   },
 ];
 
+/**
+ * The Source, Scope and Trigger dimensions, in render order, for a host that
+ * lays the filters out itself (New Customize's filter menu).
+ */
 export function pipelineFilterDimensions(
   sources: readonly PipelineSourceBadgeKey[] = PIPELINE_FILTER_SOURCES,
 ): readonly PipelineFilterDimension[] {
@@ -97,9 +101,19 @@ export function withPipelineFilterValue(
 export interface PluginsPipelineFiltersProps {
   readonly values: PipelineFilterValues;
   readonly onChange: (values: PipelineFilterValues) => void;
+  /**
+   * The Source choices, in render order. Defaults to every source; a list
+   * that cannot contain a source (such as owned pipelines, which never
+   * include catalog templates) omits it rather than offering an empty result.
+   */
   readonly sources?: readonly PipelineSourceBadgeKey[];
 }
 
+/**
+ * Filters for the Marketplace Pipelines tab: one capsule picker per
+ * dimension, each showing its current value. Every dimension narrows
+ * pipelines only, so the host renders this on that tab alone.
+ */
 export function PluginsPipelineFilters({
   values,
   onChange,
@@ -160,6 +174,7 @@ function PipelineFilterPicker({
         aria-expanded={open}
         aria-label={`${dimension.title}: ${selected?.label ?? dimension.anyLabel}`}
       >
+        {/* A set filter takes the primary ink; Any stays in the capsule's quiet ink. */}
         <span className={selected ? 'fg-primary' : undefined}>
           {selected?.label ?? dimension.anyLabel}
         </span>

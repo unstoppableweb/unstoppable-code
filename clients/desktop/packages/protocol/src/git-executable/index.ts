@@ -1,3 +1,12 @@
+/**
+ * Pure Git executable selection and status policy. Hosts own every
+ * filesystem, process and environment read, pass the results and their OS
+ * and architecture in, and apply every effect; nothing here touches the OS.
+ * `@canopy/core-platform`'s daemon selection keeps its own precedence
+ * (recorded convergence debt, CAN-5137).
+ */
+
+/** Standard system location Linux discovery falls back to. */
 export const LINUX_SYSTEM_GIT_PATH = '/usr/bin/git';
 
 export const MAC_COMMAND_LINE_TOOLS_GIT_PATH =
@@ -13,6 +22,7 @@ export interface LinuxGitCandidate {
   source: 'login-path' | 'system';
 }
 
+/** Host path operations, so callers choose the POSIX or Windows flavor. */
 export interface GitCandidatePaths {
   join(this: void, ...parts: string[]): string;
   isAbsolute(this: void, value: string): boolean;
@@ -21,6 +31,11 @@ export interface GitCandidatePaths {
 const GIT_VERSION_RE = /\bgit version\s+\S+/i;
 const NUMERIC_GIT_VERSION_RE = /\bgit version\s+\d+\.\d+\S*/i;
 
+/**
+ * Extract the `git version X` text a probe printed, or null for non-Git
+ * output. `numeric` additionally requires an `N.N…` version, so a banner such
+ * as `git version banana` is rejected.
+ */
 export function parseGitVersion(
   output: string,
   options?: { numeric?: boolean },
@@ -29,12 +44,17 @@ export function parseGitVersion(
   return output.match(pattern)?.[0].trim() ?? null;
 }
 
+/**
+ * `--attr-source` / `GIT_ATTR_SOURCE` first shipped in Git 2.41.0. Archives of
+ * a checkout with a transforming in-tree attribute need it to stay lossless.
+ */
 export const GIT_ATTRIBUTE_SOURCE_MIN_VERSION: readonly [
   number,
   number,
   number,
 ] = [2, 41, 0];
 
+/** `[major, minor, patch]` from `git --version`, including vendor suffixes. */
 export function parseGitVersionNumbers(
   banner: string,
 ): [number, number, number] | null {
@@ -43,6 +63,7 @@ export function parseGitVersionNumbers(
   return [Number(match[1]), Number(match[2]), Number(match[3] ?? '0')];
 }
 
+/** Whether `banner`'s Git can read attributes from `GIT_ATTR_SOURCE`. */
 export function gitVersionSupportsAttributeSource(banner: string): boolean {
   const version = parseGitVersionNumbers(banner);
   if (!version) return false;
@@ -53,6 +74,11 @@ export function gitVersionSupportsAttributeSource(banner: string): boolean {
   return true;
 }
 
+/**
+ * Absolute `git` locations for each directory of a POSIX PATH value, in PATH
+ * order. Relative and empty entries resolve against the process directory, so
+ * they are never candidates; duplicates are dropped.
+ */
 function getPathGitCandidates(pathValue: string): string[] {
   const candidates = new Set<string>();
   for (const directory of pathValue.split(':')) {
@@ -63,6 +89,10 @@ function getPathGitCandidates(pathValue: string): string[] {
   return Array.from(candidates);
 }
 
+/**
+ * Linux discovery candidates: the refreshed login PATH in order, then the
+ * standard system location unless the PATH already covers it.
+ */
 export function getLinuxGitCandidates(loginPath: string): LinuxGitCandidate[] {
   const candidates = getPathGitCandidates(loginPath).map(
     (path): LinuxGitCandidate => ({ path, source: 'login-path' }),
@@ -81,6 +111,11 @@ export function isMacGitShim(candidate: string): boolean {
   );
 }
 
+/**
+ * macOS discovery candidates: each absolute login-PATH directory's `git` (not
+ * deduplicated), Command Line Tools, the selected developer directory's Git
+ * when it is absolute, then Homebrew. Apple shims are not filtered here.
+ */
 export function getMacGitCandidates(input: {
   readonly loginPath: string;
   readonly developerDir: string | null;
@@ -103,6 +138,11 @@ function isNonBlank(value: string | undefined): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/**
+ * Standard Windows install locations: `Git\cmd` and `Git\bin` under
+ * ProgramFiles, then ProgramFiles(x86), then LOCALAPPDATA's per-user and
+ * `Programs` installs. Blank bases are skipped; others are joined untrimmed.
+ */
 export function getWindowsGitCandidates(input: {
   readonly programFiles?: string;
   readonly programFilesX86?: string;
@@ -127,6 +167,7 @@ export function getWindowsGitCandidates(input: {
   return candidates;
 }
 
+/** Paths `where.exe` printed, one per line, trimmed, without blank lines. */
 export function parseWhereExeOutput(stdout: string): string[] {
   return stdout
     .split(/\r?\n/)
@@ -134,6 +175,20 @@ export function parseWhereExeOutput(stdout: string): string[] {
     .filter(Boolean);
 }
 
+/**
+ * The precedence a host applies when it detects Git:
+ * - `linux` (Linux x64 and arm64): the explicit choice, reported but never replaced
+ *   when it is broken; the revalidated earlier discovery; the refreshed login
+ *   PATH in order; then the system location. Only an explicit choice is saved.
+ * - `probe` (macOS and Windows): the saved preference, a published override,
+ *   then discovered candidates; the first valid one is saved. A saved or
+ *   published Git older than {@link GIT_ATTRIBUTE_SOURCE_MIN_VERSION} yields to
+ *   the first discovered candidate that meets it, so a stale earlier discovery
+ *   (an unlinked Homebrew keg, say) can't hold back lossless archives
+ *   (CAN-10194); it stays selected when no candidate does.
+ * - `optional` (every other platform): Git is not required; only an override
+ *   is validated.
+ */
 export type GitExecutableDetectionMode = 'linux' | 'probe' | 'optional';
 
 export function getGitExecutableDetectionMode(
@@ -159,6 +214,11 @@ export function getGitExecutableRequirement<Platform extends string>(
   };
 }
 
+/**
+ * Whether a detection request joins the one already running. Unforced
+ * requests always do; so does a forced macOS recheck, so overlapping installer
+ * checks share one probe.
+ */
 export function shouldJoinGitExecutableDetection(
   os: string,
   force: boolean,
@@ -166,6 +226,10 @@ export function shouldJoinGitExecutableDetection(
   return !force || os === 'darwin';
 }
 
+/**
+ * The Linux explicit choice: the saved selection, else an override the host
+ * did not publish from its own discovery.
+ */
 export function selectLinuxExplicitGitChoice(input: {
   readonly saved: string | null;
   readonly override: string | undefined;
@@ -177,6 +241,11 @@ export function selectLinuxExplicitGitChoice(input: {
     : null;
 }
 
+/**
+ * macOS and Windows discovery candidates in probe order: Apple and Homebrew
+ * shims are dropped on macOS, and repeats are dropped, case-insensitively on
+ * Windows.
+ */
 export function getGitExecutableProbeOrder(
   os: string,
   candidates: readonly string[],
@@ -191,6 +260,7 @@ export function getGitExecutableProbeOrder(
   });
 }
 
+/** A detection status, in the key order hosts report it. */
 export interface GitExecutableStatusShape<
   Platform extends string,
   Source extends string,
@@ -206,6 +276,7 @@ export interface GitExecutableStatusShape<
   error?: string;
 }
 
+/** Shapes a status; an empty `error` is omitted. */
 export function shapeGitExecutableStatus<
   Platform extends string,
   Source extends string,

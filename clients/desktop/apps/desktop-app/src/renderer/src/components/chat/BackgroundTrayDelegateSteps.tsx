@@ -10,6 +10,14 @@ type DelegatedAgentDisplayBlock = Extract<
   { type: 'delegated_agent_call' }
 >;
 
+/**
+ * Renders nothing. While its row is listed, reads a delegate's own
+ * transcript (as its card does) and publishes its live status for the
+ * composer's background drawer, and a logged delegate's steps from its log
+ * and live snapshot: the parent's transcript has none of the steps. A
+ * stream-backed delegate's rows come from paged child reads instead, so its
+ * row keeps showing its prompt.
+ */
 export const BackgroundTrayDelegateSteps = memo(
   function BackgroundTrayDelegateSteps({
     chatKey,
@@ -23,6 +31,7 @@ export const BackgroundTrayDelegateSteps = memo(
       () => agentSteps(transcript.subBlocks),
       [transcript.subBlocks],
     );
+    // The saved card drops a pending approval; the live snapshot keeps it.
     const status = delegateAgentStatus(transcript);
     const agentId = `managed:${block.delegationId}`;
     useEffect(() => {

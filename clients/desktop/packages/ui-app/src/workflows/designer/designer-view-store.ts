@@ -1,6 +1,7 @@
 'use client';
 
 import { create } from 'zustand';
+import { useShallow } from 'zustand/shallow';
 import type { TreeListView } from '@canopy/ui-shared/primitives';
 
 export interface DesignerViewSnapshot {
@@ -8,8 +9,11 @@ export interface DesignerViewSnapshot {
   readonly view: TreeListView;
 }
 
+/** Host-owned persistence; the store never touches a browser API. */
 export interface DesignerViewPersistence {
+  /** A missing or failed read resolves to null ("not chosen"). */
   load(key: string): Promise<DesignerViewSnapshot | null>;
+  /** Best-effort; may throw, and a throw never reverts the view. */
   save(key: string, snapshot: DesignerViewSnapshot): void;
 }
 
@@ -45,6 +49,7 @@ function isTreeListView(value: unknown): value is TreeListView {
   return value === 'tree' || value === 'list';
 }
 
+/** Reject malformed or unsupported persisted data. */
 export function sanitizeDesignerViewSnapshot(
   value: unknown,
 ): DesignerViewSnapshot | null {
@@ -60,9 +65,15 @@ function saveIfReady(key: string, state: DesignerViewKeyState): void {
   if (!adapter) return;
   try {
     adapter.save(key, { version: 1, view: state.view });
-  } catch {}
+  } catch {
+    // Persistence is host-owned; a rejected write must not break the view.
+  }
 }
 
+/**
+ * Starts hydration for key once (idempotent); a choice made before it finishes
+ * wins. A rejected or throwing load counts as null.
+ */
 export function hydrateDesignerView(
   key: string,
   adapter?: DesignerViewPersistence,
@@ -120,6 +131,11 @@ export function hydrateDesignerView(
   return hydration;
 }
 
+/**
+ * Records an explicit choice in memory at once, then saves it best-effort
+ * after hydration finishes (or immediately if no adapter is registered, in
+ * which case nothing is saved).
+ */
 export function chooseDesignerView(key: string, view: TreeListView): void {
   let updated: DesignerViewKeyState | undefined;
   useDesignerViewStore.setState((state) => {
@@ -134,6 +150,10 @@ export function chooseDesignerView(key: string, view: TreeListView): void {
   if (updated) saveIfReady(key, updated);
 }
 
+/**
+ * Copies an explicit choice (made this visit, or loaded) between workflow
+ * keys.
+ */
 export function copyDesignerViewChoice(
   fromKey: string,
   toKey: string,
@@ -157,9 +177,47 @@ export function copyDesignerViewChoice(
   if (!registeredAdapter) return;
   try {
     registeredAdapter.save(toKey, { version: 1, view });
-  } catch {}
+  } catch {
+    // A failed write never rolls back the copied in-memory choice.
+  }
 }
 
+const NO_KEY_CHOICE: {
+  readonly view: TreeListView | null;
+  readonly hydrated: boolean;
+} = { view: null, hydrated: true };
+
+/** React hook for a key's explicit choice and hydration status. */
+export function useDesignerViewChoice(key: string | null): {
+  readonly view: TreeListView | null;
+  readonly hydrated: boolean;
+} {
+  return useDesignerViewStore(
+    useShallow(
+      (
+        state,
+      ): {
+        readonly view: TreeListView | null;
+        readonly hydrated: boolean;
+      } => {
+        if (key === null) return NO_KEY_CHOICE;
+        const selected = state.keys[key] ?? EMPTY_KEY_STATE;
+        return {
+          view: selected.view,
+          hydrated: selected.hydrationStatus === 'ready',
+        };
+      },
+    ),
+  );
+}
+
+/**
+ * The view to show for a key without a choice made this visit: its saved
+ * choice, else the width default once hydrated. Null while either is still
+ * unknown, so the host draws neither view rather than the wrong one first.
+ * It returns a plain value, so finishing hydration with no change
+ * re-renders nothing.
+ */
 export function useDesignerShownView(
   key: string | null,
   widthDefault: TreeListView | null,

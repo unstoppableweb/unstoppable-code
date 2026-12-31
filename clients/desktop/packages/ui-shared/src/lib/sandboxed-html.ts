@@ -102,6 +102,7 @@ function removeMetaRefresh(content: string): string {
   return output;
 }
 
+/** Build an opaque-origin preview document with navigation and network access disabled. */
 export function buildSandboxedHtmlSrcDoc(content: string): string {
   const body = removeMetaRefresh(content)
     .replace(LEADING_DOCTYPE_PATTERN, '')

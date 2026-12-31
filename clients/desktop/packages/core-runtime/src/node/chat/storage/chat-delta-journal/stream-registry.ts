@@ -1,5 +1,7 @@
+/** Checkpointed stream metadata mechanics. No backend policy lives here. */
 import { createHash } from 'node:crypto';
 import type { Dirent } from 'node:fs';
+import { mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   TranscriptStreamCatalogSchema,
@@ -14,15 +16,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { type ChatTranscriptRowCodec } from '../chat-scope-file-codec';
 import { readCompleteTranscriptRows } from '../chat-transcript-log';
-import {
-  mkdir,
-  open,
-  readdir,
-  rename,
-  rethrowConfinementError,
-  rm,
-  stat,
-} from '../confined-fs';
 import { fsyncDirectory } from '../directory-sync';
 import {
   recordChatStorageFileSync,
@@ -100,6 +93,12 @@ export class UnknownTranscriptStreamError extends Error {
   public override readonly name = 'UnknownTranscriptStreamError';
 }
 
+/**
+ * A child log's length, row count and committed digest. The length counts
+ * stored bytes. The digest is over the stored bytes for every other scope;
+ * for a sealed scope's `codec` it is over each row's JSON and its newline,
+ * which a writer can know before it seals the row, and every row is opened.
+ */
 export async function streamLogIdentity(
   path: string,
   codec?: ChatTranscriptRowCodec,
@@ -119,6 +118,7 @@ export async function streamLogIdentity(
       rows += 1;
       bytes = row.end;
     }
+    // An incomplete tail fails the read, so every byte is a whole row.
     return { bytes, sha256: hash.digest('hex'), rows, terminated: true };
   }
   const handle = await open(path, 'r');
@@ -151,6 +151,7 @@ export async function streamLogIdentity(
   };
 }
 
+/** Validate one registered target without traversing unrelated children. */
 export async function validateStreamTarget(
   root: string,
   catalog: TranscriptStreamCatalog,
@@ -192,7 +193,6 @@ export async function validateStreamTarget(
   try {
     logSize = (await stat(paths.log)).size;
   } catch (error) {
-    rethrowConfinementError(error);
     return integrity('Missing known stream log', error);
   }
   if (
@@ -216,7 +216,6 @@ export async function validateStreamTarget(
         streamLogCodec(root, target.chatId, entry.streamKey),
       );
     } catch (error) {
-      rethrowConfinementError(error);
       return integrity('Invalid stream log', error);
     }
     if (
@@ -235,6 +234,7 @@ export async function validateStreamTarget(
   return descriptor;
 }
 
+/** Authoritative registry load; the locator is disposable and rebuilt if stale. */
 export async function loadStreamRegistry(
   root: string,
   parentChatId: string,
@@ -248,6 +248,7 @@ export async function loadStreamRegistry(
   const expected = deriveStreamRegistryIndex(registry);
   let matches = false;
   try {
+    // The locator is derived, so one that fails to authenticate is rewritten.
     const existing = await optionalRead(root, paths.index);
     matches =
       existing !== undefined &&
@@ -290,6 +291,7 @@ export function createEmptyStreamDescriptor(
   });
 }
 
+/** Journal-order compare-and-set; settlement identity is immutable. */
 export function applyStreamDescriptorUpdate(
   descriptor: TranscriptStreamDescriptor,
   update: TranscriptStreamDescriptorUpdate,
@@ -349,6 +351,7 @@ export function encodeStreamCatalog(catalog: TranscriptStreamCatalog): Buffer {
   return Buffer.from(JSON.stringify(parsed), 'utf8');
 }
 
+/** Write and sync a named staged file; callers can publish in marker order. */
 export async function stageStreamMetadata(
   path: string,
   bytes: Buffer,
@@ -367,6 +370,7 @@ export async function stageStreamMetadata(
   return staged;
 }
 
+/** Atomic authoritative publication, including a directory durability fence. */
 export async function publishStagedStreamMetadata(
   staged: string,
   path: string,
@@ -383,6 +387,13 @@ export async function publishStreamMetadata(
   await publishStagedStreamMetadata(staged, path);
 }
 
+/** Validate a catalog-rooted checkpoint without treating missing authority as empty. */
+/**
+ * Checkpointed format 4 only, where the indexes are complete: a compatibility
+ * transaction that deleted a parent leaves its catalog entry and tree behind.
+ * Drop the entry, then remove every delegation tree no indexed chat owns, which
+ * also sweeps trees an interrupted earlier prune left unnamed.
+ */
 export async function pruneStreamCatalog(
   root: string,
   indexedChatIds: ReadonlySet<string>,
@@ -452,7 +463,6 @@ export async function validateStreamClosure(
       try {
         logSize = (await stat(paths.log)).size;
       } catch (error) {
-        rethrowConfinementError(error);
         return integrity('Missing known stream descriptor or log', error);
       }
       if (!descriptorBytes) integrity('Missing known stream descriptor or log');
@@ -479,7 +489,6 @@ export async function validateStreamClosure(
             streamLogCodec(root, parentChatId, entry.streamKey),
           );
         } catch (error) {
-          rethrowConfinementError(error);
           return integrity('Invalid stream log', error);
         }
         if (

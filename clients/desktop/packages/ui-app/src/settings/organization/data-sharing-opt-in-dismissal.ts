@@ -1,18 +1,40 @@
 'use client';
 
+/**
+ * Client-side dismissal for the web data-sharing opt-in hints (CAN-3383).
+ *
+ * A dismissal is keyed by the viewer, the organization, and the feature, so
+ * two accounts sharing one browser never inherit each other's choice, and
+ * dismissing the feed hint in one organization says nothing about another
+ * organization or feature.
+ *
+ * Everything here is best-effort. Storage access is wrapped in `try/catch`
+ * (private mode and sandboxed frames throw) and an unreadable store reads as
+ * "not dismissed": hiding a hint the viewer never dismissed is the risky
+ * direction. A failed write leaves the hint visible, so it never pretends
+ * the dismissal was saved.
+ *
+ * The store is a factory with injectable storage and event target so tests
+ * can exercise failures, cross-account isolation, and cross-tab updates
+ * without depending on a real browser store.
+ */
+
 import { useCallback, useSyncExternalStore } from 'react';
 import type { DataSharingOptInFeature } from '@canopy/protocol';
 
+/** The minimal `Storage` surface this module needs. */
 export interface DataSharingOptInDismissalStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
 }
 
+/** The part of a `StorageEvent` this module reads. */
 export interface DataSharingOptInStorageEvent {
   key: string | null;
 }
 
+/** The minimal event surface used for cross-tab `storage` notifications. */
 export interface DataSharingOptInDismissalEventTarget {
   addEventListener(
     type: 'storage',
@@ -24,6 +46,7 @@ export interface DataSharingOptInDismissalEventTarget {
   ): void;
 }
 
+/** Who dismissed which hint where. Identifiers are external UUIDs. */
 export interface DataSharingOptInDismissalIdentity {
   viewerUserId: string;
   organizationId: string;
@@ -35,6 +58,7 @@ export const DATA_SHARING_OPT_IN_DISMISSED_KEY_PREFIX =
 
 const DISMISSED_MARKER = '1';
 
+/** The `localStorage` key holding one viewer's dismissal of one hint. */
 export function dataSharingOptInDismissedKey(
   identity: DataSharingOptInDismissalIdentity,
 ): string {
@@ -51,7 +75,9 @@ export interface DataSharingOptInDismissalStore {
   dismiss: (identity: DataSharingOptInDismissalIdentity) => void;
   restore: (identity: DataSharingOptInDismissalIdentity) => void;
   subscribe: (listener: () => void) => () => void;
+  /** Cached client snapshot; stable until a write or storage event. */
   getSnapshot: (identity: DataSharingOptInDismissalIdentity) => boolean;
+  /** Server snapshot: never dismissed, so SSR and hydration agree. */
   getServerSnapshot: () => boolean;
 }
 
@@ -98,6 +124,8 @@ export function createDataSharingOptInDismissalStore({
     notify();
   };
 
+  // Another tab wrote (or cleared) storage. `key === null` means the whole
+  // store was cleared; anything outside this module's prefix is ignored.
   const handleStorageEvent = (event: DataSharingOptInStorageEvent): void => {
     if (event.key === null) {
       invalidate(null);
@@ -122,7 +150,9 @@ export function createDataSharingOptInDismissalStore({
           storage.removeItem(key);
         }
       }
-    } catch {}
+    } catch {
+      // Quota or disabled storage leaves the hint visible.
+    }
     invalidate(key);
   };
 
@@ -175,12 +205,18 @@ function browserEventTarget(): DataSharingOptInDismissalEventTarget | null {
   return window;
 }
 
+/** The page-wide store backed by `window.localStorage`. */
 export const dataSharingOptInDismissalStore: DataSharingOptInDismissalStore =
   createDataSharingOptInDismissalStore({
     getStorage: browserStorage,
     getEventTarget: browserEventTarget,
   });
 
+/**
+ * Whether this viewer dismissed this hint, plus a dismiss callback. Reads
+ * through `useSyncExternalStore` so a dismissal in another mounted hint, or in
+ * another tab, hides this one too, and the server render matches hydration.
+ */
 export function useDataSharingOptInDismissal(
   identity: DataSharingOptInDismissalIdentity,
   store: DataSharingOptInDismissalStore = dataSharingOptInDismissalStore,

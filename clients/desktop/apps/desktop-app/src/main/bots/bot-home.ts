@@ -1,4 +1,11 @@
-export { BotHomeUnavailableError } from '@canopy/core-runtime/node/bots/bot-home';
+/**
+ * Pure re-export compatibility shim for Electron main callers (CAN-9910).
+ */
+export {
+  BotHomeUnavailableError,
+  type BotHomeAvailabilityOptions,
+  type BotShareRecordOptions,
+} from '@canopy/core-runtime/node/bots/bot-home';
 export {
   assertBotTurnHomeAvailable,
   assertCustomBotHomeAvailable,
@@ -13,4 +20,5 @@ export {
   guardCustomBotStorage,
   readBotInstructions,
   saveBotInstructions,
+  scaffoldNewBotHome,
 } from './bot-services-runtime';

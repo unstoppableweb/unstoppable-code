@@ -1,3 +1,15 @@
+/**
+ * The shared Bot document (CAN-9523): what a Bot share link carries from its
+ * creator to the people who add a copy. It is the wire boundary between the
+ * desktop and the server, so its invariants are enforced here once rather
+ * than per consumer, like `validateSharedAgentDocument`.
+ *
+ * Only these parts travel: name, description, glyph, instructions, plugin
+ * refs and routines. Memory, chats, files, logins, keys, tokens, MCP
+ * credentials, project pins, sidebar flags and retention never do; the
+ * validator refuses any other field instead of dropping it, so a builder bug
+ * cannot ship one silently.
+ */
 import { AGENT_MODEL_ID_PREFIX, parseAgentRouteModelId } from '../agents';
 import type { BotGlyph } from '../bot-glyph';
 import {
@@ -31,16 +43,24 @@ import {
 
 export const SHARED_BOT_DOCUMENT_VERSION = 1;
 export const SHARED_BOT_MAX_ROUTINES = 20;
+/** Longest routine id: the source automation's id (a UUID today). */
 export const SHARED_BOT_MAX_ROUTINE_ID_LENGTH = 128;
+/**
+ * Whole-document bound in UTF-8 bytes: 200,000 characters of instructions
+ * (up to 800 KB) plus the routines' prompts and workflows.
+ */
 export const SHARED_BOT_MAX_BYTES = 2 * PIPELINE_PACKAGE_MAX_FILE_BYTES;
 
+/** Most input names a shared workflow routine carries (CAN-9550). */
 export const SHARED_BOT_MAX_WORKFLOW_INPUT_NAMES = 64;
 const SHARED_BOT_MAX_INPUT_NAME_LENGTH = 128;
 const INPUT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 
 export const SHARED_BOT_TOO_LARGE_ERROR = `Shared Bot document exceeds ${SHARED_BOT_MAX_BYTES} bytes.`;
+// Fixed text: a shape refusal never names the key or value it found.
 const WORKFLOW_ACTION_ERROR = 'Routine workflow is invalid.';
 
+/** A chat routine: the Bot gets this prompt on schedule. */
 export interface SharedBotChatRoutineAction {
   kind: 'chat';
   prompt: string;
@@ -49,17 +69,26 @@ export interface SharedBotChatRoutineAction {
   plugins: ShareablePluginRef[];
 }
 
+/**
+ * A workflow routine (CAN-9550): the workflow's text travels inline with its
+ * hash. The values of the inputs the creator set never travel, only their
+ * names (sorted, never `bot_id`, which the copy sets to its own id). Whether
+ * one can run on a copy is `checkSharedBotWorkflowRoutine`'s call, through
+ * `checkSharedBotDocumentInstallable`.
+ */
 export interface SharedBotWorkflowRoutineAction {
   kind: 'workflow';
   pipeline: {
     source: 'inline';
     rawPipeline: string;
+    /** Lowercase hex SHA-256 of `rawPipeline`'s UTF-8 bytes. */
     pipelineContentHash: string;
   };
   inputNames: string[];
 }
 
 export interface SharedBotRoutine {
+  /** Source automation id, stable across versions of the share. */
   id: string;
   name: string;
   schedule: SharedAutomationCronTrigger;
@@ -70,6 +99,7 @@ export type SharedWorkflowRoutine = SharedBotRoutine & {
   action: SharedBotWorkflowRoutineAction;
 };
 
+/** CAN-9550: the one split of a shared Bot's routines, for every dialog. */
 export function isSharedWorkflowRoutine(
   routine: SharedBotRoutine,
 ): routine is SharedWorkflowRoutine {
@@ -78,11 +108,13 @@ export function isSharedWorkflowRoutine(
 
 export interface SharedBotDocument {
   version: typeof SHARED_BOT_DOCUMENT_VERSION;
+  /** The creator's Bot id; a copy gets its own. */
   id: string;
   name: string;
   description: string | null;
   glyph: BotGlyph;
   instructions: string;
+  /** Each plugin may name the commit the sharer had (CAN-9546). */
   plugins: PinnedShareablePluginRef[];
   routines: SharedBotRoutine[];
 }
@@ -154,6 +186,10 @@ function validatePlugins(
   for (const item of raw) {
     let ref: PinnedShareablePluginRef;
     try {
+      // Rebuilt through normalization so unknown fields on a structurally
+      // valid ref (tokens, local paths) are stripped, not stored. The Bot's
+      // own list keeps each plugin's reviewed commit (CAN-9546); a routine's
+      // never installs anything, so it carries none.
       ref =
         context === 'Bot'
           ? normalizePinnedShareablePluginRef(item)
@@ -168,6 +204,7 @@ function validatePlugins(
     keys.add(key);
     plugins.push({ key, ref });
   }
+  // Sorted by key: plugin order means nothing, so it never changes a hash.
   plugins.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   return { ok: true, value: plugins.map(({ ref }) => ref) };
 }
@@ -194,7 +231,13 @@ function validateRoutineAction(
       plugins: plugins.value,
     });
     if (!fields.ok) return fields;
+    // Rule A: a routine runs on a fresh copy with only what the document
+    // carries. Adding a Bot has no binding step, so each reference the
+    // shared-automation installer binds on the recipient's computer is
+    // refused here instead.
     const references = fields.value.promptReferences ?? [];
+    // Files never travel: a workspace or repository file mention would name
+    // a file the copy does not have.
     if (references.some((ref) => ref.kind === 'file')) {
       return {
         ok: false,
@@ -202,6 +245,8 @@ function validateRoutineAction(
           'Routine prompt references a file, which cannot be shared with a Bot.',
       };
     }
+    // A mention resolves only to a plugin; a skill mention fails at run time.
+    // Skills stay allowed in the routine's plugins.
     if (
       references.some(
         (ref) =>
@@ -216,6 +261,11 @@ function validateRoutineAction(
           "Routine prompt mentions a skill, which a routine can't load. Remove the mention; the skill can stay in the routine's plugins.",
       };
     }
+    // An Agent route needs a local Agent the installer would bind, and the
+    // share does not carry the Agent. The run path trims the model before it
+    // reads a route (`namedAutomationModel`), so the same trimmed value is
+    // checked here: a route (`parseAgentRouteModelId`) or a bare Agent model
+    // id both run through an Agent.
     const model = fields.value.modelConfig?.model?.trim();
     if (
       fields.value.modelConfig?.agent !== undefined ||
@@ -249,6 +299,7 @@ function validateRoutineAction(
   };
 }
 
+/** The closed shape of a workflow routine's action; bounds before work. */
 function validateWorkflowAction(
   value: Record<string, unknown>,
 ): Part<SharedBotWorkflowRoutineAction> {
@@ -274,6 +325,7 @@ function validateWorkflowAction(
       typeof name !== 'string' ||
       name.length > SHARED_BOT_MAX_INPUT_NAME_LENGTH ||
       !INPUT_NAME_PATTERN.test(name) ||
+      // Sorted and distinct, so one set of names has one form and hash.
       (previous !== null && name <= previous)
     )
       return invalid;
@@ -356,6 +408,15 @@ function validateRoutines(value: unknown): Part<SharedBotRoutine[]> {
   return { ok: true, value: routines };
 }
 
+/**
+ * Validates an untrusted value as a {@link SharedBotDocument} and rebuilds it
+ * from the checked fields. Returns a result rather than throwing so routes
+ * and the import flow can show the reason.
+ *
+ * This is the shape check only, for synchronous callers such as a preview.
+ * It is not the install gate: accepting or installing a document goes
+ * through `checkSharedBotDocumentInstallable` in `@canopy/pipeline-interop`.
+ */
 export function validateSharedBotDocument(
   value: unknown,
 ): SharedBotValidationResult {
@@ -426,9 +487,27 @@ export function validateSharedBotDocument(
   return { ok: true, document };
 }
 
+/**
+ * The shared Bot reader version a client reads (CAN-9947). A reader sends
+ * it in {@link SHARED_BOT_READER_VERSION_HEADER}; a read without it is
+ * version 1, which is every client before CAN-9947.
+ * - 1: no image glyphs. Its parse is strict, so an image would refuse the
+ *   whole share.
+ * - 2: image glyphs that pass `isValidBotImageGlyph`.
+ * - 3: plugin refs pinned to a commit (CAN-9546). An older reader strips
+ *   the field, so it is served the document without it, with that hash.
+ *
+ * Any change to which glyphs a reader accepts, a tighter image check
+ * included, needs a new version, and the server must then keep serving
+ * older versions by the check they read with.
+ */
 export const SHARED_BOT_READER_VERSION = 3;
 export const SHARED_BOT_READER_VERSION_HEADER = 'X-Shared-Bot-Reader-Version';
 
+/**
+ * The reader version a request asked for: a plain decimal integer of at
+ * least 1, capped at this build's version. Anything else is version 1.
+ */
 export function parseSharedBotReaderVersion(value: string | null): number {
   if (value === null || !/^[1-9][0-9]{0,8}$/.test(value)) return 1;
   return Math.min(Number(value), SHARED_BOT_READER_VERSION);
@@ -438,6 +517,17 @@ export type SharedBotReadResult =
   | { ok: true; document: SharedBotDocument; projected: boolean }
   | { ok: false; error: string };
 
+/**
+ * A stored document as a reader of `readerVersion` may read it (CAN-9947).
+ * An image glyph is the default mark for a version 1 reader, and for any
+ * reader once it no longer passes the image check (read soft, like a stored
+ * local image). `projected` is true when the glyph was replaced, so the
+ * stored document's hash no longer applies to the result.
+ *
+ * A workflow routine (CAN-9550) is never left out for an older reader: each
+ * app that can't add one refuses the whole Bot with its own words before
+ * any write, while it shows any refusal by the server as "Try again".
+ */
 export function readSharedBotDocumentFor(
   value: unknown,
   readerVersion: number,
@@ -464,6 +554,7 @@ export function readSharedBotDocumentFor(
   return result.ok ? { ...result, projected } : result;
 }
 
+/** Whether a stored Bot names a plugin at a commit (CAN-9546). */
 export function hasPinnedPlugin(
   value: unknown,
 ): value is Record<string, unknown> & { plugins: unknown[] } {
@@ -481,16 +572,27 @@ function unpinned(ref: unknown): unknown {
   );
 }
 
+/** Non-throwing type guard for {@link SharedBotDocument}. */
 export function isSharedBotDocument(
   value: unknown,
 ): value is SharedBotDocument {
   return validateSharedBotDocument(value).ok;
 }
 
+/**
+ * Canonical bytes of the whole document (sorted keys), hashed by the server
+ * to detect a newer version. Pass a validated document.
+ */
 export function serializeSharedBotForHash(doc: SharedBotDocument): string {
   return stableStringify(doc);
 }
 
+/**
+ * Canonical bytes of each part an installed copy tracks, hashed by callers
+ * to tell which parts changed upstream or were edited locally. `identity`
+ * is the description and glyph; the name is left out so a local rename is
+ * never an edit of identity. `routines` is keyed by routine id.
+ */
 export interface SharedBotPartKeys {
   identity: string;
   instructions: string;
@@ -498,6 +600,7 @@ export interface SharedBotPartKeys {
   routines: Record<string, string>;
 }
 
+/** See {@link SharedBotPartKeys}. Pass a validated document. */
 export function serializeSharedBotParts(
   doc: SharedBotDocument,
 ): SharedBotPartKeys {

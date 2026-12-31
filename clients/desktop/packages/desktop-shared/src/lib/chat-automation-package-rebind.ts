@@ -1,3 +1,20 @@
+/**
+ * A chat automation's capability package as the package its converted
+ * workflow needs (CAN-6455 follow-up, phase 01).
+ *
+ * A chat automation's package binds its skills and plugins to the chat
+ * action (`automation/action`) and is keyed to the shared document. Once
+ * converted, the automation runs the converter's workflow, whose `chat` job's
+ * `send` step creates the chat. A shared workflow's package binds to its real
+ * steps and is keyed to the workflow YAML, so the desktop verifies it against
+ * the bundled workflow and gives the send step the resources bound to it.
+ *
+ * The rebound package keeps every resource and file tree as it is (so the
+ * stored files can be reused), moves the action binding to `chat/send`, keys
+ * the manifest to the converted YAML and recomputes the fingerprint. A
+ * package that holds anything a chat action's package can't (a packaged
+ * pipeline, a definition, a binding to another step) is refused.
+ */
 import {
   computePipelinePackageDigest,
   isCapabilityPackageManifest,
@@ -10,10 +27,13 @@ import {
 import { hashPipelineDocumentYaml } from './automation-share/pipeline-document';
 import { CHAT_AUTOMATION_JOB } from './chat-automation-conversion';
 
+/** The binding a chat automation's package uses for its action. */
 const ACTION_JOB = 'automation';
 const ACTION_STEP = 'action';
+/** The converter's send step (`STEP.send` in the converter). */
 const SEND_STEP = 'send';
 
+/** Resource kinds a chat action's package carries: skills and plugin parts. */
 const CHAT_RESOURCE_KINDS: ReadonlySet<PipelinePackageResource['kind']> =
   new Set([
     'standalone_skill',
@@ -23,10 +43,15 @@ const CHAT_RESOURCE_KINDS: ReadonlySet<PipelinePackageResource['kind']> =
   ]);
 
 export type ChatAutomationPackageRebindRefusal =
+  /** The manifest isn't a valid package manifest. */
   | 'invalid_manifest'
+  /** A resource a chat action's package doesn't carry, such as a pipeline. */
   | 'unsupported_resource'
+  /** A binding, requirement or note on something other than the action. */
   | 'unexpected_binding'
+  /** The converted workflow couldn't be hashed. */
   | 'unhashable_pipeline'
+  /** The rebound manifest didn't validate. */
   | 'invalid_rebound_manifest';
 
 export type ChatAutomationPackageRebind =
@@ -52,6 +77,7 @@ function isActionStep(step: { jobId: string; stepId: string }): boolean {
   return step.jobId === ACTION_JOB && step.stepId === ACTION_STEP;
 }
 
+/** `steps` on the action, as the send step; `null` when one is elsewhere. */
 function sendSteps(
   steps: ReadonlyArray<{ jobId: string; stepId: string }>,
 ): Array<{ jobId: string; stepId: string }> | null {
@@ -61,10 +87,16 @@ function sendSteps(
     : [];
 }
 
+/** Each id once, in first-seen order. */
 function unique(ids: readonly string[]): string[] {
   return Array.from(new Set(ids));
 }
 
+/**
+ * The package `manifest` (a chat automation's) as the package the workflow
+ * `convertedPipelineYaml` needs, with its fingerprint. Pure: the same inputs
+ * always give the same manifest and fingerprint.
+ */
 export async function rebindChatAutomationPackage(
   manifest: unknown,
   convertedPipelineYaml: string,

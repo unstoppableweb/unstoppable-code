@@ -4,6 +4,10 @@ import { BOT_PAUSE_COPY, BotPausedNotice } from '@canopy/ui-app/bots';
 import { isRemoteWindow } from '@/client/relay-call';
 import { useBotPauseStore } from '@/stores/botPauseStore';
 
+/**
+ * CAN-10682: in a paused Bot's settings, "Paused" with Resume (and Try
+ * again for a pause that didn't finish). Nothing while the Bot runs.
+ */
 export function DesktopBotPausedNotice({
   botId,
 }: {

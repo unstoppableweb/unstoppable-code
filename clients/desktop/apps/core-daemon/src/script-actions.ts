@@ -136,6 +136,10 @@ export interface DaemonScriptActionsModuleOptions {
   readonly watch?: boolean;
 }
 
+/**
+ * Composes `core.scriptActions.*` for `core-daemon` (CAN-9910): sole writer and
+ * scanner of `<data>/workspaces/{id}/script-actions.json` and `<data>/script-aliases.json`.
+ */
 export function createDaemonScriptActionsModule(
   options: DaemonScriptActionsModuleOptions,
 ): RuntimeModule {

@@ -1,4 +1,3 @@
-import { TURN_MCP_GRANT_HEADER } from '@canopy/protocol/canopy-core';
 import {
   request as httpRequest,
   type IncomingMessage,
@@ -23,11 +22,12 @@ import type {
   McpUpstreamAuthorization,
 } from '@canopy/core-runtime/node/mcp-auth';
 import { createCopilotCapabilitySnapshot } from '@canopy/copilot-recipient/capability-snapshot';
-import { mcpPermissionRefusalText } from '@canopy/protocol/auth-recovery';
+import { classifyMcpAuthFailure } from '@canopy/execution-engine/agent-failures';
 import {
   CanopyCloudClientError,
   resolveCanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
+import { clearAuthFailureToolNameCache } from '../lib/auth-failure-event';
 import { logMainProcessError } from '../lib/main-process-logging';
 import {
   registerAccountMcpRouteStatus,
@@ -43,16 +43,21 @@ import {
   writeJson,
 } from './integration-http';
 import {
+  clearPendingAuthFailures,
+  recordPendingMcpAuthFailure,
+} from './pending-auth-failures';
+import {
   PendingToolLists,
   notifyToolListFailure,
   relayToolList,
   toolListRequest,
   type McpProxiedToolListTransform,
   type ToolListRequest,
-} from '@canopy/execution-engine/node/codex-runtime/tool-list-relay';
+} from './tool-list-relay';
 
-export type { McpProxiedToolListTransform } from '@canopy/execution-engine/node/codex-runtime/tool-list-relay';
+export type { McpProxiedToolListTransform } from './tool-list-relay';
 
+/** A route as the connection service stores it (CAN-4126): a credential reference, never an OAuth definition or token. */
 export interface AgentMcpRoute {
   routeId: string;
   sessionId: string | null;
@@ -65,32 +70,41 @@ export interface AgentMcpRoute {
   authSupplier?: 'oauth' | 'canopy-cloud';
   reauthRequired?: boolean;
   oauthRequired?: boolean;
+  /** Owner-minted reference; present exactly when the route authenticates with MCP OAuth. */
   credential?: McpCredentialRef;
+  /** Delegated routes must never forward without their live parent gate. */
   requireToolCallGate?: boolean;
-  explainsRefusals?: true;
 }
 export interface AgentMcpRouteRegistration extends Omit<
   AgentMcpRoute,
   'routeId' | 'reauthRequired'
 > {
-  pinAccount?: true;
   routeKey?: string;
+  /**
+   * The host-neutral key the capability snapshot names a plugin server's
+   * route by (CAN-6168); `routeKey` names it otherwise.
+   */
   snapshotKey?: string;
 }
 
 interface InternalMcpProxyRoute extends AgentMcpRoute {
-  pinnedGrant?: number;
-  pinnedAccount?: string;
   routeKey?: string;
   snapshotKey?: string;
   parsedUpstream: URL;
 }
 
+/**
+ * Execution-time gate a session installs for the proxied plugin and
+ * standalone MCP routes it owns. Consulted for every `tools/call` before it
+ * is forwarded upstream; `false` answers the call with a denial instead, and
+ * a refusal answers it with the refusal's text.
+ */
 export type McpProxiedToolCallGate = (call: {
   proxyUrl: string;
   tool: string;
   args: Record<string, unknown>;
   requestId?: string;
+  /** False only after the proxy conclusively refused to forward this POST. */
   mayHaveDispatched?: () => boolean;
 }) => Promise<boolean | { readonly refusal: string }>;
 
@@ -98,15 +112,28 @@ export type McpProxiedToolCallTransform = (call: {
   proxyUrl: string;
   tool: string;
   args: Record<string, unknown>;
+  /**
+   * For tool_search on an account route: each tool the hosted proxy grants,
+   * keyed to its current declaration (see `mcpToolDeclarationKey`).
+   */
   visibleTools?: ReadonlyMap<string, string>;
+  /** The route's current grant generation, for an OAuth route. */
   grant?: number;
+  /**
+   * Asked before a search contacts the route's upstream: the session's
+   * availability, consent and permission checks run, and a throw refuses the
+   * search without contacting it. The translation returned is ignored.
+   */
   preflight?: boolean;
 }) => McpToolCallTranslation | Promise<McpToolCallTranslation>;
 
 export interface AgentMcpConnectionsOptions {
+  /** The transport's URL for a route; throws `Error('MCP proxy is not started.')` while stopped. */
   readonly proxyUrl: (routeId: string) => string;
+  /** True while the transport listens. */
   readonly listening: () => boolean;
   readonly credentials: McpConnectionCredentials;
+  readonly detachedPostTimeoutMs?: number;
 }
 
 const SAFE_FORWARD_HEADERS = new Set([
@@ -127,80 +154,6 @@ const SAFE_RESPONSE_HEADERS = new Set([
   'www-authenticate',
 ]);
 
-type ToolCallId = string | number;
-
-function toolCallIdOf(
-  req: IncomingMessage,
-  body: string | null,
-): (() => ToolCallId | undefined) | undefined {
-  const accept = getHeaderValue(req.headers, 'accept') ?? '';
-  if (
-    req.method !== 'POST' ||
-    !accept.includes('application/json') ||
-    !accept.includes('text/event-stream')
-  )
-    return undefined;
-  const chunks: Buffer[] = body === null ? [] : [Buffer.from(body)];
-  let size = 0;
-  if (body === null)
-    req.on('data', (chunk: Buffer): void => {
-      size += chunk.length;
-      if (size <= MAX_REQUEST_BODY_BYTES) chunks.push(chunk);
-      else chunks.length = 0;
-    });
-  return () => {
-    try {
-      const call: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      return isRecord(call) &&
-        call.method === 'tools/call' &&
-        (typeof call.id === 'string' || typeof call.id === 'number')
-        ? call.id
-        : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-}
-
-const REFUSAL_BODY_MAX_BYTES = 16 * 1024;
-const REFUSAL_BODY_MS = 5_000;
-
-async function answerRefusedToolCall(
-  upstream: IncomingMessage,
-  res: ServerResponse,
-  { displayName }: AgentMcpRoute,
-  id: ToolCallId,
-): Promise<void> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  const cut = setTimeout(() => upstream.destroy(), REFUSAL_BODY_MS);
-  try {
-    for await (const chunk of upstream) {
-      if (!Buffer.isBuffer(chunk)) continue;
-      size += chunk.length;
-      if (size > REFUSAL_BODY_MAX_BYTES) break;
-      chunks.push(chunk);
-    }
-  } catch (error) {
-    logMainProcessError("An MCP server's refusal could not be read", error);
-  } finally {
-    clearTimeout(cut);
-  }
-  if (res.destroyed) return;
-  const said = Buffer.concat(chunks).toString('utf8').trim();
-  const refused = mcpPermissionRefusalText(displayName);
-  writeJson(res, 200, {
-    jsonrpc: '2.0',
-    id,
-    result: {
-      content: [
-        { type: 'text', text: said ? `${refused}\n\n${said}` : refused },
-      ],
-      isError: true,
-    },
-  });
-}
-
 function createProxyRouteId(): string {
   return randomBytes(16).toString('base64url');
 }
@@ -211,24 +164,38 @@ const ACCOUNT_TEARDOWN_MS = 2_000;
 const ACCOUNT_LIST_MAX_PAGES = 100;
 const ACCOUNT_LIST_MAX_BYTES = 8 * 1024 * 1024;
 
+/** What a route's upstream lists now, before search reveals its catalog. */
 type AccountRouteAccess =
   | {
       readonly kind: 'allowed';
+      /** Each granted tool's declaration key, as the current grant lists it. */
       readonly tools: ReadonlyMap<string, string>;
+      /** On an account route: the account the listing ran as. */
       readonly account?: {
         readonly apiKey: string;
         readonly baseUrl: string;
       };
     }
   | { readonly kind: 'signed-out' }
+  /** The upstream's rate limit refused the listing. */
   | { readonly kind: 'rate-limited'; readonly retryAfter?: string }
+  /** The upstream refused the route's credential (an OAuth route). */
   | { readonly kind: 'unauthorized' }
+  /**
+   * The hosted proxy asks for the connector to be reconnected: its answer,
+   * with any guidance it carries, is the search's answer.
+   */
   | { readonly kind: 'reconnect'; readonly answer: Record<string, unknown> }
   | { readonly kind: 'refused' };
 
+/**
+ * Upstream listings search may run at once, per route and in this process:
+ * each buffers bounded pages, but nothing else bounds how many run.
+ */
 const MAX_ROUTE_LISTINGS = 2;
 const MAX_TOTAL_LISTINGS = 8;
 
+/** A held listing slot; the listing that takes it releases it at teardown. */
 interface ListingSlot {
   readonly release: () => void;
   taken: boolean;
@@ -257,19 +224,29 @@ class ListingSlots {
   }
 }
 
+/** One bounded listing of a route's upstream, with the headers it was given. */
 type RouteListing =
   | { readonly kind: 'listed'; readonly tools: ReadonlyMap<string, string> }
   | { readonly kind: 'rate-limited'; readonly retryAfter?: string }
+  /** A 401, with its JSON body when it had one. */
   | { readonly kind: 'unauthorized'; readonly answer?: Record<string, unknown> }
   | { readonly kind: 'refused' };
 
+/** The abort reason of a search its caller cancelled over MCP. */
 const SEARCH_CANCELLED = 'cancelled';
 
+/**
+ * The session's own checks for a search's listing. `allowed` runs them
+ * (availability, live consent, workflow permission) and may await; `current`
+ * says, synchronously, whether what `allowed` last found still holds, so it
+ * can run with no await before a page request is sent.
+ */
 interface SessionChecks {
   readonly allowed: () => Promise<boolean>;
   readonly current: () => boolean;
 }
 
+/** A search's key among local searches: route, MCP session, request id. */
 function searchKey(
   route: InternalMcpProxyRoute,
   req: IncomingMessage,
@@ -280,6 +257,7 @@ function searchKey(
   return `${route.routeId}\0${session}\0${typeof id}:${String(id)}`;
 }
 
+/** A tool_search call's key among local searches, if the body is one. */
 function toolSearchKey(
   route: InternalMcpProxyRoute,
   req: IncomingMessage,
@@ -298,9 +276,18 @@ function toolSearchKey(
   }
 }
 
+/**
+ * Lists a route authenticated by its configured headers (a static bearer
+ * token or key) before search reveals its cached catalog, so a credential
+ * the upstream has revoked is believed. A 401 refuses the search.
+ */
 async function listStaticRouteTools(
   req: IncomingMessage,
   route: InternalMcpProxyRoute,
+  /**
+   * The session's own checks (consent included): a disconnect or withdrawn
+   * consent stops the listing before its next request with the credential.
+   */
   checks: SessionChecks,
   cancel?: AbortSignal,
   slot?: ListingSlot,
@@ -322,6 +309,7 @@ async function listStaticRouteTools(
   return listed.kind === 'unauthorized' ? { kind: 'unauthorized' } : listed;
 }
 
+/** The local search a `notifications/cancelled` body names, if any. */
 function cancelledSearchKey(
   route: InternalMcpProxyRoute,
   req: IncomingMessage,
@@ -339,6 +327,7 @@ function cancelledSearchKey(
   }
 }
 
+/** The JSON-RPC envelope `prepareTranslatedToolCall` accepts for a call. */
 function validToolCallEnvelope(request: Record<string, unknown>): boolean {
   const params = request.params;
   return (
@@ -356,6 +345,7 @@ function validToolCallEnvelope(request: Record<string, unknown>): boolean {
   );
 }
 
+/** Arguments tool_search accepts: a query, and a cursor string if any. */
 function validSearchArguments(args: unknown): boolean {
   return (
     isRecord(args) &&
@@ -366,6 +356,10 @@ function validSearchArguments(args: unknown): boolean {
   );
 }
 
+/**
+ * The signed-in account as of now. Signing out is typed whichever way the
+ * credential read reports it; any other failure names no account.
+ */
 async function currentCloudAccount(): Promise<
   | {
       readonly kind: 'account';
@@ -388,6 +382,7 @@ async function currentCloudAccount(): Promise<
   }
 }
 
+/** Names only: a strict tool schema would refuse listings search can use. */
 const AccountToolListSchema = z
   .object({
     tools: z.array(
@@ -403,6 +398,7 @@ const AccountToolListSchema = z
   })
   .passthrough();
 
+/** The client's session and transport headers stay with the client. */
 const ACCOUNT_LIST_OMITTED_HEADERS = new Set([
   'host',
   'accept',
@@ -413,14 +409,30 @@ const ACCOUNT_LIST_OMITTED_HEADERS = new Set([
   'last-event-id',
 ]);
 
+/**
+ * Lists the tools the hosted proxy grants the current account on this
+ * route, before a local answer reveals any of its cached catalog. The hosted
+ * proxy authorizes every request against the signed-in account, the
+ * connection's owner and status and any shared-project claim, and filters a
+ * listing by the connection's current tool policy, so a `tools/list` with
+ * the headers a forwarded call would carry gets the same decision and the
+ * current grants. The listing runs in its own MCP session through the SDK
+ * client, which takes answers as JSON, as SSE on the request or on the
+ * session's GET stream. A JSON-RPC error, an invalid or oversized answer, a
+ * failure or the deadline refuses.
+ */
 async function listAccountRouteTools(
   req: IncomingMessage,
   route: InternalMcpProxyRoute,
+  /** The session's own checks, which each page request must still pass. */
   checks: SessionChecks,
+  /** Aborts when the search's caller is gone: paging stops, teardown starts. */
   cancel?: AbortSignal,
   slot?: ListingSlot,
 ): Promise<AccountRouteAccess> {
   let headers: Record<string, string>;
+  // The account the listing runs as; the answer is released only if it is
+  // still the signed-in account when the listing ends.
   let account: { apiKey: string; baseUrl: string };
   try {
     const credentials = await resolveCanopyCloudCredentialContext();
@@ -432,16 +444,24 @@ async function listAccountRouteTools(
       ? { kind: 'signed-out' }
       : { kind: 'refused' };
   }
+  // The listing runs as the account recorded above, or not at all: the
+  // headers read the credential again and must carry the same key.
   if (headers.Authorization !== `Bearer ${account.apiKey}`)
     return { kind: 'refused' };
+  // Each page goes out only while that account is still signed in: signing
+  // out or switching accounts stops the listing before its next request.
   const listed = await listRouteTools(
     route,
     headers,
     cancel,
     slot,
+    // The session's checks first; the account read is the last await, and
+    // its comparison is the last step before the request is sent.
     async (): Promise<boolean> => {
       if (!(await checks.allowed())) return false;
       const now = await currentCloudAccount();
+      // After the account read, the account and the session's own checks
+      // are compared synchronously, with no await before the send.
       return (
         now.kind === 'account' &&
         now.apiKey === account.apiKey &&
@@ -450,14 +470,20 @@ async function listAccountRouteTools(
       );
     },
   );
+  // Read once the listing settles, whatever its outcome: signing out during
+  // it asks for reauthorization rather than reporting the listing's failure.
   const current = await currentCloudAccount();
   if (current.kind === 'signed-out') return { kind: 'signed-out' };
+  // Every other answer, a reconnect request included, belongs to the
+  // account the listing ran as and is released only while it is current.
   if (
     current.kind !== 'account' ||
     current.apiKey !== account.apiKey ||
     current.baseUrl !== account.baseUrl
   )
     return { kind: 'refused' };
+  // The hosted proxy's reconnect answer is the search's, as it would be a
+  // forwarded call's; its other refusals keep refusing.
   if (listed.kind === 'unauthorized')
     return listed.answer?.error === 'mcp_reauth_required'
       ? { kind: 'reconnect', answer: listed.answer }
@@ -466,13 +492,30 @@ async function listAccountRouteTools(
   return { kind: 'allowed', tools: listed.tools, account };
 }
 
+/**
+ * Lists a route's upstream once, in its own MCP session through the SDK
+ * client, with `headers` (the route's own, and its credential). Only the
+ * route's upstream receives them. Each tool is recorded by its declaration
+ * key. A JSON-RPC error, an invalid or oversized answer, a failure, the
+ * deadline or `cancel` refuses; a 429 or a 401 is reported as such.
+ */
 async function listRouteTools(
   route: InternalMcpProxyRoute,
   headers: Record<string, string>,
   cancel?: AbortSignal,
+  /** Released once this listing's session teardown has ended. */
   slot?: ListingSlot,
+  /**
+   * False once the credential in `headers` is no longer current: no further
+   * request is sent with it, and the listing refuses.
+   */
   current?: () => boolean | Promise<boolean>,
 ): Promise<RouteListing> {
+  // The listing transport addresses the URL's own authority. A route that
+  // names another virtual host with a configured Host header is not listed
+  // with its credentials at all, rather than presenting them elsewhere.
+  // Every Host entry counts: header names that differ only in case all
+  // survive, and forwarding may use any of them.
   const authority = route.parsedUpstream.host.toLowerCase();
   if (
     Object.entries(route.headers).some(
@@ -481,12 +524,19 @@ async function listRouteTools(
     )
   )
     return { kind: 'refused' };
+  // One deadline bounds the whole listing, from connect through session
+  // close. The discovery fetch counts every body as it is read, so no
+  // response is buffered past its bound, and an oversized one ends it all.
   const failed = new AbortController();
   const deadline = AbortSignal.any([
     AbortSignal.timeout(ACCOUNT_ACCESS_DEADLINE_MS),
     failed.signal,
   ]);
+  // A caller that leaves stops the listing's requests; the session still
+  // ends through the bounded teardown below.
   const listing = cancel ? AbortSignal.any([deadline, cancel]) : deadline;
+  // A 429 is answered as the upstream answered it, with its retry hint, and
+  // a 401 is reported so the credential can be invalidated.
   const limited: {
     hit: boolean;
     retryAfter: string;
@@ -524,6 +574,7 @@ async function listRouteTools(
     void client.close().catch(() => undefined);
   };
   deadline.addEventListener('abort', close, { once: true });
+  // From here the teardown below releases the slot.
   if (slot) slot.taken = true;
   try {
     await client.connect(transport, {
@@ -544,6 +595,7 @@ async function listRouteTools(
       if (bytes > ACCOUNT_LIST_MAX_BYTES) return { kind: 'refused' };
       for (const tool of listed.tools) {
         const key = mcpToolDeclarationKey(tool.description, tool.inputSchema);
+        // A name listed twice with different declarations matches nothing.
         tools.set(
           tool.name,
           tools.has(tool.name) && tools.get(tool.name) !== key ? '' : key,
@@ -569,6 +621,9 @@ async function listRouteTools(
         }
       : { kind: 'refused' };
   } finally {
+    // Ending the session never holds the answer and has its own short bound,
+    // within the listing deadline: closing the client cancels a DELETE still
+    // in flight and the session's GET stream.
     const closeClient = (): void => {
       clearTimeout(teardown);
       deadline.removeEventListener('abort', close);
@@ -579,6 +634,9 @@ async function listRouteTools(
     };
     const teardown = setTimeout(closeClient, ACCOUNT_TEARDOWN_MS);
     teardown.unref();
+    // The established session is ended with a request of its own, bounded
+    // by the teardown alone: the listing deadline (or an oversized answer)
+    // may abort the transport at any moment, its own DELETE included.
     const sessionId = transport.sessionId;
     const protocolVersion = transport.protocolVersion;
     const terminate = (): Promise<unknown> =>
@@ -588,6 +646,8 @@ async function listRouteTools(
             () => undefined,
           )(route.parsedUpstream, {
             method: 'DELETE',
+            // The listing's headers carry the route's credential: they go
+            // to its own upstream only, never on through a redirect.
             redirect: 'error',
             headers: {
               ...listHeaders,
@@ -604,6 +664,10 @@ async function listRouteTools(
   }
 }
 
+/**
+ * A `Retry-After` value as whole seconds: delay-seconds as given, an
+ * HTTP-date as the time left until it (at most a day), anything else none.
+ */
 function retryAfterSeconds(value: string): string {
   if (/^\d{1,6}$/.test(value)) return value;
   if (value.length > 64 || !/^[A-Za-z]{3}, /.test(value)) return '';
@@ -614,6 +678,7 @@ function retryAfterSeconds(value: string): string {
   );
 }
 
+/** Records a 429 (with a well-formed retry hint) or a 401 the upstream answers. */
 function noteRateLimit(
   fetch: FetchLike,
   limited: {
@@ -623,18 +688,27 @@ function noteRateLimit(
     answer?: Record<string, unknown>;
   },
   current?: () => boolean | Promise<boolean>,
+  /** The caller's cancellation: it ends every request but the DELETE. */
   cancel?: AbortSignal,
 ): FetchLike {
   return async (url, init): Promise<Response> => {
     const deleting = init?.method === 'DELETE';
+    // A credential replaced or cleared mid-listing goes out on no further
+    // page; ending the session may still use it.
     if (current && !deleting && !(await current()))
       throw new Error('The route credential changed during the listing.');
+    // A caller that leaves ends the handshake and its notifications too,
+    // not only the requests the client awaits; the session DELETE keeps its
+    // own teardown bound.
     const signal =
       cancel && !deleting
         ? init?.signal
           ? AbortSignal.any([init.signal, cancel])
           : cancel
         : init?.signal;
+    // The listing carries the route's credential and its answer decides
+    // what search shows: it is read from the route's own endpoint only, so
+    // no redirect is followed, not even within the origin.
     const response = await fetch(url, {
       ...init,
       redirect: 'manual',
@@ -646,10 +720,13 @@ function noteRateLimit(
     }
     if (response.status === 401) {
       limited.unauthorized = true;
+      // Kept for its guidance; the discovery fetch already bounds its size.
       try {
         const answer: unknown = JSON.parse(await response.clone().text());
         if (isRecord(answer)) limited.answer = answer;
-      } catch {}
+      } catch {
+        /* A 401 without a JSON body carries no guidance. */
+      }
     }
     if (response.status === 429) {
       limited.hit = true;
@@ -682,11 +759,6 @@ async function buildForwardHeaders(
 
   if (route.authSupplier === 'canopy-cloud') {
     const credentials = await resolveCanopyCloudCredentialContext();
-    if (
-      route.pinnedAccount !== undefined &&
-      credentials.account?.id !== route.pinnedAccount
-    )
-      throw new Error('The MCP account changed.');
     if (!credentials.apiKey)
       throw new CanopyCloudClientError(
         'missing-api-key',
@@ -724,6 +796,11 @@ function copyResponseHeaders(
   return headers;
 }
 
+/**
+ * Worker-side agent MCP connections (CAN-4125): the upstream routes each
+ * agent session owns, their tool-call gates and request forwarding. The
+ * transport authenticates nothing here; it hands over a route id it parsed.
+ */
 export class AgentMcpConnections {
   private readonly options: AgentMcpConnectionsOptions;
   private routes = new Map<string, InternalMcpProxyRoute>();
@@ -743,11 +820,17 @@ export class AgentMcpConnections {
     McpProxiedToolListTransform
   >();
   private readonly listingSlots = new ListingSlots();
+  /**
+   * Searches listing an upstream now, by route, MCP session and request id,
+   * so an MCP cancellation can end one. Each holds a listing slot.
+   */
   private readonly localSearches = new Map<string, AbortController>();
+  /** Every in-flight gated call's search signal on a route, ended on release. */
   private readonly routeSearches = new Map<
     InternalMcpProxyRoute,
     Set<AbortController>
   >();
+  /** Unanswered `tools/list` requests per gated route; released with the route. */
   private readonly pendingToolLists = new WeakMap<
     InternalMcpProxyRoute,
     PendingToolLists
@@ -757,7 +840,7 @@ export class AgentMcpConnections {
     this.options = options;
   }
 
-  async register(route: AgentMcpRouteRegistration): Promise<string> {
+  register(route: AgentMcpRouteRegistration): Promise<string> {
     if (route.requireToolCallGate && route.sessionId === null) {
       return Promise.reject(new Error('A gated MCP route requires a session.'));
     }
@@ -777,6 +860,8 @@ export class AgentMcpConnections {
       this.removeRouteFromSessionIndex(routeId, previousRoute.sessionId);
       if (previousRoute.credential)
         this.options.credentials.release(previousRoute.credential);
+      // As on unregister: the replaced route's open relays refuse every list
+      // answer, and its in-flight searches stop paging with its credential.
       this.pendingToolLists.get(previousRoute)?.close();
       this.pendingToolLists.delete(previousRoute);
       for (const search of this.routeSearches.get(previousRoute) ?? [])
@@ -798,23 +883,10 @@ export class AgentMcpConnections {
       oauthRequired: route.oauthRequired,
       ...(route.credential ? { credential: route.credential } : {}),
       ...(route.requireToolCallGate ? { requireToolCallGate: true } : {}),
-      ...(route.explainsRefusals ? { explainsRefusals: true } : {}),
       ...(route.routeKey ? { routeKey: route.routeKey } : {}),
       ...(route.snapshotKey ? { snapshotKey: route.snapshotKey } : {}),
       parsedUpstream,
     };
-    if (route.pinAccount && route.credential) {
-      const grant = this.grantGeneration(fullRoute);
-      if (grant === undefined)
-        throw new Error('The MCP account could not be checked.');
-      fullRoute.pinnedGrant = grant;
-    }
-    if (route.pinAccount && route.authSupplier === 'canopy-cloud') {
-      const { account } = await resolveCanopyCloudCredentialContext();
-      if (!account?.id)
-        throw new Error('The MCP account could not be checked.');
-      fullRoute.pinnedAccount = account.id;
-    }
     this.routes.set(routeId, fullRoute);
     if (fullRoute.authSupplier === 'canopy-cloud')
       registerAccountMcpRouteStatus(
@@ -831,6 +903,13 @@ export class AgentMcpConnections {
     }
 
     return Promise.resolve(routeId);
+  }
+
+  routeStatus(routeId: string): { reauthRequired: boolean } | undefined {
+    const route = this.routes.get(routeId);
+    return route
+      ? { reauthRequired: route.reauthRequired === true }
+      : undefined;
   }
 
   private removeRouteFromSessionIndex(
@@ -860,14 +939,18 @@ export class AgentMcpConnections {
 
     this.routes.delete(routeId);
     if (route.credential) this.options.credentials.release(route.credential);
+    // Its pending lists and replay pages, with their timer, go with it.
     this.pendingToolLists.get(route)?.close();
     this.pendingToolLists.delete(route);
+    // Its in-flight searches stop paging the upstream with its credentials;
+    // each listing's teardown still ends its upstream session.
     for (const search of this.routeSearches.get(route) ?? []) search.abort();
     this.routeSearches.delete(route);
     removeAccountMcpRouteStatus(routeId);
     this.removeRouteFromSessionIndex(routeId, route.sessionId);
   }
 
+  /** Installs (or replaces) the session's proxied tool-call gate. */
   setSessionToolCallGate(
     sessionId: string,
     gate: McpProxiedToolCallGate,
@@ -875,6 +958,10 @@ export class AgentMcpConnections {
     this.sessionToolCallGates.set(sessionId, gate);
   }
 
+  /**
+   * Installs (or replaces) the session's `tools/list` rewrite for its gated
+   * routes. The session's gate must enforce whatever the rewrite omits.
+   */
   setSessionToolListTransform(
     sessionId: string,
     transform: McpProxiedToolListTransform,
@@ -882,6 +969,7 @@ export class AgentMcpConnections {
     this.sessionToolListTransforms.set(sessionId, transform);
   }
 
+  /** Translate tool calls for this session's explicitly gated routes. */
   setSessionToolCallTransform(
     sessionId: string,
     transform: McpProxiedToolCallTransform,
@@ -890,6 +978,13 @@ export class AgentMcpConnections {
   }
 
   disconnectSession(sessionId: string): void {
+    // Drop any auth failure this owner published but never claimed, and
+    // its tool-name correlation cache (CAN-1814), unconditionally — a
+    // session can end without routes still registered (e.g. already
+    // unregistered individually) while either process-global registry
+    // still holds an entry with no other eviction path.
+    clearPendingAuthFailures(sessionId);
+    clearAuthFailureToolNameCache(sessionId);
     this.sessionToolCallGates.delete(sessionId);
     this.sessionToolCallTransforms.delete(sessionId);
     this.sessionToolListTransforms.delete(sessionId);
@@ -920,6 +1015,12 @@ export class AgentMcpConnections {
     return undefined;
   }
 
+  /**
+   * The authority ids the capability snapshot names proxied servers by:
+   * a plugin route by its host-neutral key (fingerprint v2, CAN-6168),
+   * any other by its route key. `legacy` gives fingerprint v1's, by route
+   * key alone, to recognize a lease written before v2.
+   */
   codexCapabilityAuthorityIds(
     mcpServers: Record<string, unknown>,
     legacy = false,
@@ -949,6 +1050,7 @@ export class AgentMcpConnections {
     return authorityIds.sort();
   }
 
+  /** Stable config identities without persisting credentials or ephemeral proxy addresses. */
   capabilityDigests(
     mcpServers: Record<string, unknown>,
   ): Record<string, string> {
@@ -961,12 +1063,17 @@ export class AgentMcpConnections {
                 ([id]) => this.options.proxyUrl(id) === config.url,
               )?.[1]
             : undefined;
+        // These fields are an allowlist, not a recursive hash of configuration.
+        // Arbitrary headers/env/args, OAuth records and URL path/query/userinfo
+        // can contain credentials. Even their hashes must never be persisted.
         const endpoint = route?.upstreamUrl ?? config.url;
         let origin: string | undefined;
         if (typeof endpoint === 'string') {
           try {
             origin = new URL(endpoint).origin;
-          } catch {}
+          } catch {
+            /* Invalid URLs have no public origin. */
+          }
         }
         const headers = route?.headers ?? config.headers;
         const manifest = {
@@ -1002,6 +1109,7 @@ export class AgentMcpConnections {
     );
   }
 
+  /** Registered routes, for /health and the start rule. */
   get size(): number {
     return this.routes.size;
   }
@@ -1025,6 +1133,7 @@ export class AgentMcpConnections {
     return false;
   }
 
+  /** Serves one request for a route id: 404 when unknown, 405 for other methods, else forwarding. */
   async serve(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1038,9 +1147,6 @@ export class AgentMcpConnections {
     }
 
     if (
-      !(
-        req.method === 'HEAD' && route.sessionId?.startsWith('daemon-turn-mcp:')
-      ) &&
       req.method !== 'GET' &&
       req.method !== 'POST' &&
       req.method !== 'DELETE'
@@ -1080,6 +1186,8 @@ export class AgentMcpConnections {
     handle: () => Promise<void>,
     isPending = (): boolean => true,
   ): Promise<void> {
+    // OAuth and body buffering both precede the execution gate. A disconnected
+    // client also cannot prove the forwarding coroutine has returned.
     const posts =
       this.pendingSessionPosts.get(session) ?? new Set<() => boolean>();
     posts.add(isPending);
@@ -1096,6 +1204,7 @@ export class AgentMcpConnections {
     }
   }
 
+  /** Shutdown: removes every account route status and clears routes and the session index (gates stay). */
   clear(): void {
     for (const [routeId, route] of Array.from(this.routes.entries())) {
       if (route.credential) this.options.credentials.release(route.credential);
@@ -1105,23 +1214,37 @@ export class AgentMcpConnections {
     this.routesBySession.clear();
   }
 
+  /** The generation of an OAuth route's grant; undefined without one. */
   private grantGeneration(route: InternalMcpProxyRoute): number | undefined {
     return route.credential
       ? this.options.credentials.generation?.(route.credential)
       : undefined;
   }
 
+  /**
+   * Answers a proxied `tools/call` the session's gate refuses; batches that
+   * include a tool call are refused outright rather than partially forwarded.
+   * Returns the authorized wire body, or undefined if the request was answered.
+   */
   private async answerGatedToolCall(
     gate: McpProxiedToolCallGate,
     route: InternalMcpProxyRoute,
     body: string,
     res: ServerResponse,
     mayHaveDispatched?: () => boolean,
+    /**
+     * Lists the route for a search; `allowed` is the session's own checks,
+     * which every page request of the listing must still pass.
+     */
     accountRouteTools?: (checks: SessionChecks) => Promise<AccountRouteAccess>,
     localAuthorized?: () => Promise<boolean>,
+    /** Set when a translated call is approved: the grant it was decided under. */
     approval?: { translated?: boolean; grant?: number },
+    /** True once the caller cancelled this call (a tool_search). */
     cancelled?: () => boolean,
   ): Promise<string | undefined> {
+    // A cancelled search gets no result, whichever await it was cancelled in:
+    // its request is acknowledged with an empty 202.
     const endedByCancel = (): boolean => {
       if (!cancelled?.()) return false;
       res.writeHead(202);
@@ -1167,6 +1290,11 @@ export class AgentMcpConnections {
         ? parsed.id
         : null;
     const params = isRecord(parsed.params) ? parsed.params : {};
+    // A session that rewrites tool lists validates arguments on the host, so
+    // its gate must see what is forwarded: non-object arguments are invalid.
+    // `null`, which some clients send for no arguments, reads as none (the
+    // body is forwarded unchanged; a schema that requires fields refuses it).
+    // Other sessions keep their previous handling.
     const strictArguments =
       route.sessionId !== null &&
       this.sessionToolListTransforms.has(route.sessionId);
@@ -1183,20 +1311,34 @@ export class AgentMcpConnections {
     let translatedBody: string | undefined;
     let translatedGrant: number | undefined;
     if (transform) {
+      // tool_search answers from the cached catalog, so on an account route
+      // the hosted proxy must still grant this account the connection, and
+      // search shows only the tools it lists now.
+      // Local answers are bound to the grant the catalog was listed under,
+      // read before the upstream listing so a change during it refuses too.
       const grant = this.grantGeneration(route);
       let visibleTools: ReadonlyMap<string, string> | undefined;
       let listedAs: (AccountRouteAccess & { kind: 'allowed' }) | undefined;
+      // An OAuth route's upstream is asked the same way, under its current
+      // grant.
+      // A route that may carry a credential (configured headers, or a query
+      // on its upstream URL such as an API key) is confirmed the same way.
       const listsUpstream =
         params.name === 'tool_search' &&
         (route.authSupplier === 'canopy-cloud' ||
           route.oauthEnabled ||
           Object.keys(route.headers).length > 0 ||
           route.parsedUpstream.search !== '');
+      // A call the translator would refuse opens no upstream listing: an
+      // invalid envelope is answered here, and search arguments it would
+      // reject need no catalog to be refused.
       if (listsUpstream && !validToolCallEnvelope(parsed))
         return invalidRequest(id);
       if (listsUpstream && !validSearchArguments(params.arguments))
         visibleTools = new Map();
       else if (listsUpstream) {
+        // The session's own checks (availability, live consent, permission)
+        // come before any credentialed contact with the upstream.
         try {
           await transform({
             proxyUrl: this.options.proxyUrl(route.routeId),
@@ -1205,6 +1347,7 @@ export class AgentMcpConnections {
             preflight: true,
           });
         } catch {
+          // A search cancelled meanwhile is not answered, even with an error.
           if (endedByCancel()) return undefined;
           writeJson(res, 200, {
             jsonrpc: '2.0',
@@ -1218,7 +1361,11 @@ export class AgentMcpConnections {
           return undefined;
         }
         if (endedByCancel()) return undefined;
+        // The same checks hold for every page: a disconnect or withdrawn
+        // consent while the listing pages stops it before its next request.
         const sessionId = route.sessionId;
+        // The session's own synchronous check from its last preflight (its
+        // consent generation, for example), if it gives one.
         let preflightCurrent: (() => boolean) | undefined;
         const sessionCurrent = (): boolean =>
           sessionId !== null &&
@@ -1302,6 +1449,7 @@ export class AgentMcpConnections {
       );
       if (endedByCancel()) return undefined;
       if (prepared.kind === 'invalid') return invalidRequest(id);
+      // The adapter can release its session while deciding.
       if (
         route.sessionId === null ||
         this.routes.get(route.routeId) !== route ||
@@ -1318,7 +1466,11 @@ export class AgentMcpConnections {
         return undefined;
       }
       if (prepared.kind === 'local') {
+        // A local answer must not outlive the route's upstream authorization,
+        // which forwarding checks as it applies the credential.
         const authorized = localAuthorized ? await localAuthorized() : true;
+        // A cancellation during that read is honored before any failure is
+        // reported.
         if (endedByCancel()) return undefined;
         if (!authorized || this.grantGeneration(route) !== grant) {
           writeJson(res, 401, {
@@ -1333,7 +1485,11 @@ export class AgentMcpConnections {
         }
         if (listedAs?.account) {
           const listedAccount = listedAs.account;
+          // The last await before the answer: it is released only to the
+          // account the hosted listing ran as.
           const current = await currentCloudAccount();
+          // Cancelled during the account read: no error, and the route's
+          // reconnect state is left as it was.
           if (endedByCancel()) return undefined;
           if (current.kind === 'signed-out') {
             route.reauthRequired = true;
@@ -1352,10 +1508,16 @@ export class AgentMcpConnections {
             writeJson(res, 502, { error: 'account_route_unavailable' });
             return undefined;
           }
+          // The hosted proxy just granted this account the connection: it
+          // works, as a forwarded call's success would show.
           route.reauthRequired = false;
           setAccountMcpRouteReauthRequired(route.routeId, false);
         }
+        // Cancelled during the final authorization or account reads.
         if (endedByCancel()) return undefined;
+        // The session's own state (live consent included) is checked again
+        // with no await before the write, so a change during the reads above
+        // withholds the answer.
         if (prepared.current && !prepared.current()) {
           writeJson(res, 200, {
             jsonrpc: '2.0',
@@ -1421,6 +1583,13 @@ export class AgentMcpConnections {
     return undefined;
   }
 
+  /**
+   * Lists an OAuth route's upstream under its current grant before search
+   * reveals its cached catalog, so a server that withdrew access since the
+   * catalog was listed is believed, not the cache. The broker's handle is
+   * applied to this listing's headers only, which go to the route's own
+   * upstream; a 401 invalidates the presented token, as forwarding does.
+   */
   private async listOAuthRouteTools(
     req: IncomingMessage,
     route: InternalMcpProxyRoute,
@@ -1439,6 +1608,8 @@ export class AgentMcpConnections {
       return { kind: 'refused' };
     }
     if (outcome.kind === 'authorized') {
+      // The broker's header is the listing's only credential: a configured
+      // one under any casing would be sent beside it.
       for (const name of Object.keys(headers))
         if (name.toLowerCase() === 'authorization') delete headers[name];
       if (outcome.authorization.apply(headers) !== 'applied')
@@ -1450,6 +1621,8 @@ export class AgentMcpConnections {
       headers,
       cancel,
       slot,
+      // The session's checks await; the grant is compared after them, with no
+      // await before the request is sent under it.
       async (): Promise<boolean> =>
         (await checks.allowed()) &&
         this.grantGeneration(route) === grant &&
@@ -1462,6 +1635,7 @@ export class AgentMcpConnections {
     return listed.kind === 'unauthorized' ? { kind: 'unauthorized' } : listed;
   }
 
+  /** CAN-4126: one authorization attempt for an OAuth route. */
   private async authorizeUpstream(
     route: InternalMcpProxyRoute,
   ): Promise<
@@ -1545,29 +1719,8 @@ export class AgentMcpConnections {
       if (first.kind === 'authorized') authorization = first.authorization;
     }
 
-    const localAuthorized = async (): Promise<boolean> => {
-      if (!authorization) return true;
-      if (authorization.apply({}) === 'applied') return true;
-      const again = await this.authorizeUpstream(route);
-      return again.kind === 'authorized'
-        ? again.authorization.apply({}) === 'applied'
-        : again.kind === 'none' && route.oauthRequired === false;
-    };
-    if (req.method === 'HEAD') {
-      const authorized = await localAuthorized();
-      const grant = this.grantGeneration(route);
-      if (
-        !authorized ||
-        this.routes.get(route.routeId) !== route ||
-        (route.credential && grant === undefined)
-      ) {
-        answerAuthorizationRequired();
-        return;
-      }
-      res.writeHead(204, { [TURN_MCP_GRANT_HEADER]: String(grant ?? -1) });
-      res.end();
-      return;
-    }
+    // A session that owns this route may gate tool calls at execution time;
+    // its POST bodies are read here so the JSON-RPC method can be inspected.
     const gate =
       route.sessionId !== null
         ? this.sessionToolCallGates.get(route.sessionId)
@@ -1593,6 +1746,8 @@ export class AgentMcpConnections {
         selectedRouteUnavailable();
         return;
       }
+      // A cancellation of a search this proxy is answering locally ends
+      // that search's listing; the upstream never saw the request.
       const cancelled = cancelledSearchKey(route, req, bufferedBody);
       const cancelledSearch = cancelled
         ? this.localSearches.get(cancelled)
@@ -1603,10 +1758,13 @@ export class AgentMcpConnections {
         res.end();
         return;
       }
+      // A search registers before its preflight, so a cancellation at any
+      // point before its answer ends it, and it then lists nothing.
       const search = new AbortController();
       const searchKey = toolSearchKey(route, req, bufferedBody);
       if (searchKey && !this.localSearches.has(searchKey))
         this.localSearches.set(searchKey, search);
+      // Releasing the route ends its searches' credentialed listings.
       const routeSearches = this.routeSearches.get(route) ?? new Set();
       routeSearches.add(search);
       this.routeSearches.set(route, routeSearches);
@@ -1631,16 +1789,21 @@ export class AgentMcpConnections {
             ? (): boolean => dispatch.sent || !dispatch.settled
             : undefined,
           async (checks): Promise<AccountRouteAccess> => {
+            // A caller that disconnects mid-listing ends it at once, as does an
+            // MCP cancellation (registered above).
             const gone = search;
             const onClose = (): void => {
               if (!res.writableEnded) gone.abort();
             };
             res.once('close', onClose);
             if (res.destroyed) gone.abort();
+            // Cancelled before its listing: nothing is listed.
             if (gone.signal.aborted) {
               res.off('close', onClose);
               return { kind: 'refused' };
             }
+            // Listings are bounded per route and in this process; a search
+            // past the bound is answered as a rate limit, without listing.
             const slot = this.listingSlots.acquire(route);
             if (!slot) {
               res.off('close', onClose);
@@ -1672,10 +1835,20 @@ export class AgentMcpConnections {
                     );
             } finally {
               res.off('close', onClose);
+              // A search that never reached its listing frees the slot now.
               if (!slot.taken) slot.release();
             }
           },
-          localAuthorized,
+          async (): Promise<boolean> => {
+            if (!authorization) return true;
+            // The handle is never applied on a locally answered call, so it
+            // reports whether the credential is still current.
+            if (authorization.apply({}) === 'applied') return true;
+            const again = await this.authorizeUpstream(route);
+            return again.kind === 'authorized'
+              ? again.authorization.apply({}) === 'applied'
+              : again.kind === 'none' && route.oauthRequired === false;
+          },
           approval,
           () => search.signal.reason === SEARCH_CANCELLED,
         );
@@ -1685,11 +1858,13 @@ export class AgentMcpConnections {
       if (outcome === undefined) return;
       bufferedBody = outcome;
     }
+    // Only a gated route's session may rewrite what its runtime is told.
     const listTransform =
       route.requireToolCallGate && route.sessionId !== null
         ? this.sessionToolListTransforms.get(route.sessionId)
         : undefined;
     let listRequest: ToolListRequest | undefined;
+    // Captured while the route is served: the URL the session keyed its servers by.
     let listProxyUrl = '';
     if (listTransform && bufferedBody !== null) {
       const parsedList = toolListRequest(bufferedBody);
@@ -1706,13 +1881,23 @@ export class AgentMcpConnections {
       }
       listRequest = parsedList;
     }
+    // The client's MCP session keys its pending lists on this route.
     const mcpSession = getHeaderValue(req.headers, 'mcp-session-id') ?? '';
+    // A client ending its MCP session ends that reader's catalog traversals,
+    // as a closed stdio connection does, once the server accepts: a server
+    // may refuse termination (405) and keep the session and its GET stream,
+    // whose list answers must still be matched and rewritten.
     const sessionEnded = (): void => {
       if (req.method !== 'DELETE' || !mcpSession) return;
+      // Its local searches end with it, as a cancellation ends one: their
+      // listings stop paging and tear down, and none of them is answered.
       const searches = `${route.routeId}\0${mcpSession}\0`;
       for (const [key, search] of this.localSearches)
         if (key.startsWith(searches)) search.abort(SEARCH_CANCELLED);
       if (!listTransform) return;
+      // The closed notice retires them; they must not expire into a second.
+      // Their records stay, so a reply still queued on the session's GET
+      // stream is refused rather than relayed unrewritten.
       this.pendingToolLists.get(route)?.endSession(mcpSession);
       try {
         void listTransform({
@@ -1722,8 +1907,11 @@ export class AgentMcpConnections {
           closed: true,
           result: undefined,
         });
-      } catch {}
+      } catch {
+        /* The session closes as it would without the notice. */
+      }
     };
+    // A list POST, or a GET stream that may carry a list answered with 202.
     const rewritesLists =
       listTransform !== undefined &&
       (listRequest !== undefined || req.method === 'GET');
@@ -1792,15 +1980,10 @@ export class AgentMcpConnections {
       }
     }
 
-    const expectedGrant = req.headers[TURN_MCP_GRANT_HEADER];
-    if (
-      (route.pinnedGrant !== undefined &&
-        this.grantGeneration(route) !== route.pinnedGrant) ||
-      (approval.translated && this.grantGeneration(route) !== approval.grant) ||
-      (expectedGrant !== undefined &&
-        (this.routes.get(route.routeId) !== route ||
-          expectedGrant !== String(this.grantGeneration(route) ?? -1)))
-    ) {
+    // A translated call runs only under the grant it was approved under: a
+    // grant replaced while approval waited (another account, another scope)
+    // must not carry it. Checked after the last await before sending.
+    if (approval.translated && this.grantGeneration(route) !== approval.grant) {
       answerAuthorizationRequired();
       return;
     }
@@ -1817,7 +2000,10 @@ export class AgentMcpConnections {
     const requestFn =
       route.parsedUpstream.protocol === 'https:' ? httpsRequest : httpRequest;
 
+    // Ties each page to the client's MCP session, when the server set one.
     const listGrant = this.grantGeneration(route);
+    // A page names the grant its own request was sent under; otherwise this
+    // request's grant applies.
     const listRewrite = (page: {
       cursor?: string;
       result: unknown;
@@ -1833,6 +2019,9 @@ export class AgentMcpConnections {
           ...sent,
           ...(mcpSession ? { reader: mcpSession } : {}),
         });
+      // A page answers under the grant its request was sent with. One that
+      // arrives after that grant was replaced or revoked is never recorded:
+      // its request is retired as failed and the page is refused.
       const sentUnder = page.grant ?? listGrant;
       if (
         !page.failed &&
@@ -1842,7 +2031,9 @@ export class AgentMcpConnections {
       ) {
         try {
           send({ ...page, result: undefined, failed: true });
-        } catch {}
+        } catch {
+          /* The page is refused either way. */
+        }
         throw new Error('The MCP tool list answers a replaced grant.');
       }
       return send(page);
@@ -1852,6 +2043,7 @@ export class AgentMcpConnections {
       pendingLists =
         this.pendingToolLists.get(route) ??
         new PendingToolLists(undefined, (session, request) => {
+          // An expired request was never answered: retire what waited on it.
           const transform =
             route.sessionId !== null
               ? this.sessionToolListTransforms.get(route.sessionId)
@@ -1893,6 +2085,8 @@ export class AgentMcpConnections {
       }
     }
     if (listRequest && listTransform) {
+      // Orders the answer by when the list was asked for, not when it lands.
+      // Issued only once admitted, so a refused request holds no ticket.
       let ticket: unknown;
       try {
         ticket = listRewrite({
@@ -1913,18 +2107,21 @@ export class AgentMcpConnections {
       pendingLists?.attach(mcpSession, listRequest);
     }
     const settleOwnList = (status: number | undefined): void => {
+      // A 202 leaves the answer to the session's GET stream. A request still
+      // pending after its stream failed or was cut never had its answer
+      // claimed, so it is retired: a copy of that answer on the GET stream,
+      // or a replay, is refused rather than relayed raw. An upstream error
+      // status answered the request itself, which is simply dropped.
       if (listRequest && status !== 202) {
         if (status === undefined || (status >= 200 && status < 300))
           pendingLists?.retire(mcpSession, listRequest);
         else pendingLists?.drop(mcpSession, listRequest);
       }
+      // No answer reached the ledger: retire the traversal that asked.
       if (listRequest && status === undefined && pendingLists)
         void notifyToolListFailure(listRewrite, listRequest);
     };
 
-    const toolCallId = route.explainsRefusals
-      ? toolCallIdOf(req, bufferedBody)
-      : undefined;
     let upstreamResponse: IncomingMessage | undefined;
     const upstreamReq = requestFn(options, (upstreamRes) => {
       upstreamResponse = upstreamRes;
@@ -1937,6 +2134,7 @@ export class AgentMcpConnections {
         sessionEnded();
       if (route.authSupplier === 'canopy-cloud') {
         if (upstreamStatusCode === 401) {
+          // Observe a bounded copy while piping the original bytes and headers.
           const chunks: Buffer[] = [];
           let size = 0;
           upstreamRes.on('data', (chunk: Buffer): void => {
@@ -1953,7 +2151,9 @@ export class AgentMcpConnections {
                 route.reauthRequired = true;
                 setAccountMcpRouteReauthRequired(route.routeId, true);
               }
-            } catch {}
+            } catch {
+              /* Non-JSON 401 responses are forwarded too. */
+            }
           });
         } else if (
           upstreamStatusCode &&
@@ -1965,8 +2165,34 @@ export class AgentMcpConnections {
         }
       }
       let invalidation: Promise<void> | undefined;
-      if (appliedAuthorization && authorization && upstreamStatusCode === 401)
-        invalidation = authorization.rejected();
+      if (
+        appliedAuthorization &&
+        authorization &&
+        (upstreamStatusCode === 401 || upstreamStatusCode === 403)
+      ) {
+        const diagnostic = `OAuth token was rejected by the upstream MCP server (HTTP ${String(
+          upstreamStatusCode,
+        )}).`;
+        if (upstreamStatusCode === 401) {
+          invalidation = authorization.rejected();
+        }
+        // Publish for transcript attachment. A route with no owning session
+        // (for example a settings-surface health check) has no turn to
+        // attach to, so it is intentionally skipped here while still
+        // recording the error above.
+        if (route.sessionId) {
+          const failure = classifyMcpAuthFailure({
+            serverId: route.serverId,
+            configId: route.configId,
+            displayName: route.displayName,
+            statusCode: upstreamStatusCode,
+            diagnostic,
+          });
+          if (failure) {
+            recordPendingMcpAuthFailure(route.sessionId, failure);
+          }
+        }
+      }
       const forwardResponse = (): void => {
         if (res.destroyed) {
           if (dispatch) upstreamRes.resume();
@@ -1990,14 +2216,6 @@ export class AgentMcpConnections {
             .finally(() => settleOwnList(upstreamRes.statusCode));
           return;
         }
-        const refusedCall =
-          appliedAuthorization && upstreamStatusCode === 403
-            ? toolCallId?.()
-            : undefined;
-        if (refusedCall !== undefined) {
-          void answerRefusedToolCall(upstreamRes, res, route, refusedCall);
-          return;
-        }
         res.writeHead(
           upstreamRes.statusCode ?? 502,
           upstreamRes.statusMessage,
@@ -2013,6 +2231,7 @@ export class AgentMcpConnections {
         }
         upstreamRes.pipe(res);
       };
+      // Persist the rejection before the caller can retry the failed request.
       if (invalidation)
         void invalidation.then(forwardResponse).catch(() => {
           settleOwnList(undefined);
@@ -2033,6 +2252,8 @@ export class AgentMcpConnections {
       });
     });
 
+    // A tracked POST can outlive its downstream client. Node closes the
+    // ClientRequest on upstream completion or transport termination.
     const upstreamClosed = dispatch
       ? new Promise<void>((resolve) => {
           let deadline: NodeJS.Timeout | undefined;
@@ -2040,10 +2261,12 @@ export class AgentMcpConnections {
             if (res.writableFinished) return;
             deadline = setTimeout(() => {
               upstreamReq.destroy();
-            }, 30_000);
+            }, this.options.detachedPostTimeoutMs ?? 30_000);
             deadline.unref();
           };
           upstreamReq.once('close', () => {
+            // A detached caller cannot observe an incomplete upstream response.
+            // Both expiry and an upstream reset can follow a committed write.
             if (
               (deadline !== undefined ||
                 (res.destroyed && !res.writableFinished)) &&

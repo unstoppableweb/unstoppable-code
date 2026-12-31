@@ -163,13 +163,20 @@ async function ownerWorkspaceId(target: {
   return resolved.projectId;
 }
 
+/**
+ * The owner workspace's manifest as core's manifest repository reads it, so a
+ * replaced or rewritten `workspace.json` refuses the effect. An absent or
+ * unreadable manifest refuses too.
+ */
 async function ownerIdentity(workspaceId: string): Promise<string> {
   try {
     const { getWorkspaceManifestRepository } =
       await import('../lib/workspace-persistence');
     const manifest = await getWorkspaceManifestRepository().read(workspaceId);
     if (manifest.authority === 'ok') return manifest.raw;
-  } catch {}
+  } catch {
+    // Refused below.
+  }
   throw accessRefusal();
 }
 
@@ -204,6 +211,9 @@ function makeAdmission(
             .snapshot()
             .find((candidate) => candidate.botId === botId)
         : undefined;
+      // BOTS-56: an archived Bot admits nothing. While it is archiving this
+      // still admits, so the archive can delete the Bot's own watcher rows;
+      // its turns are refused at dispatch (`assertCustomBotActive`).
       if (
         record?.kind !== 'custom' ||
         !isBotLive(record) ||
@@ -213,6 +223,8 @@ function makeAdmission(
       )
         throw new DiscoveryError('not_found', 'Bot was not found.');
     }
+    // An effect bound to the Orchestrator's Primary (BOTS-20) holds only while
+    // Bots are on and the registry still names that Primary at its revision.
     if (botId === APP_ADVISOR_BOT_ID && primary !== undefined) {
       const record = isBotsExperimentEnabled()
         ? getBotRegistryStore()
@@ -250,6 +262,7 @@ function makeAdmission(
 export async function captureBotEffectAdmission(input: {
   caller: ProjectDiscoveryCaller;
   botId?: string;
+  primary?: PrimaryExpectation;
 }): Promise<BotAdmissionCapture> {
   const { botAccessAgent, requireBotAccess } =
     await import('../project-discovery/bots/target');
@@ -283,7 +296,12 @@ export async function captureBotEffectAdmission(input: {
       throw accessRefusal();
   };
   if (firstAccess.accountEpoch !== access.accountEpoch) throw accessRefusal();
-  const admission = makeAdmission(refresh, assertAccess, input.botId);
+  const admission = makeAdmission(
+    refresh,
+    assertAccess,
+    input.botId,
+    input.primary,
+  );
   await refresh();
   admission.assertCurrent();
   return { ...admission, access };

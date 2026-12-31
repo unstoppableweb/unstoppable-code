@@ -20,10 +20,19 @@ import {
   CORE_AGENT_CLAUDE_WORKER_RUNTIME_INSTRUCTION_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 
+/*
+ * Claude worker runtime folders on core-daemon (CAN-9909 W-a1', folder
+ * custody), on macOS, Linux and Windows. The daemon resolves, creates,
+ * writes and removes each worker's folder; only the launching desktop's
+ * proven peer may call, and the writer refuses (nothing written) on a host
+ * whose compiled row does not name the daemon.
+ */
+
 function hostPlatform(): StorageHostPlatform {
   try {
     return hostPlatformOperatingSystem();
   } catch {
+    // An unknown host decides the row as written (writer-authority).
     return null;
   }
 }
@@ -39,6 +48,10 @@ function refuseUnlessDesktopPeer(
     });
 }
 
+/**
+ * Every failure is typed: a row refusal never retries, a missing folder
+ * neither. `failed` is what the call couldn't do (docs/ux-writing/errors.md).
+ */
 function failure(error: unknown, failed: string): CanopyOperationError {
   if (error instanceof ClaudeWorkerRuntimeMissingError)
     return new CanopyOperationError(
@@ -58,6 +71,7 @@ function failure(error: unknown, failed: string): CanopyOperationError {
         error instanceof StorageWriteRefusedError
           ? `${failed} This device doesn't keep Claude worker folders in the background service.`
           : failed,
+      // The rows refusing the daemon is not transient on this host.
       retry: {
         kind:
           error instanceof StorageWriteRefusedError ? 'never' : 'same_request',
@@ -69,8 +83,11 @@ function failure(error: unknown, failed: string): CanopyOperationError {
 
 function createDaemonClaudeWorkerRuntime(
   dataRoot: string,
+  /** Tests only: the compiled storage rows otherwise. */
   rows?: readonly StorageOwnershipRow[],
+  /** Decides a row scoped by platform; this host's unless given. */
   platform: StorageHostPlatform = hostPlatform(),
+  /** Tests only: the rename and backoff a replace uses. */
   io: Pick<ClaudeWorkerRuntimeFilesOptions, 'rename' | 'sleep'> = {},
 ): { readonly module: RuntimeModule } {
   const files = createClaudeWorkerRuntimeFiles({
@@ -130,6 +147,11 @@ function createDaemonClaudeWorkerRuntime(
   return { module };
 }
 
+/**
+ * What the daemon composes: the module, the grant only the launching
+ * desktop's proven peer gets (`connectionCaller`), and the operations bound
+ * to an interface lease.
+ */
 export const daemonClaudeWorkerRuntime = {
   create: createDaemonClaudeWorkerRuntime,
   callerGrants: [CORE_AGENT_CLAUDE_WORKER_RUNTIME_GRANTS.host],

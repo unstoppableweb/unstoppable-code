@@ -1,118 +1,62 @@
 import { lstat, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   readFilesystemScope,
-  type FileLookups,
   type FilesystemScopeResolver,
 } from '@canopy/core-runtime/node';
-import { appAdvisorHomeDir } from '@canopy/core-runtime/node/app-advisor';
-import {
-  resolveBotTurnRoot,
-  resolveUnlinkedBotFolder,
-  type BotTurnRoot,
-} from '@canopy/core-runtime/node/bots/bot-turn-root';
-import { CoreChatFileRefSchema } from '@canopy/protocol/canopy-core';
-import {
-  APP_ADVISOR_PROJECT_ID,
-  isBotProjectId,
-} from '@canopy/protocol/chat-targets';
-import { daemonBotStorageAuthority } from './chat-repository-port';
-import {
-  workflowScopeKind,
-  workflowTurnRoot,
-} from './chat-host-workflow-scopes';
+
+/**
+ * File references of daemon chats (CAN-9199 B2-B, SECURITY): a file tab's
+ * `fileRef` and a create's `seedFileRef` name a file as a root id from the
+ * scope's file-root catalog plus a portable relative path. The daemon turns
+ * one into a host path only when it stays inside its root:
+ *
+ * - The relative path is checked again here (no absolute path, drive letter,
+ *   backslash, NUL, empty, `.` or `..` segment), whatever the wire accepted.
+ * - A root the catalog does not list is refused `invalid_argument`; without
+ *   a composed catalog every reference is refused.
+ * - The joined path must stay inside the root, and so must the real path of
+ *   its nearest existing ancestor: a symlink out of the root is refused
+ *   `permission_denied`, as Electron main's `resolveFileRef` refuses it.
+ *
+ * Every refusal carries a fixed message, never a host path.
+ */
 
 type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
 
+/** The scope's file-root catalog, as `worker.filesystem.roots.list` lists it. */
 export interface DaemonChatFileRoots {
-  voiceRoot?(scope: ScopeKey, selectedRepoId?: string): Promise<string | null>;
+  /**
+   * The root's directory, absolute or relative to the daemon data root, or
+   * null when the scope lists no such root.
+   */
   resolveFileRoot(
     scope: ScopeKey,
     fileRootId: string,
   ): string | null | Promise<string | null>;
-  listFileRoots?(scope: ScopeKey): Promise<
-    readonly {
-      readonly id: string;
-      readonly absolutePath: string;
-      readonly kind?: string;
-    }[]
-  >;
-  resolveTurnRoot?(scope: ScopeKey, cwdRootId: string): Promise<string | null>;
+  /**
+   * The scope's listed attachments root, found by kind rather than id (a
+   * repository named `attachments` renames it), or null when none is listed
+   * (CAN-9199 attachment previews).
+   */
   resolveAttachmentsRoot?(scope: ScopeKey): Promise<string | null>;
-  readonly managedDirName?: string;
-  hasRepository?(scope: ScopeKey, repoId: string): Promise<boolean>;
 }
 
+/** The daemon's `worker.filesystem` root catalog as the chat host's file roots. */
 export function daemonChatFileRoots(
   resolveScope: FilesystemScopeResolver,
-  options: { readonly canonicalDataRoot: string },
 ): DaemonChatFileRoots {
-  const { canonicalDataRoot } = options;
-  const botTurnRoot = (scope: ScopeKey): Promise<BotTurnRoot | null> =>
-    resolveBotTurnRoot(
-      { workspaceId: scope.projectId, worktreeId: scope.worktreeId },
-      {
-        dataRoot: canonicalDataRoot,
-        isBotAvailable: (projectId) =>
-          daemonBotStorageAuthority(canonicalDataRoot).isBotAvailable(
-            projectId,
-          ),
-      },
-    );
-  const resolveFileRoot = async (
-    { projectId, worktreeId }: ScopeKey,
-    fileRootId: string,
-  ): Promise<string | null> => {
-    const scope = { workspaceId: projectId, worktreeId };
-    const catalog = await readFilesystemScope(
-      scope,
-      await resolveScope(scope, 'roots'),
-    );
-    return catalog.byId.get(fileRootId)?.absolutePath ?? null;
-  };
-  const managedDirName = resolveScope.coworkManagedDirName;
   return {
-    ...(managedDirName !== undefined && { managedDirName }),
-    voiceRoot: async ({ projectId, worktreeId }, selectedRepoId) => {
-      if (isBotProjectId(projectId))
-        return (await botTurnRoot({ projectId, worktreeId }))?.id ?? null;
+    resolveFileRoot: async ({ projectId, worktreeId }, fileRootId) => {
       const scope = { workspaceId: projectId, worktreeId };
-      const { roots } = await readFilesystemScope(
+      const catalog = await readFilesystemScope(
         scope,
         await resolveScope(scope, 'roots'),
       );
-      const choices = roots.filter((root) => root.kind !== 'attachments');
-      if (selectedRepoId)
-        return choices.find((root) => root.id === selectedRepoId)?.id ?? null;
-      return choices.length === 1
-        ? (choices[0]?.id ?? null)
-        : (choices.find((root) => root.kind === 'workspace-root')?.id ?? null);
-    },
-    resolveFileRoot,
-    listFileRoots: async ({ projectId, worktreeId }) => {
-      const scope = { workspaceId: projectId, worktreeId };
-      return (
-        await readFilesystemScope(scope, await resolveScope(scope, 'roots'))
-      ).roots;
-    },
-    resolveTurnRoot: async (scope, cwdRootId) => {
-      if (workflowScopeKind(scope) !== null)
-        return workflowTurnRoot(canonicalDataRoot, scope, cwdRootId);
-      if (!isBotProjectId(scope.projectId))
-        return resolveFileRoot(scope, cwdRootId);
-      const root = await botTurnRoot(scope);
-      return root !== null && root.id === cwdRootId ? root.path : null;
+      return catalog.byId.get(fileRootId)?.absolutePath ?? null;
     },
     resolveAttachmentsRoot: async ({ projectId, worktreeId }) => {
-      if (isBotProjectId(projectId)) {
-        const home = await botTurnRoot({ projectId, worktreeId });
-        return home !== null && managedDirName !== undefined
-          ? resolveUnlinkedBotFolder(
-              join(home.path, managedDirName, 'attachments'),
-            )
-          : null;
-      }
       const scope = { workspaceId: projectId, worktreeId };
       const catalog = await readFilesystemScope(
         scope,
@@ -123,27 +67,14 @@ export function daemonChatFileRoots(
           ?.absolutePath ?? null
       );
     },
-    hasRepository: async ({ projectId, worktreeId }, repoId) => {
-      const scope = { workspaceId: projectId, worktreeId };
-      const { roots } = await readFilesystemScope(
-        scope,
-        await resolveScope(scope, 'roots'),
-      );
-      return roots.some(({ id, kind }) => kind === 'git-repo' && id === repoId);
-    },
   };
 }
 
-export function resolveChatTurnRoot(
-  roots: DaemonChatFileRoots,
-  scope: ScopeKey,
-  cwdRootId: string,
-): string | null | Promise<string | null> {
-  return roots.resolveTurnRoot
-    ? roots.resolveTurnRoot(scope, cwdRootId)
-    : roots.resolveFileRoot(scope, cwdRootId);
-}
-
+/**
+ * A chat turn's working directory for the agent host (CAN-9909 G0-3a): the
+ * scope's listed root, as launch gate 4 binds it, never its attachments
+ * root; null otherwise. The host checks it is a real directory.
+ */
 export function daemonChatTurnCwd(
   roots: DaemonChatFileRoots,
 ): (
@@ -152,9 +83,7 @@ export function daemonChatTurnCwd(
 ) => Promise<string | null> {
   return async ({ workspaceId, worktreeId }, cwdRootId) => {
     const scope = { projectId: workspaceId, worktreeId };
-    const path = await resolveChatTurnRoot(roots, scope, cwdRootId);
-    if (isBotProjectId(workspaceId) || workflowScopeKind(scope) !== null)
-      return path;
+    const path = await roots.resolveFileRoot(scope, cwdRootId);
     if (!path || path === (await roots.resolveAttachmentsRoot?.(scope)))
       return null;
     return path;
@@ -184,6 +113,7 @@ function escapes(from: string, to: string): boolean {
   return path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path);
 }
 
+/** The real path of the path or, when it does not exist, its nearest existing ancestor. */
 async function realPathOfNearestAncestor(path: string): Promise<string> {
   let candidate = path;
   for (;;) {
@@ -191,6 +121,7 @@ async function realPathOfNearestAncestor(path: string): Promise<string> {
       return await realpath(candidate);
     } catch (error) {
       if ((error as { code?: unknown }).code !== 'ENOENT') throw error;
+      // A dangling symlink exists but has no real path: refuse it.
       const exists = await lstat(candidate).then(
         () => true,
         () => false,
@@ -202,22 +133,7 @@ async function realPathOfNearestAncestor(path: string): Promise<string> {
   }
 }
 
-export async function leadsOutOfFolder(
-  folder: string,
-  path: string,
-): Promise<boolean> {
-  return escapes(folder, await realPathOfNearestAncestor(path));
-}
-
-export async function daemonBotHome(
-  dataRoot: string,
-  projectId: string,
-): Promise<string | null> {
-  return projectId === APP_ADVISOR_PROJECT_ID
-    ? appAdvisorHomeDir(dataRoot)
-    : daemonBotStorageAuthority(dataRoot).gitHome(projectId);
-}
-
+/** Resolves a file reference to its host path inside its root, or refuses. */
 export async function resolveConfinedChatFile(
   dataRoot: string,
   roots: DaemonChatFileRoots | undefined,
@@ -226,8 +142,7 @@ export async function resolveConfinedChatFile(
 ): Promise<string> {
   const segments = ref.relativePath.split('/');
   if (
-    ref.relativePath.includes('\0') ||
-    (sep === '\\' && ref.relativePath.includes(sep)) ||
+    /[\\\0]/.test(ref.relativePath) ||
     /^[A-Za-z]:/.test(ref.relativePath) ||
     segments.some((part) => part === '' || part === '.' || part === '..')
   )
@@ -236,20 +151,15 @@ export async function resolveConfinedChatFile(
       'Invalid chat file reference.',
       'file_ref_invalid',
     );
-  const bot = isBotProjectId(scope.projectId);
-  if (!bot && !roots)
+  if (!roots)
     throw refused(
       'capability_unavailable',
       'The file roots of this chat are not available on this daemon.',
       'file_roots_uncomposed',
     );
-  let root: string | null | undefined;
+  let root: string | null;
   try {
-    root = bot
-      ? ref.fileRootId === scope.projectId
-        ? await daemonBotHome(dataRoot, scope.projectId)
-        : null
-      : await roots?.resolveFileRoot(scope, ref.fileRootId);
+    root = await roots.resolveFileRoot(scope, ref.fileRootId);
   } catch {
     root = null;
   }
@@ -279,59 +189,4 @@ export async function resolveConfinedChatFile(
       'file_ref_escape',
     );
   return path;
-}
-
-export async function confinedChatFileRefs(
-  dataRoot: string,
-  roots: DaemonChatFileRoots | undefined,
-  scope: ScopeKey,
-  stored: readonly unknown[],
-  lookups: FileLookups,
-): Promise<ReadonlyMap<string, DaemonChatFileRef>> {
-  const refs = new Map<string, DaemonChatFileRef>();
-  const paths = [...new Set(stored)].filter(
-    (path): path is string =>
-      typeof path === 'string' && isAbsolute(path) && !path.includes('\0'),
-  );
-  if (paths.length === 0 || !roots?.listFileRoots) return refs;
-  const list = async (): Promise<readonly { id: string; base: string }[]> => {
-    try {
-      return ((await roots.listFileRoots?.(scope)) ?? [])
-        .map(({ id, absolutePath }) => ({
-          id,
-          base: resolve(dataRoot, absolutePath),
-        }))
-        .sort((left, right) => right.base.length - left.base.length);
-    } catch {
-      return [];
-    }
-  };
-  return lookups.read(async (lookup) => {
-    const bases = (await lookup(`roots:${scope.projectId}`, list))?.value ?? [];
-    for (const path of paths)
-      for (const { id, base } of bases) {
-        if (escapes(base, path)) continue;
-        const ref = CoreChatFileRefSchema.safeParse({
-          fileRootId: id,
-          relativePath: relative(base, path).split(sep).join('/'),
-        });
-        if (!ref.success) continue;
-        const confined = await lookup(base, () =>
-          resolveConfinedChatFile(
-            dataRoot,
-            { resolveFileRoot: () => base },
-            scope,
-            ref.data,
-          ).then(
-            () => true,
-            () => false,
-          ),
-        );
-        if (confined === undefined) break;
-        if (!confined.value) continue;
-        refs.set(path, ref.data);
-        break;
-      }
-    return refs;
-  });
 }

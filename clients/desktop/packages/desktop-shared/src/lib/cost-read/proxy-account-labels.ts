@@ -1,3 +1,7 @@
+// Joins account-proxy account labels into cost views as they are read
+// (CAN-4021). The store keeps an account's key only, never its label (often
+// an email), the same way chat names are joined from the chat store.
+
 import type {
   CostAttributedItem,
   CostChatRow,
@@ -7,6 +11,7 @@ import type {
   PipelineRunCostView,
 } from '@canopy/protocol/cost-view';
 
+/** Label by `proxy:<connectionId>:<auth_index>`. */
 export type ProxyAccountLabels = ReadonlyMap<string, string>;
 
 function labelRows<Row extends CostProxyAccountRef>(
@@ -38,6 +43,7 @@ function itemsName(items: readonly CostAttributedItem[]): boolean {
   return items.some((item) => (item.proxyAccounts?.length ?? 0) > 0);
 }
 
+/** Whether a view names any proxy account, so labels are worth reading. */
 export function scopeViewNamesProxyAccounts(view: CostScopeView): boolean {
   return view.chats.some((chat) => (chat.proxyAccounts?.length ?? 0) > 0);
 }

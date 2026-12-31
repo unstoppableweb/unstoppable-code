@@ -10,31 +10,14 @@ export function executionSecretNotGrantedError(): CanopyOperationError {
   });
 }
 
-export class ExecutionSecretSourceUnavailableError extends Error {
-  constructor(
-    message: string,
-    readonly repair: string,
-  ) {
-    super(message);
-    this.name = 'ExecutionSecretSourceUnavailableError';
-  }
-}
-
-export const MCP_SERVER_SECRETS_UNAVAILABLE_REPAIR =
-  "An MCP server's saved secrets can't be read. Re-enter them in the server's settings, then start this work again.";
-
-export const MCP_SERVER_PROBE_SECRETS_UNAVAILABLE_REPAIR =
-  "This server's saved secrets can't be read. Re-enter them in its settings, then try again.";
-
+/** `source_failed`: the secret reader threw, unlike a value that is missing. */
 export function executionSecretUnavailableError(
   reason?: 'source_failed',
-  repair?: string,
 ): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
     code: 'worker.executionSecret.unavailable',
     message:
-      repair ??
       'A secret this work needs is no longer available. Check its environment, integration or shared-container values, then start it again.',
     ...(reason && { details: { reason } }),
     retry: { kind: 'never' },

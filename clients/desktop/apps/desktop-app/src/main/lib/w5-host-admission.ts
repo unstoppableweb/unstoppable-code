@@ -16,6 +16,7 @@ type DesktopW5HostAdmission =
       readonly error: W5HostCohortRefusedError;
     };
 let startup: Promise<DesktopW5HostAdmission> | undefined;
+// Presence is process-lifetime, independent of renderer reloads and daemon leases.
 const deletionPresence = new Map<string, Promise<{ close(): void }>>();
 function property(value: unknown, name: string): unknown {
   return typeof value === 'object' && value !== null
@@ -45,6 +46,8 @@ export async function admitDesktopDeletionPresence(
 async function admitRoot(dataRoot: string): Promise<DesktopW5HostAdmission> {
   try {
     if (hostPlatformOperatingSystem() === 'win32') {
+      // Load Electron's host path selection lazily only on win32 so plain-Node
+      // POSIX maintenance/test hosts never import `electron` at module load.
       const { selectOwnedChildNativePath, selectWindowsProcessPath } =
         await import('../canopy-runtime/electron-daemon-host');
       const windowsProcessPath = selectWindowsProcessPath({});
@@ -68,6 +71,7 @@ async function admitRoot(dataRoot: string): Promise<DesktopW5HostAdmission> {
     };
   }
 }
+/** Permanent deletion/root presence only; no legacy registration or unregistered-writer bypass. */
 export function admitDesktopW5Host(
   dataRoot: string,
 ): Promise<DesktopW5HostAdmission> {

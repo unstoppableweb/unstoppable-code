@@ -1,5 +1,19 @@
 #!/usr/bin/env node
 
+/**
+ * Builds the owned-child addon (packages/core-platform/native/owned-child)
+ * against the headers of the Node running this script. Darwin compiles
+ * src/owned_child.c for both architectures with /usr/bin/clang, and Linux for
+ * the host architecture with /usr/bin/cc, each with the Node install's own
+ * headers; nothing is downloaded. Windows builds src/owned_child_win.c with the
+ * root node-gyp, as the pipe-security addon does. Elsewhere nothing is built
+ * and the platform reports owned children as unavailable.
+ *
+ * Usage: node scripts/build-owned-child.mjs [--out <file>] [--probe-out <file>]
+ * Default output: .cache/native-owned-child/<platform>-<arch>/core-owned-child.node
+ * `--probe-out` also builds the Windows suite's test-only job probe.
+ */
+
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -35,8 +49,10 @@ export const OWNED_CHILD_DEFAULT_OUTPUT = join(
 const CLANG = '/usr/bin/clang';
 const CC = '/usr/bin/cc';
 const ARCH = { arm64: 'arm64', x64: 'x86_64' };
+// Matches the minimum macOS of the Node 24 release binaries.
 const MACOS_MINIMUM = '13.5';
 
+/** The running Node's own headers; a version mismatch fails rather than downloads. */
 function nodeHeaders() {
   const include = resolve(dirname(process.execPath), '..', 'include', 'node');
   const header = join(include, 'node_version.h');
@@ -53,6 +69,11 @@ function nodeHeaders() {
   return include;
 }
 
+/**
+ * Builds the addon and returns its path, or `null` off Darwin, Linux and
+ * Windows. The result is renamed into place, so concurrent builds to the same
+ * output never observe a partial addon.
+ */
 export function buildOwnedChild({ out } = {}) {
   const target = out ?? OWNED_CHILD_DEFAULT_OUTPUT;
   if (process.platform === 'win32')
@@ -79,10 +100,12 @@ export function buildOwnedChild({ out } = {}) {
   return buildDarwinAddon({
     source: OWNED_CHILD_SOURCE,
     out: target,
+    // Audit-token accessors for the launcher channel's peer evidence.
     libraries: ['-lbsm'],
   });
 }
 
+/** The Windows suite's test-only job probe, or `null` off Windows. */
 export function buildOwnedChildProbe({ out }) {
   return buildWindowsAddon({
     directory: join(OWNED_CHILD_DIRECTORY, 'probe'),
@@ -92,6 +115,7 @@ export function buildOwnedChildProbe({ out }) {
   });
 }
 
+/** Builds one universal Darwin Node-API addon from one C source. */
 export function buildDarwinAddon({ source, out, libraries }) {
   if (process.platform !== 'darwin') return null;
   if (!ARCH[process.arch])
@@ -136,6 +160,10 @@ export function buildDarwinAddon({ source, out, libraries }) {
   );
 }
 
+/**
+ * Builds one Linux Node-API addon for the host architecture from one C
+ * source. Node-API symbols resolve against the loading process.
+ */
 function buildLinuxAddon({ source, out }) {
   if (process.platform !== 'linux') return null;
   return compileInto(out, (temporary) =>
@@ -167,6 +195,7 @@ function buildLinuxAddon({ source, out }) {
   );
 }
 
+/** Runs `compile` into a private temporary file, then renames it to `out`. */
 function compileInto(out, compile) {
   const target = resolve(root, out);
   mkdirSync(dirname(target), { recursive: true });
@@ -180,6 +209,12 @@ function compileInto(out, compile) {
   return target;
 }
 
+/**
+ * Builds one node-gyp target from a private copy of its sources, so parallel
+ * builds never share a build directory and no build output lands in the
+ * checkout. Windows keeps a loaded `.node` mapped: replacing an output that a
+ * running process loaded fails with a clear error instead of a partial file.
+ */
 function buildWindowsAddon({ directory, files, product, out }) {
   if (process.platform !== 'win32') return null;
   const target = resolve(root, out);

@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/shallow';
-import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import { Notice, NoticeButton } from '@canopy/ui-shared/components';
-import { AUTOCAPTURE_IGNORE_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   RemoteControlPairing,
   type RemoteControlPairingAction,
@@ -18,6 +16,7 @@ import { useRemoteControlStore } from '@/stores/remoteControlStore';
 import { describeError } from './remote-access-copy';
 import { openCloudAccountSettings } from '@/lib/navigation/settings-destinations';
 
+/** Main keeps discovery alive for about five minutes per request. */
 const DISCOVERY_REFRESH_MS = 4 * 60_000;
 
 export interface PairComputerDialogProps {
@@ -26,6 +25,12 @@ export interface PairComputerDialogProps {
 
 type Phase = 'choose' | 'pairing';
 
+/**
+ * Pairs this computer with another one on the same account so this one can
+ * control it. Lists the computers that accept pairing, starts the handshake
+ * with the one the user picks, and shows the six-digit code both computers
+ * display until the other computer approves or declines.
+ */
 export function PairComputerDialog({
   onClose,
 }: PairComputerDialogProps): JSX.Element {
@@ -47,6 +52,7 @@ export function PairComputerDialog({
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const lastDeviceRef = useRef<RemoteControlDevice | null>(pairing);
+  // A start still in flight when the dialog closes is cancelled once it lands.
   const startingRef = useRef(false);
   const closedRef = useRef(false);
 
@@ -69,6 +75,8 @@ export function PairComputerDialog({
 
   const close = (): void => {
     closedRef.current = true;
+    // Leaving mid-handshake abandons it; after an outcome this only clears
+    // the finished attempt (an approved pairing stays paired).
     if (!startingRef.current && state.outgoingPairing !== null) {
       void cancelPairing().catch(() => undefined);
     }
@@ -116,6 +124,7 @@ export function PairComputerDialog({
         onClose();
       })
       .catch((cause: unknown) => {
+        // Stay open so the user sees why and can try again.
         setBusy(false);
         setActionError(describeError(cause, "Couldn't open that computer."));
       });
@@ -147,6 +156,7 @@ export function PairComputerDialog({
       onOpen: () => openPaired(pairing.deviceId),
     }));
   } else if (phase === 'pairing') {
+    // Started, but the snapshot with the attempt has not arrived yet.
     step = { kind: 'progress', message: 'Connecting…' };
     actions = [{ label: 'Cancel', onSelect: close }];
   } else {
@@ -155,6 +165,8 @@ export function PairComputerDialog({
           kind: 'choose',
           computers: state.discoverable,
           searching: !discovered,
+          // Short (Daniil, 2026-11-30): where to turn it on and the one
+          // condition, without the full name of the switch.
           emptyHint: `On the other computer, turn on ${REMOTE_CONTROL_LABEL} in Settings. Use the same account on both.`,
           relayUnavailable: state.relayStatus === 'unavailable',
           disabled: busy,
@@ -177,6 +189,8 @@ export function PairComputerDialog({
             </Notice>
           ),
         };
+    // Nothing to cancel yet: the dialog's × closes it, so no footer button
+    // repeats it under the list or its empty state.
     actions = [];
   }
 
@@ -209,6 +223,7 @@ interface PairingStepInput {
   readonly onOpen: () => void;
 }
 
+/** The shared flow's step and actions for an attempt main reports. */
 function pairingStep({
   pairing,
   busy,
@@ -221,13 +236,10 @@ function pairingStep({
   step: RemoteControlPairingStep;
   actions: readonly RemoteControlPairingAction[];
 } {
-  const name = (
-    <span className={POSTHOG_REPLAY_MASK_CLASS}>{pairing.name}</span>
-  );
   switch (pairing.status) {
     case 'connecting':
       return {
-        step: { kind: 'progress', message: <>Connecting to {name}…</> },
+        step: { kind: 'progress', message: <>Connecting to {pairing.name}…</> },
         actions: [cancel],
       };
     case 'awaiting-approval':
@@ -236,12 +248,12 @@ function pairingStep({
           kind: 'compare',
           instruction: (
             <>
-              Check that {name} shows the same code, then select Allow on that
-              computer.
+              Check that {pairing.name} shows the same code, then select Allow
+              on that computer.
             </>
           ),
           code: pairing.code,
-          waiting: <>Waiting for {name}…</>,
+          waiting: <>Waiting for {pairing.name}…</>,
         },
         actions: [cancel],
       };
@@ -251,8 +263,8 @@ function pairingStep({
           kind: 'outcome',
           message: (
             <>
-              {name} is paired. You can open it any time from Computers in the
-              account menu.
+              {pairing.name} is paired. You can open it any time from Computers
+              in the account menu.
             </>
           ),
           testId: 'remote-access-pair-approved',
@@ -264,16 +276,7 @@ function pairingStep({
             testId: 'remote-access-pair-done',
           },
           {
-            label: (
-              <>
-                Open{' '}
-                <span
-                  className={`${POSTHOG_REPLAY_MASK_CLASS} ${AUTOCAPTURE_IGNORE_CLASS}`}
-                >
-                  {pairing.name}
-                </span>
-              </>
-            ),
+            label: <>Open {pairing.name}</>,
             onSelect: onOpen,
             primary: true,
             testId: 'remote-access-pair-open',
@@ -284,7 +287,7 @@ function pairingStep({
       return {
         step: {
           kind: 'outcome',
-          message: <>{name} declined the request.</>,
+          message: <>{pairing.name} declined the request.</>,
           testId: 'remote-access-pair-rejected',
         },
         actions: [

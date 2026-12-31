@@ -51,6 +51,14 @@ import {
   type AdvisorSharingActionHost,
 } from './advisor-sharing-actions';
 
+/**
+ * CAN-6003 part B: App Advisor's automation sharing actions, in Electron main
+ * on the owners the window's automation handlers use, with the window's
+ * readiness checks kept (S8): packaged capabilities and local pipelines are
+ * refused with the window's text, a re-share sends the server's current
+ * hash, and the account's capability gates apply. A share targets the
+ * organization by the part A rules.
+ */
 export const ADVISOR_AUTOMATION_SHARING_ACTION_TYPES = [
   'automation.share',
   'automation.list_shared',
@@ -71,10 +79,12 @@ export function isAdvisorAutomationSharingAction(
   );
 }
 
+/** The window's automation owners in Electron main; tests substitute them. */
 export interface AdvisorAutomationSharingHost extends Pick<
   AdvisorSharingActionHost,
   'memberOrganizationIds' | 'selectedOrganizationId'
 > {
+  /** Every automation, as the window's list answers it. */
   list(): Promise<AutomationsListResponse>;
   getShared(automationId: string): Promise<SharedAutomationDetail>;
   listShared(
@@ -87,8 +97,14 @@ export interface AdvisorAutomationSharingHost extends Pick<
     request: UpdateSharedAutomationIpcRequest,
   ): Promise<ShareOperationResult<SharedAutomationDetail>>;
   deleteShared(request: DeleteSharedAutomationIpcRequest): Promise<void>;
+  /** The signed-in account's server capabilities. */
   accountCapabilities(): Promise<readonly string[]>;
+  /**
+   * Whether a chat automation shares as a workflow when the shared converter
+   * accepts its document (CAN-6455). Absent means no.
+   */
   sharesChatAsWorkflow?(): boolean;
+  /** Reads the workflow an automation runs. */
   pipelines: PipelineReadPort;
 }
 
@@ -107,6 +123,12 @@ function refused(
   };
 }
 
+/**
+ * Whether sharing may need to package local pipelines, which only the Share
+ * dialog's dependency review can do. Deliberately cheap: stored
+ * dependencies, a user or project pipeline action, or any pipeline-ID-shaped
+ * token in the prompt, with no store lookup or analysis.
+ */
 function automationMayUsePipelines(activity: ScheduledActivity): boolean {
   if ((activity.dependencies?.pipelines.length ?? 0) > 0) return true;
   const { action } = activity;
@@ -131,6 +153,7 @@ async function share(
   const listed = (await host.list()).activities.find(
     (entry) => entry.id === action.id,
   );
+  // Use the same validated chat/pipeline projection as the share dialog.
   const activity = listed ? sharedAutomationActivity(listed) : undefined;
   if (!activity)
     return refused(
@@ -145,6 +168,8 @@ async function share(
     return refused(
       'This workflow may run local pipelines. Open Workflows → Library and use Share so its pipelines can be included.',
     );
+  // Ownership must never be silently downgraded: a target id without a scope
+  // infers the matching scope, and contradictory combinations fail loudly.
   if (action.teamId && organizationId)
     return refused('Provide either teamId or organizationId, not both.');
   const inferredScope =
@@ -167,11 +192,15 @@ async function share(
     return refused(
       'A first schedule share requires shareScope team with teamId or organization with organizationId.',
     );
+  // A re-share carries the server's current contentHash and keeps the
+  // existing description when the action supplies none.
   let description = action.description ?? '';
   let expectedContentHash = activity.remote?.contentHash;
   let declaredTargetContexts = activity.targetRequirement?.contexts;
   if (activity.remote) {
     const existing = await host.getShared(activity.remote.remoteId);
+    // A legacy private-only share (no public link) is hidden from everyone
+    // else, so it is treated like a first share.
     if (
       inferredScope === undefined &&
       existing.shareScope === 'private' &&
@@ -187,6 +216,8 @@ async function share(
     if (action.description === undefined)
       description = existing.automation.description;
   }
+  // No plugin resolution and no capability packaging here, as in the window's
+  // App Advisor path: the builder strips local selections and says so.
   const buildOptions: BuildSharedAutomationDocumentOptions = {
     description,
     resolvedAgent: await resolveAutomationSharedAgent(
@@ -246,7 +277,10 @@ async function share(
           }
         }
       }
-    } catch {}
+    } catch {
+      // Reading the pipeline is best effort: the builder falls back to the
+      // shared or unresolved reference when the source can't be read.
+    }
     if (buildOptions.pipelineRawContent === undefined)
       buildOptions.pipelineResolution = await resolveAutomationPipelineScopes(
         host.pipelines,
@@ -255,6 +289,8 @@ async function share(
   }
   const built = buildSharedAutomationDocument(activity, buildOptions);
   if (built.ok && host.sharesChatAsWorkflow?.() === true) {
+    // CAN-6455: behind the flag, a chat document shares as its workflow when
+    // the server takes the v6 documents the workflow's global target needs.
     const workflow =
       built.document.action.type !== 'worktree_pipeline' &&
       (await host.accountCapabilities()).includes(
@@ -295,6 +331,7 @@ async function share(
     return refused(
       'The sharing server must be updated before publishing narrowed schedule requirements.',
     );
+  // An existing share with no explicit ownership keeps its current owner.
   const ownerFields =
     activity.remote && inferredScope === undefined
       ? {}

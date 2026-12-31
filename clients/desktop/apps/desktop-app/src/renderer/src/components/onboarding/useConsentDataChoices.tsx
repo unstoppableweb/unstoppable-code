@@ -19,6 +19,7 @@ import {
 import { useTelemetrySharingAvailable } from '@/lib/cloud-account';
 import { resolveUsageDataLocks } from '@/components/settings/usageDataLocks';
 
+/** The stored choices that seed the "What you share" switches. */
 export type ConsentDataChoicesSeed = Pick<
   PreferencesData,
   'usageData' | 'telemetrySharing'
@@ -29,9 +30,11 @@ const USAGE_DATA_EXTRA_ROWS = [SKILL_SAFETY_CHECK_ROW];
 const USAGE_GROUP_DESCRIPTION =
   'Feature usage, performance, and crash reports. Never your code or chats.';
 
+/** Every Usage data choice, seeded from the stored preferences. */
 function usageChoicesFrom(
   stored: UsageDataPreferences | undefined,
 ): Record<UsageDataKey, boolean> {
+  // A missing value seeds on, like a fresh profile's defaults.
   return {
     productAnalytics: stored?.productAnalytics ?? true,
     sessionReplay: stored?.sessionReplay ?? true,
@@ -42,6 +45,7 @@ function usageChoicesFrom(
   };
 }
 
+/** Any stored visibility other than `off` reads as on. */
 function activityChoicesFrom(
   stored: TelemetrySharingPreferences | undefined,
 ): DataChoicesActivityValue {
@@ -53,6 +57,11 @@ function activityChoicesFrom(
   };
 }
 
+/**
+ * The full sharing object to save. A type left on keeps its stored scope; a
+ * type switched on shares with the organization, whose delivery rule keeps
+ * Personal work private and shares only that organization's own work.
+ */
 function telemetrySharingFrom(
   choices: DataChoicesActivityValue,
   stored: TelemetrySharingPreferences | undefined,
@@ -75,7 +84,16 @@ function telemetrySharingFrom(
 }
 
 export interface ConsentDataChoices {
+  /**
+   * False only in a local-only build (a synchronous build-profile fact),
+   * where nothing leaves the computer and there are no choices to make.
+   */
   readonly sharingAvailable: boolean;
+  /**
+   * The choices as they stand, for whatever draws them: the Welcome gate's
+   * `DataChoicesCard`, or onboarding's own rows (`OnboardingDataChoices`).
+   * Draw nothing where sharing isn't available.
+   */
   readonly choices: Pick<
     DataChoicesCardProps<UsageDataKey>,
     | 'rows'
@@ -91,13 +109,43 @@ export interface ConsentDataChoices {
       DataChoicesCardProps<UsageDataKey>['activity']
     >;
   };
+  /**
+   * One atomic patch with the terms and the choices, so main never starts a
+   * flow on the pre-checked defaults before the choices land. Main derives
+   * the declined-at-onboarding flag from this commit.
+   */
   readonly acceptancePatch: (now: string) => PreferencesSavePatch;
+  /**
+   * The terms alone, where the stored choices could not be read: nothing
+   * about the choices is saved, so what is stored stays as it is.
+   */
   readonly termsPatch: (now: string) => PreferencesSavePatch;
+  /**
+   * The choices alone, for terms already accepted; empty where sharing
+   * isn't available.
+   */
   readonly choicesPatch: (now: string) => PreferencesSavePatch;
+  /**
+   * Only the groups changed since the last `markSaved` (or since the start),
+   * or `null` when none was: for a save after the choices were already
+   * recorded, so a group left alone keeps whatever is stored now, even if
+   * that changed elsewhere (Settings) in the meantime.
+   */
   readonly changedPatch: (now: string) => PreferencesSavePatch | null;
+  /** The choices as they stand were saved: nothing counts as changed. */
   readonly markSaved: () => void;
 }
 
+/**
+ * The first-run "What you share" choices (`DataChoicesCard`): seeded from
+ * the stored preferences as they are (never from the policy snapshot, which
+ * is all off until consent), so a fresh profile starts pre-checked and a
+ * recovered one keeps its journaled opt-outs. Organization locks come from
+ * main's usage-data policy. Shared by the Welcome gate and split-step
+ * onboarding's first step. A seed that arrives after the first render
+ * (preferences read later) replaces the switches until the person changes
+ * one.
+ */
 export function useConsentDataChoices(
   preferences: ConsentDataChoicesSeed | null,
 ): ConsentDataChoices {
@@ -126,6 +174,8 @@ export function useConsentDataChoices(
       return undefined;
     }
     let cancelled = false;
+    // Locks only; the choices stay usable while this loads, and a failed
+    // read means no locks.
     void window.api.observability
       .getUsageDataPolicy()
       .then((next) => {
@@ -144,6 +194,7 @@ export function useConsentDataChoices(
   const locks = useMemo(
     (): UsageDataRowLocks<UsageDataKey> => ({
       ...resolveUsageDataLocks(policy),
+      // Protective, so no organization lock applies to it.
       skillSafetyCheck: null,
     }),
     [policy],
@@ -153,13 +204,19 @@ export function useConsentDataChoices(
     sharingAvailable
       ? {
           dataChoicesConfirmedAt: now,
+          // The full set on purpose: every switch is an explicit choice,
+          // even one left at its pre-checked value.
           usageData: { ...usageChoices },
           telemetrySharing: telemetrySharingFrom(
             activityChoices,
             preferences?.telemetrySharing,
           ),
         }
-      : {};
+      : // Local-only build: the usage-data flows have nothing to reach
+        // (PostHog, LaunchDarkly, the cloud and update URLs are blanked at
+        // build time; docs/local-only-build.md), so accepting with the
+        // stored defaults sends nothing, as before the gate had choices.
+        {};
 
   return {
     sharingAvailable,
@@ -201,6 +258,9 @@ export function useConsentDataChoices(
       const full = choicesPatch(now);
       return {
         dataChoicesConfirmedAt: full.dataChoicesConfirmedAt,
+        // Only the keys the usage switch sets, its rows' sub-rows (Session
+        // recordings) included: one it never sets (Skill safety check)
+        // keeps what is stored, which Settings may have changed.
         ...(usage
           ? {
               usageData: Object.fromEntries(

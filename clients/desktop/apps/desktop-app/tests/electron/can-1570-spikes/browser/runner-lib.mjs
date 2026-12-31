@@ -1,7 +1,10 @@
+// CAN-1570 runner helpers: arguments, disposable child environment, summary.
+
 import path from 'node:path';
 
 export const PINNED_ELECTRON = '42.3.0';
 
+/** The documented, boundary-clean entry wrapper recorded in every report. */
 export const PROBE_ENTRY = 'scripts/probes/can-1570-spikes/spike-probe.mjs';
 
 export const DEFAULTS = Object.freeze({
@@ -18,6 +21,10 @@ const BOUNDS = Object.freeze({
   settleMs: [0, 5_000],
 });
 
+/**
+ * @param {string[]} argv
+ * @returns {{ prepareOnly: boolean, outDir: string, deadlineMs: number, caseTimeoutMs: number, settleMs: number }}
+ */
 export function parseProbeArgs(argv) {
   const options = {
     prepareOnly: false,
@@ -103,6 +110,14 @@ export function parseProbeArgs(argv) {
   return options;
 }
 
+/**
+ * A minimal environment for the probe's Electron child. Proxy, Electron
+ * override, Node option, and credential-bearing variables from the parent
+ * never pass through; HOME and TMPDIR point into the disposable work dir.
+ *
+ * @param {Record<string, string|undefined>} parentEnv
+ * @param {{ workDir: string, home: string, tmp: string, config: object }} input
+ */
 export function buildChildEnv(parentEnv, { home, tmp, config }) {
   const env = {
     PATH: parentEnv.PATH ?? '/usr/bin:/bin',

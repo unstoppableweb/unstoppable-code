@@ -1,5 +1,27 @@
 'use client';
 
+// ---------------------------------------------------------------------------
+// Review approval readiness and the "Link GitHub" action (CAN-7162).
+//
+// Reads go through `CanopyClient.reviewApprovals`, present only where the host
+// reports `capabilities.reviewApprovalReadiness`. Shared UI never asks which
+// host it is on: it reads the capability and the port's outcomes.
+//
+// Cache (module level, so the PR section, the launch dialog and every
+// repository share one read):
+// - keyed by the port instance, run owner and lowercased `owner/name`; 60 s;
+//   in-flight reads dedupe; errors are never cached. A web host builds a new
+//   port for each signed-in user; a port that outlives a sign-in (desktop)
+//   reports account changes through `subscribeAccountChange`, which clears
+//   the cache;
+// - invalidation clears everything and notifies every mounted hook, so all
+//   notices update together after a link.
+//
+// A hook returns `null` (render nothing) while loading, on error, without the
+// capability, for a personal run owner (no request) and for any state this
+// build doesn't know.
+// ---------------------------------------------------------------------------
+
 import { useCallback, useEffect, useState } from 'react';
 import type { ReviewApprovalsClient } from '@canopy/app-core';
 import { useOptionalCanopyClient } from '@canopy/app-state';
@@ -32,6 +54,8 @@ function portId(port: ReviewApprovalsClient): number {
     id = nextPortId;
     nextPortId += 1;
     portIds.set(port, id);
+    // A port that outlives a sign-in (desktop) says when its account changes;
+    // its answers belonged to the previous person. Kept for the port's life.
     port.subscribeAccountChange?.(invalidateReviewApprovalReadiness);
   }
   return id;
@@ -52,6 +76,7 @@ function notify(): void {
   for (const listener of [...listeners]) listener();
 }
 
+/** Drops every cached read and re-reads in every mounted hook. */
 export function invalidateReviewApprovalReadiness(): void {
   generation += 1;
   entries.clear();
@@ -59,6 +84,7 @@ export function invalidateReviewApprovalReadiness(): void {
   notify();
 }
 
+/** A state this build knows, or `null` (show nothing). */
 function known(result: {
   state: string;
   organizationName: string | null;
@@ -86,6 +112,7 @@ function readReadiness(
     if (started === generation) {
       const previous = entries.get(key);
       entries.set(key, { value, at: Date.now() });
+      // A forced refresh that changed the answer reaches every other hook.
       if (force && previous?.value?.state !== value?.state) notify();
     }
     return value;
@@ -103,6 +130,7 @@ function needsLink(value: ReviewApprovalReadiness | null): boolean {
   );
 }
 
+/** The port, when this host serves readiness (none outside a provider). */
 function useReviewApprovalsPort(): ReviewApprovalsClient | null {
   const client = useOptionalCanopyClient();
   return client?.capabilities.reviewApprovalReadiness === true
@@ -123,6 +151,11 @@ interface Answers {
 const NO_ANSWERS: readonly (ReviewApprovalReadiness | null)[] = [];
 const NO_INPUTS: readonly ReviewApprovalReadinessInput[] = [];
 
+/**
+ * Readiness for several repositories under run owners, in input order. Inputs
+ * with a personal run owner are skipped without a request. The result is
+ * empty until the reads land, and stays empty without the capability.
+ */
 export function useReviewApprovalReadinessList(
   inputs: readonly ReviewApprovalReadinessInput[],
 ): readonly (ReviewApprovalReadiness | null)[] {
@@ -158,6 +191,7 @@ export function useReviewApprovalReadinessList(
         readReadiness(port, input, false).catch(() => null),
       ),
     ).then((values) => {
+      // A response for inputs that have since changed is discarded.
       if (current) setAnswers({ signature: tracked.signature, values });
     });
     return (): void => {
@@ -165,6 +199,7 @@ export function useReviewApprovalReadinessList(
     };
   }, [port, tracked, tick]);
 
+  // Back from linking elsewhere (the browser): re-read only what asked for it.
   const awaitingLink =
     answers.signature === tracked.signature && answers.values.some(needsLink);
   useEffect(() => {
@@ -188,6 +223,7 @@ export function useReviewApprovalReadinessList(
   return answers.values;
 }
 
+/** Readiness for one repository, or `null` (render nothing). */
 export function useReviewApprovalReadiness(
   input: ReviewApprovalReadinessInput | null,
 ): ReviewApprovalReadiness | null {
@@ -200,6 +236,7 @@ export function useReviewApprovalReadiness(
 export interface ReviewApprovalLink {
   readonly link: () => void;
   readonly busy: boolean;
+  /** Fixed copy for a failed link, shown in the notice. */
   readonly error: string | null;
 }
 
@@ -210,6 +247,10 @@ interface SharedResume {
 
 const resumes = new WeakMap<ReviewApprovalsClient, SharedResume>();
 
+/**
+ * The port's resume, asked once per port. `linked` invalidates readiness once,
+ * here, rather than once per mounted hook.
+ */
 function sharedResume(port: ReviewApprovalsClient): SharedResume {
   const existing = resumes.get(port);
   if (existing !== undefined) return existing;
@@ -230,6 +271,12 @@ function sharedResume(port: ReviewApprovalsClient): SharedResume {
   return resume;
 }
 
+/**
+ * The "Link GitHub" action. On mount it awaits the shared resume (a link whose
+ * GitHub round trip landed on this page); `linked` invalidates readiness so
+ * every notice disappears together. A hook mounted after the resume settled
+ * doesn't repeat its outcome.
+ */
 export function useReviewApprovalLink(): ReviewApprovalLink {
   const port = useReviewApprovalsPort();
   const [busy, setBusy] = useState(false);
@@ -262,6 +309,7 @@ export function useReviewApprovalLink(): ReviewApprovalLink {
     const returnTo = `${window.location.pathname}${window.location.search}`;
     port.startLink({ returnTo }).then(
       (outcome) => {
+        // `leaving`: stay busy until the page unloads.
         if (outcome === 'leaving') return;
         setBusy(false);
         if (outcome === 'linked') invalidateReviewApprovalReadiness();

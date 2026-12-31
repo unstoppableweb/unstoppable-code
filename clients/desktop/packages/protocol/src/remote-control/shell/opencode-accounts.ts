@@ -8,6 +8,7 @@ export interface OpenCodeUsageWindow {
   resetsAt: string;
 }
 
+/** The runtime schema requires all usage fields for ready and strips them on failure. */
 export interface OpenCodeAccountUsage {
   status:
     | 'unsupported'
@@ -23,8 +24,10 @@ export interface OpenCodeAccountUsage {
 export interface OpenCodeAccount {
   label: string;
   method: OpenCodeAccountMethod;
+  /** Reported by the native active-connection API, never inferred from order. */
   selected: boolean;
   needsSignIn: boolean;
+  /** Read from the selected provider's usage API, never derived from chat tokens. */
   usage?: OpenCodeAccountUsage;
 }
 
@@ -37,9 +40,11 @@ export interface OpenCodeAccountProvider {
 export interface OpenCodeAccountSnapshot {
   status: 'ready' | 'unavailable';
   updatedAt: string;
+  /** Empty when unavailable; never retain a previous account after failure. */
   providers: OpenCodeAccountProvider[];
 }
 
+/** Display metadata only. Never accepts credential values or provider settings. */
 const usageSchema: z.ZodType<OpenCodeAccountUsage> = z.union([
   z.object({
     status: z.enum([
@@ -99,6 +104,7 @@ export const openCodeAccountMetadataSchema = z.object({
   providers: providerListSchema,
 });
 
+/** `ready` means metadata was read, not that credentials were validated. */
 export const openCodeAccountSnapshotSchema: z.ZodType<OpenCodeAccountSnapshot> =
   z.discriminatedUnion('status', [
     z.object({

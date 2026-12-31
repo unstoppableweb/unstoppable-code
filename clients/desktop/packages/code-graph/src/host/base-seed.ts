@@ -10,6 +10,7 @@ import {
   type CodeGraphSeedSource,
 } from '../base-graph';
 
+/** The repo shadow directory name for a canonical repository root (desktop `getRepoShadowDir`). */
 export function codeGraphRepoShadowKey(canonicalRepoRoot: string): string {
   return createHash('sha256')
     .update(canonicalRepoRoot)
@@ -17,6 +18,7 @@ export function codeGraphRepoShadowKey(canonicalRepoRoot: string): string {
     .slice(0, 16);
 }
 
+/** `<dataRoot>/repo-shadows/<key>`: where a repository's published bases live. */
 export function codeGraphRepoShadowDir(
   dataRoot: string,
   canonicalRepoRoot: string,
@@ -28,6 +30,10 @@ export function codeGraphRepoShadowDir(
   );
 }
 
+/**
+ * The build scheduler key of a repository's workspace base graph (desktop
+ * `codeGraphBaseRunnerKey`): its repo shadow and variant, never a path.
+ */
 export function codeGraphBaseBuildKey(
   canonicalRepoRoot: string,
   identity: Pick<
@@ -44,6 +50,11 @@ export function codeGraphBaseBuildKey(
   return `base:${scoped}`;
 }
 
+/**
+ * The current compatible published base's database and Git head, read from
+ * its manifest only, or null when none is published. Takes no lock, as
+ * {@link copyPublishedCodeGraphBaseForSeed} (CAN-5621).
+ */
 export async function readPublishedCodeGraphBaseHead(input: {
   readonly shadowDir: string;
   readonly identity: CodeGraphBaseIdentity;
@@ -61,12 +72,21 @@ export async function readPublishedCodeGraphBaseHead(input: {
   );
 }
 
+/**
+ * Copies the current compatible published base for one repository into
+ * `seedStagingDir`, or answers null when none is published. Validates the
+ * manifest only (identity, schema, extractor, custom-languages fingerprint,
+ * file present); the build host validates the copied database before it
+ * fuses it. Takes no lock: Electron main holds its variant lock around this
+ * call; the daemon relies on generations being immutable (CAN-5626).
+ */
 export function copyPublishedCodeGraphBaseForSeed(input: {
   readonly shadowDir: string;
   readonly identity: CodeGraphBaseIdentity;
   readonly destinationRootPath: string;
   readonly seedStagingDir: string;
 }): Promise<CodeGraphSeedSource | null> {
+  // Tracked from the call on, so a drain that starts after it waits for it.
   const copy = copySeed(input);
   let copies = seedCopies.get(input.shadowDir);
   if (copies === undefined)
@@ -99,6 +119,7 @@ async function copySeed(
     `${createHash('sha256').update(input.identity.repoId).digest('hex').slice(0, 16)}-${randomUUID()}.db`,
   );
   try {
+    // Generations reach 1–1.6 GB; clone where the filesystem supports it.
     await copyFile(published.dbPath, copiedPath, fsConstants.COPYFILE_FICLONE);
   } catch (error) {
     await rm(copiedPath, { force: true }).catch(() => undefined);
@@ -115,8 +136,14 @@ async function copySeed(
   };
 }
 
+/** This process's seed copies in flight, by the repo shadow they copy out of. */
 const seedCopies = new Map<string, Set<Promise<unknown>>>();
 
+/**
+ * Resolves once every seed copy out of `shadowDir` that this process started
+ * has settled: copied, failed or cancelled, including copies that start while
+ * it waits. A repo-shadow pin awaits it before it is taken (CAN-4738).
+ */
 export async function drainCodeGraphBaseSeedCopies(
   shadowDir: string,
 ): Promise<void> {
@@ -128,11 +155,17 @@ export async function drainCodeGraphBaseSeedCopies(
     await Promise.allSettled(copies);
 }
 
+/**
+ * A repository's accepted workspace base: its current compatible published
+ * generation, `unprepared` when none is published, or `unavailable` when it
+ * could not be read. Never builds.
+ */
 export type CodeGraphBaseAcceptedRead =
   | { state: 'published'; dbPath: string; gitHead: string | null }
   | { state: 'unprepared' }
   | { state: 'unavailable' };
 
+/** Reads one repo shadow variant's accepted base from disk (CAN-4738). */
 export async function readAcceptedCodeGraphBase(input: {
   readonly shadowDir: string;
   readonly identity: CodeGraphBaseIdentity;
@@ -147,6 +180,7 @@ export async function readAcceptedCodeGraphBase(input: {
   }
 }
 
+/** The hooks a repo-shadow pin calls, as a process registers them (CAN-4738). */
 export interface CodeGraphBasePinHooks {
   readonly drainSeedCopies: typeof drainCodeGraphBaseSeedCopies;
   readonly readAccepted: typeof readAcceptedCodeGraphBase;
@@ -154,6 +188,7 @@ export interface CodeGraphBasePinHooks {
 
 let pinHooks: CodeGraphBasePinHooks | null = null;
 
+/** Registers this process's pin hooks; the returned function unregisters them. */
 export function registerCodeGraphBasePinHooks(
   hooks: CodeGraphBasePinHooks,
 ): () => void {
@@ -163,6 +198,10 @@ export function registerCodeGraphBasePinHooks(
   };
 }
 
+/**
+ * Pin entry: drains `shadowDir`'s seed copies through the registered hook.
+ * Rejects, so the pin is denied, when no hook is registered.
+ */
 export function drainCodeGraphBaseSeedsForPin(
   shadowDir: string,
 ): Promise<void> {
@@ -171,6 +210,10 @@ export function drainCodeGraphBaseSeedsForPin(
     : pinHooks.drainSeedCopies(shadowDir);
 }
 
+/**
+ * Pin entry: the accepted base through the registered hook, or `unavailable`
+ * when no hook is registered.
+ */
 export function readAcceptedCodeGraphBaseForPin(input: {
   readonly shadowDir: string;
   readonly identity: CodeGraphBaseIdentity;

@@ -1,3 +1,12 @@
+// ---------------------------------------------------------------------------
+// "Model Aliases" section rendered inside `PipelineTriggerModal` (and reused by
+// dispatch + the `worktree_pipeline` automation setup). One
+// `PipelineModelAliasEditor` is rendered per alias declared on the pipeline.
+//
+// This is a PEER of the plugin-collections section — not folded into a plugin
+// collection row. It is hidden entirely when the pipeline declares no aliases.
+// ---------------------------------------------------------------------------
+
 import { type JSX } from 'react';
 import type {
   PipelineModelAlias,

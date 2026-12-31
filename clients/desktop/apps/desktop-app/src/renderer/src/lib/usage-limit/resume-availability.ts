@@ -1,3 +1,21 @@
+/**
+ * Visibility logic for the Usage page/panel "Resume interrupted sessions"
+ * button. The button is only offered when resuming could actually make
+ * progress: a provider whose usage window is still pegged at 100% (and whose
+ * reset time has not passed) would immediately re-limit anything resumed, so
+ * a confirmed at-limit window suppresses the button. A window reported at
+ * 100% whose `resetsAt` is already in the past is treated as stale data — the
+ * limit has really reset even though the snapshot hasn't refreshed yet — and
+ * does not block.
+ *
+ * The same rule decides which interrupted sessions Home and the resume dialog
+ * offer for an immediate resume; the descriptive helpers below only add the
+ * blocking window's label and reset around it.
+ *
+ * Only subscription windows count: `subscriptionUsageLimits` drops Claude's
+ * `extra_usage` spend cap, which is neither evidence of exhaustion nor of
+ * headroom. No model or surface is passed, so every scoped window stays.
+ */
 import { subscriptionUsageLimits } from '@canopy/desktop-shared/lib/subscription-usage';
 import type {
   AgentProviderType,
@@ -28,15 +46,20 @@ function windowBlocks(
     return false;
   }
   const resetMs = resetsAtMs(window.resetsAt);
+  // An unparsable/absent reset time on a 100% window blocks: we can't prove
+  // the limit has reset, and the rule is to hide only-if-reached, show
+  // only-if-plausibly-resumable.
   return resetMs === undefined || resetMs > nowMs;
 }
 
 interface BlockingWindow {
   limit: ProviderRateLimitSnapshot;
   window: ProviderRateLimitWindow;
+  /** Absent when the provider reported no parsable reset. */
   resetMs?: number;
 }
 
+/** Every window confirmed at its limit, in snapshot order (primary first). */
 function blockingWindows(
   provider: AgentProviderType,
   rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,
@@ -47,6 +70,7 @@ function blockingWindows(
     for (const window of [limit.primary, limit.secondary]) {
       if (window && windowBlocks(window, nowMs)) {
         const parsedResetMs = resetsAtMs(window.resetsAt);
+        // Describe only valid dates; keep the existing boolean rule above.
         const resetMs =
           parsedResetMs !== undefined &&
           Number.isFinite(new Date(parsedResetMs).getTime())
@@ -63,6 +87,11 @@ function blockingWindows(
   return blocking;
 }
 
+/**
+ * True when any rate-limit window for the provider is confirmed still at its
+ * limit (>= 100% used with no elapsed reset), meaning a resume would be
+ * pointless right now.
+ */
 export function hasBlockingRateLimit(
   provider: AgentProviderType,
   rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,
@@ -81,6 +110,7 @@ function windowDurationMins(
   ) {
     return window.windowDurationMins;
   }
+  // Legacy Claude snapshots name the window instead of reporting a duration.
   const id = (limit.limitId ?? '').toLowerCase();
   if (id === 'five_hour' || id === 'session') return 5 * 60;
   if (id.startsWith('seven_day') || id.startsWith('weekly')) {
@@ -89,6 +119,7 @@ function windowDurationMins(
   return undefined;
 }
 
+/** `Weekly limit`, `5-hour limit`, or `Usage limit` when the span is unknown. */
 function windowLabel(
   limit: ProviderRateLimitSnapshot,
   window: ProviderRateLimitWindow,
@@ -105,11 +136,21 @@ function windowLabel(
 
 export interface BlockingRateLimitDetail {
   windowLabel: string;
+  /** Known window reset to display when another block has no reset. */
   displayResetMs?: number;
   hasAdditionalUnknownReset?: true;
+  /**
+   * The farthest reset among the blocking windows. Absent when any blocking
+   * window has no known reset, since no single time then clears every block.
+   */
   resetMs?: number;
 }
 
+/**
+ * Describe the block {@link hasBlockingRateLimit} reports: the window that
+ * clears last and its reset. Returns `null` exactly when that helper returns
+ * false. Ties keep the first window in snapshot order.
+ */
 export function describeBlockingRateLimit(
   provider: AgentProviderType,
   rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,
@@ -152,12 +193,24 @@ export type SessionResumeReadiness =
       provider: AgentProviderType;
       windowLabel: string;
       hasAdditionalUnknownReset?: true;
+      /** Reset from the provider snapshot; the only time scheduling trusts. */
       resetMs?: number;
+      /**
+       * Farthest known window reset, else a future recorded session reset.
+       * Display only — never blocks or schedules; unknown additional blocks
+       * remain explicit in the metadata.
+       */
       displayResetMs?: number;
     };
 
 const READY: SessionResumeReadiness = { state: 'ready' };
 
+/**
+ * Whether a session can resume now under the current provider snapshot. A
+ * session without a provider, or whose provider has no snapshot, stays
+ * eligible, matching the Usage card. Ready means eligible under the available
+ * snapshot, not that sign-in or execution will succeed.
+ */
 export function sessionResumeReadiness(
   session: { provider?: AgentProviderType; resetsAt?: number },
   usage: AgentUsageOverview | undefined,
@@ -197,11 +250,15 @@ export interface ResumeReadinessSummary {
   total: number;
   readyCount: number;
   waitingCount: number;
+  /** Listed chats and pipelines; they sum to `total`. */
   chatCount: number;
   pipelineCount: number;
+  /** The ready subsets of `chatCount` and `pipelineCount`. */
   readyChatCount: number;
   readyPipelineCount: number;
+  /** Distinct waiting providers, in a stable alphabetical order. */
   waitingProviders: AgentProviderType[];
+  /** Set only when every waiting session shares the same authoritative reset. */
   sharedWaitingResetMs?: number;
 }
 
@@ -216,6 +273,7 @@ export const EMPTY_RESUME_READINESS_SUMMARY: ResumeReadinessSummary = {
   waitingProviders: [],
 };
 
+/** Count sessions by kind and readiness, deduplicated by full session key. */
 export function summarizeResumeReadiness(
   entries: readonly {
     key: string;
@@ -263,6 +321,16 @@ export function summarizeResumeReadiness(
   };
 }
 
+/**
+ * When the provider is expected to be usable again: the latest reset among
+ * the windows that {@link hasBlockingRateLimit} considers blocking, in ms.
+ *
+ * Returns `null` both when nothing blocks and when any blocking window has a
+ * missing or unparsable reset; callers tell those apart with
+ * `hasBlockingRateLimit`. A mix of known and unknown blockers deliberately
+ * returns `null`: one window's reset cannot show when the provider frees up
+ * while another exhausted window has no reported reset.
+ */
 export function selectBlockingResetAtMs(
   provider: AgentProviderType,
   rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,

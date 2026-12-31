@@ -170,7 +170,10 @@ export function mapChatSearchCatalogRow(
   };
 }
 
+/** Converts arbitrary palette input into an FTS5-safe AND-prefix query. */
 export function sanitizeChatSearchQuery(query: string): string | null {
+  // U+E000 and U+E001 mark Bot memory text in the index (CAN-8201); a
+  // query never names them.
   const tokens = query.match(/[A-Za-z0-9_\u0080-\uDFFF\uE002-\uFFFF]+/g);
   if (!tokens?.length) return null;
   return tokens.map((token) => `"${token}"*`).join(' ');
@@ -184,6 +187,7 @@ export function parseChatSearchSnippet(markedSnippet: string): {
   let matchStart: number | null = null;
   const matchRanges: ChatSearchMatchRange[] = [];
   for (const character of markedSnippet) {
+    // Bot memory index marks (CAN-8201) are never shown.
     if (character === '\uE000' || character === '\uE001') continue;
     if (character === MATCH_START) {
       if (matchStart === null) matchStart = snippet.length;
@@ -220,14 +224,20 @@ export function normalizeQueryRequest(request: ChatSearchQueryRequest): {
   return limit === 0 ? null : { ftsQuery, limit };
 }
 
+/** Trusted agent policy filters, applied before ranking or projecting text. */
 export interface AgentChatSearchFilter {
   projectId: string;
   excludeChatId: string;
+  /**
+   * A Bot's own history (CAN-7402): no chat's in-flight text, and the
+   * calling chat only through its committed text row, never excluded.
+   */
   committedOnly?: boolean;
   documentId?: string;
   excerpt?: boolean;
 }
 
+/** Rank all matching transcript rows, collapse to one parent, then paginate. */
 export function queryChatSearchDatabase(
   db: DatabaseSync,
   request: ChatSearchQueryRequest,
@@ -238,10 +248,14 @@ export function queryChatSearchDatabase(
   const normalized = normalizeQueryRequest(request);
   if (!normalized) return [];
   const start = Math.max(0, Math.trunc(offset));
+  // The calling chat stays excluded, except in a Bot's own history, which
+  // reads its committed row and never an in-flight row.
   const callerChat = agent?.committedOnly
     ? `AND (d.active_fts_rowid IS NULL OR chat_fts.rowid != d.active_fts_rowid)
            AND (d.chat_id != ? OR chat_fts.rowid = d.body_fts_rowid)`
     : 'AND d.chat_id != ?';
+  // A person's history search narrowed to one project (CAN-7402). Agent
+  // searches keep their trusted project filter and ignore this one.
   const projectId =
     agent === undefined && typeof request.projectId === 'string'
       ? request.projectId
@@ -326,6 +340,13 @@ export function queryChatSearchDatabase(
   });
 }
 
+/**
+ * FTS can rank a hit cheaply, but snippet() materializes and scans the full
+ * matching body. Probe the aggregate byte length of the ranked rows a query
+ * page projects so normal chats stay on the low-latency in-process path and an
+ * oversized body or page of collectively large matches can be projected in a
+ * utility process.
+ */
 export function chatSearchQueryExceedsBodyThreshold(
   db: DatabaseSync,
   request: ChatSearchQueryRequest,
@@ -375,6 +396,7 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/** Whether `text` has a word that starts with `token`, ignoring case. */
 function hasWordStartingWith(text: string, token: string): boolean {
   const pattern = new RegExp(escapeRegExp(token), 'giu');
   for (const match of text.matchAll(pattern)) {
@@ -384,6 +406,13 @@ function hasWordStartingWith(text: string, token: string): boolean {
   return false;
 }
 
+/**
+ * Paired chat search results without Bot memory (CAN-8201). A Bot chat hit
+ * whose indexed body holds marked Bot memory text stays only when every
+ * query word also occurs outside that text; its excerpt stays only when it
+ * shows no Bot memory text. A body that cannot be read drops the hit.
+ * Other hits are returned unchanged.
+ */
 export function withoutBotMemorySearchMatches(
   readBodies: (docId: string) => string[],
   response: unknown,
@@ -446,6 +475,9 @@ export function withoutBotMemorySearchMatches(
   return changed ? { ...response, results: kept } : response;
 }
 
+// The memory tools' chat search and excerpt handlers, shared by the daemon
+// chat host and Electron main's in-process route (CAN-9199 Batch 1). Kept in
+// this module so the main bundle counts no extra backend module.
 type ExcerptParams = z.output<typeof MemoryChatExcerptParamsSchema>;
 export interface MemoryChatsHandlers {
   'core.memory.chats.search': (
@@ -473,6 +505,11 @@ export interface CoreMemoryChatsHost {
 }
 
 type CallerScope = MemoryChatSearchParams['scope'];
+/**
+ * A project or Personal Chats scope, or a custom Bot's own chats. The Bot
+ * comes from the calling chat's project through the memory policy, never
+ * from an argument.
+ */
 type Policy =
   | Extract<LocalMemoryPolicy, { kind: 'scoped' }>
   | { kind: 'bot'; botId: BotId; workspaceId: string };
@@ -527,6 +564,7 @@ function policyKey(policy: Policy): string {
   ]);
 }
 
+/** Core owns policy and opaque match handles; the index worker owns text projection. */
 export function createMemoryChatsHandlers(
   host: CoreMemoryChatsHost,
   options: { authorityId?: string; personalWorkspaceId?: string },
@@ -554,6 +592,9 @@ export function createMemoryChatsHandlers(
       projectId: scope.workspaceId,
       worktreeId: scope.worktreeId,
     });
+    // A custom Bot searches its own chats: its earlier Primaries, its
+    // other chats and archives, and its calling chat's committed text
+    // (CAN-7402). It never falls back to Personal Chats.
     if (
       options.personalWorkspaceId &&
       policy.kind === 'bot' &&
@@ -570,6 +611,8 @@ export function createMemoryChatsHandlers(
         workspaceId: projectIdForBotId(policy.botId),
       };
     }
+    // Outside a project, only Personal Chats is eligible, never other personal projects.
+    // The Orchestrator (the default Bot) keeps that scope.
     if (
       options.personalWorkspaceId &&
       (policy.kind === 'unscoped' || policy.kind === 'bot')
@@ -638,6 +681,7 @@ export function createMemoryChatsHandlers(
         params.query,
         params.limit,
       );
+      // A toggle or ownership change while the worker was running revokes its result.
       if (
         policyKey(await policyFor(params.scope, context.caller)) !==
         policyKey(policy)

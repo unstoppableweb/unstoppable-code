@@ -29,7 +29,17 @@ interface Dependencies {
   discardOutput?: (outputPath: string) => Promise<void>;
   env?: (watcher: AppAdvisorWatcher) => NodeJS.ProcessEnv;
   validateExecutionScope?: (watcher: AppAdvisorWatcher) => Promise<boolean>;
+  /**
+   * CAN-9632: admits the row right before its command starts, after the
+   * attempt write. False means the row was refused (and ended), so the
+   * command does not run.
+   */
   admitLaunch?: (watcher: AppAdvisorWatcher) => Promise<boolean>;
+  /**
+   * Bot modes (CAN-10155): the refusal that ends a Bot's row right before
+   * its command would start, or null to run. Read on every attempt, so a
+   * lowered mode stops scheduled commands.
+   */
   modeRefusal?: (watcher: AppAdvisorWatcher) => Promise<string | null>;
 }
 
@@ -44,35 +54,13 @@ export class LocalWatcherAggregateError extends Error {
 }
 
 export class WatcherRecipientNotReadyError extends Error {
-  constructor(readonly retryInMs = 5000) {
+  constructor() {
     super('The retained delegate recipient is not currently loaded.');
     this.name = 'WatcherRecipientNotReadyError';
   }
 }
 
 export const WATCHER_DELIVERY_ATTEMPT_LIMIT = 4;
-
-export class WatcherPreparationError extends Error {
-  declare readonly cause?: unknown;
-}
-
-export class WatcherChatGoneError extends Error {
-  constructor(
-    message = "The destination chat is gone. Couldn't confirm whether the message arrived.",
-  ) {
-    super(message);
-  }
-}
-
-export function watcherDeliveryRetryDelay(attempt: number): number {
-  return [5_000, 30_000, 120_000][Math.min(attempt - 1, 2)];
-}
-
-function heldSinceBy(error: WatcherRecipientNotReadyError): string | undefined {
-  if (Reflect.get(error, 'outcome') !== 'held') return undefined;
-  const since: unknown = Reflect.get(error, 'heldSince');
-  return typeof since === 'string' ? since : new Date().toISOString();
-}
 
 type Tick = { status: 'done' | 'busy' | 'not_ready'; nextCheckInMs?: number };
 const BUSY: Tick = { status: 'busy', nextCheckInMs: 1_000 };
@@ -81,6 +69,7 @@ const ab = (s: AbortSignal): Error =>
     ? s.reason
     : new DOMException('Aborted', 'AbortError');
 
+/** Bounded-parallelism runner driven by `core-daemon`'s clock; holds no local timer. */
 export class LocalWatcherScheduler {
   private enabled = false;
   private scanning = false;
@@ -103,10 +92,6 @@ export class LocalWatcherScheduler {
     this.generation++;
     for (const task of Array.from(this.inFlight.values()))
       task.controller.abort();
-  }
-
-  isRunning(id: string): boolean {
-    return this.inFlight.has(id);
   }
 
   async cancel(id: string): Promise<void> {
@@ -182,6 +167,8 @@ export class LocalWatcherScheduler {
           const done = Promise.resolve()
             .then(() => this.advance(row, controller.signal, generation))
             .finally(() => void this.inFlight.delete(row.id));
+          // Keep the rejection observable for cancel()/drain() without leaving
+          // background task failures as unhandled promise rejections.
           void done.catch(() => undefined);
           this.inFlight.set(row.id, { controller, done });
           launched += 1;
@@ -238,11 +225,17 @@ export class LocalWatcherScheduler {
         const cwd = row.target.cwd;
         const guardedOutputPath = async (attempt: number): Promise<string> => {
           const { projectId, worktreeId } = row.destination;
+          // The output dependency creates this directory before it returns.
           const directory = join(
             getWorktreeAttachmentsDir(projectId, worktreeId),
             'watcher-output',
             row.id,
           );
+          // BOTS-49: a custom Bot watcher runs only for an active Bot, a
+          // command run in a custom Bot's scope keeps its cwd in that Bot's
+          // folder (never the Orchestrator home), and its output paths never
+          // reach through a link. CAN-9632: the cwd belongs to the execution
+          // scope, the output and its Bot to the destination.
           await guardBotEntry(
             (row.executionScope ?? row.destination).projectId,
             [cwd],
@@ -287,23 +280,28 @@ export class LocalWatcherScheduler {
             completedAt: new Date().toISOString(),
           };
         } else {
+          const started = recovered
+            ? row
+            : await this.deps.update(row.id, (current) => {
+                if (current.runtimeState?.kind !== 'local_watcher') return;
+                current.runtimeState.attempts++;
+                current.runtimeState.running = true;
+              });
           if (
-            !recovered &&
-            this.deps.admitLaunch &&
-            !(await this.deps.admitLaunch(row))
+            !started ||
+            started.runtimeState?.kind !== 'local_watcher' ||
+            !live()
           )
             return;
-          if (!live()) return;
-          const attempt = state.attempts + (recovered ? 0 : 1);
-          let reserving = false;
+          state = started.runtimeState;
           let result: Awaited<ReturnType<typeof runWatcherCommand>>;
           try {
-            const outputPath = await guardedOutputPath(attempt);
+            const outputPath = await guardedOutputPath(state.attempts);
             if (!live()) return;
             const modeRefusal =
               recovered || !this.deps.modeRefusal
                 ? null
-                : await this.deps.modeRefusal(row);
+                : await this.deps.modeRefusal(started);
             if (!live()) return;
             if (modeRefusal !== null) {
               await this.commitEvent(row.id, {
@@ -315,22 +313,13 @@ export class LocalWatcherScheduler {
               });
               return;
             }
-            reserving = true;
-            const started = recovered
-              ? row
-              : await this.deps.update(row.id, (current) => {
-                  if (current.runtimeState?.kind !== 'local_watcher') return;
-                  current.runtimeState.attempts++;
-                  current.runtimeState.running = true;
-                });
             if (
-              !started ||
-              started.runtimeState?.kind !== 'local_watcher' ||
-              !live()
+              !recovered &&
+              this.deps.admitLaunch &&
+              !(await this.deps.admitLaunch(started))
             )
               return;
-            state = started.runtimeState;
-            reserving = false;
+            if (!live()) return;
             result =
               recovered ??
               (await this.deps.run({
@@ -341,7 +330,7 @@ export class LocalWatcherScheduler {
                 env: this.deps.env?.(row),
               }));
           } catch (error) {
-            if (reserving || signal.aborted) throw error;
+            if (signal.aborted) throw error;
             if (!live()) return;
             event = {
               type: 'local_watcher_resolved',
@@ -422,7 +411,7 @@ export class LocalWatcherScheduler {
         return;
       currentState.pendingDelivery.attempts = deliveryAttempt;
       currentState.nextAttemptAt = new Date(
-        Date.now() + watcherDeliveryRetryDelay(deliveryAttempt),
+        Date.now() + [5000, 30_000, 120_000][Math.min(deliveryAttempt - 1, 2)],
       ).toISOString();
     });
     const savedState = saved?.runtimeState;
@@ -449,7 +438,8 @@ export class LocalWatcherScheduler {
     } catch (error) {
       if (!live()) return;
       if (error instanceof WatcherRecipientNotReadyError) {
-        const heldSince = heldSinceBy(error);
+        // A delegate's wakeup or command watch waits for its retained
+        // recipient without spending attempts.
         await this.deps.update(row.id, (current) => {
           const currentState = current.runtimeState;
           if (
@@ -459,13 +449,9 @@ export class LocalWatcherScheduler {
             return;
           currentState.pendingDelivery.attempts = pending.attempts;
           currentState.nextAttemptAt = new Date(
-            Date.now() + error.retryInMs,
+            Date.now() + 5000,
           ).toISOString();
-          if (heldSince === undefined) delete current.deliveryError;
-          else {
-            current.deliveryError = error.message;
-            currentState.pendingDelivery.heldSince ??= heldSince;
-          }
+          delete current.deliveryError;
         });
         return;
       }
@@ -473,15 +459,9 @@ export class LocalWatcherScheduler {
         if (current.runtimeState?.kind !== 'local_watcher') return;
         current.deliveryError =
           error instanceof Error ? error.message : String(error);
-        if (
-          error instanceof WatcherChatGoneError ||
-          (!(error instanceof WatcherPreparationError) &&
-            deliveryAttempt >= WATCHER_DELIVERY_ATTEMPT_LIMIT)
-        ) {
+        if (deliveryAttempt >= WATCHER_DELIVERY_ATTEMPT_LIMIT) {
           current.status = 'delivery_failed';
           current.failureKind = 'delivery';
-          if (error instanceof WatcherChatGoneError)
-            delete current.runtimeState.pendingDelivery;
           current.firedAt = new Date().toISOString();
         }
       });

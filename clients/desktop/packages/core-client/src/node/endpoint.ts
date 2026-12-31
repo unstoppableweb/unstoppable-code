@@ -7,6 +7,7 @@ import { CanopyClientError } from '../errors';
 
 interface CanopyPathEndpoint<K extends 'socket' | 'pipe'> {
   readonly kind: K;
+  /** Unix socket path, or a local `\\.\pipe\` / `\\?\pipe\` name on Windows. */
   readonly path: string;
   readonly auth: CanopyFramedAuthOptions;
   readonly maxFrameBytes?: number;
@@ -17,12 +18,15 @@ export type CanopyClientEndpoint =
   | CanopyPathEndpoint<'pipe'>
   | {
       readonly kind: 'inMemory';
+      /** An authenticated connection; the connector takes ownership. */
       readonly connection: CanopyFramedConnection;
     };
 
+/** The largest delay a Node timer honors. */
 export const MAX_CANOPY_CONNECT_TIMEOUT_MS = 2_147_483_647;
 const LOCAL_PIPE_NAME = /^\\\\[.?]\\pipe\\.+$/i;
 
+/** Messages never include the endpoint path or auth material. */
 export function canopyConnectError(
   kind: CanopyErrorKind,
   message: string,
@@ -37,6 +41,7 @@ export function canopyConnectError(
   });
 }
 
+/** Defaults to the shared connect timeout; otherwise an integer from 1 to the timer maximum. */
 export function validateCanopyTimeout(timeoutMs?: number): number {
   if (timeoutMs === undefined)
     return CANOPY_CONNECTION_DEFAULTS.connectTimeoutMs;
@@ -52,6 +57,7 @@ export function validateCanopyTimeout(timeoutMs?: number): number {
   return timeoutMs;
 }
 
+/** Checks the platform first, then the path and frame cap, without any I/O. */
 export function validateCanopyEndpoint(
   endpoint: CanopyClientEndpoint,
   platform: NodeJS.Platform = process.platform,

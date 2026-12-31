@@ -15,7 +15,6 @@ export {
   loadConfinedAtomicWrite,
   loadFolderEntryCommit,
   loadFolderEntryUnlink,
-  loadLivingSocketPeer,
   loadSocketPeer,
   loadTranscriptFs,
   OWNED_CHILD_FILE,
@@ -83,12 +82,11 @@ export {
   windowsPrincipalObserver,
   windowsPrincipalSid,
 } from './supervision/windows-process';
+// Native secret-protection runtime is daemon-only and exported on the
+// `@canopy/core-platform/secret-protection/owner` subpath so it stays out of
+// the Electron main bundle. The types stay here for existing callers.
 export type { SecretProtectionOptions } from './secret-protection';
 export type { NativeSecretProtectionOwner } from './secret-protection/owner';
-export {
-  readPrivateFile,
-  replacePrivateFile,
-} from './secret-protection/private-file';
 export type {
   PreparedNativeArtifact,
   NativeArtifactAuthorizer,
@@ -101,10 +99,12 @@ export {
   type HostTrustGeneration,
   type PreparedTrustScope,
 } from './prepared-trust';
+// Cold-process observation runtime is only on the
+// `@canopy/core-platform/internal-root-cold` subpath, which keeps it out of
+// the Electron main bundle. The types stay here for existing callers.
 export type {
   LinuxColdIO,
   LinuxColdInspectionError,
 } from './internal-root-cold/linux';
 export type { LinuxColdCensusOptions } from './internal-root-cold/linux-membership';
 export type { NativeColdProcess } from './internal-root-cold/types';
-export { verifyDarwinDirectoryAcls } from './secure-files/darwin-acl';

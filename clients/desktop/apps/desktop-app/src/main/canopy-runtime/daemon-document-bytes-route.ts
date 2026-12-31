@@ -5,7 +5,10 @@ import {
   CanopyClientError,
   type CanopyClientQueryOptions,
 } from '@canopy/core-client';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+} from '@canopy/core-runtime/runtime/errors';
 import {
   createFilesystemScopeResolver,
   filesystemDocumentBytesError,
@@ -30,20 +33,11 @@ import {
   type WorkerFilesystemDocumentBytesReadParams,
   type WorkerFilesystemDocumentBytesReadResult,
 } from '@canopy/protocol/canopy-core';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import type { DeviceKind } from '@canopy/protocol/device-relay';
-import {
-  remoteBridgeControllerKind,
-  resolveRemoteBridgeSender,
-} from '../remote-control/host/bridge-window';
 import type { FileBrowserRootsResult } from '../lib/file-browser-roots';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import { validateId } from '../lib/validation';
 import { getWorkspaceType } from '../lib/workspace-registry';
-import { remoteBridgeOfCaller } from './desktop-ipc-caller';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { carryDaemonError, legacyOperationError } from './daemon-error-carrier';
-import { isReadLeaseLost } from './daemon-read-lease';
 import {
   DAEMON_FILES_EXCLUDED_WORKSPACE_IDS,
   type DaemonFilesHostContext,
@@ -52,8 +46,7 @@ import {
   type DaemonFilesRouteSender,
 } from './daemon-files-route';
 import {
-  isLocalWindowCaller,
-  resolveLocalRouteScope,
+  evaluateLocalRouteTarget,
   resolveReadRoutePlatform,
   type ReadRoutePlatform,
 } from './daemon-read-route-guard';
@@ -69,6 +62,10 @@ import { daemonUnreachableReason } from './electron-daemon-connection';
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import { translateFilesServiceError } from './worker-filesystem-adapter';
 
+/**
+ * Per-platform production selection for `worker.filesystem.documentBytes.read`
+ * (CAN-9912 L6): enabled on macOS, Linux and Windows.
+ */
 export const DAEMON_DOCUMENT_BYTES_PLATFORMS: Readonly<
   Record<ReadRoutePlatform, boolean>
 > = {
@@ -109,10 +106,6 @@ export interface DaemonDocumentBytesConnections {
 
 export interface DaemonDocumentBytesRouteOptions {
   readonly lifetime: ElectronDaemonCallerLifetime;
-  readonly rangeBridgeKind: (
-    sender: DaemonFilesRouteSender,
-    controllerDeviceId: string,
-  ) => DeviceKind | null;
   readonly connections: () => DaemonDocumentBytesConnections;
   readonly hostContext: () => Promise<DaemonFilesHostContext>;
   readonly coworkManagedDirName: string;
@@ -121,7 +114,12 @@ export interface DaemonDocumentBytesRouteOptions {
     projectId: string,
     worktreeId: string,
   ) => { projectId: string; worktreeId: string } | null;
-  readonly reachability: DaemonFilesReachability;
+  readonly createScopeResolver?: (
+    context: DaemonFilesHostContext,
+  ) => Promise<FilesystemScopeResolver>;
+  readonly reachability?: DaemonFilesReachability;
+  readonly queryDeadlineMs?: number;
+  readonly platform?: ReadRoutePlatform | null;
 }
 
 export type DocumentBytesReadOutcome =
@@ -162,6 +160,10 @@ export interface DaemonDocumentBytesRoute {
     request: DaemonFilesRouteRequest,
     direct: () => Promise<DocumentBytesReadOutcome>,
   ): Promise<DocumentBytesReadOutcome>;
+  /**
+   * One bounded chunk, as `worker.filesystem.documentBytes.read` answers it,
+   * for a caller that pages the file itself (a paired phone's download).
+   */
   readDocumentBytesChunk(
     params: Omit<WorkerFilesystemDocumentBytesReadParams, 'scope'> & {
       readonly scope: {
@@ -174,7 +176,7 @@ export interface DaemonDocumentBytesRoute {
       readonly signal: AbortSignal;
     },
     request: DaemonFilesRouteRequest,
-    unservedScopeReader: () => Promise<WorkerFilesystemDocumentBytesReadResult>,
+    direct: () => Promise<WorkerFilesystemDocumentBytesReadResult>,
   ): Promise<WorkerFilesystemDocumentBytesReadResult>;
   dispose(): void;
 }
@@ -244,6 +246,12 @@ export type DocumentBytesIdentity =
       readonly kind: 'outside-missing';
     };
 
+/**
+ * Resolves a caller-supplied absolute path to a portable `(fileRootId, relativePath)`
+ * identity under the scope's roots. If the target does not exist yet (`ENOENT`),
+ * a lexically contained path still produces a portable identity so a selected
+ * daemon route fails closed on outage and lets core-daemon answer `notFound`.
+ */
 export async function resolveDocumentBytesIdentity(
   roots: FileBrowserRootsResult,
   absolutePath: string,
@@ -261,7 +269,9 @@ export async function resolveDocumentBytesIdentity(
         id: root.repoId,
         path: await realpath(root.absolutePath),
       });
-    } catch {}
+    } catch {
+      // Missing optional root grants nothing.
+    }
   }
   let target: string | null = null;
   try {
@@ -301,6 +311,8 @@ export async function resolveDocumentBytesIdentity(
       isRoot ? 'notRegularFile' : 'outsideRoots',
     );
   }
+  // Target is missing: check lexical containment against resolved roots so
+  // missing paths inside a root still traverse the daemon route.
   const lexicalTarget = resolve(absolutePath);
   let lexicalOwner:
     | { readonly fileRootId: string; readonly relativePath: string }
@@ -343,6 +355,11 @@ function readTooLargeSize(
   return maxBytes + 1;
 }
 
+/**
+ * Loops bounded `worker.filesystem.documentBytes.read` chunks until EOF and
+ * assembles an exact-sized `Uint8Array`. Retries the whole file once from
+ * offset 0 on a mid-read `versionConflict` or `revisionConflict`.
+ */
 export async function readDocumentBytesWithChunks(
   params: {
     readonly scope: CanopyWorkspaceScope;
@@ -461,6 +478,7 @@ export async function readDocumentBytesWithChunks(
   throw filesystemDocumentBytesError('versionConflict');
 }
 
+/** One chunk of a scoped file named by this computer's path. */
 export interface DocumentBytesChunkRequest {
   readonly scope: {
     readonly workspaceId: string;
@@ -483,6 +501,11 @@ export type DocumentBytesChunkOutcome =
   | { readonly status: 'changed' }
   | { readonly status: 'too-large'; readonly maxBytes: number };
 
+/**
+ * One chunk read as an outcome: a missing file, a file over `maxFileBytes`
+ * and a version conflict (an `expectedVersion` that no longer matches, or a
+ * file that changed during the read) are answers, not errors.
+ */
 export async function readDocumentBytesChunkOutcome(
   read: () => Promise<WorkerFilesystemDocumentBytesReadResult>,
   maxFileBytes: number,
@@ -598,31 +621,20 @@ function verifyChunkAgainstCatalog(
   return { result, modifiedAtMs };
 }
 
-function checkRangeWindow(
-  params: Pick<
-    WorkerFilesystemDocumentBytesReadParams,
-    'offset' | 'maxChunkBytes' | 'expectedVersion'
-  >,
-  result: WorkerFilesystemDocumentBytesReadResult,
-): WorkerFilesystemDocumentBytesReadResult {
-  if (
-    result.bytesRead !==
-    Math.min(params.maxChunkBytes, result.sizeBytes - params.offset)
-  )
-    throw filesystemDocumentBytesError('invalidState');
-  if (
-    params.expectedVersion !== undefined &&
-    result.version !== params.expectedVersion
-  )
-    throw filesystemDocumentBytesError('versionConflict');
-  return result;
-}
+const UNOBSERVED_REACHABILITY: DaemonFilesReachability = {
+  isLatched: () => false,
+  noteFallback: () => undefined,
+};
 
 export function createDaemonDocumentBytesRoute(
   options: DaemonDocumentBytesRouteOptions,
 ): DaemonDocumentBytesRoute {
-  const platform = resolveReadRoutePlatform();
-  const { reachability } = options;
+  const queryDeadlineMs = options.queryDeadlineMs ?? DEFAULT_QUERY_DEADLINE_MS;
+  const platform =
+    options.platform !== undefined
+      ? options.platform
+      : resolveReadRoutePlatform();
+  const reachability = options.reachability ?? UNOBSERVED_REACHABILITY;
   const routeLifetime = new AbortController();
   let disposed = false;
   let resolver:
@@ -637,14 +649,18 @@ export function createDaemonDocumentBytesRoute(
       context.canonicalDataRoot,
     ]);
     if (resolver?.key === key) return resolver.resolve;
-    const pending = createFilesystemScopeResolver({
-      canonicalDataRoot: context.canonicalDataRoot,
-      authorityId: context.authorityId,
-      targetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
-      coworkManagedDirName: options.coworkManagedDirName,
-      paths: { join, resolve, isAbsolute, sep, basename },
-      rootIdentity: readNativeRootIdentity,
-    });
+    const pending = (
+      options.createScopeResolver ??
+      ((host: DaemonFilesHostContext): Promise<FilesystemScopeResolver> =>
+        createFilesystemScopeResolver({
+          canonicalDataRoot: host.canonicalDataRoot,
+          authorityId: host.authorityId,
+          targetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+          coworkManagedDirName: options.coworkManagedDirName,
+          paths: { join, resolve, isAbsolute, sep, basename },
+          rootIdentity: readNativeRootIdentity,
+        }))
+    )(context);
     const entry = { key, resolve: pending };
     resolver = entry;
     void pending.catch(() => {
@@ -653,45 +669,7 @@ export function createDaemonDocumentBytesRoute(
     return pending;
   };
 
-  const admitsRangeBridge = (
-    caller: CanopyCallerDescriptor,
-    sender: DaemonFilesRouteSender,
-  ): boolean => {
-    const bridge = remoteBridgeOfCaller(caller);
-    if (
-      !bridge?.controllerDeviceId ||
-      bridge.bridgeId !== sender.id ||
-      caller.interfaceKind !== 'desktop' ||
-      caller.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID ||
-      !caller.grants.includes('worker.filesystem.read')
-    )
-      return false;
-    const kind = options.rangeBridgeKind(sender, bridge.controllerDeviceId);
-    return kind === 'mobile' || kind === 'desktop';
-  };
-
-  const admitsCaller = (
-    purpose: 'preview' | 'range',
-    caller: CanopyCallerDescriptor,
-    sender: DaemonFilesRouteSender,
-  ): boolean =>
-    isLocalWindowCaller(caller, sender.id) ||
-    (purpose === 'range' && admitsRangeBridge(caller, sender));
-
-  const isUnservedRangeScope = (
-    scope: { readonly workspaceId: string; readonly worktreeId: string },
-    caller: CanopyCallerDescriptor,
-    sender: DaemonFilesRouteSender,
-  ): boolean =>
-    !disposed &&
-    platform !== null &&
-    DAEMON_DOCUMENT_BYTES_PLATFORMS[platform] &&
-    admitsCaller('range', caller, sender) &&
-    (isBotProjectId(scope.workspaceId) ||
-      DAEMON_FILES_EXCLUDED_WORKSPACE_IDS.has(scope.workspaceId));
-
   const select = (
-    purpose: 'preview' | 'range',
     scope: CanopyWorkspaceScope,
     caller: CanopyCallerDescriptor,
     sender: DaemonFilesRouteSender,
@@ -705,8 +683,9 @@ export function createDaemonDocumentBytesRoute(
   } | null => {
     if (disposed || platform === null) return null;
     if (!DAEMON_DOCUMENT_BYTES_PLATFORMS[platform]) return null;
-    if (!admitsCaller(purpose, caller, sender)) return null;
-    const target = resolveLocalRouteScope({
+    const target = evaluateLocalRouteTarget({
+      caller,
+      senderId: sender.id,
       scope,
       shape: 'worktree',
       lookups: {
@@ -731,8 +710,8 @@ export function createDaemonDocumentBytesRoute(
     readonly modifiedAtMs: number;
   }>;
 
+  /** The daemon chunk read for a selected request, or null to read directly. */
   const daemonChunkFetcher = (
-    purpose: 'preview' | 'range',
     requestScope: { readonly workspaceId: string; readonly worktreeId: string },
     context: {
       readonly caller: CanopyCallerDescriptor;
@@ -743,7 +722,7 @@ export function createDaemonDocumentBytesRoute(
     readonly scope: CanopyWorkspaceScope;
     readonly fetch: ChunkFetcher;
   } | null => {
-    const plan = select(purpose, requestScope, context.caller, request.sender);
+    const plan = select(requestScope, context.caller, request.sender);
     if (!plan) return null;
     try {
       validateId(requestScope.workspaceId, 'projectId');
@@ -830,16 +809,24 @@ export function createDaemonDocumentBytesRoute(
           {
             signal,
             metadata: {
-              deadlineAt: new Date(
-                Date.now() + DEFAULT_QUERY_DEADLINE_MS,
-              ).toISOString(),
+              deadlineAt: new Date(Date.now() + queryDeadlineMs).toISOString(),
             },
           },
         );
       } catch (error) {
         if (!signal.aborted) requireSameBackend();
-        if (isReadLeaseLost(error))
+        const payload =
+          error instanceof CanopyClientError ||
+          error instanceof CanopyOperationError
+            ? error.payload
+            : undefined;
+        if (
+          payload?.kind === 'not_found' &&
+          payload.code === undefined &&
+          payload.message === DAEMON_LEASE_REQUIRED_MESSAGE
+        ) {
           throw new DocumentBytesReadUnavailable(error);
+        }
         throw normalizeDaemonDocumentBytesError(error);
       }
       requireSameBackend();
@@ -863,12 +850,7 @@ export function createDaemonDocumentBytesRoute(
 
   return {
     async readDocumentBytes(params, context, request, direct) {
-      const daemon = daemonChunkFetcher(
-        'preview',
-        params.scope,
-        context,
-        request,
-      );
+      const daemon = daemonChunkFetcher(params.scope, context, request);
       if (!daemon) return direct();
       try {
         return await readDocumentBytesWithChunks(
@@ -888,29 +870,20 @@ export function createDaemonDocumentBytesRoute(
         throw normalizeDaemonDocumentBytesError(error);
       }
     },
-    async readDocumentBytesChunk(
-      params,
-      context,
-      request,
-      unservedScopeReader,
-    ) {
-      const daemon = daemonChunkFetcher(
-        'range',
-        params.scope,
-        context,
-        request,
-      );
-      if (!daemon) {
-        if (!isUnservedRangeScope(params.scope, context.caller, request.sender))
-          throw routeError('permission_denied', 'File range read refused.');
-        return checkRangeWindow(params, await unservedScopeReader());
-      }
+    // Nothing reaches the daemon branch today: `file:read-range`'s only
+    // caller is a Remote Control bridge sender, which `select` keeps on the
+    // in-process read. It is kept for downloads from a local window.
+    async readDocumentBytesChunk(params, context, request, direct) {
+      const daemon = daemonChunkFetcher(params.scope, context, request);
+      if (!daemon) return direct();
       try {
         const { result } = await daemon.fetch({
           ...params,
           scope: daemon.scope,
         });
-        return checkRangeWindow(params, result);
+        if (result.bytesRead > params.maxChunkBytes)
+          throw filesystemDocumentBytesError('invalidState');
+        return result;
       } catch (error) {
         if (error instanceof DocumentBytesReadUnavailable) throw error;
         throw normalizeDaemonDocumentBytesError(error);
@@ -932,10 +905,6 @@ export function getDesktopDaemonDocumentBytesRoute(): DaemonDocumentBytesRoute {
   setElectronDaemonFilesConsumerEnabled(true);
   singleton = createDaemonDocumentBytesRoute({
     lifetime: getElectronDaemonCallerLifetime(),
-    rangeBridgeKind: (sender, deviceId) =>
-      resolveRemoteBridgeSender(sender) === deviceId
-        ? remoteBridgeControllerKind(sender)
-        : null,
     connections: getElectronDaemonConnections,
     hostContext: getElectronDaemonFilesContext,
     coworkManagedDirName: BRAND.storage.projectConfigDirNames[0],

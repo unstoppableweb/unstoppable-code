@@ -1,6 +1,5 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { markFirstRunDone } from './first-run-marker';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
 import {
   useEffect,
   useMemo,
@@ -82,6 +81,13 @@ import {
   waitForPersonalDefaultChats,
 } from '@/components/home/homeSendTarget';
 
+/**
+ * Prototype first-run page (v0): import projects from the tools found on this
+ * computer (Claude, Codex, T3 Code, OpenCode), confirm
+ * the signed-in providers, and land in a chat. Replaces the old wizard once
+ * the UX settles.
+ */
+
 export { FIRST_RUN_IMPORT_MARKER } from './first-run-marker';
 import {
   activityMs,
@@ -100,6 +106,7 @@ function RowDetail({
   candidate: ExternalProjectCandidate;
   now: number;
 }): JSX.Element {
+  // A picked folder says what kind it is, ahead of any chat history.
   const pickedType = isPickerCandidate(candidate)
     ? candidate.kind === 'git'
       ? CODE_REPOSITORY_DETAIL
@@ -118,6 +125,7 @@ function RowDetail({
           {pickedType !== null && (
             <span className="shrink-0">· {pickedType}</span>
           )}
+          {/* Advisory only: the repository stays selectable and importable. */}
           {candidate.kind === 'git' && (
             <SourceBranchCommitHint
               headUnborn={candidate.headUnborn}
@@ -136,6 +144,7 @@ function RowDetail({
 const PROJECTS_DESCRIPTION =
   'A project is a folder you work in. Its chats, settings, and instructions stay together.';
 
+// `formatCompactAge` buckets, spelled out as singular and plural words.
 const AGE_UNIT_WORDS = new Map<string, readonly [string, string]>([
   ['m', ['minute', 'minutes']],
   ['h', ['hour', 'hours']],
@@ -161,6 +170,8 @@ function ageWords({ value, unit }: WordedAge): string {
   return `${value} ${value === 1 ? unit[0] : unit[1]}`;
 }
 
+// Newest to oldest, sharing the unit only when both ends use it:
+// `3–5 months`, `3 months`, or `11 months–1 year`.
 function ageRange(newest: WordedAge, oldest: WordedAge): string {
   if (newest.unit !== oldest.unit)
     return `${ageWords(newest)}–${ageWords(oldest)}`;
@@ -168,6 +179,12 @@ function ageRange(newest: WordedAge, oldest: WordedAge): string {
   return `${newest.value}–${oldest.value} ${oldest.unit[1]}`;
 }
 
+/**
+ * Says what was found when every project is older, such as `Found 3 Claude
+ * projects · last used 3–5 months ago`. Tools are named only when every
+ * project has one and there are at most two of them, and the age covers only
+ * parseable activity.
+ */
 function foundProjectsDescription(
   importable: ExternalProjectCandidate[],
   now: number,
@@ -190,6 +207,10 @@ function foundProjectsDescription(
   return `${found} · ${lead} ${ageRange(newest, oldest)} ago`;
 }
 
+/**
+ * What the Projects box holds: the scan running, the scan failed (its error
+ * shows by the actions), what it found, or nothing to import.
+ */
 type ProjectsBody =
   | { readonly kind: 'scanning' }
   | { readonly kind: 'failed' }
@@ -216,6 +237,10 @@ function CandidateRows({
   setExpanded: (expanded: boolean) => void;
   now: number;
 }): JSX.Element {
+  // Recent projects start checked and always show, so nothing checked is
+  // hidden; older ones start unchecked behind the toggle. When none is
+  // recent, every project shows unchecked and there is no toggle (CAN-4712).
+  // A picked folder's rows always show, checked or not (CAN-5487).
   const visible =
     expanded || allOlder
       ? importable
@@ -223,6 +248,7 @@ function CandidateRows({
           (c) => isRecent(c) || selected.has(c.id) || isPickerCandidate(c),
         );
   const hiddenCount = importable.length - visible.length;
+  // Select all skips folders holding repositories and uncertain picks.
   const bulk = bulkSelection(visible);
   const allOn =
     bulk.size > 0 && Array.from(bulk).every((id) => selected.has(id));
@@ -263,6 +289,7 @@ function CandidateRows({
           dataTestId={`first-run-import-row-${candidate.id}`}
           label={
             isRepositoryParent(candidate) ? (
+              // Secondary, not disabled: the folder is still a valid choice.
               <span className="block min-w-0 truncate fg-secondary">
                 Add{' '}
                 <span className={POSTHOG_REPLAY_MASK_CLASS}>
@@ -310,12 +337,19 @@ function CandidateRows({
   );
 }
 
+/**
+ * The Projects box, from the first render: it is as tall as its rows, up to
+ * the page under the providers, past which its rows scroll inside it, and
+ * the page's actions sit at its bottom, so finishing the scan or showing
+ * older projects never pushes them out of view (CAN-4679).
+ */
 function PickedSummaryText({
   summary,
 }: {
   summary: PickedSummary;
 }): JSX.Element {
   return (
+    // One run of sentences, not a line per fact.
     <span data-testid="first-run-import-picked-summary">
       {summary.lines.map((line, index) => (
         <span key={line.key}>
@@ -343,6 +377,7 @@ function ProjectsSection({
   actions,
 }: {
   body: ProjectsBody;
+  /** What the picked folders found; it outranks the generic description. */
   picked: PickedSummary | null;
   selected: Set<string>;
   setSelected: Dispatch<SetStateAction<Set<string>>>;
@@ -351,6 +386,7 @@ function ProjectsSection({
 }): JSX.Element {
   const [expanded, setExpanded] = useState(false);
   const now = Date.now();
+  // Picked rows always show, so they count as recent here.
   const allOlder =
     body.kind === 'candidates' &&
     !body.importable.some((c) => isRecent(c) || isPickerCandidate(c));
@@ -370,6 +406,10 @@ function ProjectsSection({
       dataTestId="first-run-import-projects"
     >
       <SettingsGroup fill>
+        {/* The box pads its direct children. Only the inner rows own the
+            list's vertical padding, so its last control stays scrollable.
+            The list grows up to its rows' height and scrolls past it, so
+            the box never holds blank space. */}
         <div
           data-testid="first-run-import-list"
           className="settings-fill-list -mx-4 px-4 scroll-py-1 list-scroll-gutter"
@@ -463,8 +503,10 @@ export function FirstRunImportPage({
     submission: ProjectImportSubmission;
     workspaceId: string;
   } | null>(null);
+  // Skip is setting up the default Chats workspace before Home opens.
   const [settingUp, setSettingUp] = useState(false);
   const mounted = useRef(false);
+  // Latest pick wins: a slower earlier scan never replaces a newer one.
   const pickRequest = useRef(0);
 
   useEffect(() => {
@@ -484,6 +526,8 @@ export function FirstRunImportPage({
       .catch(async () => {
         if (cancelled || pickRequest.current > 0) return;
         setScanFailed(true);
+        // Names the tools found on this computer; without that answer it
+        // says "projects from other tools".
         const found = await window.api.externalProjects
           .readProviderPresence()
           .then((presence) => detectedSources(presence.providers))
@@ -515,6 +559,7 @@ export function FirstRunImportPage({
       ),
     [scan],
   );
+  // Built from every picked folder before availability filtering.
   const picked = useMemo(
     () =>
       scan
@@ -526,11 +571,15 @@ export function FirstRunImportPage({
     [scan, importable],
   );
 
+  // Telemetry only (CAN-4635): one visit per mount, so effect replay keeps
+  // it and a real remount starts a new one.
   const [visit] = useState(createFirstRunImportVisit);
   const connections: ProviderConnections = {
     claude: providerConnection(claude),
     codex: providerConnection(codex),
   };
+  // A failed folder rescan keeps the earlier scan on screen, so it stays
+  // the scan reported.
   const scanState: ImportScanState = scan
     ? { kind: 'completed', scan, found: importable }
     : scanFailed
@@ -552,10 +601,18 @@ export function FirstRunImportPage({
     submission: ProjectImportSubmission;
     workspaceId: string;
   }): Promise<void> => {
+    // One completion: a second Skip press (or Skip during an import's own
+    // completion) would mark first run done twice.
     if (finishing.current) return;
     finishing.current = true;
     if (imported) completedImport.current = imported;
     if (!imported) setSettingUp(true);
+    // CAN-7038: Home's no-project target, Personal's Chats, is created here,
+    // before first run is marked done, so Skip and Continue both land on a
+    // Home that can send. The wait is capped: a slower setup keeps running and
+    // Home finishes it (showing progress, then Try again), as it does on every
+    // later launch until the workspace exists. An imported project stays the
+    // selection; this only provisions.
     const provisioned = await waitForPersonalDefaultChats(
       FIRST_RUN_DEFAULT_CHATS_WAIT_MS,
     );
@@ -632,6 +689,8 @@ export function FirstRunImportPage({
         scanId: scan.scanId,
         selections: selectedIds.map((candidateId) => ({
           candidateId,
+          // shortcut: projects only until import keeps each chat's worktree
+          // and uncommitted changes; chats now would land on the default branch.
           importChats: false,
         })),
       });
@@ -645,15 +704,15 @@ export function FirstRunImportPage({
       );
       const [first] = workspaceIds;
       if (first === undefined) {
+        // Nothing imported: stay here so the member can retry or skip.
         setError(failedImportMessage(response));
         setBusy(false);
         return;
       }
-      trackProductEvent('Projects imported', {
-        imported_count: workspaceIds.length,
-        selected_count: selectedIds.length,
-      });
+      // Cosmetic: the projects are imported even if the sidebar can't fold.
       await collapseInSidebar(workspaceIds).catch((): void => {});
+      // Imported repositories with Cursor rules get the review offered as
+      // soon as the member lands in the app (CAN-2053).
       void offerCursorRulesReview(
         response.results.flatMap((item) =>
           item.status === 'imported' && item.workspaceId
@@ -662,8 +721,10 @@ export function FirstRunImportPage({
         ),
         'first-run-import',
       );
+      // Land in the most recently active imported project (CAN-4674).
       await finish({ submission, workspaceId: first });
     } catch {
+      // A failure after the response was recorded is not a request failure.
       if (tracking && recorded === null)
         visit.recordSubmission(tracking.fail());
       setError("Couldn't import projects. Try again.");
@@ -686,20 +747,28 @@ export function FirstRunImportPage({
         });
         if (request !== pickRequest.current) return;
         setScan(response);
+        // Only the picked folder: the rescan also returns the default finds,
+        // including hidden scratch sessions and older projects. Its root is
+        // canonicalized, so match the custom-folder surface, not the path.
+        // Repositories found inside it start unticked.
         setSelected(initialSelection(response, isDirectPick));
       })
       .catch(() => {
+        // A failed dialog has no request; a stale scan's failure is moot.
         if (request === 0 || request === pickRequest.current)
           setError("Couldn't add that folder. Try again.");
       });
   };
 
+  // CAN-4765: the account row always shows, so `credits_offered` is always
+  // true. The field stays for schema continuity.
   useEffect(() => {
     visit.markCreditsOffered();
   }, [visit]);
 
   const foundAny = importable.length > 0;
   const nothingToImport = scan !== null && !foundAny;
+  // Only a failed scan leaves an error with no scan to show.
   const body: ProjectsBody =
     scan === null
       ? error === null
@@ -718,6 +787,10 @@ export function FirstRunImportPage({
         title="Let's get started"
         description={pageDescription(scan, foundAny)}
       >
+        {/* With no way to run a model, the provider section takes the
+            billing setup gate's title and rows. It stays first, and project
+            import, Skip and Continue stay as they are: Home shows the gate
+            again. The same chooser either way, so it never remounts. */}
         <SettingsSection
           {...(billingGateShown ? { title: BILLING_SETUP_GATE_TITLE } : {})}
           description={
@@ -737,6 +810,7 @@ export function FirstRunImportPage({
           chooseFolder={chooseFolder}
           actions={
             <>
+              {/* A project name can be one long word; it wraps in the box. */}
               {error && (
                 <Notice
                   errorSource="first-run-import-page"
@@ -745,6 +819,9 @@ export function FirstRunImportPage({
                   <span className="wrap-anywhere">{error}</span>
                 </Notice>
               )}
+              {/* An import primary comes last, at the trailing edge. With
+                  nothing to import, the primary is Choose a folder in the
+                  Projects box. */}
               <div className="flex flex-wrap items-center justify-end gap-2">
                 <Button
                   data-testid="first-run-import-skip"

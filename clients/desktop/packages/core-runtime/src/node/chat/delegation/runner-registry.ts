@@ -18,6 +18,7 @@ interface RegistryEntry {
   leases: number;
 }
 
+/** Registration is host configuration; no provider-priority fallback exists. */
 export class AgentRunnerRegistry {
   private readonly entries = new Map<string, RegistryEntry>();
 

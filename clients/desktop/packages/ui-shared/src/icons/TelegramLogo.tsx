@@ -1,5 +1,10 @@
 import type { JSX, SVGProps } from 'react';
 
+/**
+ * Telegram brand mark, from Simple Icons (CC0-1.0). Filled shape: uses
+ * fill="currentColor" to inherit the text color, like the other monochrome
+ * integration marks.
+ */
 export function TelegramLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

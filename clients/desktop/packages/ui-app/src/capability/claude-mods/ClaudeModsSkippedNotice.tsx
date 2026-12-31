@@ -30,10 +30,14 @@ import { useClaudeMods } from './useClaudeMods';
 
 export interface ClaudeModsSkippedNoticeViewProps {
   readonly mods: readonly ClaudeModsSkippedMod[];
+  /** The chat whose launch skipped the Mods. */
   readonly context?: ClaudeModsChatContext;
+  /** Opens a catalog plugin's details page. Without it, no plugin links. */
   readonly onOpenDetails?: (details: ClaudeModPluginDetailsTarget) => void;
+  /** `composer` says what the next message's launch will skip. */
   readonly placement?: 'transcript' | 'composer';
   readonly onDismiss?: () => void;
+  /** Text only: another computer's chat, whose Mods this one can't change. */
   readonly readOnly?: boolean;
 }
 
@@ -44,10 +48,15 @@ interface SkippedModRowProps {
   readonly onOpenDetails:
     | ((details: ClaudeModPluginDetailsTarget) => void)
     | undefined;
+  /** Every row is allowed, so the notice title says it and rows don't. */
   readonly allAllowed: boolean;
   readonly onAllowedChange: (rowKey: string, allowed: boolean) => void;
 }
 
+/**
+ * The plugin's current state when it says something the launch reason
+ * doesn't: a reason already naming the same cause keeps one home for it.
+ */
 function currentStatusText(
   statusText: string | null,
   state: ClaudeModsState,
@@ -73,6 +82,7 @@ function currentStatusText(
   return statusText;
 }
 
+/** Says a Mod the launch skipped is allowed now, so the next message loads it. */
 function allowedNowText(state: ClaudeModsState): string | null {
   return !state.modsDisabled &&
     !state.authorityUnreadable &&
@@ -95,6 +105,7 @@ function SkippedModStatus({
   );
 }
 
+/** One skipped plugin with the controls its current state allows. */
 function InteractiveSkippedModRow({
   rowKey,
   mod,
@@ -121,6 +132,8 @@ function InteractiveSkippedModRow({
   if (!state || !plugin) {
     return <ClaudeModsSkippedRow pluginId={mod.pluginId} reason={mod.reason} />;
   }
+  // An allowed row replaces the launch's reason: with the rest of the notice,
+  // or on its own while another Mod is still off.
   const reasonOverride =
     allowedText !== null ? { reasonText: allAllowed ? null : allowedText } : {};
 
@@ -192,6 +205,8 @@ function InteractiveSkippedModRow({
                 {statusText !== null ? (
                   <SkippedModStatus id={statusId} text={statusText} />
                 ) : null}
+                {/* A failure in a tight spot is still an ErrorBanner. The
+                    switch stays where it was, so it is the way to try again. */}
                 {error ? (
                   <span id={errorId} className="block">
                     <ErrorBanner
@@ -210,6 +225,13 @@ function InteractiveSkippedModRow({
   );
 }
 
+/**
+ * The skipped-Mod notice with its actions: "Open details" for a catalog
+ * plugin, an inline "Allow in Claude chats" switch for a skills-folder or
+ * synced plugin. Controls appear only once the client supports Mod admission
+ * and the plugin's state says admission is on; the text renders everywhere,
+ * including hosts with no client.
+ */
 function ClaudeModsSkippedNoticeViewComponent({
   mods,
   context,
@@ -237,6 +259,8 @@ function ClaudeModsSkippedNoticeViewComponent({
     [],
   );
   if (mods.length === 0) return null;
+  // A launch lists a plugin once; the index keeps keys unique if a malformed
+  // record repeats one.
   const keys = mods.map((mod, index) => `${mod.pluginId}:${index}`);
   const allAllowed = interactive && keys.every((key) => allowedKeys.has(key));
   return (
@@ -278,11 +302,13 @@ export const ClaudeModsSkippedNoticeView = memo(
 );
 
 export interface ClaudeModsSkippedPartProps {
+  /** A Portal `mods_skipped` part's untyped data. */
   readonly data: unknown;
   readonly context?: ClaudeModsChatContext;
   readonly onOpenDetails?: (details: ClaudeModPluginDetailsTarget) => void;
 }
 
+/** The notice for a Portal `mods_skipped` part; nothing without its mods. */
 export function ClaudeModsSkippedPart({
   data,
   context,

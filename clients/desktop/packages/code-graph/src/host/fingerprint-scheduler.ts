@@ -5,6 +5,14 @@ import type {
   CodeGraphFingerprintWorkerResponse,
 } from './fingerprint-host';
 
+/*
+ * The fingerprint host queue: one worktree fingerprint at a time, single
+ * flight per key, a watchdog at the generation timeout, and awaitable cancel
+ * and shutdown. Hosts inject how a fingerprint host launches and how its
+ * process priority is set; Electron main and the core daemon each compose
+ * one scheduler.
+ */
+
 export type CodeGraphFingerprintWorkerErrorReason =
   | 'timeout'
   | 'canceled'
@@ -24,25 +32,38 @@ export class CodeGraphFingerprintWorkerError extends Error {
 }
 
 export interface CodeGraphFingerprintOptions {
+  /** Defaults to true. Pass false when an agent or user waits on the digest. */
   background?: boolean;
 }
 
 export interface CodeGraphFingerprintSchedulerHost {
+  /** The Git executable the next fingerprint host runs. */
   resolveGitExecutable(): Promise<string>;
+  /** Launches one fingerprint host with its entry, budget and Git; throws when it can't. */
   launchFingerprintHost(gitExecutable: string): CodeGraphBuildHostProcess;
+  /** Lowers a spawned host's priority, entering the OS background policy when asked. */
   applyProcessPriority(pid: number, options: { background: boolean }): void;
+  /** Takes a running host out of the OS background policy once a caller waits on it. */
   leaveBackgroundPolicy(pid: number): void;
+  /** The watchdog, read as each fingerprint starts. */
   timeoutMs(): number;
 }
 
 export interface CodeGraphFingerprintScheduler {
+  /** Fingerprints the repositories; equivalent calls for one key share one host. */
   run(
     key: string,
     repositories: readonly CodeGraphRepositoryInput[],
     options?: CodeGraphFingerprintOptions,
   ): Promise<CodeGraphFingerprintWorkerResponse>;
+  /**
+   * Cancels the key's fingerprint, stops any host of the key that answered
+   * but has not exited yet, and resolves once each of them has exited.
+   */
   cancel(key: string): Promise<void>;
+  /** Cancels every fingerprint, refuses new ones and waits for every host to exit. */
   shutdown(): Promise<void>;
+  /** Test seam: forgets every record and accepts work again. */
   reset(): void;
 }
 
@@ -55,7 +76,9 @@ interface FingerprintRecord {
   child: CodeGraphBuildHostProcess | null;
   watchdog: NodeJS.Timeout | null;
   settled: boolean;
+  /** Scheduler fingerprints have no waiting caller; see `startRecord`. */
   background: boolean;
+  /** The background policy was applied to the spawned worker. */
   backgroundApplied: boolean;
 }
 
@@ -84,6 +107,7 @@ export function createCodeGraphFingerprintScheduler(
   const records = new Map<string, FingerprintRecord>();
   const queue: FingerprintRecord[] = [];
   const active = new Set<FingerprintRecord>();
+  /** Every launched host until its exit, with the key it fingerprinted. */
   const liveChildren = new Map<CodeGraphBuildHostProcess, string>();
   const pendingExitWaits = new Map<string, Promise<void>>();
   let shuttingDown = false;
@@ -121,7 +145,9 @@ export function createCodeGraphFingerprintScheduler(
     }
     try {
       record.child?.kill();
-    } catch {}
+    } catch {
+      // The worker may already have exited.
+    }
     finalize(record);
     record.reject(error);
   }
@@ -145,11 +171,16 @@ export function createCodeGraphFingerprintScheduler(
     }
     record.child = child;
     liveChildren.set(child, record.key);
+    // Hashing dirty files and running Git is disk-heavy. The pid only exists
+    // once the host emits `spawn`.
     child.once('spawn', () => {
+      // Settled before launch: the kill then reached nothing, so land it now.
       if (record.settled) {
         try {
           child.kill();
-        } catch {}
+        } catch {
+          // The worker may already have exited.
+        }
         return;
       }
       if (typeof child.pid === 'number') {
@@ -265,6 +296,7 @@ export function createCodeGraphFingerprintScheduler(
       }
       const existing = records.get(key);
       if (existing !== undefined) {
+        // A caller now waits on this digest: run it outside the background band.
         if (options.background === false) {
           existing.background = false;
           if (
@@ -319,12 +351,15 @@ export function createCodeGraphFingerprintScheduler(
           ),
         );
       }
+      // A host answers before it exits, so one may still be exiting.
       for (const [child, childKey] of liveChildren) {
         if (childKey !== key || child === record?.child) continue;
         void registerExitWait(key, child);
         try {
           child.kill();
-        } catch {}
+        } catch {
+          // The worker may already have exited.
+        }
       }
       await (pendingExitWaits.get(key) ?? Promise.resolve());
     },
@@ -346,7 +381,9 @@ export function createCodeGraphFingerprintScheduler(
       for (const child of children) {
         try {
           child.kill();
-        } catch {}
+        } catch {
+          // The worker may already have exited.
+        }
       }
       await Promise.all([
         ...childExitWaits,

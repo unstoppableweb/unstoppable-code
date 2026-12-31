@@ -10,6 +10,7 @@ import {
 import { BotApprovalLine } from '@canopy/ui-shared/components/bots';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
+/** How long a sample answer takes, so the waiting buttons can be seen. */
 const ANSWER_MS = 1500;
 const ASKED_AT = new Date(Date.now() - 5 * 60_000).toISOString();
 
@@ -210,6 +211,7 @@ function answered(
   };
 }
 
+/** One row, answered locally after a pause the way a slow store would. */
 function LiveLine({ specimen }: { readonly specimen: Specimen }): JSX.Element {
   const [view, setView] = useState(specimen.view);
   const [local, setLocal] = useState(specimen.local ?? BOT_APPROVAL_LINE_IDLE);

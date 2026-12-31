@@ -12,6 +12,13 @@ import {
 } from '@canopy/ui-shared/components';
 import { PIPELINE_RUN_CONTEXT_COPY } from './PipelineRunContextFields';
 
+/**
+ * Where one workflow schedule runs (CAN-6917, plan CP-47): on this computer
+ * or in the cloud. The Run dialog's Run on choice (CAN-6187), for a
+ * schedule: the label and rows are the same, so one term names one choice.
+ * Choosing moves the schedule; the host's move may ask for a cloud place or
+ * for cloud models first, which this field shows until the person answers.
+ */
 export type ScheduleRunOn = 'local' | 'cloud';
 
 export const SCHEDULE_RUN_ON_COPY = {
@@ -28,6 +35,7 @@ export const SCHEDULE_RUN_ON_COPY = {
   finish: 'Finish moving',
 } as const;
 
+/** A move that asked for a cloud place: pick one, then move again. */
 export interface ScheduleRunOnPlacePick {
   readonly message: string;
   readonly options: readonly SelectOption[];
@@ -38,14 +46,24 @@ export interface ScheduleRunOnPlacePick {
 }
 
 export interface ScheduleRunOnFieldProps {
+  /**
+   * The CAN-6085 axis: the field shows only while the host's web core
+   * reports cloud workflows available.
+   */
   readonly capabilities: Pick<CanopyCapabilities, 'pipelineCloudRuns'>;
   readonly value: ScheduleRunOn;
   readonly onChange: (value: ScheduleRunOn) => void;
+  /** While a move is in flight: both rows are disabled. */
   readonly busy?: boolean;
+  /** Why this schedule can't run in the cloud (an Orchestrator workflow). */
   readonly cloudUnavailableReason?: string;
+  /** Why it can't move right now (unsaved edits), shown under the rows. */
   readonly blockedReason?: string;
+  /** A move that asked where in the cloud it runs. */
   readonly placePick?: ScheduleRunOnPlacePick;
+  /** A move held until it finishes (models the person hasn't chosen yet). */
   readonly onFinish?: () => void;
+  /** Why the last move was refused. */
   readonly error?: string | null;
 }
 
@@ -62,11 +80,15 @@ export function ScheduleRunOnField({
 }: ScheduleRunOnFieldProps): JSX.Element | null {
   const labelId = useId();
   const placeLabelId = useId();
+  // A schedule already in the cloud always shows, so it can come back.
   if (capabilities.pipelineCloudRuns !== true && value === 'local') return null;
   const disabled = busy || blockedReason !== undefined;
   const choose = (next: ScheduleRunOn): void => {
+    // A radio row: pressing the chosen row changes nothing.
     if (next !== value) onChange(next);
   };
+  // Radio rows, not a segmented control: Cloud can be unavailable with a
+  // reason (docs/design/forms.md), as in the Run dialog.
   return (
     <div
       className="flex flex-col gap-1.5"

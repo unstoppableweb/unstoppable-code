@@ -1,5 +1,4 @@
 import { botApprovalClassPhrase } from '@canopy/protocol/bots/bot-approval-phrases';
-import { isWorkflowBrowserRunChatId } from '@canopy/protocol/bots/workflow-browser-chat';
 import type { BotApprovalRow } from '@canopy/protocol/canopy-core';
 import type { BotApprovalStore } from './approval-store';
 import { stringifyBotWatcherPayload } from './monitors';
@@ -8,10 +7,22 @@ import type {
   BotProposalNoticeMessage,
 } from './proposal-notices';
 
+/**
+ * CAN-10157 (Bot modes S6b, R8): tells the Bot's chat how the person
+ * answered a held call, once per answer. The notice is written with the
+ * answer; it is delivered through the generated watcher message route under
+ * a chat message ID fixed by its own ID, so the daemon and main's fallback
+ * flushing the same notice post it once.
+ */
 export const BOT_APPROVAL_NOTICE_KIND = 'Bot approval';
 
 type NoticeOutcome = 'approved' | 'declined' | 'used' | 'lapsed';
 
+/**
+ * What an Approve notice can still offer when it is sent: the grant may be
+ * claimed or lapsed by then (a notice can wait behind a long turn or an
+ * outage), so it never tells the Bot to run a grant that is gone.
+ */
 function noticeOutcome(row: BotApprovalRow, now: Date): NoticeOutcome {
   if (row.answer?.decision !== 'approved') return 'declined';
   if (row.state === 'claimed') return 'used';
@@ -22,29 +33,7 @@ function noticeOutcome(row: BotApprovalRow, now: Date): NoticeOutcome {
   return live ? 'approved' : 'lapsed';
 }
 
-const UPLOAD_PHRASE = 'the file upload';
-
-function uploadGuidance(outcome: NoticeOutcome): string {
-  switch (outcome) {
-    case 'approved':
-      return `The person approved ${UPLOAD_PHRASE}. If your upload call is still waiting, it attaches the files; do nothing. If it already returned, make the same upload call again, unchanged; it is allowed once.`;
-    case 'declined':
-      return `The person declined ${UPLOAD_PHRASE}. No files were attached. Don't retry it; continue without it.`;
-    case 'used':
-      return `The person approved ${UPLOAD_PHRASE}, and your upload call used the approval. Check that call's result; if it attached the files, don't upload them again.`;
-    case 'lapsed':
-      return `The person approved ${UPLOAD_PHRASE}, but the approval is no longer usable. If it is still needed, make the upload call again and the person will be asked again.`;
-  }
-}
-
-function phraseFor(row: BotApprovalRow): string {
-  return row.upload === undefined
-    ? botApprovalClassPhrase(row.actionClass)
-    : UPLOAD_PHRASE;
-}
-
 function guidance(row: BotApprovalRow, outcome: NoticeOutcome): string {
-  if (row.upload !== undefined) return uploadGuidance(outcome);
   const phrase = botApprovalClassPhrase(row.actionClass);
   switch (outcome) {
     case 'approved':
@@ -54,6 +43,8 @@ function guidance(row: BotApprovalRow, outcome: NoticeOutcome): string {
     case 'declined':
       return `The person declined ${phrase}. Don't retry it; continue without it.`;
     case 'used':
+      // A native grant is spent when the gate admits the call, even if a
+      // later check stopped it (CAN-10415), so the Bot may need to ask again.
       return row.surface === 'app-action'
         ? `The person approved ${phrase}, and it has already been used. Don't run it again.`
         : `The person approved ${phrase}, and it has already been used. If that call didn't run, make it again to ask the person again.`;
@@ -69,6 +60,11 @@ const VISIBLE: Record<NoticeOutcome, string> = {
   lapsed: 'Approved',
 };
 
+/**
+ * A notice's chat message ID (CAN-9905). A chat takes only lowercase
+ * letters, digits and hyphens, and a notice ID
+ * (`bot-approval:bot_approval_<uuid>:approved`) has colons and underscores.
+ */
 function noticeMessageId(noticeId: string): string {
   return noticeId.toLowerCase().replace(/[^a-z0-9-]/g, '-');
 }
@@ -102,13 +98,14 @@ export function botApprovalNoticeMessage(
     worktreeId: row.chat.worktreeId,
     chatId: row.chat.chatId,
     userMessageId: noticeMessageId(noticeId),
-    text: `${VISIBLE[outcome]}: ${phraseFor(row)}.`,
+    text: `${VISIBLE[outcome]}: ${botApprovalClassPhrase(row.actionClass)}.`,
     hiddenContextText,
     watcherFired: { kind: BOT_APPROVAL_NOTICE_KIND },
   };
 }
 
 export interface BotApprovalNoticeDelivery {
+  /** Sends every undelivered notice; never throws. One flush at a time. */
   flush(): Promise<void>;
 }
 
@@ -125,7 +122,9 @@ export function createBotApprovalNoticeDelivery(dependencies: {
   const log = (message: string, error: unknown): void => {
     try {
       dependencies.log(message, error);
-    } catch {}
+    } catch {
+      // Logging must not change delivery.
+    }
   };
 
   async function flushOnce(): Promise<void> {
@@ -139,6 +138,8 @@ export function createBotApprovalNoticeDelivery(dependencies: {
     for (const { noticeId, row: owedRow } of owed) {
       let row = owedRow;
       try {
+        // Read the row again at send: a grant claimed or lapsed while an
+        // earlier notice was being delivered is never offered.
         row =
           (await dependencies.store.list()).find(
             (current) => current.approvalId === owedRow.approvalId,
@@ -148,15 +149,16 @@ export function createBotApprovalNoticeDelivery(dependencies: {
         return;
       }
       try {
-        if (!isWorkflowBrowserRunChatId(row.chat.chatId))
-          await dependencies.deliver(
-            botApprovalNoticeMessage(
-              row,
-              noticeId,
-              dependencies.brand,
-              dependencies.now(),
-            ),
-          );
+        // Delivered, already held, or the chat can't take it: all stop
+        // further tries. A throw leaves it for the next flush.
+        await dependencies.deliver(
+          botApprovalNoticeMessage(
+            row,
+            noticeId,
+            dependencies.brand,
+            dependencies.now(),
+          ),
+        );
       } catch (error) {
         log('Could not tell a chat how its Bot approval was answered', error);
         continue;
@@ -164,6 +166,7 @@ export function createBotApprovalNoticeDelivery(dependencies: {
       try {
         await dependencies.store.markNoticesDelivered([noticeId]);
       } catch (error) {
+        // The chat holds it under this ID; the next flush is deduplicated.
         log('Could not record a delivered Bot approval notice', error);
       }
     }

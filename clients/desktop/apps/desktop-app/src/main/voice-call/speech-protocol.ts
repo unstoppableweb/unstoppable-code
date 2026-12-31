@@ -1,34 +1,65 @@
 import type { VoiceDeliveryCue } from '@canopy/protocol/canopy-core';
 import type { AsrModelFiles, LocalTtsFiles, TtsModelFiles } from './config';
 
+/** Recognition input: mono Float32 PCM at this rate, in short frames. */
 export const ASR_SAMPLE_RATE = 16_000;
 
+/** Longest dictation audio frame the worker accepts, in samples (1 s). */
 export const MAX_DICTATION_FRAME = ASR_SAMPLE_RATE;
 
+/** The sample rates a cloud phrase's audio may have. */
 export const CLOUD_AUDIO_MIN_SAMPLE_RATE = 8_000;
 export const CLOUD_AUDIO_MAX_SAMPLE_RATE = 48_000;
+/** The most samples one cloud phrase carries: two minutes at 48 kHz. */
 export const MAX_CLOUD_AUDIO_SAMPLES = 48_000 * 120;
 
+/** Main → speech worker (`process.parentPort`). */
 export type SpeechWorkerCommand =
   | {
       type: 'init';
+      /**
+       * `asr`: a voice call's recognition, its audio on the port `init`
+       * transfers. `tts`: synthesis. `dictation`: the composer's dictation
+       * (macOS), one take at a time, its audio in `audio` commands so it
+       * stays in order with `take`, `finish` and `discard`.
+       */
       role: 'asr' | 'tts' | 'dictation';
       asr?: AsrModelFiles;
       tts?: TtsModelFiles;
     }
+  /** Dictation: a new take starts; anything left of an earlier one is dropped. */
   | { type: 'take'; take: number }
+  /** Dictation: one frame of the take's 16 kHz mono audio. */
   | { type: 'audio'; take: number; samples: Float32Array }
+  /** Dictation: the take's audio ended; answer with its final transcript. */
   | { type: 'finish'; take: number }
+  /** Dictation: throw the take away, with no transcript. */
   | { type: 'discard'; take: number }
+  /** Recognition on or off (mute); either way the stream restarts. */
   | { type: 'listen'; on: boolean }
   | {
       type: 'speak';
       id: string;
       text: string;
       epoch: number;
+      /**
+       * Apply the local voice's readings of symbols (`kokoro-readings.ts`)
+       * when this phrase is spoken with the local voice. Voice calls and
+       * voice mode set it; read aloud never did. The cloud voice never gets
+       * them.
+       */
       kokoroReadings?: true;
+      /**
+       * How the phrase opens, for the cloud voice only: main renders it as
+       * the model's markup on the request. The local voice speaks `text`.
+       */
       cue?: VoiceDeliveryCue;
     }
+  /**
+   * Cloud synthesis: main's answer to `synthesize`. `audio` carries the
+   * phrase's mono PCM; `fallback` switches the session to the local voice,
+   * which then speaks every phrase whose audio has not been posted.
+   */
   | {
       type: 'synthesized';
       id: string;
@@ -37,12 +68,29 @@ export type SpeechWorkerCommand =
       sampleRate?: number;
       samples?: Float32Array;
     }
+  /**
+   * Cloud synthesis: the local voice's files, once read aloud downloaded
+   * them after a fallback (the session started without them).
+   */
   | { type: 'local-voices'; tts: LocalTtsFiles }
+  /**
+   * Synthesis audio goes to the port this message transfers from now on
+   * (read aloud: one port per session, to the window that asked). A paced
+   * output synthesizes only a few phrases ahead of what the window says it
+   * played (`played` on the port), so nothing queues without bound.
+   */
   | { type: 'output'; paced?: boolean }
+  /** Drops queued and in-flight synthesis older than `epoch`. */
   | { type: 'cancel'; epoch: number };
 
+/**
+ * Speech worker → main. Text only; never audio. Cloud audio goes the other
+ * way: main fetches it from the web core and passes it to the worker in
+ * `synthesized`, which posts it to the session's output port.
+ */
 export type SpeechWorkerEvent =
   | { type: 'ready' }
+  /** Cloud synthesis: one phrase for main to synthesize with the cloud voice. */
   | {
       type: 'synthesize';
       id: string;
@@ -50,9 +98,17 @@ export type SpeechWorkerEvent =
       text: string;
       cue?: VoiceDeliveryCue;
     }
+  /**
+   * A phrase's audio went to the output: `waitMs` after `speak` asked for
+   * it, queued behind earlier phrases and synthesized.
+   */
   | { type: 'phrase-audio'; id: string; waitMs: number }
   | { type: 'partial'; text: string }
   | { type: 'final'; text: string }
+  /**
+   * Dictation: the take's words so far (`final`: false), or all of them once
+   * its audio ended (`final`: true), after which the take is over.
+   */
   | { type: 'transcript'; take: number; text: string; final: boolean }
   | {
       type: 'error';
@@ -61,7 +117,9 @@ export type SpeechWorkerEvent =
         | 'model_load_failed'
         | 'synthesis_failed'
         | 'transcription_failed';
+      /** The epoch of the phrase that failed to synthesize. */
       epoch?: number;
+      /** The dictation take that failed. */
       take?: number;
     };
 
@@ -69,6 +127,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
+/**
+ * The protocol's delivery cues, listed here so the speech worker's bundle
+ * doesn't load the protocol's schemas; `satisfies` keeps the two equal.
+ */
 const DELIVERY_CUES = {
   warm: true,
   curious: true,
@@ -85,6 +147,7 @@ function isDeliveryCue(value: unknown): value is VoiceDeliveryCue {
 }
 
 const MAX_TEXT = 2_000;
+/** A dictation take can run for minutes; its transcript is longer than a turn. */
 export const MAX_TRANSCRIPT = 100_000;
 
 function isLocalTtsFiles(value: unknown): value is LocalTtsFiles {

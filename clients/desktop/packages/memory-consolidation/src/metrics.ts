@@ -12,6 +12,7 @@ export function memoryTreeBytes(tree: ConsolidationOutput): number {
   );
 }
 
+/** Raw UTF-8 document bytes, excluding bookkeeping and prompt envelopes. */
 export function measureMemoryConsolidation(
   before: ConsolidationOutput,
   after: ConsolidationOutput,

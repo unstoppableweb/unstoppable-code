@@ -33,6 +33,7 @@ async function readStatus(
   return parsed.data;
 }
 
+/** `window.api.backgroundService` (CAN-5541); only main's strict status crosses. */
 export function createBackgroundServiceApi(
   ipc: BackgroundServiceIpc,
 ): BackgroundServiceApi {

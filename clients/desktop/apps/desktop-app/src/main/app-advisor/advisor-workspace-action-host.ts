@@ -31,6 +31,14 @@ import type {
   CodeProjectFolderInspection,
 } from './advisor-workspace-actions';
 
+/**
+ * App Advisor's identity for the core reads its moved workspace actions
+ * make. It carries no grant itself: each read adds only the one its
+ * operation requires, such as core.workspace.instructions.read or
+ * core.plan.read. The core lifecycle admits it to project create and import
+ * (`isLocalDesktopAgentActionCaller`, CAN-8697), and to no other lifecycle
+ * command.
+ */
 export function advisorWorkspaceCaller(chatId: string): CanopyCallerDescriptor {
   return {
     principalId: 'local-desktop-user',
@@ -41,10 +49,17 @@ export function advisorWorkspaceCaller(chatId: string): CanopyCallerDescriptor {
   };
 }
 
+/**
+ * The main owners behind App Advisor's moved workspace actions (CAN-5998),
+ * the same ones the window's IPC handlers call. The sidebar group service
+ * announces its group changes to every window.
+ */
 export function mainAdvisorWorkspaceActionHost(options: {
   chatId: string;
+  /** The calling chat's project: a Bot's, or a code project's. */
   projectId?: string;
 }): AdvisorWorkspaceActionHost {
+  // The window's lifecycle projection, as App Advisor with core.workspace.write.
   const lifecycle = (): ProjectedWorkspaceLifecycleCommands =>
     projectedWorkspaceLifecycleCommands({
       dispatcher: getActiveDesktopRuntime(),
@@ -83,6 +98,8 @@ export function mainAdvisorWorkspaceActionHost(options: {
       accountEpoch: () => getWorkspaceContextService().accountEpoch(),
       assertCallerActive: async () => {
         const { projectId } = options;
+        // A custom Bot must still be active; the Orchestrator and project
+        // chats are not gated here.
         if (projectId !== undefined && isBotProjectId(projectId))
           await assertBotTurnHomeAvailable(projectId);
       },
@@ -108,6 +125,7 @@ export function mainAdvisorWorkspaceActionHost(options: {
           )
         ).workspace,
     },
+    // The window's own projections, so a Cowork project lists no plans here too.
     listTrackedPlans: async (request) =>
       (
         await listTrackedPlansForIpc(
@@ -135,6 +153,7 @@ export function mainAdvisorWorkspaceActionHost(options: {
   };
 }
 
+/** The org Code create's folder rule: an existing git repository's top folder. */
 async function inspectCodeProjectFolder(
   folderPath: string,
 ): Promise<CodeProjectFolderInspection> {
@@ -149,6 +168,7 @@ async function inspectCodeProjectFolder(
     getWorktreeTopLevel(folderPath).then((path) => realpath(path.trim())),
   ]);
   if (folder !== topLevel) return { kind: 'not-top-level' };
+  // The real path, so an alias of a tracked folder is never added again.
   const check = await checkAddWorkspaceFromFolder({ repoPath: folder });
   return check.status === 'already-tracked'
     ? {

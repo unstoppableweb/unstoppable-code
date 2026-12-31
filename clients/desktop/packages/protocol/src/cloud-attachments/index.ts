@@ -1,9 +1,15 @@
 export const CLOUD_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+// Paired with agentic-core CONTEXT_ATTACHMENTS_MAX_PER_MESSAGE.
 export const CLOUD_ATTACHMENTS_MAX_PER_MESSAGE = 8;
+// APFS, HFS+, NTFS, and common Linux filesystems cap a single filename
+// component at 255 encoded bytes/code units. UTF-8 bytes are the strictest
+// portable boundary for names crossing between supported hosts.
 export const CLOUD_ATTACHMENT_FILENAME_MAX_BYTES = 255;
 
+/** OOXML Word document (REG-2902), paired with Core's opaque media group. */
 export const DOCX_MEDIA_TYPE =
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+/** OOXML Excel workbook (REG-2902), paired with Core's opaque media group. */
 export const XLSX_MEDIA_TYPE =
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
@@ -27,6 +33,7 @@ export type CloudAttachmentMediaType =
 
 const mediaTypes = new Set<string>(CLOUD_ATTACHMENT_MEDIA_TYPES);
 
+/** Characters that are invalid in portable attachment filenames. */
 function buildControlCharacterPattern(): RegExp {
   const codes = Array.from({ length: 32 }, (_, code) => code);
   codes.push(127);
@@ -39,6 +46,7 @@ const TRAILING_DOT_OR_SPACE_PATTERN = /[. ]$/;
 const WINDOWS_RESERVED_NAME_PATTERN =
   /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 
+/** Matches the desktop attachment materializer's portable stem transform. */
 export function normalizeCloudAttachmentFilenameStem(value: string): string {
   return value
     .trim()
@@ -75,6 +83,7 @@ function truncateUtf8(value: string, maxBytes: number): string {
   return result;
 }
 
+/** Truncate without splitting a Unicode code point, preserving an extension. */
 export function truncateCloudAttachmentFilename(value: string): string {
   if (
     cloudAttachmentFilenameByteLength(value) <=
@@ -109,6 +118,12 @@ export function isCloudImageAttachmentMediaType(value: unknown): boolean {
   return isCloudAttachmentMediaType(value) && value.startsWith('image/');
 }
 
+/**
+ * Whether a filename can be materialized unchanged on every supported host.
+ *
+ * In addition to path separators and control characters, this rejects names
+ * that Windows aliases, strips, or interprets as device paths.
+ */
 export function isCloudAttachmentFilename(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const dot = value.lastIndexOf('.');
@@ -150,12 +165,19 @@ const MEDIA_TYPE_BY_EXTENSION: Readonly<
   json: 'application/json',
 };
 
+/**
+ * Allowlisted media type for a filename's extension, or null when the
+ * extension is unknown. Case-insensitive. Used by hosts that only know a
+ * path (desktop transcript projection) and by pickers that must pre-check a
+ * file before uploading it.
+ */
 export function mediaTypeForAttachmentFilename(
   filename: string,
 ): CloudAttachmentMediaType | null {
   const dot = filename.lastIndexOf('.');
   if (dot <= 0 || dot === filename.length - 1) return null;
   const extension = filename.slice(dot + 1).toLowerCase();
+  // Own entries only: `constructor` or `__proto__` must not name a type.
   return Object.prototype.hasOwnProperty.call(
     MEDIA_TYPE_BY_EXTENSION,
     extension,
@@ -168,4 +190,12 @@ export function remoteControlAttachmentMediaTypeForFilename(
   filename: string,
 ): string {
   return mediaTypeForAttachmentFilename(filename) ?? 'application/octet-stream';
+}
+
+export function isRemoteControlAttachmentMediaType(
+  value: unknown,
+): value is string {
+  return (
+    isCloudAttachmentMediaType(value) || value === 'application/octet-stream'
+  );
 }

@@ -17,9 +17,16 @@ import { useMemberPagedResource } from './use-member-paged-resource';
 interface ProfileApprovedPlansSectionProps {
   orgId: string;
   userId: string;
+  /** Display name of the subject, used in the empty-state copy. */
   memberName: string;
 }
 
+/**
+ * The approved (telemetry) plans a member has started implementing in this org,
+ * newest-first. Each row links to the read-only `/plans/implemented/{id}` viewer.
+ * These are point-in-time snapshots distinct from the shared plans above, gated
+ * by the same membership check the API enforces.
+ */
 export function ProfileApprovedPlansSection({
   orgId,
   userId,

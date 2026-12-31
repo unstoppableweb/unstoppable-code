@@ -16,7 +16,6 @@ import {
   findQueuedEditScope,
   queuedEditStart,
 } from '@/stores/chat/slices/queue';
-import { localSendOwner, ownsLocalSend } from '@/stores/chat/local-send-owner';
 import { useChatSurfaceStore } from '@/stores/chat/surface-store';
 import { ChatInput, type ChatInputEditingState } from './ChatInput';
 import type { ActiveComposerView } from './types';
@@ -35,7 +34,6 @@ interface QueuedMessageEditorProps {
     inputMode: 'typed' | 'voice',
     scheduledSendDraft: { runAt: string } | undefined,
     expected?: QueuedChatMessage,
-    localAccountEpoch?: number,
   ) => void;
   scheduleEnabled?: boolean;
   pickersEnabled?: boolean;
@@ -54,13 +52,14 @@ export function QueuedMessageEditor({
 }: QueuedMessageEditorProps): JSX.Element {
   const receivingContext = useAgentSentReceivingContext();
   const useChatStore = useChatSurfaceStore(useLiveChatStore);
+  // The chat this edit opened in, so text the editor closes on without Save
+  // or Cancel is kept there if the message has left its queue (CAN-6799).
   const [openedIn] = useState(() =>
     findQueuedEditScope(useChatStore.getState(), message),
   );
-  const [editorOwner] = useState(() =>
-    openedIn ? openedIn.localAccountEpoch : localSendOwner(''),
-  );
   const closedByUser = useRef(false);
+  // The draft the row's last editor closed on, as for a tab switch: this
+  // editor resumes it, and it's no longer kept (CAN-8902).
   const [start] = useState(() =>
     queuedEditStart(useChatStore.getState(), openedIn, message),
   );
@@ -72,6 +71,7 @@ export function QueuedMessageEditor({
   const [attachments, setAttachments] = useState<AttachmentMeta[]>(
     start.attachments,
   );
+  // The attachments a kept draft closes on, as its text (CAN-8902).
   const attachmentsNow = useRef(attachments);
   useEffect(() => {
     attachmentsNow.current = attachments;
@@ -109,10 +109,7 @@ export function QueuedMessageEditor({
       attachmentPromptContexts: ChatAttachmentPromptContext[] | undefined,
       inputMode: 'typed' | 'voice',
       scheduledSendDraft: { runAt: string } | undefined,
-      localAccountEpoch?: number,
     ): void => {
-      if (!ownsLocalSend(editorOwner) || !ownsLocalSend(localAccountEpoch))
-        return;
       closedByUser.current = true;
       onSave(
         index,
@@ -123,10 +120,9 @@ export function QueuedMessageEditor({
         inputMode,
         scheduledSendDraft,
         message,
-        editorOwner ?? localAccountEpoch,
       );
     },
-    [index, onSave, message, editorOwner],
+    [index, onSave, message],
   );
 
   const handleCancel = useCallback((): void => {

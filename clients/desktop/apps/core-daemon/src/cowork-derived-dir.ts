@@ -4,6 +4,14 @@ import { IdentifierValidationError } from '@canopy/core-runtime/node/identifiers
 import { ensureCoworkDerivedDir } from '@canopy/core-runtime/node/workspace/cowork-derived-dir';
 import { CORE_COWORK_DERIVED_INSTRUCTIONS } from '@canopy/protocol/canopy-core';
 
+/*
+ * CAN-9912 L6: `core.workspace.cowork.derived.ensure`, core-daemon's alone.
+ * The daemon is the `workspace_derived` writer: it creates a Cowork
+ * workspace's `derived` folder under its own data root when Electron main's
+ * Cowork scaffold asks. A malformed id is refused before any path is named;
+ * a filesystem failure answers `internal` with no path in its message.
+ */
+
 export interface DaemonCoworkDerivedDirOptions {
   readonly dataRoot: string;
 }

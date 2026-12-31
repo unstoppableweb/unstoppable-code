@@ -27,15 +27,15 @@ interface ChatRetryObservation {
   operation: ForeignActivitySourceOperation;
 }
 const chatRetries = new Map<string, ChatRetryObservation>();
+// Queued identities cease to be removable once their turn dispatches.
 const queuedChatKeys = new Set<string>();
 const terminalKeys = new Set<string>();
 const MAX_TERMINAL_OPERATIONS = 500;
 const listeners = new Set<(event: ForeignActivitySourceUpdate) => void>();
 let sequence = 0;
-let accountGeneration = 0;
-let accountSince = Date.now();
 let unsubscribeTrackedScripts: (() => void) | undefined;
 
+/** Covers automatic setup as well as runs published more richly by ScriptsService. */
 function reconcileTrackedScripts(): void {
   const trackedIds = new Set<string>();
   const scriptIds = new Set(
@@ -47,6 +47,7 @@ function reconcileTrackedScripts(): void {
     if (tracking.kind === 'hook' || tracking.logRef === undefined) continue;
     const runId = tracking.logRef.runId;
     trackedIds.add(runId);
+    // Never reopen a terminal operation or replace ScriptsService's result token.
     if (scriptIds.has(runId)) continue;
     publish({
       source: 'script',
@@ -112,14 +113,14 @@ function publish(
     if (oldest === undefined) break;
     terminalKeys.delete(oldest);
     const evicted = operations.get(oldest);
+    // Evicted results must also leave carryover; seen handling needs this row.
     if (evicted !== undefined) publish(evicted, true);
   }
   const event = { sequence: ++sequence, operation, removed };
   for (const listener of Array.from(listeners)) listener(event);
 }
+/** Drop account-owned observations; sequence numbers never go backwards. */
 export function resetForeignActivitySources(): void {
-  accountGeneration += 1;
-  accountSince = Date.now();
   operations.clear();
   chatRetries.clear();
   queuedChatKeys.clear();
@@ -151,6 +152,7 @@ export function foreignActivitySourceSnapshot(): {
 } {
   return { sequence, operations: Array.from(operations.values()) };
 }
+/** Retry events bypass chat commits, so observe their main-owned lifecycle directly. */
 export function publishForeignChatRetryActivity(
   target: UsageLimitedChatTarget,
   active: boolean,
@@ -175,25 +177,6 @@ export function publishForeignChatRetryActivity(
   publish(active ? { ...previous, active: true } : retry.operation);
 }
 
-export function foreignActivityAccount(): {
-  readonly generation: number;
-  readonly since: number;
-} {
-  return { generation: accountGeneration, since: accountSince };
-}
-
-export function foreignChatOperationsOfScope(
-  workspaceId: string,
-  worktreeId: string,
-): ForeignActivitySourceOperation[] {
-  return Array.from(operations.values()).filter(
-    (operation): boolean =>
-      operation.source === 'chat' &&
-      operation.workspaceId === workspaceId &&
-      operation.worktreeId === worktreeId,
-  );
-}
-
 function chatOperations(
   workspaceId: string,
   worktreeId: string,
@@ -208,22 +191,12 @@ function chatOperations(
   );
 }
 
-export type ForeignChatActivityTab = Pick<PersistedChatTab, 'id' | 'unread'> & {
-  readonly transcript?: Pick<
-    NonNullable<PersistedChatTab['transcript']>,
-    'transcriptRevision'
-  >;
-};
-export type ForeignChatActivityRuntime = Pick<
-  ChatRuntimeState,
-  'status' | 'activeTurn' | 'queuedMessageIds'
->;
-
+/** Observe committed metadata only, never transcript bodies or renderer badges. */
 export function publishForeignChatActivity(input: {
   projectId: string;
   worktreeId: string;
-  tabs: readonly ForeignChatActivityTab[];
-  runtimeByChatId: Readonly<Record<string, ForeignChatActivityRuntime>>;
+  tabs: readonly PersistedChatTab[];
+  runtimeByChatId: Readonly<Record<string, ChatRuntimeState>>;
   removedTabIds: readonly string[];
 }): void {
   for (const tab of input.tabs) {
@@ -302,6 +275,7 @@ export function publishForeignChatActivity(input: {
     )
       queuedChatKeys.add(key(operation));
     if (retry !== undefined) retry.operation = operation;
+    // Unread belongs to the tab, so reading it also clears older turn results.
     if (tab.unread !== true) {
       for (const earlier of tracked) {
         if (!earlier.active && earlier.operationId !== operationId)
@@ -330,12 +304,14 @@ export function publishForeignChatActivity(input: {
       publish(operation, true);
   }
 }
+/** The hook queue reserves an execution id before ExecutionEvents begin. */
 export function publishForeignPipelineQueueActivity(event: {
   type: 'queued' | 'started' | 'cancelled' | 'failed' | 'removed';
   executionId: string;
   projectId: string;
   worktreeId: string;
 }): void {
+  // Admission already emits ExecutionEvents, possibly including completion.
   if (event.type === 'started') return;
   const identity: ForeignActivitySourceOperation = {
     source: 'pipeline',

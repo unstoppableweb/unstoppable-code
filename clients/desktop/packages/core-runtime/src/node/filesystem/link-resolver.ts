@@ -21,6 +21,10 @@ import { hasGitPathSegment } from './directory-reader';
 import type { FilesystemRoot } from './root-catalog';
 import { isSafeFilesystemRelativePath } from './relative-path';
 
+// Ported from the desktop `file-reference:resolve` (markdown) and Portal
+// `resolveRemoteControlFileLink` (transcript) resolvers (CAN-5038); the
+// `worker.filesystem.link.resolve` spec states the same rules.
+
 export type FilesystemLinkFailure =
   | 'notFound'
   | 'ambiguous'
@@ -56,6 +60,7 @@ const FAILURES: Readonly<
   },
 };
 
+/** A typed `worker.filesystem.link.*` failure. */
 export function filesystemLinkError(
   reason: FilesystemLinkFailure,
 ): CanopyOperationError {
@@ -68,6 +73,7 @@ export function filesystemLinkError(
   });
 }
 
+/** Test seam for the filesystem calls the resolution depends on. */
 export interface FilesystemLinkIo {
   realpath(path: string): Promise<string>;
   stat(path: string): Promise<Stats>;
@@ -85,25 +91,42 @@ export type FilesystemLinkRoot = Pick<
   'id' | 'name' | 'absolutePath'
 >;
 
+/**
+ * The file a markdown link is relative to. `root` is the portable form; a
+ * trusted in-process host passes `host` for a base it cannot express as a
+ * root-relative file (outside every root, a directory spelling).
+ */
 export type FilesystemLinkBase =
   | { kind: 'root'; fileRootId: string; relativePath: string }
   | { kind: 'host'; absolutePath: string };
 
 export interface FilesystemLinkResolveInput {
+  /** Every root of the scope, in catalog order. */
   readonly roots: readonly FilesystemLinkRoot[];
   readonly mode: WorkerFilesystemLinkResolveMode;
   readonly href: string;
   readonly base?: FilesystemLinkBase;
   readonly io?: FilesystemLinkIo;
+  /**
+   * Answer a link whose spelling leaves every root (a transcript link's
+   * absolute spelling, or one through `..`; a markdown link's resolved path)
+   * as `outsideRoots` before any filesystem call on it. For remote callers,
+   * whose link text must never make this host touch a path outside its roots
+   * (a network mount, or a link leading back in).
+   */
   readonly spelledInsideRootsOnly?: boolean;
+  /** The call's signal: once it aborts, no further target is probed. */
   readonly signal?: AbortSignal;
 }
 
 export interface FilesystemLinkResolved {
+  /** The canonical result, without a catalog revision. */
   readonly result: WorkerFilesystemLinkResolveResult;
+  /** The matched root's trusted path, for in-process projections only. */
   readonly rootAbsolutePath: string;
 }
 
+/** The legacy containment test: equal, or under `root` plus a separator. */
 function isPathInsideRoot(pathValue: string, rootPath: string): boolean {
   return pathValue === rootPath || pathValue.startsWith(`${rootPath}${sep}`);
 }
@@ -121,6 +144,7 @@ function createFileUrlFromAbsolutePath(pathValue: string): URL {
   });
 }
 
+/** A `file:` URL's path, keeping a drive letter or a UNC host. */
 export function fileUrlToAbsolutePath(url: URL): string {
   const pathname = decodeURIComponent(url.pathname);
   if (/^\/[a-zA-Z]:($|\/)/.test(pathname)) {
@@ -129,6 +153,12 @@ export function fileUrlToAbsolutePath(url: URL): string {
   return url.host ? `//${url.host}${pathname}` : pathname;
 }
 
+/**
+ * The host path a markdown link names: the root-name/id first-segment
+ * shortcut, else URL resolution against the base file. `null` is a link that
+ * names no local file (empty, a fragment, protocol-relative, another scheme,
+ * malformed percent-encoding).
+ */
 export function markdownLinkCandidatePath(
   baseAbsolutePath: string,
   href: string,
@@ -174,6 +204,7 @@ export type TranscriptLinkTarget =
   | { ok: true; absolute: boolean; path: string }
   | { ok: false; reason: 'unsupported' | 'outsideRoots' };
 
+/** A root-relative path with `/` separators, or why it is not one. */
 function normalizeTranscriptRelativePath(
   value: string,
 ):
@@ -181,6 +212,8 @@ function normalizeTranscriptRelativePath(
   | { ok: false; reason: 'unsupported' | 'outsideRoots' } {
   if (win32.isAbsolute(value) || /^[a-zA-Z]:/.test(value))
     return { ok: false, reason: 'unsupported' };
+  // Only Windows treats a backslash as a separator. On POSIX it is a
+  // filename character, including when percent-decoded from a transcript.
   const normalizedInput = sep === '\\' ? value.replace(/\\/g, '/') : value;
   if (posix.isAbsolute(normalizedInput))
     return { ok: false, reason: 'unsupported' };
@@ -194,6 +227,11 @@ function normalizeTranscriptRelativePath(
   };
 }
 
+/**
+ * Decodes agent transcript link text: a local `file:` URL, absolute host
+ * text, or a relative path, without its query or fragment and
+ * percent-decoded. Relative paths come back normalized.
+ */
 export function decodeTranscriptLink(href: string): TranscriptLinkTarget {
   const unsupported: TranscriptLinkTarget = {
     ok: false,
@@ -232,6 +270,9 @@ export function decodeTranscriptLink(href: string): TranscriptLinkTarget {
     }
     if (/^[\\/]{2}/.test(encodedPath)) return unsupported;
     try {
+      // Relative transcript text historically accepts Windows separators on
+      // every host. Normalize those before decoding so %5C still names a
+      // literal POSIX backslash. Absolute host paths retain their spelling.
       const linkPath =
         posix.isAbsolute(encodedPath) || win32.isAbsolute(encodedPath)
           ? encodedPath
@@ -251,9 +292,11 @@ export function decodeTranscriptLink(href: string): TranscriptLinkTarget {
   return { ok: true, absolute, path: normalized.path };
 }
 
+/** A `file:` URL whose path has a `..` segment, decoded (`%2e%2e` counts). */
 function fileUrlClimbs(href: string): boolean {
   const trimmed = href.trim();
   if (!/^file:/i.test(trimmed)) return false;
+  // The path starts after the scheme and any `//host`, slash or not.
   const path = (trimmed.split(/[?#]/, 1)[0] ?? '').replace(
     /^file:(?:[\\/]{2}[^\\/]*)?/i,
     '',
@@ -267,11 +310,13 @@ function fileUrlClimbs(href: string): boolean {
   });
 }
 
+/** A root path with any trailing separators removed, keeping a bare root. */
 function trimTrailingSeparators(pathValue: string): string {
   const trimmed = pathValue.replace(/[\\/]+$/, '');
   return trimmed === '' ? pathValue : trimmed;
 }
 
+/** The host path of a root-relative base file. */
 function rootedBasePath(
   roots: readonly FilesystemLinkRoot[],
   base: { fileRootId: string; relativePath: string },
@@ -285,6 +330,7 @@ function rootedBasePath(
     )
   )
     throw filesystemLinkError('unsupported');
+  // Concatenated, not joined: `join` would collapse a UNC root's `//`.
   return `${trimTrailingSeparators(root.absolutePath)}/${base.relativePath}`;
 }
 
@@ -297,12 +343,17 @@ async function resolvedRoots(
       try {
         return { root, real: await io.realpath(root.absolutePath) };
       } catch {
+        // A missing optional root contains nothing.
         return null;
       }
     }),
   );
 }
 
+/**
+ * A spelling to compare lexically: on Windows a URL-derived candidate uses
+ * `/` while roots use `\`, and case does not distinguish paths.
+ */
 function comparableSpelling(pathValue: string): string {
   return sep === '\\'
     ? trimTrailingSeparators(pathValue.replace(/\//g, '\\')).toLowerCase()
@@ -314,6 +365,12 @@ type ResolvedRoots = ReadonlyArray<{
   real: string;
 } | null>;
 
+/**
+ * Which roots a path's spelling (not its target) lies inside: a root that
+ * resolves (its catalog path or its real path), else only roots that cannot
+ * be resolved, else none. It only classifies a failure; containment itself is
+ * decided by real paths.
+ */
 function spelledInside(
   candidate: string,
   realRoots: ResolvedRoots,
@@ -337,17 +394,28 @@ function spelledInside(
 }
 
 interface ExistingPart {
+  /** The real path of the candidate, else of its deepest resolvable ancestor. */
   readonly real: string;
   readonly exists: boolean;
+  /**
+   * The entry below that ancestor is a symlink that does not resolve. Where
+   * it points is never followed: its target may lie outside every root.
+   */
   readonly brokenSymlink: boolean;
 }
 
+/**
+ * The real path of a candidate's deepest existing part: the candidate itself,
+ * else its deepest ancestor whose `realpath` succeeds. `null` when nothing
+ * resolves or the candidate is not absolute on this host.
+ */
 async function deepestExistingRealpath(
   candidate: string,
   io: FilesystemLinkIo,
   signal: AbortSignal | undefined,
 ): Promise<ExistingPart | null> {
   const tryRealpath = async (pathValue: string): Promise<string | null> => {
+    // Outside the catch: an ended call stops here, never as a missing path.
     signal?.throwIfAborted();
     try {
       return await io.realpath(pathValue);
@@ -358,6 +426,10 @@ async function deepestExistingRealpath(
   const real = await tryRealpath(candidate);
   if (real !== null) return { real, exists: true, brokenSymlink: false };
   if (!isAbsolute(candidate)) return null;
+  // Ancestors end before each separator past the filesystem root. Resolving
+  // a path resolves each of its ancestors, so existence only shrinks with
+  // depth and a binary search finds the deepest one: a link with thousands
+  // of missing segments costs a few dozen calls, not one per segment.
   const { root } = parse(candidate);
   const ancestors = [root];
   const separator = sep === '\\' ? /[\\/]/ : /\//;
@@ -383,10 +455,16 @@ async function deepestExistingRealpath(
   signal?.throwIfAborted();
   try {
     brokenSymlink = (await io.lstat(below)).isSymbolicLink();
-  } catch {}
+  } catch {
+    // Missing or unreadable: an ordinary missing target.
+  }
   return { real: deepest.real, exists: false, brokenSymlink };
 }
 
+/**
+ * Why a candidate no root owns fails. Classified only by its spelling, so the
+ * failure never depends on whether a host path outside the roots exists.
+ */
 function unownedFailure(
   candidate: string,
   realRoots: ResolvedRoots,
@@ -395,6 +473,7 @@ function unownedFailure(
   switch (spelledInside(candidate, realRoots, allRoots)) {
     case 'resolvedRoot':
       return 'symlinkEscape';
+    // Nothing under a root that cannot be resolved exists.
     case 'unresolvedRoot':
       return 'notFound';
     case null:
@@ -412,16 +491,23 @@ async function resolveMarkdownLink(
     base.kind === 'host' ? base.absolutePath : rootedBasePath(roots, base);
   const candidate = markdownLinkCandidatePath(baseAbsolutePath, href, roots);
   if (candidate === null) throw filesystemLinkError('unsupported');
+  // `.git` is never a link target, by its spelling or its resolved path.
   if (hasGitPathSegment(candidate)) throw filesystemLinkError('outsideRoots');
   const realRoots = await resolvedRoots(roots, io);
   input.signal?.throwIfAborted();
+  // A `..` can survive URL resolution encoded (`..%2F`) and decode later.
   if (
     input.spelledInsideRootsOnly &&
     (candidate.split(/[\\/]/).includes('..') ||
       spelledInside(candidate, realRoots, roots) === null)
   )
     throw filesystemLinkError('outsideRoots');
+  // A missing target is classified by where its deepest existing ancestor
+  // really lives, so present and missing targets past a symlink that leaves
+  // the roots fail alike. Nothing past that point is inspected until a root
+  // owns it, so a `.git` outside the roots is never observable either.
   const existing = await deepestExistingRealpath(candidate, io, input.signal);
+  // The first root in catalog order that contains the target answers it.
   const owner =
     existing === null
       ? undefined
@@ -469,6 +555,7 @@ async function resolveTranscriptLink(
   io: FilesystemLinkIo,
 ): Promise<FilesystemLinkResolved> {
   if (input.base) throw filesystemLinkError('unsupported');
+  // URL parsing would drop a `file:` URL's `..` before the gate below sees it.
   if (input.spelledInsideRootsOnly && fileUrlClimbs(input.href))
     throw filesystemLinkError('outsideRoots');
   const link = decodeTranscriptLink(input.href);
@@ -503,6 +590,10 @@ async function resolveTranscriptLink(
       continue;
     }
     if (!existing.exists) {
+      // A missing candidate is not a match. It escaped when it passes through
+      // a symlink that does not resolve, or its deepest existing ancestor
+      // lives outside the root it must stay in: the root it was joined to, or
+      // any root for an absolute link.
       if (
         existing.brokenSymlink ||
         (link.absolute
@@ -518,6 +609,10 @@ async function resolveTranscriptLink(
       continue;
     }
     input.signal?.throwIfAborted();
+    // shortcut: a component swapped for a link between `realpath` and this
+    // `stat` can reveal whether its outside target is a file, a race only a
+    // writer in the root can run; refuse a link here with `lstat` once remote
+    // callers can create links.
     try {
       if (!(await io.stat(targetReal)).isFile()) {
         notFile = true;
@@ -542,6 +637,7 @@ async function resolveTranscriptLink(
   if (match && others.length === 0) return match;
   if (match) throw filesystemLinkError('ambiguous');
   if (notFile) throw filesystemLinkError('unsupported');
+  // As in markdown mode, present and missing targets fail alike.
   if (link.absolute && (escaped || !checked))
     throw filesystemLinkError(
       unownedFailure(link.path, realRoots, input.roots),
@@ -549,6 +645,11 @@ async function resolveTranscriptLink(
   throw filesystemLinkError(escaped ? 'symlinkEscape' : 'notFound');
 }
 
+/**
+ * Resolves one link as `worker.filesystem.link.resolve` specifies, over the
+ * scope's roots in catalog order. Failures are typed
+ * `worker.filesystem.link.*` errors; host paths stay in this process.
+ */
 export async function resolveFilesystemLink(
   input: FilesystemLinkResolveInput,
 ): Promise<FilesystemLinkResolved> {

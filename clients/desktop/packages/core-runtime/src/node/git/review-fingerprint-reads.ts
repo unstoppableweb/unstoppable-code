@@ -1,15 +1,17 @@
 import { GIT_OBJECT_ID_PATTERN, isGitChangeSetRevision } from './change-set';
 
+/**
+ * The Git reads a review fingerprint makes (CAN-8939). Electron main and the
+ * daemon run exactly these argv, so both compute the same fingerprint: no
+ * external diff or textconv program runs, and no fsmonitor. The patch read
+ * may fetch a partial clone's missing objects on both hosts, as Electron main
+ * always has; the daemon's other reads keep lazy fetch off.
+ */
 export type GitReviewFingerprintRead =
   | {
       readonly kind: 'split-patch';
       readonly base: string;
       readonly head: string;
-    }
-  | {
-      readonly kind: 'split-base-contains';
-      readonly ancestor: string;
-      readonly descendant: string;
     }
   | { readonly kind: 'review-head' }
   | { readonly kind: 'review-ref-exists'; readonly ref: string }
@@ -17,6 +19,7 @@ export type GitReviewFingerprintRead =
   | { readonly kind: 'review-patch'; readonly base: string }
   | { readonly kind: 'review-untracked' };
 
+/** A patch longer than this hashes as an empty diff on both sides. */
 export const REVIEW_PATCH_MAX_BYTES = 8 * 1024 * 1024;
 
 const REVIEW_READ_PREFIX = [
@@ -27,6 +30,10 @@ const REVIEW_READ_PREFIX = [
 
 const COMPARISON_REF_PREFIXES = ['refs/remotes/origin/', 'refs/heads/'];
 
+/**
+ * A branch name the reads may pass to Git: what `check-ref-format --branch`
+ * accepts, minus anything Git could read as an option or a revision range.
+ */
 export function isReviewBranchName(value: string): boolean {
   return (
     value.length > 0 &&
@@ -49,6 +56,7 @@ export function isReviewBranchName(value: string): boolean {
   );
 }
 
+/** `refs/remotes/origin/<branch>` or `refs/heads/<branch>`, validated. */
 export function isReviewComparisonRef(value: string): boolean {
   const prefix = COMPARISON_REF_PREFIXES.find((p) => value.startsWith(p));
   return prefix !== undefined && isReviewBranchName(value.slice(prefix.length));
@@ -58,7 +66,6 @@ const REVIEW_READ_KINDS: ReadonlySet<string> = new Set<
   GitReviewFingerprintRead['kind']
 >([
   'split-patch',
-  'split-base-contains',
   'review-head',
   'review-ref-exists',
   'review-merge-base',
@@ -66,10 +73,17 @@ const REVIEW_READ_KINDS: ReadonlySet<string> = new Set<
   'review-untracked',
 ]);
 
+/** One of the {@link GitReviewFingerprintRead} kinds. */
 export function isGitReviewFingerprintReadKind(kind: string): boolean {
   return REVIEW_READ_KINDS.has(kind);
 }
 
+/**
+ * A fresh, frozen copy of a review read, or undefined when the value isn't
+ * one: an unknown kind, a ref outside `refs/remotes/origin/` and
+ * `refs/heads/`, or a base other than `HEAD` or a full object id. Each field
+ * is read once, so a caller's getters can't change the read later.
+ */
 export function parseGitReviewFingerprintRead(
   value: unknown,
 ): GitReviewFingerprintRead | undefined {
@@ -96,16 +110,6 @@ export function parseGitReviewFingerprintRead(
         ? Object.freeze({ kind, base, head })
         : undefined;
     }
-    case 'split-base-contains': {
-      const ancestor = field('ancestor');
-      const descendant = field('descendant');
-      return typeof ancestor === 'string' &&
-        typeof descendant === 'string' &&
-        GIT_OBJECT_ID_PATTERN.test(ancestor) &&
-        GIT_OBJECT_ID_PATTERN.test(descendant)
-        ? Object.freeze({ kind, ancestor, descendant })
-        : undefined;
-    }
     case 'review-patch': {
       const base = field('base');
       return isGitChangeSetRevision(base)
@@ -123,35 +127,33 @@ function revisionArgument(value: string): string {
   return value;
 }
 
-function objectIdArgument(value: string): string {
-  if (!GIT_OBJECT_ID_PATTERN.test(value))
-    throw new Error('A split base check compares two object ids.');
-  return value;
-}
-
-export function splitBaseContainsSubcommand(
-  read: Extract<GitReviewFingerprintRead, { kind: 'split-base-contains' }>,
-): string[] {
-  return [
-    'merge-base',
-    '--is-ancestor',
-    '--end-of-options',
-    objectIdArgument(read.ancestor),
-    objectIdArgument(read.descendant),
-  ];
-}
-
 function comparisonRef(value: string): string {
   if (!isReviewComparisonRef(value))
     throw new Error('A review read names a validated branch ref.');
   return value;
 }
 
+/** The only transports the patch's lazy fetch may use (CAN-8939). */
 const REVIEW_PATCH_TRANSPORTS = ['file', 'git', 'http', 'https', 'ssh'];
 
+/**
+ * `GIT_ALLOW_PROTOCOL` for the patch's read, set last over any inherited
+ * value by both hosts. Git then takes this list alone and ignores every
+ * `protocol.*` setting, so `ext`, `fd` and any other remote helper are
+ * refused whatever the user's config, or the environment the host inherited,
+ * allows.
+ */
 export const REVIEW_PATCH_GIT_ALLOW_PROTOCOL =
   REVIEW_PATCH_TRANSPORTS.join(':');
 
+/**
+ * The patch's transport settings, the same list as
+ * {@link REVIEW_PATCH_GIT_ALLOW_PROTOCOL}. On their own they are a default
+ * narrowing only: a user's explicit `protocol.<name>.allow` or an inherited
+ * `GIT_ALLOW_PROTOCOL` would win over them, which is why the environment
+ * variable is set too. The empty `core.askPass` stops a configured askpass
+ * helper, and Git's fallback to `SSH_ASKPASS`, from running for the fetch.
+ */
 const REVIEW_PATCH_PROTOCOLS: readonly string[] = Object.freeze([
   '-c',
   'protocol.allow=never',
@@ -163,6 +165,7 @@ const REVIEW_PATCH_PROTOCOLS: readonly string[] = Object.freeze([
   'core.askPass=',
 ]);
 
+/** The argv of a {@link GitReviewFingerprintRead}, after the Git executable. */
 export function gitReviewFingerprintReadArgs(
   read: GitReviewFingerprintRead,
 ): string[] {
@@ -210,8 +213,6 @@ export function gitReviewFingerprintReadArgs(
         revisionArgument(read.head),
         '--',
       ];
-    case 'split-base-contains':
-      return [...REVIEW_READ_PREFIX, ...splitBaseContainsSubcommand(read)];
     case 'review-patch':
       return [
         ...REVIEW_READ_PREFIX,

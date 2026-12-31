@@ -77,6 +77,13 @@ function route<H>(
   }
 }
 
+/**
+ * The pipeline execution actions (CAN-6339): list, read and control the
+ * runs the calling chat reaches. Desktop binds them to its executions; a
+ * host that starts runs only in the cloud (`pipelineRunLocations`)
+ * advertises the cloud rows and binds them to its cloud runs. Chat
+ * surfaces hide Orchestrator's `projectId` and `worktreeId` fields.
+ */
 export function createPipelineExecutionsActionFamily<H>(options: {
   port: AgentPipelineExecutionsPort<H>;
   capabilities?: Pick<AgentActionHostCapabilities, 'pipelineRunLocations'>;

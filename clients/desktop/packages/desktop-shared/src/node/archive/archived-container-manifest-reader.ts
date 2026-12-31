@@ -79,6 +79,7 @@ export function buildArchivedContainerSnapshotRef(
     )
   )
     throw new Error('Invalid archive capture generation.');
+  // Underscores reserve this component outside the repository-ID charset.
   return `${ARCHIVE_REF_NAMESPACE}/${workspaceId}/${containerId}/${generation === undefined ? '' : `__generations__/${generation}/`}${repoId}`;
 }
 
@@ -88,6 +89,7 @@ export function isArchivedContainerSnapshotRef(
   repoId: string,
   ref: string,
 ): boolean {
+  // Retain the host's ID validation before applying the portable disk contract.
   buildArchivedContainerSnapshotRef(workspaceId, containerId, repoId);
   return isArchivedGitSnapshotRef(workspaceId, containerId, repoId, ref);
 }
@@ -234,7 +236,9 @@ export async function listArchivedContainerManifestsIn(
     try {
       validateId(entry.name, 'containerId');
       manifests.push(await readManifestFile(projectId, entry.name));
-    } catch {}
+    } catch {
+      // A manifest-less/incomplete or corrupt directory is never visible.
+    }
   }
   return manifests.sort((left, right) =>
     right.archivedAt.localeCompare(left.archivedAt),

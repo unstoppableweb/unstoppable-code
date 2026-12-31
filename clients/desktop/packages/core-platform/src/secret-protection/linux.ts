@@ -27,6 +27,7 @@ export type SecretServiceOperation =
   | 'replace'
   | 'delete';
 
+/** Host-local ABI. The addon owns the FIFO, unlock prompts and abort phases. */
 export interface SecretServiceNative {
   run(
     this: void,
@@ -59,6 +60,11 @@ function validInteraction(options: PlatformKeySlotCallOptions): void {
     throw new TypeError('Invalid key-slot interaction.');
 }
 
+/**
+ * L-D4: GIO's default user session bus only; no bus/session selector or fallback.
+ * q-26/q-28: native cancellation drains submitted mutations, never dismisses
+ * unlock UI, and latches transport ambiguity until the daemon restarts.
+ */
 export function createLinuxSecretProtection(
   native: () => SecretServiceNative | undefined,
   namespace: KeychainNamespace,
@@ -96,6 +102,8 @@ export function createLinuxSecretProtection(
           signal,
         ),
       );
+      // Corrupt duplicates are refused before submission, not transport loss.
+      // Unknown mutation replies, like explicit uncertain replies, must latch.
       if (
         mutating &&
         nativeCode(value) !== 'corrupt' &&
@@ -105,6 +113,7 @@ export function createLinuxSecretProtection(
         failures.add(backend.run);
       return value;
     } catch (error) {
+      // Only the native abort rejection proves that no mutation was submitted.
       if (signal.aborted && error === signal.reason) throw error;
       failures.add(backend.run);
       return { code: mutating ? 'uncertain' : 'unavailable' };

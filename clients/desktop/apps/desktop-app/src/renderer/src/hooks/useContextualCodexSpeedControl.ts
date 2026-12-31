@@ -4,16 +4,12 @@ import { useCodexSpeedRoute } from './useCodexSpeedRoute';
 import {
   codexSpeedBlockedReason,
   codexSpeedDowngrade,
-  codexUltraFastNote,
   useCodexSpeedControl,
   type CodexSpeedControl,
   type CodexSpeedRouteRequest,
 } from './useCodexSpeedControl';
 
-export interface ContextualCodexSpeedControl extends CodexSpeedControl {
-  ultraFastNote: string | null;
-}
-
+/** Combine the trusted host hint with the selector's local model and lane. */
 export function useContextualCodexSpeedControl({
   enabled,
   context,
@@ -24,7 +20,7 @@ export function useContextualCodexSpeedControl({
   context: CodexSpeedRouteContext | null;
   route: Omit<CodexSpeedRouteRequest, 'routeProfile'>;
   revalidationKey?: string;
-}): ContextualCodexSpeedControl {
+}): CodexSpeedControl {
   const host = useCodexSpeedRoute({
     enabled,
     request: context
@@ -60,22 +56,18 @@ export function useContextualCodexSpeedControl({
   return useMemo(
     () => ({
       states,
-      skipsSilently: control.skipsSilently,
-      ultraFastNote: codexUltraFastNote(states, control.skipsSilently),
-      persistentAvailable:
-        enabled && !host.refreshing && !loading && control.persistentAvailable,
+      persistentAvailable: enabled && !loading && control.persistentAvailable,
       status,
       refreshing: loading || control.refreshing || host.refreshing,
+      // A ready negative catalog can change when access is granted. Keep the
+      // full picker's explicit refresh available without a relaunch or TTL wait.
       canRefresh: enabled,
       refresh: (): void => {
         control.refresh();
         void host.refresh();
       },
       blockedReason: (speed) => codexSpeedBlockedReason(speed, states, status),
-      downgrade: (speed) =>
-        host.route?.billingUnsaved
-          ? null
-          : codexSpeedDowngrade(speed, states, status),
+      downgrade: (speed) => codexSpeedDowngrade(speed, states, status),
     }),
     [states, status, control, host, enabled, loading],
   );

@@ -8,6 +8,12 @@ export interface PanelAddTabButtonProps {
   addTab: PanelTabBarAddTab;
 }
 
+/**
+ * The `+` add-tab affordance: a button plus the app-supplied open menu node,
+ * anchored in a `position: relative` wrapper. Shared by the expanded tab bar
+ * ({@link PanelTabBar}) and the collapsed bar ({@link PanelCollapsedBar}) so
+ * the `panel-add-tab-${groupId}` control renders identically in both states.
+ */
 export function PanelAddTabButton({
   groupId,
   addTab,
@@ -15,6 +21,9 @@ export function PanelAddTabButton({
   const direct = addTab.addChat;
   return (
     <div className="canopy-panel-add-tab-root">
+      {/* Same shared 28px icon-button as the header's ••• / resource controls;
+          the tab-strip surface adds the alignment and hover-target hooks the
+          strip relies on. */}
       {!addTab.hidePrimary ? (
         <TitlebarIconButton
           surface="panelTabStrip"
@@ -22,15 +31,9 @@ export function PanelAddTabButton({
           icon={PlusMediumIcon}
           aria-label={direct?.label ?? addTab.label}
           title={direct?.label ?? addTab.label}
-          onContextMenu={
-            direct?.openMenu
-              ? (event): void => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  direct.openMenu?.(groupId);
-                }
-              : undefined
-          }
+          // Menu semantics only when the `+` actually owns the catalog menu;
+          // in direct New Chat mode the menu belongs to the separate Add panel
+          // button and announcing a popup here would mislead assistive tech.
           {...(addTab.addPanel === undefined && direct === undefined
             ? {
                 'aria-haspopup': 'menu' as const,

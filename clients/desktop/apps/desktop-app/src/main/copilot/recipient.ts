@@ -25,6 +25,7 @@ export interface CopilotRecipientLease extends CopilotRuntimeAuth {
   readonly recipient: Readonly<CopilotRecipientIdentity>;
   readonly purpose: CopilotLeasePurpose;
   readonly audience: string | undefined;
+  /** Host-monotonic deadline; reduced to the delivered token's expiry. */
   readonly expiry: number;
 }
 
@@ -40,6 +41,7 @@ interface RecipientOptions {
   ): Promise<{ accessToken: string; expiresAt: number }>;
   assertGeneration(generation: number): void;
   isClosed(): boolean;
+  now?: () => number;
 }
 
 interface Admission {
@@ -80,8 +82,10 @@ function origin(host: string): string | undefined {
   }
 }
 
+/** In-process recipient enforcement, not confidentiality against Electron main. */
 export class CopilotRecipient {
   private readonly leases = new WeakMap<CopilotRecipientLease, Admission>();
+  private readonly now: () => number;
   private readonly epoch: Readonly<CopilotAccountEpoch>;
   private readonly identity: Readonly<CopilotRecipientIdentity>;
   private revoked = false;
@@ -95,6 +99,7 @@ export class CopilotRecipient {
       !Number.isFinite(options.recipient.started)
     )
       throw new Error('Copilot process identity is missing.');
+    this.now = options.now ?? ((): number => performance.now());
     this.epoch = Object.freeze({ ...options.accountEpoch });
     this.identity = Object.freeze({ ...options.recipient });
   }
@@ -115,7 +120,8 @@ export class CopilotRecipient {
       throw new Error('Copilot session audience is missing.');
     const state: Admission = {
       audience: admittedPurpose === 'session' ? audience : randomUUID(),
-      deadline: performance.now() + 8 * 60 * 60_000,
+      // The first delivery narrows this ceiling, never extends it.
+      deadline: this.now() + 8 * 60 * 60_000,
       used: false,
     };
     const lease: CopilotRecipientLease = Object.freeze({
@@ -186,7 +192,7 @@ export class CopilotRecipient {
       !state ||
       lease.purpose !== purposeOf(purpose) ||
       (audience !== undefined && state.audience !== audience) ||
-      performance.now() >= state.deadline
+      this.now() >= state.deadline
     )
       throw new Error('Copilot lease is not admitted.');
   }
@@ -249,9 +255,10 @@ export class CopilotRecipient {
     }
     if (!Number.isFinite(grant.expiresAt))
       throw new Error('Copilot token expiry is invalid.');
+    // A wall-clock change cannot extend a lease that was already admitted.
     state.deadline = Math.min(
       state.deadline,
-      performance.now() + grant.expiresAt - Date.now(),
+      this.now() + grant.expiresAt - Date.now(),
     );
     this.assertAdmitted(lease, lease.purpose);
     signal.throwIfAborted();

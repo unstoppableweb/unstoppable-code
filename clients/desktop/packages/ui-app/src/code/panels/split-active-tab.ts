@@ -1,6 +1,5 @@
 import type { PanelDropEdge, PanelSplitDirection } from '@canopy/protocol';
 import { usePanelLayoutStore } from './panel-layout-store';
-import { shownPanelLayout, type IsPanelTabHidden } from './shown-panel-layout';
 
 export function splitDirectionToDropEdge(
   direction: PanelSplitDirection,
@@ -17,20 +16,19 @@ export function splitDirectionToDropEdge(
   }
 }
 
+/**
+ * Split a group from the chrome menu. When the group has multiple tabs, this
+ * mirrors editor split behavior by moving the active tab into the new split.
+ * A single-tab group, or an active tab the store will not move into a split,
+ * keeps the empty-split behavior.
+ */
 export function splitGroupMovingActiveTab(
   layoutKey: string,
   groupId: string,
   direction: PanelSplitDirection,
-  isTabHidden?: IsPanelTabHidden,
 ): void {
   const store = usePanelLayoutStore.getState();
-  const layout = store.layouts[layoutKey];
-  const group =
-    layout === undefined
-      ? undefined
-      : shownPanelLayout(layout.viewModel, isTabHidden).groups.find(
-          (candidate) => candidate.groupId === groupId,
-        );
+  const group = store.layouts[layoutKey]?.groups[groupId];
 
   const edge = splitDirectionToDropEdge(direction);
   if (

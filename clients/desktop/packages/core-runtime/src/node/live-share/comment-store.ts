@@ -14,8 +14,28 @@ import {
   type LiveShareHostGrantStoreIo,
 } from './host-grant-store';
 
+/**
+ * Live share comments on the owner's computer (CAN-10119, P5): the
+ * core-owned `live_share_comments` namespace, one JSON file per chat under
+ * `<data>/live-share/comments/`, written only by this store and serialized
+ * in process. Never transcript rows, so nothing that reads a transcript
+ * (model history, summaries, seeds, forks, exports) can see them.
+ *
+ * A comment keeps the author's grant and account and the name recorded
+ * when it was written, so it stays attributed after the author is removed
+ * (D8). It is kept until its author or the owner deletes it; archiving a
+ * chat keeps its file. A deleted comment's text is gone from disk; the
+ * chat's last 5,000 deleted ids are remembered, so a retried create can't
+ * bring one back (a retry arrives within seconds). An id older than that can
+ * be written again, by its author or anyone, always under its real author's
+ * name; an old quote marker naming it resolves the new text, still wrapped
+ * as untrusted. A damaged or newer
+ * file fails closed: nothing in that chat is read or overwritten.
+ */
+
 export const LIVE_SHARE_COMMENTS_DIRECTORY = join('live-share', 'comments');
 
+/** Chats whose comments stay read in memory, and their bytes in total. */
 const MAX_CACHED_CHATS = 64;
 const MAX_CACHED_BYTES = 32 * 1024 * 1024;
 
@@ -36,10 +56,19 @@ export interface LiveShareCommentStore {
     key: LiveShareCommentChatKey,
     commentId: string,
   ): Promise<LiveShareStoredComment | null>;
+  /**
+   * Adds the comment, or returns the one already stored under its id by the
+   * same author (`created: false`). Another author's id, or a deleted one,
+   * is refused as not found.
+   */
   create(
     key: LiveShareCommentChatKey,
     comment: LiveShareStoredComment,
   ): Promise<{ comment: LiveShareStoredComment; created: boolean }>;
+  /**
+   * Deletes the comment when `allowed` accepts it; returns what was
+   * deleted, or null when there was nothing to delete.
+   */
   delete(
     key: LiveShareCommentChatKey,
     commentId: string,
@@ -65,6 +94,7 @@ export function liveShareCommentNotFound(): CanopyOperationError {
   });
 }
 
+/** The chat's file name: a digest, so no id becomes a path. */
 export function liveShareCommentsFileName(
   key: LiveShareCommentChatKey,
 ): string {
@@ -79,6 +109,8 @@ export function createLiveShareCommentStore(options: {
 }): LiveShareCommentStore {
   const directory = join(options.dataRoot, LIVE_SHARE_COMMENTS_DIRECTORY);
   const io = options.io ?? liveShareFileIo;
+  // One chain per chat file: a large write in one chat never holds up
+  // another chat's reads, writes or the owner's quote.
   const tails = new Map<string, Promise<unknown>>();
   const cache = new Map<string, { file: CommentsFile; bytes: number }>();
   let cachedBytes = 0;
@@ -112,6 +144,7 @@ export function createLiveShareCommentStore(options: {
     forget(name);
     cache.set(name, { file, bytes });
     cachedBytes += bytes;
+    // Least recently used first, never the chat just read or written.
     for (const oldest of cache.keys()) {
       if (cache.size <= 1) break;
       if (cache.size <= MAX_CACHED_CHATS && cachedBytes <= MAX_CACHED_BYTES)
@@ -143,6 +176,7 @@ export function createLiveShareCommentStore(options: {
       throw storeUnavailable();
     }
     const file = LiveShareCommentsFileSchema.safeParse(parsed);
+    // A digest collision, or a file moved under another chat's name.
     if (
       !file.success ||
       file.data.projectId !== key.projectId ||

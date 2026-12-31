@@ -1,7 +1,11 @@
+import { ControlButton } from '@canopy/ui-shared/components';
+// Anchored, searchable single-select used by the Automations form surfaces.
+// Extracted from `pages/AutomationsPage.tsx` so
+// `components/automations/AutomationChatTargetPicker.tsx` can reuse the exact
+// same control without importing the page (which would be a module cycle).
 import { useRef, useState, type JSX, type ReactNode } from 'react';
+import { ChevronDownIcon } from '@canopy/ui-shared/icons';
 import {
-  FieldPickerChevron,
-  FieldPickerTrigger,
   Picker,
   PickerOptionCheck,
   PickerOptionContent,
@@ -27,6 +31,7 @@ export interface SearchableSelectOption {
   label: string;
   subtitle?: string;
   badge?: ReactNode;
+  /** The label is a user-authored title, masked in session replay. */
   maskInReplay?: boolean;
 }
 
@@ -36,12 +41,14 @@ export interface SearchableSelectProps {
   onChange: (id: string) => void;
   placeholder: string;
   emptyOption?: { id: ''; label: string; subtitle?: string };
+  /** Selected value shown in the trigger when it is no longer in `options`. */
   selectedFallback?: SearchableSelectOption;
   emptyListMessage?: string;
   searchPlaceholder?: string;
   disabled?: boolean;
   disabledHint?: string;
   testId?: string;
+  /** Id of the trigger, for a `FormField` label. */
   id?: string;
   ownerDocument?: Document;
 }
@@ -68,6 +75,7 @@ export function SearchableSelect({
     ? (options.find((option) => option.id === value) ??
       (selectedFallback?.id === value ? selectedFallback : undefined))
     : undefined;
+  // The empty option leads the list and drops out once the user searches.
   const items: readonly SearchableSelectOption[] = emptyOption
     ? [emptyOption, ...options]
     : options;
@@ -81,37 +89,37 @@ export function SearchableSelect({
   return (
     <>
       <Tooltip label={disabledHint} suppressed={!disabled} className="w-full">
-        <span className="relative flex w-full">
-          <FieldPickerTrigger
-            ref={anchorRef}
-            id={id}
-            onClick={(): void => {
-              if (disabled) return;
-              setOpen((prev) => !prev);
-            }}
-            disabled={disabled}
-            aria-haspopup="listbox"
-            aria-expanded={open}
-            data-testid={testId}
-          >
-            <span className="flex min-w-0 flex-1 items-center gap-2">
-              {selected?.badge}
-              <span className="flex min-w-0 flex-1 flex-col">
-                <span
-                  className={`truncate ${selected ? '' : 'fg-tertiary'}${selected?.maskInReplay ? ` ${REPLAY_MASK_CLASS}` : ''}`}
-                >
-                  {triggerLabel}
-                </span>
-                {triggerSubtitle && (
-                  <span className="truncate text-2xs fg-secondary">
-                    {triggerSubtitle}
-                  </span>
-                )}
+        <ControlButton
+          ref={anchorRef}
+          id={id}
+          type="button"
+          onClick={(): void => {
+            if (disabled) return;
+            setOpen((prev) => !prev);
+          }}
+          disabled={disabled}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          data-testid={testId}
+          presentation="searchable-select-trigger"
+        >
+          <span className="flex min-w-0 flex-1 items-center gap-2">
+            {selected?.badge}
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span
+                className={`truncate ${selected ? 'font-medium' : 'fg-secondary'}${selected?.maskInReplay ? ` ${REPLAY_MASK_CLASS}` : ''}`}
+              >
+                {triggerLabel}
               </span>
+              {triggerSubtitle && (
+                <span className="truncate text-2xs fg-secondary">
+                  {triggerSubtitle}
+                </span>
+              )}
             </span>
-          </FieldPickerTrigger>
-          <FieldPickerChevron />
-        </span>
+          </span>
+          <ChevronDownIcon size="sm" className="shrink-0 fg-secondary" />
+        </ControlButton>
       </Tooltip>
       <Picker
         open={open}

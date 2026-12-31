@@ -1,6 +1,5 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
   manifestSourceUrl,
   parseInstallSource,
@@ -33,7 +32,9 @@ export interface ClaudeEntryIdentity {
   marketplaceId: string;
   entryName: string;
   sourceUrl?: string;
+  /** Present only for `{"source":"git-subdir"}` entries. */
   gitSubdir?: Revision | 'invalid';
+  /** The `ref`/`sha` a whole-repository entry pins (CAN-10002). */
   pinned?: Revision | 'invalid';
 }
 
@@ -96,6 +97,7 @@ export function registeredClaudeIdentities(
   cache: AnyPluginsCache | null,
   complete: boolean,
 ): ClaudeEntryIdentityLookup {
+  // An unreadable registry or registration could own any legacy key.
   let legacyOwnershipKnown =
     complete && manifests.every((registration) => registration !== null);
   const normalized = manifests.flatMap((registration) => {
@@ -105,6 +107,9 @@ export function registeredClaudeIdentities(
         candidate.id === registration.id ||
         candidate.providerStatus.claude.marketplaceName === registration.id,
     );
+    // Unresolved registration mappings defer removal, not unrelated legacy
+    // operations. Checked per registration: an empty or local-only manifest
+    // still hides which legacy keys it once owned.
     if (owners.length !== 1) legacyOwnershipKnown = false;
     return registration.entries.flatMap((entry) =>
       owners.length
@@ -112,6 +117,7 @@ export function registeredClaudeIdentities(
         : [entry],
     );
   });
+  // Recorded catalog tuples can reveal collisions even after a provider disappears.
   const recorded = (cache?.version === 2 ? cache.marketplaces : []).flatMap(
     (marketplace) =>
       marketplace.plugins.flatMap((plugin): ClaudeEntryIdentity[] => {
@@ -132,6 +138,7 @@ export interface ResolvedClaudeEntryIdentity {
   bindingOwned: boolean;
 }
 
+/** The recorded entry name, else the requested literal name, as on develop. */
 export function resolveClaudeEntryIdentity(
   identities: ClaudeEntryIdentityLookup,
   marketplaceId: string,
@@ -144,6 +151,7 @@ export function resolveClaudeEntryIdentity(
   const recorded = index.entries[key]?.provenance?.marketplaceEntryName;
   if (recorded !== undefined)
     return { entryName, bindingOwned: recorded === entryName };
+  // Joined keys do not encode tuple boundaries. Keep known collisions unclaimed.
   const owner = identities.joinedKeyOwners.get(key);
   const conflicting =
     identities.joinedKeyOwners.has(key) &&
@@ -152,6 +160,12 @@ export function resolveClaudeEntryIdentity(
       owner.entryName !== entryName);
   return { entryName, bindingOwned: !conflicting };
 }
+/**
+ * Read-side identity for damaged-index recovery and metadata-only history. A
+ * row without a recorded entry matches its source to one manifest entry, as
+ * develop's recovery did, and only while that entry's slot is empty or holds
+ * the row's copy.
+ */
 function resolveSourceClaudeEntryIdentity(
   identities: ClaudeEntryIdentityLookup,
   index: PluginCacheIndex,
@@ -169,6 +183,7 @@ function resolveSourceClaudeEntryIdentity(
       index,
     );
   const provenance = facet.provenance ?? plugin.provenance;
+  // Catalog reads redact provenance URLs; prefer lossless or raw source text.
   const lossless =
     provenance?.sourceIdentityComplete === true
       ? provenance.sourceUrl
@@ -200,6 +215,7 @@ function resolveSourceClaudeEntryIdentity(
     (binding.cachePath === facet.cachePath ||
       binding.cachePath === plugin.cachePath);
   const slot = index.entries[cacheKey(marketplaceId, entryName)];
+  // A copy still bound under another key already has its owner there.
   if (
     slot
       ? !holdsCopy(slot)
@@ -334,10 +350,12 @@ export function priorClaudeInstallationOwners(
   identities: ClaudeEntryIdentityLookup,
   cacheIndex: PluginCacheIndex,
 ): ReadonlyMap<string, PluginInfo | undefined> {
+  // Resolve installation owners once per scan, not for every uninstalled entry.
   const owners = new Map<string, PluginInfo | undefined>();
   for (const marketplace of previousMarketplaces) {
     if (marketplace.id !== marketplaceId) continue;
     for (const plugin of marketplace.plugins) {
+      // Uninstalled rows cannot own history or make installation ownership ambiguous.
       if (
         !plugin.facets.claude ||
         (plugin.facets.claude.provenance?.sourceUrl === undefined &&
@@ -358,13 +376,6 @@ export function priorClaudeInstallationOwners(
     }
   }
   return owners;
-}
-
-let lastPluginScanTurn: Promise<void> = Promise.resolve();
-
-export function nextPluginScanTurn(): Promise<void> {
-  lastPluginScanTurn = lastPluginScanTurn.then(() => nextTurn());
-  return lastPluginScanTurn;
 }
 
 export async function readClaudePluginFacet(args: {
@@ -391,7 +402,6 @@ export async function readClaudePluginFacet(args: {
     return null;
   }
 
-  await nextPluginScanTurn();
   const resolvedRoot = path.resolve(marketplaceInstallDir);
   const sourcePath =
     typeof pluginEntry.source === 'string' ? pluginEntry.source : null;
@@ -447,6 +457,8 @@ export async function readClaudePluginFacet(args: {
         binding.provenance.marketplaceEntryName !== pluginEntry.name)
         ? undefined
         : binding;
+    // Only an owned index wins partial publication. A slot a colliding entry
+    // holds must not undo a published catalog install.
     const prior = cached
       ? undefined
       : priorInstallationOwners.get(pluginEntry.name);
@@ -474,6 +486,11 @@ export async function readClaudePluginFacet(args: {
             : { marketplaceEntryName: entryName }),
         };
         const priorCopy = prior.facets.claude?.cachePath ?? prior.cachePath;
+        // The loser of a shared slot keeps its copy. It goes metadata-only, with
+        // its bytes left on disk, once the winner's marketplace removal unbinds
+        // the slot, or at once when its row recorded no source (legacy); only a
+        // copy the winner's Update retired is swept. Develop deleted those bytes
+        // when the winner took the slot. Accepted: revisit if users hit it.
         if (
           identity?.bindingOwned === false &&
           priorCopy &&
@@ -498,6 +515,8 @@ export async function readClaudePluginFacet(args: {
           externalSource.url,
           provenance.sourceIdentityComplete === true,
         ) === 'different';
+    // Resolution alone verifies kept copies, so a same-source refresh cannot
+    // drop the path that later keeps a damaged copy through source drift.
     if (
       cached &&
       (await fs.promises.access(cached.cachePath).then(
@@ -514,6 +533,9 @@ export async function readClaudePluginFacet(args: {
     }
   }
 
+  // CAN-10002: a listing that pins a sha shows that sha, which Install and
+  // Update fetch. One that pins only a ref shows the commit its copy here
+  // resolved it to, when that copy came from this address.
   const shownSource =
     externalSource &&
     externalSource.sha === undefined &&
@@ -531,6 +553,8 @@ export async function readClaudePluginFacet(args: {
   return {
     provider: 'claude',
     mode: 'native',
+    // A row without bytes keeps its entry name: an installed alias could name
+    // another entry and merge both rows.
     name: manifestText(pluginManifest?.name) || pluginEntry.name,
     displayName:
       typeof pluginEntry.displayName === 'string'
@@ -641,6 +665,7 @@ export function refillCacheIndex(
     for (const plugin of marketplace.plugins) {
       const facet = plugin.facets.claude;
       const provenance = { ...plugin.provenance, ...facet?.provenance };
+      // Redaction leaves '' for a URL it cannot parse.
       const sourceUrl = provenance.sourceUrl || facet?.externalSource?.url;
       const identity = resolveSourceClaudeEntryIdentity(
         identities,

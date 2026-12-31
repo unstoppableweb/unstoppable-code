@@ -3,6 +3,7 @@ import {
   succeedClientOperation,
 } from '@canopy/desktop-instrumentation/client';
 
+/** Bounded lesson funnel; never includes prompt or account content. */
 export function trackPlanModeHintAction(
   action: 'shown' | 'accepted' | 'dismissed',
   surface: 'home' | 'chat',

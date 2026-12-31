@@ -1,4 +1,5 @@
 export {
+  FeatureFlagService,
   disposeFeatureFlagService,
   getFeatureFlagService,
   initializeFeatureFlagService,

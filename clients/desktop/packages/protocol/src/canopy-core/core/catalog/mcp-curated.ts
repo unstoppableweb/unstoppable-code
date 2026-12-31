@@ -27,6 +27,11 @@ import {
 } from '../workspace/guarded-commands';
 import { CATALOG_GRANTS } from './operations';
 
+// ---------------------------------------------------------------------------
+// Curated MCP server catalog, remote logo resolution, catalog events, and
+// desktop recommended-connector project adoption (CAN-3166 S11b).
+// ---------------------------------------------------------------------------
+
 const HarnessCompatibilityPartSchema = z.enum([
   'skills',
   'commands',
@@ -71,6 +76,8 @@ export const HarnessCompatibilitySchema = z.strictObject({
   }),
 });
 
+// Worker request parameters require bounded lists. Preserve the existing
+// result schema for catalog reads.
 const [native, full, partial, unsupported] =
   HarnessCompatibilityResultSchema.options;
 const compatibilityInput = z
@@ -106,6 +113,10 @@ const CuratedMcpOAuthHintsSchema = z.strictObject({
   callbackPort: z.number().int().min(1).max(65_535).optional(),
 });
 
+// Keep tuple literals local (type-checked against `../../../mcp-catalog`) so
+// loading `@canopy/protocol/canopy-core` never triggers a runtime CJS require
+// of `packages/protocol/src/mcp-catalog/index.ts` alongside ESM test loaders
+// (CAN-6351).
 const CURATED_MCP_TRANSPORTS = [
   'http',
 ] as const satisfies readonly CuratedMcpTransport[];
@@ -199,6 +210,17 @@ export type CatalogMcpRemoteImageResolveResult = z.output<
 
 const ConfigIdSchema = z.string().min(1).max(256).regex(/\S/);
 
+/**
+ * Schema revision 2 of `core.catalog.recommendedConnectors.useHere`
+ * (CAN-10590): no wire change. A core advertising it resolves legacy
+ * `account:<connectionId>` MCP refs in the project's stored defaults itself,
+ * from its own account MCP list, for a call whose
+ * `_meta.expectedCloudAccountId` names the account, before it decides the
+ * add; its client then sends every add instead of deciding a legacy one on
+ * its own read. Without the key, or with the list unavailable, such a
+ * project answers `unresolved` as before. Only the desktop daemon advertises
+ * it.
+ */
 export const CATALOG_RECOMMENDED_CONNECTORS_USE_HERE_ACCOUNT_MCP_REFS_REVISION = 2;
 
 export const CatalogRecommendedConnectorsUseHereParamsSchema = z.strictObject({
@@ -270,6 +292,7 @@ const USE_HERE_ERROR_SCHEMA = inherentOperationErrorSchema([
   'core.catalog.recommendedConnectors.notFound',
   'core.catalog.recommendedConnectors.notInForce',
   'core.catalog.recommendedConnectors.notEditor',
+  /** CAN-9911: no workspace plugins host here; nothing was written. */
   'core.catalog.recommendedConnectors.hostUnattached',
 ]);
 

@@ -1,3 +1,12 @@
+/**
+ * C2 v2 lifecycle fixture contract.
+ *
+ * The finite event vocabularies below are copied from the installed Claude
+ * SDK declarations and checked-in generated Codex app-server declarations.
+ * Keep them synchronized with the harness surface inventory; never accept an
+ * unknown event or status as a forward-compatible fallback.
+ */
+
 export const FIXTURE_SCHEMA_VERSION = 1;
 export const PROVIDERS = Object.freeze(['claude', 'codex']);
 export const TIERS = Object.freeze(['fast', 'slow']);
@@ -136,6 +145,7 @@ export const CLAUDE_RESULT_SUBTYPES = Object.freeze([
   'success',
 ]);
 
+/** Finite statuses exposed by Agent and Workflow tool result declarations. */
 export const CLAUDE_TOOL_RESULT_STATUSES = Object.freeze([
   'async_launched',
   'completed',
@@ -199,6 +209,8 @@ export const CLAUDE_TASK_STATUSES = Object.freeze([
   'stopped',
 ]);
 
+// Installed SDK union omits command_lifecycle; these four states are pinned
+// by phase22 protocol handling and real staged-CLI observations. Unknown fails.
 export const CLAUDE_COMMAND_STATES = Object.freeze([
   'queued',
   'started',
@@ -343,6 +355,8 @@ export const CODEX_REQUEST_METHODS = Object.freeze([
   'mcpServer/elicitation/request',
 ]);
 
+// Methods initiated by the client are observed as responses on the wire. This
+// finite set mirrors the generated app-server ClientRequest declaration.
 export const CODEX_CLIENT_REQUEST_METHODS = Object.freeze([
   'account/bedrock/discover',
   'account/bedrock/setup',
@@ -543,6 +557,7 @@ export const CODEX_ITEM_TYPES = Object.freeze([
   'webSearch',
 ]);
 
+/** Mirrors generated/v2/SubAgentActivityKind.ts. */
 export const CODEX_SUBAGENT_ACTIVITY_KINDS = Object.freeze([
   'started',
   'interacted',
@@ -577,6 +592,7 @@ export const CODEX_ITEM_STATUSES = Object.freeze([
   'interrupted',
 ]);
 
+/** Status vocabularies are scoped by ThreadItem type in the generated API. */
 export const CODEX_ITEM_STATUS_BY_TYPE = Object.freeze({
   agentMessage: Object.freeze(['inProgress', 'completed']),
   collabAgentToolCall: Object.freeze([
@@ -1152,6 +1168,7 @@ function validateStep(step, provider, path, depth = 0) {
   fail(`${path}.kind`, 'unknown step kind');
 }
 
+/** Validate a C2 lifecycle fixture, returning the original object on success. */
 export function validateFixture(fixture) {
   assertRecord(fixture, 'fixture');
   assertKeys(fixture, TOP_LEVEL_KEYS, [], 'fixture');
@@ -1212,6 +1229,7 @@ function isFrame(step, type, lane, ids) {
   );
 }
 
+/** Verify the ordered lifecycle evidence for the two D10 Codex scenarios. */
 export function checkD10Semantics(fixture) {
   validateFixture(fixture);
   if (
@@ -1501,6 +1519,8 @@ export function checkD10Semantics(fixture) {
       'target missing interrupted terminal before window-closed',
     );
   }
+  // The pin emits idle before turn/completed; correlate both to the interrupt,
+  // not to an assumed notification order between the two effects.
   if (
     latestThreadStatus(targetRole, target.index, window.index)?.step.fields
       ?.threadStatus !== 'idle'
@@ -1668,6 +1688,7 @@ function canonicalStep(step) {
   return result;
 }
 
+/** Return a stable, ordered C2 fixture object without changing ordered arrays. */
 export function canonicalFixture(fixture) {
   validateFixture(fixture);
   const result = {

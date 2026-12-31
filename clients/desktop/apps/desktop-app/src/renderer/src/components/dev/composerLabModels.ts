@@ -13,8 +13,17 @@ import {
 } from '@canopy/desktop-shared/types';
 import { parseAiGatewayModelCatalogResponse } from '@canopy/protocol/ai-gateway-models';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
+// A recorded hosted-model catalog (DeepSeek, Kimi, GLM, MiniMax and the
+// hosted Claude and GPT rows) from the UI automation fixtures; the lab's Vite
+// config maps this id to it (see composer-lab-fixtures.d.ts).
 import gatewayCatalogFixture from 'composer-lab/gateway-catalog';
 
+/**
+ * Loads the model registries the way the app's main process does, from the
+ * root package's native Claude and Codex models plus a hosted-model catalog,
+ * so the lab's model picker lists exactly what the app's does: native and
+ * hosted models, their Legacy flyouts, and a Cursor tab to connect.
+ */
 export function seedComposerLabModels(): void {
   const packageConfig = parseModelPackageConfig(rootPackage);
   const merged = mergeAiGatewayModelCatalog({

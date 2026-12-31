@@ -1,7 +1,14 @@
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 
+/** The most archive reads the cold-start sweep runs at once (CAN-6778). */
 export const COWORK_ARCHIVE_SWEEP_CONCURRENCY = 3;
 
+/*
+ * The page's effect starts a sweep again whenever its entries change, while
+ * an earlier sweep's reads may still be in flight. The slots and the reads in
+ * flight are shared by every sweep, so they never run more reads at once
+ * than the limit between them, or read the same entry twice.
+ */
 let slotsTaken = 0;
 const slotWaiters: (() => void)[] = [];
 const readsInFlight = new Set<string>();
@@ -17,6 +24,13 @@ function giveSlot(): void {
   slotWaiters.shift()?.();
 }
 
+/**
+ * Reads each entry's archive, a few at a time, for the cold-start decision.
+ * Before each read it waits for `ready`, so it never starts one ahead of a
+ * task the user is opening; it stops starting reads once `cancelled`. An
+ * entry another sweep is reading is left to it, and one whose archive is
+ * `known` by then (an open read it) is skipped.
+ */
 export async function sweepCoworkArchives(options: {
   readonly entries: readonly { readonly id: string; readonly key: string }[];
   readonly read: (entryId: string) => Promise<void>;
@@ -34,6 +48,7 @@ export async function sweepCoworkArchives(options: {
         giveSlot();
         return;
       }
+      // A user open may have started while this worker waited for a slot.
       if (!isReadyNow()) {
         giveSlot();
         continue;
@@ -77,6 +92,7 @@ function isReadyNow(): boolean {
   return useStandaloneChatStore.getState().loadingWorkEntryId === null;
 }
 
+/** Resolves once no Work Entry's tabs are loading for an open. */
 export function whenNoWorkEntryLoads(): Promise<void> {
   if (isReadyNow()) return Promise.resolve();
   return new Promise((resolve) => {

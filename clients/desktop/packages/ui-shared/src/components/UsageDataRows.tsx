@@ -4,6 +4,11 @@ import { SettingsMarkLabel } from './settings/SettingsMarkLabel';
 import { SettingsRowsRow, SettingsRowsSubRow } from './settings/SettingsRows';
 import { SettingsLockedLabel } from './SettingsLockedLabel';
 
+/**
+ * One switchable flow. A row's `children` are sub-rows that only matter while
+ * it is on (Session recordings under Usage analytics): they render dimmed and
+ * disabled while the parent is off or locked, and keep their stored value.
+ */
 export interface UsageDataRow<K extends string> {
   readonly key: K;
   readonly label: string;
@@ -11,21 +16,43 @@ export interface UsageDataRow<K extends string> {
   readonly children?: readonly UsageDataRow<K>[];
 }
 
+/**
+ * Each row's lock reason, such as "Turned off by Acme". A locked row renders
+ * off with the reason beside its label and never calls `onToggle`.
+ */
 export type UsageDataRowLocks<K extends string> = Partial<
   Readonly<Record<K, string | null>>
 >;
 
 export interface UsageDataRowsProps<K extends string> {
   readonly rows: readonly UsageDataRow<K>[];
+  /** The member's stored choices; `null` while loading (rows show on). */
   readonly value: Readonly<Record<K, boolean>> | null;
   readonly locks?: UsageDataRowLocks<K>;
+  /**
+   * A mark per flow, at `size="md"`, for a host whose rows lead with one
+   * (Settings, Privacy). A row with a mark draws it in the mark column, with
+   * the description beside it; a row without one is the plain row.
+   */
   readonly marks?: Partial<Readonly<Record<K, ReactNode>>>;
+  /** False disables every row, for example while the values load. */
   readonly ready?: boolean;
   readonly onToggle: (key: K, checked: boolean) => void;
+  /** DOM id prefix: each switch is `${idPrefix}-${key}`. */
   readonly idPrefix: string;
+  /**
+   * Test id prefix: `${testIdPrefix}-row-${key}`, `-toggle-${key}` and
+   * `-lock-badge-${key}`.
+   */
   readonly testIdPrefix: string;
 }
 
+/**
+ * The Usage data switches, one per outbound flow the product works without.
+ * Pure display shared by Settings → Privacy and the first-run "What you
+ * share" card, so both read and behave the same. The host loads, saves and
+ * resolves locks; this only renders the rows inside the host's group.
+ */
 export function UsageDataRows<K extends string>({
   rows,
   value,
@@ -46,6 +73,9 @@ export function UsageDataRows<K extends string>({
     return (
       <ToggleSwitch
         id={`${idPrefix}-${row.key}`}
+        // A locked row shows the flow as off; a row under a parent that is
+        // off keeps its stored value, dimmed, so turning the parent back on
+        // restores it.
         checked={lock ? false : (value?.[row.key] ?? true)}
         label={row.label}
         disabled={!ready || lock !== null || dependsOnOff}
@@ -55,6 +85,10 @@ export function UsageDataRows<K extends string>({
     );
   }
 
+  /**
+   * The row's label and description. With a mark the label holds both, so
+   * the description sits beside the mark instead of under it.
+   */
   function rowText(row: UsageDataRow<K>): {
     readonly label: JSX.Element;
     readonly description?: string;
@@ -86,6 +120,8 @@ export function UsageDataRows<K extends string>({
         const lock = lockFor(row.key);
         const parentOff = lock !== null || value?.[row.key] === false;
         return (
+          // The wrapper is the group's row: it carries the lock state the
+          // row itself has no attribute for.
           <div
             key={row.key}
             data-testid={`${testIdPrefix}-row-${row.key}`}
@@ -117,6 +153,7 @@ export function UsageDataRows<K extends string>({
   );
 }
 
+/** The desktop Usage data flows, in Settings order. */
 export type UsageDataRowKey =
   | 'productAnalytics'
   | 'sessionReplay'
@@ -125,6 +162,8 @@ export type UsageDataRowKey =
   | 'featureFlagIdentity'
   | 'skillSafetyCheck';
 
+// Row hints are fragments without a closing period, like the Activity
+// sharing rows below them in Settings.
 const PRODUCT_ANALYTICS_ROW = {
   key: 'productAnalytics',
   label: 'Usage analytics',
@@ -158,6 +197,10 @@ const FEATURE_FLAG_IDENTITY_ROW = {
     'Use your account to decide which new features you get. When off, only your app version and organizations are used',
 } as const satisfies UsageDataRow<UsageDataRowKey>;
 
+/**
+ * Skill safety check is protective rather than analytics: the first-run card
+ * shows it only under Customize, outside the "Help improve the app" group.
+ */
 export const SKILL_SAFETY_CHECK_ROW = {
   key: 'skillSafetyCheck',
   label: 'Skill safety check',
@@ -165,6 +208,7 @@ export const SKILL_SAFETY_CHECK_ROW = {
     'Look up installed skills with a safety service to show their risk',
 } as const satisfies UsageDataRow<UsageDataRowKey>;
 
+/** The rows covered by the first-run "Help improve the app" group. */
 export const USAGE_DATA_GROUP_ROWS: readonly UsageDataRow<UsageDataRowKey>[] = [
   PRODUCT_ANALYTICS_ROW,
   ERROR_REPORTS_ROW,
@@ -172,6 +216,7 @@ export const USAGE_DATA_GROUP_ROWS: readonly UsageDataRow<UsageDataRowKey>[] = [
   FEATURE_FLAG_IDENTITY_ROW,
 ];
 
+/** Every desktop Usage data row, in Settings → Privacy order. */
 export const USAGE_DATA_ROWS: readonly UsageDataRow<UsageDataRowKey>[] = [
   ...USAGE_DATA_GROUP_ROWS,
   SKILL_SAFETY_CHECK_ROW,

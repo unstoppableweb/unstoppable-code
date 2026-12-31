@@ -1,17 +1,27 @@
+/**
+ * Bot modes S7 (CAN-10159, design note U4/U5/U7/U8): the words and buttons of
+ * a "Waiting for you" row. Pure: every word comes from the closed tables
+ * below, the class phrase table and the mode labels. The stored call reaches
+ * the screen only as the Details text, never inside a sentence. The store
+ * decides the state; nothing here compares clocks except the "5m ago" label.
+ */
 import { botApprovalClassPhrase } from '@canopy/protocol/bots/bot-approval-phrases';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import type { BotApprovalRow } from '@canopy/protocol/canopy-core';
 import type {
   BotApprovalLineButton,
   BotApprovalLineContent,
-  BotApprovalLineUploadContent,
 } from '@canopy/ui-shared/components/bots';
 import { formatRelativeTime } from '@canopy/ui-shared/lib/format-relative-time';
-import { formatTransferBytes } from '@canopy/ui-shared/lib/format-transfer-bytes';
 import { botModeLabel } from '../bot-mode/bot-mode-copy';
 
+/** The store's states of an approval row (`BotApprovalRow.state`). */
 export type BotApprovalLineState = BotApprovalRow['state'];
 
+/**
+ * What the Bot's mode means for the row now, computed by the host when it
+ * lists the rows (at most one, the first that applies).
+ */
 export type BotApprovalLineNow =
   | { readonly kind: 'bot-gone' }
   | { readonly kind: 'other-context' }
@@ -19,23 +29,15 @@ export type BotApprovalLineNow =
   | { readonly kind: 'allowed-now'; readonly mode: BotMode }
   | { readonly kind: 'capped-by-org'; readonly mode: BotMode };
 
+/**
+ * Whether Always allow is offered for the row, and if offered, whether the
+ * organization's limit makes it inert in the row's workspace context.
+ */
 export type BotApprovalLineAlwaysAllow =
   | { readonly offered: false }
   | { readonly offered: true; readonly orgLimitApplies: boolean };
 
-export interface BotApprovalLineUploadView {
-  readonly origin: string;
-  readonly topOrigin: string;
-  readonly files: readonly {
-    readonly name: string;
-    readonly displayPath: string;
-    readonly sizeBytes: number;
-  }[];
-  readonly folderChoices: readonly string[];
-  readonly savedFolder: string | null;
-  readonly waiting: boolean;
-}
-
+/** The row as the host's view gives it; the model reads only these fields. */
 export interface BotApprovalLineView {
   readonly state: BotApprovalLineState;
   readonly actionClass: string;
@@ -45,23 +47,32 @@ export interface BotApprovalLineView {
     readonly decision: 'approved' | 'declined';
     readonly alwaysAllow: boolean;
   } | null;
+  /** The stored call, as JSON data. */
   readonly details: unknown;
   readonly now: BotApprovalLineNow | null;
   readonly alwaysAllow: BotApprovalLineAlwaysAllow;
-  readonly upload?: BotApprovalLineUploadView | null;
 }
 
 export type BotApprovalLineChoice = 'approve' | 'always-allow' | 'decline';
 
+/**
+ * An answer problem the window holds for the row. `checking`: the reply was
+ * lost and the rows are being read again. `try-again`: still waiting after
+ * that read. `unavailable`: approvals couldn't be read or answered.
+ * `expired-before-answer`: the store expired the row before the answer.
+ */
 export type BotApprovalLineProblem =
   | 'checking'
   | 'try-again'
   | 'unavailable'
   | 'expired-before-answer';
 
+/** The window's own state for the row. */
 export interface BotApprovalLineLocal {
+  /** The answer on its way, if any; every answer button waits for it. */
   readonly sending: BotApprovalLineChoice | null;
   readonly problem: BotApprovalLineProblem | null;
+  /** The last Always allow was refused (`not_eligible`): approve once instead. */
   readonly alwaysAllowRefused: boolean;
 }
 
@@ -120,6 +131,11 @@ function nowNote(now: BotApprovalLineNow, phrase: string): string {
   }
 }
 
+/**
+ * Characters that reorder or hide text: bidirectional controls and
+ * zero-width marks. Bot-written text in the call could otherwise make the
+ * person read something else than what is stored.
+ */
 const HIDDEN_CONTROLS = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 
 function escapeHiddenControls(text: string): string {
@@ -130,6 +146,7 @@ function escapeHiddenControls(text: string): string {
   );
 }
 
+/** The stored call as indented JSON; text that can't be encoded reads as itself. */
 function detailsText(details: unknown): string {
   let text: string;
   try {
@@ -146,6 +163,7 @@ interface Outcome {
   readonly detail: string | null;
 }
 
+/** The outcome of a row that no longer waits, from the store's state alone. */
 function outcome(view: BotApprovalLineView): Outcome {
   const always = view.answer?.alwaysAllow === true;
   const inert = view.alwaysAllow.offered && view.alwaysAllow.orgLimitApplies;
@@ -175,6 +193,7 @@ function outcome(view: BotApprovalLineView): Outcome {
     case 'stale':
       return { status: LABELS.expired, detail: LABELS.stale };
     case 'pending':
+      // Only a waiting row reaches here through a programming error.
       return { status: LABELS.waiting, detail: null };
   }
 }
@@ -192,112 +211,25 @@ function button(
   };
 }
 
-const UPLOAD_VISIBLE_FILES = 4;
-
-export function botApprovalSiteHost(origin: string): string {
-  try {
-    return new URL(origin).host || origin;
-  } catch {
-    return origin;
-  }
-}
-
-function uploadTitle(upload: BotApprovalLineUploadView): string {
-  const host = botApprovalSiteHost(upload.origin);
-  const only = upload.files.length === 1 ? upload.files[0] : undefined;
-  return only !== undefined
-    ? `Upload ${only.name} to ${host}?`
-    : `Upload ${upload.files.length} files to ${host}?`;
-}
-
-function uploadContent(
-  upload: BotApprovalLineUploadView,
-  botName: string,
-  formOffered: boolean,
-): BotApprovalLineUploadContent {
-  const host = botApprovalSiteHost(upload.origin);
-  const topHost = botApprovalSiteHost(upload.topOrigin);
-  const framed = upload.origin !== upload.topOrigin;
-  const total = upload.files.reduce((sum, file) => sum + file.sizeBytes, 0);
-  const to = framed ? `To ${host} on ${topHost}` : `To ${host}`;
-  const count = upload.files.length;
-  return {
-    files: upload.files.map((file) => ({
-      path: file.displayPath,
-      size: formatTransferBytes(file.sizeBytes),
-    })),
-    visibleCount: UPLOAD_VISIBLE_FILES,
-    showAllLabel:
-      count > UPLOAD_VISIBLE_FILES ? `Show all ${count} files` : null,
-    site:
-      count > 1
-        ? `${to} · ${count} files, ${formatTransferBytes(total)} total`
-        : to,
-    frameNote: framed
-      ? `The upload form comes from ${host}, inside the ${topHost} page.`
-      : null,
-    form: formOffered
-      ? {
-          title: LABELS.alwaysAllow,
-          appliesLabel: 'Applies to',
-          appliesValue: `Only ${botName} on ${host}`,
-          covers: `Covers ${botName}'s chats only. Other Bots and your own chats still ask.`,
-          folderLabel: 'Only files in',
-          folderChoices: upload.folderChoices,
-          anyFile: `This covers any file ${botName} uploads to ${host}.`,
-          footnote:
-            'Saving also approves this upload. A deny rule still wins. Remove it any time in Settings › Permissions.',
-          cancel: 'Cancel',
-          save: 'Save',
-        }
-      : null,
-  };
-}
-
-function uploadOutcome(
-  view: BotApprovalLineView,
-  upload: BotApprovalLineUploadView,
-  botName: string,
-): Outcome {
-  const always = view.answer?.alwaysAllow === true;
-  const host = botApprovalSiteHost(upload.origin);
-  const alwaysDetail =
-    upload.savedFolder === null
-      ? `${botName} won't ask again to upload files to ${host}.`
-      : `${botName} won't ask again to upload files in ${upload.savedFolder} to ${host}.`;
-  switch (view.state) {
-    case 'approved':
-      return always
-        ? { status: LABELS.approvedAlways, detail: alwaysDetail }
-        : { status: LABELS.approved, detail: `${botName} can attach it once.` };
-    case 'claimed':
-      return {
-        status: always ? LABELS.usedAlways : LABELS.used,
-        detail: always ? alwaysDetail : null,
-      };
-    case 'declined':
-      return { status: LABELS.declined, detail: 'Nothing was uploaded.' };
-    default:
-      return outcome(view);
-  }
-}
-
+/**
+ * The row's content for `BotApprovalLine`. `nowMs` only formats "5m ago";
+ * whether a row still waits is the store's `state`, never a clock.
+ */
 export function deriveBotApprovalLineModel(
   view: BotApprovalLineView,
   local: BotApprovalLineLocal,
   nowMs: number,
-  botName = 'This Bot',
 ): BotApprovalLineContent {
-  const upload = view.upload ?? null;
-  const phrase =
-    upload === null ? botApprovalClassPhrase(view.actionClass) : 'this upload';
+  const phrase = botApprovalClassPhrase(view.actionClass);
   const problem = local.problem === null ? null : PROBLEMS[local.problem];
   const details = detailsText(view.details);
   const note = view.now === null ? null : nowNote(view.now, phrase);
 
   if (view.state !== 'pending') {
-    const { status, detail } =
-      upload === null ? outcome(view) : uploadOutcome(view, upload, botName);
+    const { status, detail } = outcome(view);
+    // A now-note still matters for an unused approval: it says whether the
+    // grant can run. "Allowed now" asks for an approval the row already has,
+    // and closed rows carry none.
     const notes =
       view.state === 'approved' &&
       note !== null &&
@@ -306,7 +238,7 @@ export function deriveBotApprovalLineModel(
         : [];
     return {
       waiting: false,
-      title: upload === null ? capitalize(phrase) : uploadTitle(upload),
+      title: capitalize(phrase),
       badge: null,
       status,
       detail,
@@ -315,19 +247,17 @@ export function deriveBotApprovalLineModel(
       actions: null,
       detailsLabel: LABELS.details,
       details,
-      upload: upload === null ? null : uploadContent(upload, botName, false),
     };
   }
 
+  // Buttons wait while an answer is on its way, while the rows are being
+  // read again after a lost reply, when approvals can't be reached, and when
+  // the Bot can't act.
   const blocked =
     view.now?.kind === 'bot-gone' ||
     local.problem === 'checking' ||
     local.problem === 'unavailable';
   const notes: string[] = note === null ? [] : [note];
-  if (upload !== null && !upload.waiting)
-    notes.push(
-      `The app restarted and stopped this upload. If you approve, ${botName} tries once more, unless the run had already changed the page.`,
-    );
   let alwaysAllow: BotApprovalLineButton | null = null;
   if (!view.alwaysAllow.offered) {
     notes.push(`Always allow isn't offered for ${phrase}.`);
@@ -342,14 +272,9 @@ export function deriveBotApprovalLineModel(
       blocked || inert || local.alwaysAllowRefused,
     );
   }
-  const formOffered =
-    upload !== null &&
-    alwaysAllow !== null &&
-    !alwaysAllow.disabled &&
-    view.alwaysAllow.offered;
   return {
     waiting: true,
-    title: upload === null ? `Approve ${phrase}?` : uploadTitle(upload),
+    title: `Approve ${phrase}?`,
     badge: LABELS.waiting,
     status: null,
     detail: `Asked on ${botModeLabel(view.requestedMode)} · ${formatRelativeTime(view.createdAt, nowMs)}`,
@@ -362,7 +287,5 @@ export function deriveBotApprovalLineModel(
     },
     detailsLabel: LABELS.details,
     details,
-    upload:
-      upload === null ? null : uploadContent(upload, botName, formOffered),
   };
 }

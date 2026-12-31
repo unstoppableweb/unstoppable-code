@@ -1,3 +1,11 @@
+/*
+ * The portable worktree row in W5 outcomes, decoded by hand so core needs no
+ * schema library. It accepts and refuses what the zod schemas it replaced
+ * (CAN-5199) did, with the same projection: output keys in shape order,
+ * unknown keys stripped, and an optional key kept, even as undefined, exactly
+ * when it is present in the input. Saved receipts therefore decode, and live
+ * results serialize, to the same values and bytes.
+ */
 import {
   at,
   flag,
@@ -14,6 +22,12 @@ export { W5OutcomeDecodeError } from './outcome-decoding';
 const BRANCH_GROUPING_OVERRIDES = ['group', 'ungroup'] as const;
 const SETUP_PHASES = ['git-pending', 'git-ready'] as const;
 
+/**
+ * Portable row fields returned by keyed metadata commands; never host journals.
+ * `id` is the worktree's ID: its UUID, with its `displayName` and any
+ * `storageKey` beside it. A receipt saved before UUID IDs has no
+ * `displayName`, and its `id` is the worktree's name.
+ */
 export interface W5WorktreeOutcome {
   id: string;
   displayName?: string;
@@ -31,11 +45,13 @@ export interface W5WorktreeOutcome {
   setupPhase?: (typeof SETUP_PHASES)[number];
 }
 
+/** `core.worktree.update`'s saved outcome. */
 export interface W5WorktreeUpdateOutcome {
   worktree: W5WorktreeOutcome;
   changed: boolean;
 }
 
+/** `core.worktree.branch.rename`'s saved outcome; a null row is a missing row. */
 export interface W5WorktreeBranchRenameOutcome {
   branchName: string;
   worktree: W5WorktreeOutcome | null;
@@ -45,6 +61,7 @@ export interface W5WorktreeHooksPausedRow extends W5WorktreeOutcome {
   pausedHookKeys?: string[];
 }
 
+/** `core.worktree.hooks.setPaused`'s saved outcome. */
 export interface W5WorktreeHooksPausedOutcome {
   worktree: W5WorktreeHooksPausedRow;
   pausedHookKeys: string[];
@@ -113,6 +130,7 @@ function decodeRow(
   return row;
 }
 
+/** A row nested at `path` in another outcome. */
 export function decodeW5WorktreeOutcomeAt(
   value: unknown,
   path: string,
@@ -120,10 +138,12 @@ export function decodeW5WorktreeOutcomeAt(
   return decodeRow(object(value, path), path);
 }
 
+/** Throws {@link W5OutcomeDecodeError} for an invalid row. */
 export function decodeW5WorktreeOutcome(value: unknown): W5WorktreeOutcome {
   return decodeW5WorktreeOutcomeAt(value, '');
 }
 
+/** Throws {@link W5OutcomeDecodeError} for an invalid outcome. */
 export function decodeW5WorktreeUpdateOutcome(
   value: unknown,
 ): W5WorktreeUpdateOutcome {
@@ -134,6 +154,7 @@ export function decodeW5WorktreeUpdateOutcome(
   };
 }
 
+/** Throws {@link W5OutcomeDecodeError} for an invalid outcome. */
 export function decodeW5WorktreeBranchRenameOutcome(
   value: unknown,
 ): W5WorktreeBranchRenameOutcome {
@@ -147,6 +168,7 @@ export function decodeW5WorktreeBranchRenameOutcome(
   };
 }
 
+/** Throws {@link W5OutcomeDecodeError} for an invalid outcome. */
 export function decodeW5WorktreeHooksPausedOutcome(
   value: unknown,
 ): W5WorktreeHooksPausedOutcome {

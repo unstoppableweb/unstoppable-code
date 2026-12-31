@@ -29,7 +29,9 @@ export interface InternalRootLifecycleJournalEvidence {
 }
 
 export interface InternalRootRepairPlan {
+  /** Worker-validated recovery storage preimage, frozen in the transaction sidecar. */
   readonly archiveRecovery?: string;
+  /** In-memory evidence; persistence keeps it in a transaction-bound sidecar. */
   readonly lifecycleJournals?: readonly InternalRootLifecycleJournalEvidence[];
   readonly abandonedPaths?: readonly string[];
   readonly abandonedCheckouts?: readonly string[];
@@ -45,6 +47,7 @@ export interface InternalRootMetadataImage {
   readonly advance: readonly W5Resource[];
 }
 
+/** Project through C's W5 owners, never by walking/replacing arbitrary JSON strings. */
 export async function projectInternalRootMetadata(
   plan: InternalRootRepairPlan,
 ): Promise<readonly InternalRootMetadataImage[]> {
@@ -95,6 +98,7 @@ export async function projectInternalRootMetadata(
       if (current.authority === 'ok')
         await list.replace(
           evidence.workspaceId,
+          // A journal's worktree ID is a saved reference: match it by UUID or storage key.
           current.worktrees.filter(
             (row) =>
               !worktreeSavedReferencesOfRow(row).some((id) =>
@@ -117,8 +121,10 @@ export async function projectInternalRootMetadata(
   return images;
 }
 
+/** Worker/platform host supplies observation, durability and read-only qualification. */
 export interface InternalRootRepairWorker {
   readonly onProgress?: (detail: string) => void;
+  /** Reconstruct named owners when legacy plans also contain incidental link targets. */
   ownedPathsForProof?(plan: InternalRootRepairPlan): readonly string[];
   readonly replaceBacklink?: RelocationRepairContext['replaceBacklink'];
   freeze(context: InternalRootRepairContext): Promise<InternalRootRepairPlan>;
@@ -159,6 +165,7 @@ export function createInternalRootRepairs(
     settleSourceFirst: true,
     prepare: async (context) => {
       const plan = context.repairPlan ?? (await worker.freeze(context));
+      // Refuse unsupported owner shapes before a clone or external write.
       await projectInternalRootMetadata(plan);
       const externalFiles = plan.gitPlan.backlinks
         .map((image) => image.path)

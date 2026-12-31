@@ -1,3 +1,4 @@
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type {
   PipelinePackageCapabilityOverlay,
@@ -5,14 +6,12 @@ import type {
 } from '../../types/pipeline';
 import type { PipelinePackageManifestV1 } from '@canopy/protocol/pipelines';
 import {
+  CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
   capabilityPackageBindingKey,
   capabilityPackageStepBindingKey,
 } from '@canopy/protocol/pipelines';
 import { assertPipelinePackageMatchesYaml } from './package-contract';
-import {
-  copyVerifiedPipelinePackage,
-  verifyCachedPipelinePackage,
-} from './package-cache';
+import { verifyCachedPipelinePackage } from './package-cache';
 
 export function buildPipelinePackageOverlay(
   packageDigest: string,
@@ -52,12 +51,11 @@ export async function snapshotPipelinePackageForExecution(input: {
   executionDirectory: string;
 }): Promise<PipelinePackageExecutionSnapshot> {
   assertPipelinePackageMatchesYaml(input.manifest, input.rawPipeline);
-  const destination = pipelinePackageSnapshotPath(input.executionDirectory);
-  await copyVerifiedPipelinePackage({
-    source: input.cachedPackagePath,
-    destination,
-    digest: input.digest,
-    manifest: input.manifest,
+  const destination = path.join(input.executionDirectory, 'pipeline-package');
+  await fs.cp(input.cachedPackagePath, destination, {
+    recursive: true,
+    force: false,
+    errorOnExist: true,
   });
   return {
     digest: input.digest,
@@ -68,15 +66,10 @@ export async function snapshotPipelinePackageForExecution(input: {
   };
 }
 
-export function pipelinePackageSnapshotPath(
-  executionDirectory: string,
-): string {
-  return path.join(executionDirectory, 'pipeline-package');
-}
-
-async function verifiedSnapshotManifest(
-  snapshot: PipelinePackageExecutionSnapshot,
-): Promise<PipelinePackageManifestV1> {
+export async function loadPipelinePackageExecutionOverlay(
+  snapshot: PipelinePackageExecutionSnapshot | undefined,
+): Promise<PipelinePackageCapabilityOverlay | undefined> {
+  if (!snapshot) return undefined;
   const manifest = await verifyCachedPipelinePackage(
     snapshot.cachedPackagePath,
     snapshot.digest,
@@ -88,17 +81,10 @@ async function verifiedSnapshotManifest(
   ) {
     throw new Error('Pipeline package execution snapshot is invalid');
   }
-  return manifest;
-}
-
-export async function loadPipelinePackageExecutionOverlay(
-  snapshot: PipelinePackageExecutionSnapshot | undefined,
-): Promise<PipelinePackageCapabilityOverlay | undefined> {
-  if (!snapshot) return undefined;
   return buildPipelinePackageOverlay(
     snapshot.digest,
     snapshot.cachedPackagePath,
-    await verifiedSnapshotManifest(snapshot),
+    manifest,
   );
 }
 
@@ -106,19 +92,50 @@ export async function copyPipelinePackageExecutionSnapshot(input: {
   snapshot: PipelinePackageExecutionSnapshot;
   executionDirectory: string;
 }): Promise<PipelinePackageExecutionSnapshot> {
-  const manifest = await verifiedSnapshotManifest(input.snapshot);
-  const destination = pipelinePackageSnapshotPath(input.executionDirectory);
-  await copyVerifiedPipelinePackage({
-    source: input.snapshot.cachedPackagePath,
-    destination,
-    digest: input.snapshot.digest,
-    manifest,
+  await loadPipelinePackageExecutionOverlay(input.snapshot);
+  const destination = path.join(input.executionDirectory, 'pipeline-package');
+  await fs.cp(input.snapshot.cachedPackagePath, destination, {
+    recursive: true,
+    force: false,
+    errorOnExist: true,
   });
   return {
     ...input.snapshot,
     cachedPackagePath: destination,
     capturedAt: new Date().toISOString(),
   };
+}
+
+export function resourceIdsForPipelineStep(
+  manifest: PipelinePackageManifestV1,
+  jobId: string,
+  stepId: string,
+): string[] {
+  return resourceIdsForBindingKey(
+    manifest,
+    capabilityPackageStepBindingKey(jobId, stepId),
+  );
+}
+
+/** Resources a step-less subject (a skill, Agent, Collection, Blueprint) binds. */
+export function resourceIdsForPackageSubject(
+  manifest: PipelinePackageManifestV1,
+): string[] {
+  return resourceIdsForBindingKey(
+    manifest,
+    CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
+  );
+}
+
+export function resourceIdsForBindingKey(
+  manifest: PipelinePackageManifestV1,
+  bindingKey: string,
+): string[] {
+  return (
+    manifest.bindings.find(
+      (binding) => capabilityPackageBindingKey(binding) === bindingKey,
+    )?.resourceIds ?? []
+  );
 }
 
 export function filterPipelinePackageOverlayForStep(
@@ -131,6 +148,18 @@ export function filterPipelinePackageOverlayForStep(
     overlay,
     bindings,
     capabilityPackageStepBindingKey(jobId, stepId),
+  );
+}
+
+/** Overlay a step-less subject sees: everything its whole-share binding named. */
+export function filterPackageOverlayForSubject(
+  overlay: PipelinePackageCapabilityOverlay,
+  bindings: PipelinePackageManifestV1['bindings'],
+): PipelinePackageCapabilityOverlay | undefined {
+  return filterPackageOverlayForBindingKey(
+    overlay,
+    bindings,
+    CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
   );
 }
 

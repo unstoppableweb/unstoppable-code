@@ -1,13 +1,22 @@
-import {
-  isIssueSnapshotPromptKind,
-  issueSnapshotPromptKind,
-  LEGACY_LINEAR_TICKET_PROMPT_KIND,
-  LINEAR_ISSUE_TRACKER,
-} from '@canopy/protocol/issue-trackers';
 import type { SessionGrant } from '../transport/session-manager';
 
+/**
+ * Host-only provenance stays on this computer (CAN-8335): which inputs,
+ * answers and turns another computer drove decides this computer's
+ * host-only actions, and no controller reads it. Every push and invoke
+ * result a controller receives drops it, on every channel, so a new channel
+ * can't carry it by being left off a list.
+ *
+ * A field is dropped by where a record sits, never by its shape, so a tab
+ * whose transcript wasn't loaded loses its latch too. A tool call's input
+ * and arguments are the tool's own content and are never entered. This
+ * computer's values are unchanged.
+ */
+
+/** Depth bound: chat payloads nest tabs, messages and blocks well within it. */
 const MAX_DEPTH = 16;
 
+/** Where a record sits, and so which host-only field it may carry. */
 type Position =
   | 'tab'
   | 'tabs'
@@ -24,33 +33,27 @@ type Position =
   | 'ledger-attempt'
   | 'queue-intent'
   | 'request'
-  | 'attachment-contexts'
   | 'other';
 
+/** The host-only keys a record at this position carries. */
 const HOST_ONLY_KEYS: Partial<Record<Position, readonly string[]>> = {
   tab: ['remoteTurnLatch', 'remoteTurnPendingBind'],
-  message: [
-    'remoteInput',
-    'botModeOrigins',
-    'botModeOriginsUnrecorded',
-    'scopedCaller',
-    'voiceHandoff',
-    'continuesAutomated',
-  ],
+  // The Bots that started an agent's input (CAN-10162).
+  message: ['remoteInput', 'botModeOrigins'],
+  // The sender's name is display-only on this computer's held row (CAN-7947).
   request: [
     'remoteInput',
     'remoteSenderLabel',
     'queuedPlanImplementation',
     'botModeOrigins',
-    'botModeOriginsUnrecorded',
     'legacyCodexEffort',
   ],
   question: ['remoteAnswerTurnId'],
-  'queued-row': ['returnedPrompts'],
-  'ledger-row': ['returnedPrompts'],
+  // Who asked for a Queue (CAN-8457).
   'queue-intent': ['remote'],
 };
 
+/** The position an array's items take. */
 const ITEM_POSITION: Partial<Record<Position, Position>> = {
   tabs: 'tab',
   messages: 'message',
@@ -60,45 +63,14 @@ const ITEM_POSITION: Partial<Record<Position, Position>> = {
   'ledger-attempts': 'ledger-attempt',
 };
 
+/** Keys whose value is a tool's own content, never a chat record. */
 const TOOL_CONTENT_KEYS: ReadonlySet<string> = new Set(['input', 'arguments']);
-
-const LINEAR_ISSUE_PROMPT_KIND = issueSnapshotPromptKind(
-  LINEAR_ISSUE_TRACKER.id,
-);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isOtherTrackerSnapshot(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    isIssueSnapshotPromptKind(value.promptKind) &&
-    value.promptKind !== LINEAR_ISSUE_PROMPT_KIND
-  );
-}
-
-function withLegacyIssueSource(
-  value: Record<string, unknown>,
-): Record<string, unknown> {
-  if (
-    value.type !== 'worktree.create_from' ||
-    value.source !== 'issue' ||
-    (value.provider !== undefined && value.provider !== LINEAR_ISSUE_TRACKER.id)
-  )
-    return value;
-  return {
-    ...Object.fromEntries(
-      Object.entries(value).filter(([key]) => key !== 'provider'),
-    ),
-    source: 'linear',
-  };
-}
-
-export interface ControllerHostOnlyReader {
-  readonly issueSnapshotKinds?: boolean;
-}
-
+/** The position a child takes under its parent. */
 function childPosition(
   parent: Record<string, unknown>,
   key: string,
@@ -107,13 +79,17 @@ function childPosition(
   switch (key) {
     case 'tabs':
       return 'tabs';
+    // A change's tab, an archived entry's tab, a created tab.
     case 'tab':
       return 'tab';
+    // A tab metadata patch carries the latch too.
     case 'patch':
       return parent.type === 'tab.metadata_patched' ? 'tab' : 'other';
     case 'messages':
     case 'canopy_persisted_messages':
       return 'messages';
+    // A change's message, and a page's sticky latest prompt (also inside a
+    // tab's transcript window).
     case 'message':
     case 'latestHumanMessage':
       return 'message';
@@ -137,54 +113,48 @@ function childPosition(
       return position === 'ledger-row' ? 'queue-intent' : 'other';
     case 'payloadSnapshot':
       return position === 'ledger-attempt' ? 'request' : 'other';
-    case 'attachmentPromptContexts':
-      return 'attachment-contexts';
     default:
       return 'other';
   }
-}
-
-interface StripOptions {
-  readonly includeVerificationLink: boolean;
-  readonly legacyIssueKinds: boolean;
 }
 
 function strip(
   value: unknown,
   depth: number,
   position: Position,
-  options: StripOptions,
+  includeVerificationLink: boolean,
 ): unknown {
   if (depth > MAX_DEPTH) return value;
+  // Binary payloads (a document preview, say) carry no chat records.
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return value;
   if (Array.isArray(value)) {
     const itemPosition = ITEM_POSITION[position] ?? 'other';
-    const kept =
-      options.legacyIssueKinds && position === 'attachment-contexts'
-        ? value.filter((item) => !isOtherTrackerSnapshot(item))
-        : value;
-    let changed = kept.length !== value.length;
-    const items = kept.map((item) => {
-      const next = strip(item, depth + 1, itemPosition, options);
+    let changed = false;
+    const items = value.map((item) => {
+      const next = strip(
+        item,
+        depth + 1,
+        itemPosition,
+        includeVerificationLink,
+      );
       if (next !== item) changed = true;
       return next;
     });
     return changed ? items : value;
   }
   if (!isRecord(value)) return value;
-  const source = options.legacyIssueKinds
-    ? withLegacyIssueSource(value)
-    : value;
   const dropped = HOST_ONLY_KEYS[position];
-  let changed = source !== value;
+  let changed = false;
   const result: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(source)) {
+  for (const [key, child] of Object.entries(value)) {
     if (dropped?.includes(key)) {
       changed = true;
       continue;
     }
+    // Raw provider events and durable text blocks carry the same challenge.
+    // Leave the marker and its adjacent guidance, never a query-bearing URL.
     if (
-      !options.includeVerificationLink &&
+      !includeVerificationLink &&
       (key === 'canopy_antigravity_verification' ||
         key === 'antigravityVerification') &&
       isRecord(child) &&
@@ -194,48 +164,31 @@ function strip(
       changed = true;
       continue;
     }
-    if (
-      options.legacyIssueKinds &&
-      key === 'promptKind' &&
-      isIssueSnapshotPromptKind(child)
-    ) {
-      changed = true;
-      if (child === LINEAR_ISSUE_PROMPT_KIND)
-        result[key] = LEGACY_LINEAR_TICKET_PROMPT_KIND;
-      continue;
-    }
-    if (
-      options.legacyIssueKinds &&
-      key === 'attachmentPromptContexts' &&
-      Array.isArray(child) &&
-      child.some(isOtherTrackerSnapshot)
-    ) {
-      changed = true;
-      const kept = child.filter((item) => !isOtherTrackerSnapshot(item));
-      if (kept.length > 0)
-        result[key] = strip(kept, depth + 1, 'attachment-contexts', options);
-      continue;
-    }
     const next = TOOL_CONTENT_KEYS.has(key)
       ? child
-      : strip(child, depth + 1, childPosition(value, key, position), options);
+      : strip(
+          child,
+          depth + 1,
+          childPosition(value, key, position),
+          includeVerificationLink,
+        );
     if (next !== child) changed = true;
     result[key] = next;
   }
   return changed ? result : value;
 }
 
+/** A push or invoke result as a controller may receive it. */
 export function projectControllerHostOnly(
   value: unknown,
   grant?: SessionGrant | null,
-  reader: ControllerHostOnlyReader = {},
 ): unknown {
+  // The relay routes only within the authenticated user's devices. Only a
+  // directly pinned, authenticated interactive surface can open this link;
+  // a delegated hosted agent or a legacy, unknown profile cannot.
   const includeVerificationLink =
     grant?.kindAuthenticated === true &&
     grant.rootDeviceId === null &&
     (grant.kind === 'browser' || grant.kind === 'desktop');
-  return strip(value, 0, 'other', {
-    includeVerificationLink,
-    legacyIssueKinds: reader.issueSnapshotKinds !== true,
-  });
+  return strip(value, 0, 'other', includeVerificationLink);
 }

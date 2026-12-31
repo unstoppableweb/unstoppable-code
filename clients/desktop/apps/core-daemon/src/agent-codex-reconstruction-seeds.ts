@@ -16,17 +16,28 @@ import {
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_INSTRUCTION_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 
+/*
+ * Codex reconstruction seeds on core-daemon (CAN-9909 P4a), on macOS, Linux
+ * and Windows. Only the launching desktop's proven peer may publish. The
+ * daemon is the seeds' single writer: Electron main publishes through this
+ * operation, and the writer refuses (nothing written) on a host whose
+ * compiled row does not name the daemon.
+ */
+
 function hostPlatform(): StorageHostPlatform {
   try {
     return hostPlatformOperatingSystem();
   } catch {
+    // An unknown host decides the row as written (writer-authority).
     return null;
   }
 }
 
 function createDaemonCodexReconstructionSeeds(
   dataRoot: string,
+  /** Tests only: the compiled storage rows otherwise. */
   ownership?: readonly StorageOwnershipRow[],
+  /** Decides a row scoped by platform; this host's unless given. */
   platform: StorageHostPlatform = hostPlatform(),
 ): { readonly module: RuntimeModule } {
   const module = defineRuntimeModule({
@@ -66,6 +77,7 @@ function createDaemonCodexReconstructionSeeds(
                 kind: 'unavailable',
                 code: 'core.agent.codexReconstructionSeed.unavailable',
                 message: 'The Codex reconstruction seed could not be written.',
+                // The rows refusing the daemon is not transient on this host.
                 retry: {
                   kind:
                     error instanceof StorageWriteRefusedError
@@ -84,6 +96,11 @@ function createDaemonCodexReconstructionSeeds(
   return { module };
 }
 
+/**
+ * What the daemon composes: the module, the grant only the launching
+ * desktop's proven peer gets (`connectionCaller`), and the operations bound
+ * to an interface lease.
+ */
 export const daemonCodexSeeds = {
   create: createDaemonCodexReconstructionSeeds,
   callerGrants: [CORE_AGENT_CODEX_RECONSTRUCTION_SEED_GRANTS.host],

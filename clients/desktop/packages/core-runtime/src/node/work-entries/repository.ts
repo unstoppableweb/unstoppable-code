@@ -8,6 +8,12 @@ import {
   type WorkEntryRegistryRow,
 } from './registry';
 
+/*
+ * The Work Entry registry repository (CAN-4476): one per-workspace queue, the
+ * deletion fence and the atomic install every registry writer goes through.
+ * It touches no filesystem itself; the host binds paths and file I/O as ports.
+ */
+
 export interface WorkEntryRegistryWriteOptions {
   groupMutation?: boolean;
   requireAuthoritativeRead?: boolean;
@@ -15,6 +21,10 @@ export interface WorkEntryRegistryWriteOptions {
   newItemId?: string;
   assertCanCommit?: () => void;
   afterWrite?: () => Promise<void>;
+  /**
+   * Runs once the new registry file is in place, before group effects, with
+   * the rows it holds after reconciliation.
+   */
   onInstalled?: (rows: readonly WorkEntryRegistryRow[]) => void;
 }
 
@@ -32,9 +42,12 @@ export type WorkEntryRegistryReconciler<Row> = (
 ) => Promise<WorkEntryRegistryReconciliation<Row>>;
 
 export interface WorkEntryRegistryIo {
+  /** The file's text, or null only when it does not exist. */
   readText(path: string): Promise<string | null>;
+  /** False only when the file does not exist. */
   exists(path: string): Promise<boolean>;
   mkdirParent(path: string): Promise<void>;
+  /** A fresh sibling temporary path for one install of `path`. */
   tempPath(path: string): string;
   writeFile(path: string, data: string | Uint8Array): Promise<void>;
   rename(
@@ -58,10 +71,17 @@ export interface WorkEntryRepositoryPorts<Row extends WorkEntryRegistryRow> {
   registryPath(workspaceId: string): string;
   io: WorkEntryRegistryIo;
   codec: WorkEntryRegistryCodec<Row>;
+  /** Read at each write, so a reconciler installed later applies. */
   reconciler?(): WorkEntryRegistryReconciler<Row> | undefined;
   publishGroups?(workspaceId: string): void;
   onListChanged?(workspaceId: string): void;
+  /** Runs before every install; throws to refuse the writer. */
   assertWriter(): void;
+  /**
+   * The cross-process registry lock (CAN-9912 P0): runs each transaction in
+   * its queue slot holding it. `prepareWrite` throws before an install
+   * or a removal the lock's state refuses (a folder that is gone).
+   */
   lock?<T>(
     workspaceId: string,
     work: (prepareWrite: PrepareRegistryWrite) => Promise<T>,
@@ -77,7 +97,13 @@ export interface WorkEntryRegistryTransaction<
     options?: WorkEntryRegistryWriteOptions,
   ): Promise<void>;
   assertAdmitted(): void;
+  /**
+   * Deletes the registry file in this queue slot, so a rollback can restore
+   * the absence of a registry the same transaction installed. The queue is
+   * the only writer, so nothing can replace that install before this runs.
+   */
   removeRegistry(): Promise<void>;
+  /** Signals the list once the queue settles: a registry change committed. */
   invalidateOnSettle(): void;
 }
 
@@ -87,9 +113,11 @@ export interface WorkEntryRegistryRead<Row extends WorkEntryRegistryRow> {
 }
 
 export interface WorkEntryRevisionGuard {
+  /** Refuse with a revision conflict unless the registry still matches. */
   expectedRevision?: string;
 }
 
+/** A reorder's outcome: the installed rows' revision, or no registry. */
 export type WorkEntryReorderOutcome =
   | { written: true; revision: string }
   | { written: false; revision: null };
@@ -110,11 +138,20 @@ export interface WorkEntryRepository<Row extends WorkEntryRegistryRow> {
     fn: (tx: WorkEntryRegistryTransaction<Row>) => Promise<T>,
     options?: WorkEntryRevisionGuard,
   ): Promise<T>;
+  /**
+   * Rewrites the row order; true when it wrote. With `ifPresent`, a missing
+   * registry stays missing and the call returns false.
+   */
   reorder(
     workspaceId: string,
     entryIds: readonly string[],
     options?: WorkEntryRevisionGuard & { ifPresent?: boolean },
   ): Promise<boolean>;
+  /**
+   * `reorder`, answering the revision of the rows it installed, read in the
+   * same queue slot, so it describes the reconciler's order. `onInstalled`
+   * runs once the new file is in place.
+   */
   reorderWithRevision(
     workspaceId: string,
     entryIds: readonly string[],
@@ -123,7 +160,13 @@ export interface WorkEntryRepository<Row extends WorkEntryRegistryRow> {
       onInstalled?: () => void;
     },
   ): Promise<WorkEntryReorderOutcome>;
+  /** Appends rows whose ids are new; true when any was appended. */
   appendRows(workspaceId: string, rows: readonly Row[]): Promise<boolean>;
+  /**
+   * Rewrites the registry whether or not the row exists. With
+   * `expectedCreatedAt`, a row of another incarnation is kept and the call
+   * rejects with a row incarnation conflict without writing.
+   */
   removeRow(
     workspaceId: string,
     entryId: string,
@@ -135,11 +178,17 @@ export interface WorkEntryRepository<Row extends WorkEntryRegistryRow> {
     createdAt: string,
     options: { isEmpty: () => Promise<boolean>; onRemoved?: () => void },
   ): Promise<boolean>;
+  /**
+   * Installs bundle bytes unchanged once they parse; no reconciler or signal.
+   * `beforeInstall` runs in the same queue slot, after the bytes parse and
+   * before they are written; it throws to refuse the install.
+   */
   installRaw(
     workspaceId: string,
     bytes: Uint8Array,
     options?: { beforeInstall?: () => Promise<void> },
   ): Promise<void>;
+  /** Tombstones the workspace now; returns its queued writes' settlement, if any. */
   retire(workspaceId: string): Promise<unknown> | undefined;
   activate(workspaceId: string): void;
   isRetired(workspaceId: string): boolean;
@@ -151,6 +200,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
   const { io, codec } = ports;
   const queues = new Map<string, Promise<unknown>>();
   const retired = new Set<string>();
+  // Membership failure cannot hide a registry change that already committed.
   const failedWriteInvalidations = new Set<string>();
 
   const assertAdmitted = (workspaceId: string): void => {
@@ -262,7 +312,9 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
   function notifyListChanged(workspaceId: string): void {
     try {
       ports.onListChanged?.(workspaceId);
-    } catch {}
+    } catch {
+      // The list signal mirrors a durable write; it can never fail one.
+    }
   }
 
   function transactInSlot<T>(
@@ -279,6 +331,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
       let primed: WorkEntryRegistryFile<Row> | undefined;
       const expected = options?.expectedRevision;
       if (expected !== undefined) {
+        // A project deleted while this waited reports deletion, not a conflict.
         assertAdmitted(workspaceId);
         const current = await readWithRevision(workspaceId);
         if (current.revision !== expected)
@@ -312,6 +365,8 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
         prepareWrite,
       );
     };
+    // Queue slot first, then the cross-process lock, so this process's own
+    // writers never contend for the lockfile.
     const locked = (): Promise<T> =>
       ports.lock
         ? ports.lock(workspaceId, run)
@@ -364,6 +419,8 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
     ) {
       throw new WorkEntryReorderMismatchError();
     }
+    // The revision comes from the rows the reconciler installed, so a read
+    // that fails after the install can't reject a saved reorder.
     const installed: { revision?: string } = {};
     await tx.write(
       {
@@ -431,6 +488,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
         const file = await tx.read();
         const expectedCreatedAt = options?.expectedCreatedAt;
         if (expectedCreatedAt !== undefined) {
+          // A project deleted while this waited reports deletion, not a conflict.
           tx.assertAdmitted();
           const other = file.entries.find(
             (entry) =>
@@ -463,6 +521,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
       }),
     installRaw: (workspaceId, bytes, options) =>
       transactInSlot(workspaceId, async (_tx, prepareWrite) => {
+        // Decoded as readFile(path, 'utf8') does; the bytes install as given.
         codec.parse(
           new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes),
         );

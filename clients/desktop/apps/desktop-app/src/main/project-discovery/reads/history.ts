@@ -40,6 +40,7 @@ type HistoryReadAction = {
   order: 'asc' | 'desc';
 };
 
+/** Walk exclusive raw ordinals; sticky human supplements are never messages. */
 export async function readHistory<TContext extends ChatReadContext>(
   action: HistoryReadAction,
   reader: TranscriptReader,
@@ -96,7 +97,6 @@ export async function readHistory<TContext extends ChatReadContext>(
       if (action.roles && !action.roles.includes(source.role)) continue;
       if (query && !rawText.toLowerCase().includes(query)) continue;
       matchCount += 1;
-      if (query || action.order === 'desc') reader.shown.push(source);
       if (action.order === 'asc') {
         const message = serializeVisibleReadMessage(source);
         if (!message) continue;
@@ -108,6 +108,7 @@ export async function readHistory<TContext extends ChatReadContext>(
           ordinal,
           locator: { before, offset: index },
         });
+        // Only retain the oldest page plus one lookahead; no whole-history cache.
         if (oldestCandidates.length > action.pageSize + 1)
           oldestCandidates.shift();
       } else {
@@ -145,10 +146,10 @@ export async function readHistory<TContext extends ChatReadContext>(
         'scan_budget_exceeded',
         'Ascending history exceeded the scan budget. Use descending order or narrow the history.',
       );
+    // Candidates are newest-first, as the monotonic turn lookup requires.
     const page = oldestCandidates.slice(-action.pageSize);
     const resolveTurn = turnLookup(reader, (page[0]?.ordinal ?? 0) + 1);
     for (const entry of page) {
-      reader.shown.push(entry.source);
       entry.message =
         serializeVisibleReadMessage(
           entry.source,

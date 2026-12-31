@@ -8,6 +8,7 @@ import {
 import { atCopilotSetupStep } from './setup-step';
 import type { CopilotConnectionStatus } from '../../types/copilot-connection';
 
+/** A declined GitHub sign-in: the person's answer, not a defect (CAN-7884). */
 export function copilotSignInDeclinedError(): Error {
   return classifyError(
     new Error('GitHub sign-in was declined.'),
@@ -15,6 +16,7 @@ export function copilotSignInDeclinedError(): Error {
   );
 }
 
+/** A GitHub code that ran out before it was entered (CAN-7884). */
 export function copilotSignInCodeExpiredError(): Error {
   return classifyError(
     new Error('The GitHub code expired. Connect again.'),
@@ -22,6 +24,7 @@ export function copilotSignInCodeExpiredError(): Error {
   );
 }
 
+/** Trusted setup ingress. No durable write is permitted before the authority's entitlement probe. */
 export async function authorizeCopilotSetup(options: {
   flow: DeviceFlowOptions;
   signal: AbortSignal;

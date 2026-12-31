@@ -6,6 +6,7 @@ const handlers = new Map<
   { select: Handler; isAvailable: () => boolean }
 >();
 
+/** Mounted composers own selection, including billing recovery and locks. */
 export function registerChatHarnessAction(
   pickerId: string,
   handler: Handler,

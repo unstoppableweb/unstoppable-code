@@ -1,4 +1,5 @@
 export const HANDSHAKE_SOURCE = String.raw`
+// IPC readiness proves the whole tree exists before cancellation or drain.
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const mode = process.argv[2];
@@ -35,6 +36,7 @@ if (mode === 'tree') {
     if (stopping) process.exit(0);
   });
 } else if (mode === 'leaf') {
+  // Keep the leaf alive without a timer until the real group signal arrives.
   fs.watch(process.env.RUNNER_FIXTURE_ROOT, () => {});
   process.on('SIGTERM', () => process.exit(0));
   process.send('ready');

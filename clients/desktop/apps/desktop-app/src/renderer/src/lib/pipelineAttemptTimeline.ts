@@ -124,6 +124,10 @@ function deriveCurrentAttemptTiming(
   };
 }
 
+/**
+ * A settled step: it finished and its log will not grow. Pending, running,
+ * and paused steps, and steps that have not started, are unsettled.
+ */
 export function isTerminalStepStatus(
   status: StepResult['status'] | undefined,
 ): boolean {
@@ -144,6 +148,12 @@ export function getCurrentAttemptNumber(
   );
 }
 
+/**
+ * Stable key for one step instance.
+ *
+ * Matrix variants already have distinct physical job IDs, so the ordinary
+ * job/attempt/step tuple remains unique.
+ */
 export function buildStepInstanceKey(
   jobId: string,
   source: SelectedStepSource,
@@ -313,6 +323,9 @@ interface DefaultSelectionCandidates {
   fallback: SelectedStepRef | null;
 }
 
+/**
+ * Collect default-selection candidates from one physical job timeline.
+ */
 function collectDefaultSelectionCandidates(
   jobId: string,
   jobDef: MaterializedJob,
@@ -414,6 +427,7 @@ export function findChildExecutionSummary(
     return undefined;
   }
 
+  // If an iteration is specified, prefer an exact attempt+iteration match
   if (iteration !== undefined) {
     const exact = candidates.find(
       (summary) =>
@@ -425,6 +439,7 @@ export function findChildExecutionSummary(
     }
   }
 
+  // Prefer non-iteration-specific entries (attempt-only or legacy)
   const nonIterationMatch = candidates.find(
     (summary) => summary.parent_iteration === undefined,
   );
@@ -432,6 +447,7 @@ export function findChildExecutionSummary(
     return nonIterationMatch;
   }
 
+  // If no iteration was specified, fall back to any remaining candidate
   if (iteration === undefined) {
     return candidates[0];
   }

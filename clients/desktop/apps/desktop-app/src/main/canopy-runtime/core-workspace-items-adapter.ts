@@ -71,7 +71,6 @@ import {
   writeClipboardAttachmentToDir,
 } from '../lib/standalone-workspace-files';
 import { isPathInside } from '../lib/path-safety';
-import { withWorkspaceTargetRuntimeStartReservation } from '../lib/workspace-target-exclusion';
 import { IdentifierValidationError, validateId } from '../lib/validation';
 import {
   getWorkspaceType,
@@ -88,8 +87,23 @@ import {
 import {
   listCoworkAttachmentsInDaemon,
   withDaemonWorkspaceItems,
+  type DaemonWorkspaceItemsRoute,
 } from './daemon-workspace-items-route';
 
+/*
+ * The desktop host behind `core.workspace.item.*`. It classifies scopes for
+ * every kind, resolves each attachment store from trusted state, and keeps
+ * chat drafts out of the project collection until promotion. Host paths never
+ * reach the operations: sources arrive as handles issued for one call, and only
+ * this module maps an item back to the host path the legacy channels return.
+ */
+
+/**
+ * A per-call slot the legacy projections fill before dispatch and the host
+ * binding reads during it (AsyncLocalStorage), so call-scoped host state
+ * never outlives the call. CAN-4152 creates its own slots for notes and
+ * prompts.
+ */
 export interface WorkspaceItemsCallSlot<Value> {
   run<Result>(value: Value, operation: () => Promise<Result>): Promise<Result>;
   current(): Value | undefined;
@@ -105,16 +119,21 @@ export function createWorkspaceItemsCallSlot<
   };
 }
 
+/** A file the user picked or dropped, or clipboard bytes, for one import. */
 export type AttachmentImportInput =
   | { readonly kind: 'file'; readonly path: string }
   | { readonly kind: 'clipboard'; readonly item: ClipboardAttachmentData };
 
 export interface AttachmentImportCall {
+  /** One handle per input, in input order. */
   readonly handles: readonly string[];
   readonly inputs: ReadonlyMap<string, AttachmentImportInput>;
+  /** The host error of each failed source, for the legacy projections. */
   readonly failures: Map<string, unknown>;
 }
 
+// Handles resolve only inside the call that issued them, so neither paths
+// nor clipboard bytes outlive it.
 const importCalls = createWorkspaceItemsCallSlot<AttachmentImportCall>();
 
 export function createAttachmentImportCall(
@@ -154,6 +173,12 @@ function coworkAttachmentsServedByDaemon(): CanopyOperationError {
   });
 }
 
+/**
+ * The scope id of a workflow assistant scope, whose attachments live sealed in
+ * the workflow attachment store and never in a worktree folder; `null` for
+ * every other scope. Refuses one before phase 01g admits them, so no import
+ * can land in a plaintext folder first.
+ */
 export function workflowAttachmentScopeId(
   scope: CoreWorkspaceItemScope,
 ): string | null {
@@ -163,6 +188,11 @@ export function workflowAttachmentScopeId(
     : null;
 }
 
+/**
+ * A Cowork workspace or Bot's working folder: a custom Bot's own home
+ * (CAN-7410), the Orchestrator home for the default Bot. A path only: each
+ * entry that reads, writes or copies out of it runs the Bot entry guard.
+ */
 export function workEntryHomeDir(projectId: string): string {
   if (isBotProjectId(projectId)) return getBotHomeDirForProjectId(projectId);
   const override = getResolvedCoworkWorkspaceOverride(projectId);
@@ -205,6 +235,12 @@ function isDraftAttachmentScope(scope: CoreWorkspaceItemScope): boolean {
   );
 }
 
+/**
+ * A scope's attachments folder: the worktree's own folder (multi-repo
+ * workspaces under `workspaces/`, app-managed IDs under `app-workspaces/`),
+ * or a Cowork or App Advisor workspace's shared folder. Null when the scope
+ * has none.
+ */
 export function attachmentStoreDir(
   scope: CoreWorkspaceItemScope,
 ): string | null {
@@ -223,6 +259,7 @@ export function attachmentStoreDir(
     : getWorktreeAttachmentsDir(workspaceId, worktreeId);
 }
 
+/** The trusted host path of an attachment item, for local path projection. */
 export function attachmentHostPath(
   scope: CoreWorkspaceItemScope,
   filename: string,
@@ -293,30 +330,6 @@ export async function resolveStagedAttachmentRef(
   };
 }
 
-async function writeUnlessRemoving<T>(
-  workspaceId: string,
-  worktreeId: string,
-  write: () => Promise<T>,
-): Promise<T> {
-  const { hasConfirmedWorktreeDataHold } =
-    await import('../lib/worktree-data-purge-queue');
-  return withWorkspaceTargetRuntimeStartReservation(
-    workspaceId,
-    worktreeId,
-    async () => {
-      if (hasConfirmedWorktreeDataHold(workspaceId, worktreeId))
-        throw new CanopyOperationError({
-          kind: 'failed_precondition',
-          message:
-            'This worktree is being archived or deleted, so the attachment was not added. Retry after that finishes.',
-          details: { fence: 'held' },
-          retry: { kind: 'never' },
-        });
-      return write();
-    },
-  );
-}
-
 async function copyInto(
   scope: CoreWorkspaceItemScope,
   input: AttachmentImportInput,
@@ -334,6 +347,7 @@ async function copyInto(
       !isDraftAttachmentWorkspace(workspaceId)
     )
       throw new UnknownAttachmentSourceError();
+    // Cowork staged-draft promotion runs exclusively on core-daemon (CAN-9912).
     throw coworkAttachmentsServedByDaemon();
   }
   if (workflowScopeId !== null) {
@@ -374,17 +388,19 @@ async function copyInto(
   if (scope.worktreeId === null && !isBotProjectId(workspaceId)) {
     throw coworkAttachmentsServedByDaemon();
   }
+  // A custom Bot's per-entry attachments sit in its folder (CAN-7448): the
+  // Bot must be active with Labs on and the folder link-free. The
+  // workspace-level helpers run the same guard themselves.
   if (scope.worktreeId !== null) await guardBotEntry(workspaceId, [dir]);
+  // The workspace-level helpers resolve the same shared folder themselves.
   const copied =
     scope.worktreeId === null
       ? input.kind === 'clipboard'
         ? await importCoworkClipboardAttachment(workspaceId, input.item)
         : await importCoworkAttachment(workspaceId, input.path)
-      : await writeUnlessRemoving(workspaceId, scope.worktreeId, () =>
-          input.kind === 'clipboard'
-            ? writeClipboardAttachmentToDir(dir, input.item)
-            : copyAttachmentFileToDir(dir, input.path),
-        );
+      : input.kind === 'clipboard'
+        ? await writeClipboardAttachmentToDir(dir, input.item)
+        : await copyAttachmentFileToDir(dir, input.path);
   return {
     name: copied.filename,
     sizeBytes: copied.sizeBytes ?? 0,
@@ -392,6 +408,7 @@ async function copyInto(
   };
 }
 
+/** Scope classes for every item kind, with the legacy ID messages. */
 export const desktopWorkspaceItemScopeHost: CoreWorkspaceItemScopeHost = {
   classify(scope) {
     validateId(scope.workspaceId, 'projectId');
@@ -410,21 +427,29 @@ export const desktopWorkspaceItemScopeHost: CoreWorkspaceItemScopeHost = {
   isInvalidScope: (error) => error instanceof IdentifierValidationError,
 };
 
-async function listCoworkAttachmentEntries(
+async function listCoworkAttachmentsFromRoute(
   workspaceId: string,
+  route: DaemonWorkspaceItemsRoute | undefined,
 ): Promise<CoreWorkspaceAttachmentEntry[]> {
   const entries: CoreWorkspaceAttachmentEntry[] = [];
   const seen = new Set<string>();
   let cursor: string | null = null;
   do {
-    const page: CoreWorkspaceItemListResult =
-      await listCoworkAttachmentsInDaemon({
-        workspaceId,
-        worktreeId: null,
-        kinds: ['attachment'],
-        cursor,
-        limit: CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
-      });
+    const page: CoreWorkspaceItemListResult = await (route
+      ? route.listCoworkAttachments({
+          workspaceId,
+          worktreeId: null,
+          kinds: ['attachment'],
+          cursor,
+          limit: CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
+        })
+      : listCoworkAttachmentsInDaemon({
+          workspaceId,
+          worktreeId: null,
+          kinds: ['attachment'],
+          cursor,
+          limit: CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
+        }));
     for (const item of page.items) {
       if (seen.has(item.itemId)) continue;
       seen.add(item.itemId);
@@ -439,7 +464,9 @@ async function listCoworkAttachmentEntries(
   return entries;
 }
 
-function createDesktopWorkspaceAttachmentsHost(): CoreWorkspaceAttachmentsHost {
+export function createDesktopWorkspaceAttachmentsHost(
+  route?: DaemonWorkspaceItemsRoute,
+): CoreWorkspaceAttachmentsHost {
   return {
     supportsDelete(scope) {
       return (
@@ -460,6 +487,8 @@ function createDesktopWorkspaceAttachmentsHost(): CoreWorkspaceAttachmentsHost {
     },
     async list(scope) {
       const workflowScopeId = workflowAttachmentScopeId(scope);
+      // CAN-8244 phase 01f2: only for the scope's pinned owner, checked before
+      // the listing and again before it is returned.
       if (workflowScopeId !== null)
         return runWithWorkflowScopeAccess(
           { projectId: scope.workspaceId, worktreeId: workflowScopeId },
@@ -477,7 +506,7 @@ function createDesktopWorkspaceAttachmentsHost(): CoreWorkspaceAttachmentsHost {
             createdAt,
           }));
         }
-        return listCoworkAttachmentEntries(scope.workspaceId);
+        return listCoworkAttachmentsFromRoute(scope.workspaceId, route);
       }
       const items = await listAttachmentsInDir(dir);
       return items.map(({ filename, sizeBytes, createdAt }) => ({
@@ -487,6 +516,8 @@ function createDesktopWorkspaceAttachmentsHost(): CoreWorkspaceAttachmentsHost {
       }));
     },
     async importSource(scope, source) {
+      // CAN-8244 phase 01f2: a workflow scope takes imports only from its
+      // pinned owner.
       const targetWorkflowScopeId = workflowAttachmentScopeId(scope);
       if (targetWorkflowScopeId !== null)
         await assertWorkflowChatScopeAccess(
@@ -496,6 +527,9 @@ function createDesktopWorkspaceAttachmentsHost(): CoreWorkspaceAttachmentsHost {
       if (source.kind === 'item') {
         const sourceWorkflowScopeId = workflowAttachmentScopeId(source.scope);
         if (sourceWorkflowScopeId !== null) {
+          // A sealed attachment is copied only within its own scope, so its
+          // bytes are never decrypted into a plaintext store or another
+          // owner's scope.
           if (sourceWorkflowScopeId !== workflowAttachmentScopeId(scope))
             throw new UnknownAttachmentSourceError();
           const store = getWorkflowAttachmentStore();
@@ -520,6 +554,9 @@ function createDesktopWorkspaceAttachmentsHost(): CoreWorkspaceAttachmentsHost {
           });
         }
         const path = join(dir, source.name);
+        // Nothing is copied out of a custom Bot's folder through a link, or
+        // for a Bot that is gone or hidden by Labs (CAN-7448). Its shared
+        // attachments sit in its home (CAN-7410), under the home's entry guard.
         if (source.scope.worktreeId !== null)
           await guardBotStorage(source.scope.workspaceId, [dir, path]);
         else await guardBotEntry(source.scope.workspaceId, [dir, path]);
@@ -542,6 +579,9 @@ function createDesktopWorkspaceAttachmentsHost(): CoreWorkspaceAttachmentsHost {
       }
     },
     async authorizeImport(scope) {
+      // Phase 01g3: the legacy Pipeline Editor scope takes no new attachments.
+      // Core callers get the operation's read-only refusal; the attachment
+      // channels get its typed cause.
       if (
         scope.worktreeId !== null &&
         isLegacyPipelineEditorScope(scope.workspaceId, scope.worktreeId)
@@ -566,6 +606,8 @@ function createDesktopWorkspaceAttachmentsHost(): CoreWorkspaceAttachmentsHost {
           retry: { kind: 'never' },
         });
       }
+      // CAN-8244 phase 01f2: checked before the import's idempotency replay,
+      // so a replayed receipt reaches only the pinned owner too.
       const workflowScopeId = workflowAttachmentScopeId(scope);
       if (workflowScopeId !== null)
         await assertWorkflowChatScopeAccess(scope.workspaceId, workflowScopeId);
@@ -604,18 +646,37 @@ function createDesktopWorkspaceAttachmentsHost(): CoreWorkspaceAttachmentsHost {
 export const desktopWorkspaceAttachmentsHost: CoreWorkspaceAttachmentsHost =
   createDesktopWorkspaceAttachmentsHost();
 
+/**
+ * The one `core.workspace.item` owner's handlers. The desktop runtime passes
+ * the note and prompt providers (core-workspace-note-items-host), which serve
+ * Cowork and Bot scopes. When using the default desktop hosts, eligible
+ * code-workspace attachment operations, every code-workspace note and prompt
+ * operation, and every Cowork attachment operation route to the daemon
+ * (CAN-9912 / CAN-4735).
+ */
 export function createCoreWorkspaceItemsAdapter(
-  handlerOptions: Partial<CoreWorkspaceItemHandlerOptions>,
+  options: Partial<CoreWorkspaceItemHandlerOptions> & {
+    readonly daemonRoute?: DaemonWorkspaceItemsRoute;
+  } = {},
 ): CoreWorkspaceItemHandlers {
+  const { daemonRoute, ...handlerOptions } = options;
   const useDefaultHosts =
     handlerOptions.scopes === undefined &&
     handlerOptions.attachments === undefined;
   const handlers = createCoreWorkspaceItemHandlers({
     ...handlerOptions,
     scopes: handlerOptions.scopes ?? desktopWorkspaceItemScopeHost,
-    attachments: handlerOptions.attachments ?? desktopWorkspaceAttachmentsHost,
+    attachments:
+      handlerOptions.attachments ??
+      (daemonRoute !== undefined
+        ? createDesktopWorkspaceAttachmentsHost(daemonRoute)
+        : desktopWorkspaceAttachmentsHost),
   });
   if (useDefaultHosts)
-    return withDaemonWorkspaceItems(handlers, desktopWorkspaceItemScopeHost);
+    return withDaemonWorkspaceItems(
+      handlers,
+      desktopWorkspaceItemScopeHost,
+      daemonRoute,
+    );
   return handlers;
 }

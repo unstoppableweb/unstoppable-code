@@ -16,6 +16,9 @@ export function brandReleaseNotesEntry(
   return applyReleaseNotesBrand(entry, { appName: brandText.appName });
 }
 
+/**
+ * Settings shows published notes only for the exact installed stable version.
+ */
 export function resolveManualReleaseNotesEntry(
   appVersion: string | null,
   entries: readonly ReleaseNotesEntry[],
@@ -31,6 +34,11 @@ export function resolveManualReleaseNotesEntry(
   return null;
 }
 
+/**
+ * Full release notes URL on the configured web origin, or `null` when the
+ * origin is unavailable (the dialog then omits the action rather than linking
+ * to a guessed production host).
+ */
 export async function resolveReleaseNotesUrl(
   entry: ReleaseNotesEntry,
 ): Promise<string | null> {
@@ -46,6 +54,13 @@ export async function resolveReleaseNotesUrl(
 let writeChain: Promise<void> = Promise.resolve();
 let highestWrittenVersion: string | null = null;
 
+/**
+ * Persist the release-highlights watermark through the main-owned partial
+ * save, serialized per renderer. A write never lowers a watermark this
+ * session already wrote. Failures are swallowed: the shell keeps working and
+ * the worst case is the dialog showing again on a later launch (no
+ * transactional exactly-once guarantee).
+ */
 export function recordReleaseHighlightsVersion(version: string): Promise<void> {
   const run = async (): Promise<void> => {
     const target = parseReleaseVersion(version);
@@ -59,9 +74,12 @@ export function recordReleaseHighlightsVersion(version: string): Promise<void> {
       const saved = await window.api.savePreferences({
         releaseHighlightsLastSeenVersion: target.normalized,
       });
+      // Main may have preserved a newer watermark from another queued save.
       highestWrittenVersion = saved.releaseHighlightsLastSeenVersion;
       emitPreferencesUpdated(saved);
-    } catch {}
+    } catch {
+      // See the doc comment: a failed write may repeat the dialog later.
+    }
   };
   writeChain = writeChain.then(run, run);
   return writeChain;

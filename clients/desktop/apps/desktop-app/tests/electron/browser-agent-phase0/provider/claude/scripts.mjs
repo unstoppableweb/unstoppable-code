@@ -1,12 +1,17 @@
+// Scripted conversations (mock `steps`) and prompts for each probe variant.
+// The mock keys a scenario by a `[Canopy-C<id>]` marker in user text and picks
+// step N from the number of assistant turns already in the request history.
 import { validateToolArguments } from '../shared/tool-schemas.mjs';
 
 export const PROBE_PROMPT_VERSION = 'bap0-claude-probe-prompt/1';
+/** Short, versioned, browser-only custom system prompt (never the preset). */
 export const PROBE_SYSTEM_PROMPT =
   `Probe browser agent (${PROBE_PROMPT_VERSION}). Use only the provided browser tools to work on the current page. ` +
   'This is a synthetic evidence run; answer briefly.';
 
 export const browserToolName = (name) => `mcp__browser__${name}`;
 
+/** Marker key registered with the mock (`Canopy-C<alnum>`). */
 export function scenarioKey(label) {
   if (!/^[A-Za-z0-9]{1,24}$/.test(label))
     throw new Error(`Invalid scenario label ${label}`);
@@ -15,6 +20,7 @@ export function scenarioKey(label) {
 
 export const markerText = (key) => `[${key}]`;
 
+/** The user prompt carries the marker and a tiny synthetic goal. */
 export function probeUserPrompt(
   key,
   goal = 'Inspect the current page and report.',
@@ -22,6 +28,7 @@ export function probeUserPrompt(
   return `${markerText(key)} ${goal}`;
 }
 
+/** Native tool loop for one rotation epoch: observe -> read_text -> scroll -> observe -> record_progress -> finish. */
 export const ROTATION_LOOP = Object.freeze([
   'observe',
   'read_text',
@@ -43,6 +50,7 @@ const ROTATION_INPUTS = Object.freeze({
   finish: { answer: 'Synthetic answer.' },
 });
 
+/** Steps for one isolated tool loop. Every input is validated against the derived schema. */
 export function rotationSteps(epoch, loop = ROTATION_LOOP) {
   const steps = loop.map((name, index) => {
     const input = ROTATION_INPUTS[name];
@@ -61,6 +69,7 @@ export function rotationSteps(epoch, loop = ROTATION_LOOP) {
   return steps;
 }
 
+/** Control: one denied native tool attempt, then a text turn. */
 export function controlSteps() {
   return [
     {
@@ -80,6 +89,7 @@ export function controlSteps() {
   ];
 }
 
+/** Isolated B/C: one browser tool, one unavailable native tool attempt, then text. */
 export function isolatedSteps() {
   const observe = validateToolArguments('observe', {});
   if (!observe.ok) throw new Error('observe {} must validate');
@@ -106,10 +116,12 @@ export function isolatedSteps() {
   ];
 }
 
+/** Launch failure: the first model request is answered with an HTTP 400. */
 export function launchFailureSteps() {
   return [{ error: { status: 400, message: 'Probe induced launch failure.' } }];
 }
 
+/** Budget-hook experiment: a long observe loop the host should stop early. */
 export function budgetHookSteps(observations = 6) {
   const steps = [];
   for (let index = 0; index < observations; index += 1)

@@ -5,10 +5,21 @@ import {
 } from './boundary-truncation';
 import { utf8ByteLength } from './text';
 
+/*
+ * The `<local_memory>` recall block, shared by the desktop's per-turn
+ * injection and Canopy Cloud's session payload (contract section 24.1), so
+ * both render memory the same way.
+ */
+
+/** Size limits for the memory block injected into each chat turn. */
 export const LOCAL_MEMORY_RECALL_BUDGET = {
+  /** The whole `<local_memory>` block, tags and headers included. */
   blockBytes: 16 * 1024,
+  /** User MEMORY.md, while project memory or notes follow it. */
   userIndexBytes: 6 * 1024,
+  /** Project MEMORY.md before it inherits the user index's unused bytes. */
   workspaceIndexBaseBytes: 8 * 1024,
+  /** Newest inbox notes per scope, each clipped on its own. */
   recentNotesPerScope: 3,
   recentNoteChars: 1_000,
 } as const;
@@ -34,16 +45,23 @@ function byteLength(text: string): number {
 }
 
 export interface LocalMemoryRecallInput {
+  /**
+   * Each index as read within its own limits; `truncated` adds the "more is
+   * saved" marker even when the read text fits the recall budget.
+   */
   userIndex: BoundaryClip;
   workspaceIndex: BoundaryClip;
   recentNotes: string[];
 }
 
+/** The rendered block and the parts of each source that made it in. */
 export interface RenderedLocalMemoryRecall {
   block: string;
   userIndex: string;
   workspaceIndex: string;
+  /** How many leading `recentNotes` appear in the block. */
   includedNotes: number;
+  /** Exact normalized excerpts delivered for each included note, in order. */
   includedNoteTexts: string[];
 }
 
@@ -62,6 +80,8 @@ export function renderLocalMemoryRecall(
   const recentNotes = input.recentNotes
     .map(normalizeContent)
     .filter((note) => note.length > 0);
+  // An index cut to nothing at read time (a first line over its limit) still
+  // gets the advisory and the "more is saved" marker.
   const readTruncated =
     input.userIndex.truncated || input.workspaceIndex.truncated;
   if (
@@ -91,6 +111,7 @@ export function renderLocalMemoryRecall(
     byteLength(marker) -
     structuralBytes;
   const sections: string[] = [];
+  // The marker's bytes are reserved above, so a read-time cut always fits it.
   let truncated = readTruncated;
   const clip = (text: string, maxBytes: number): string => {
     const clipped = clipAtBoundaries(text, { maxBytes: Math.max(0, maxBytes) });
@@ -99,6 +120,8 @@ export function renderLocalMemoryRecall(
     return clipped.text;
   };
 
+  // Floors protect later sections; the last non-empty section takes the
+  // full remaining budget instead of stranding bytes behind its own cap.
   const hasAfterUser = Boolean(workspaceIndex) || recentNotes.length > 0;
   let userBytes = 0;
   let injectedUserIndex = '';
@@ -113,6 +136,7 @@ export function renderLocalMemoryRecall(
         : availableBytes,
     );
     userBytes = byteLength(injectedUserIndex);
+    // A section cut to nothing is left out; the marker says more is saved.
     if (injectedUserIndex) {
       sections.push(`${USER_INDEX_HEADER}${injectedUserIndex}`);
     }
@@ -136,6 +160,8 @@ export function renderLocalMemoryRecall(
 
   if (recentNotes.length > 0) {
     const clipped = clip(recentNotes.join(SECTION_SEPARATOR), availableBytes);
+    // Clipping keeps a prefix, so a note made it in when it starts before
+    // the end of the kept text.
     let offset = 0;
     for (const note of recentNotes) {
       if (offset >= clipped.length) break;
@@ -161,6 +187,7 @@ export function renderLocalMemoryRecall(
 const BOT_INDEX_HEADER = 'Your own memory:\n';
 const BOT_RECENT_NOTES_HEADER = 'Your recent saved notes:\n';
 
+/** A Bot chat's recall input: the Bot's own memory, then the person's. */
 export interface BotMemoryRecallInput {
   botIndex: BoundaryClip;
   botNotes: string[];
@@ -168,6 +195,7 @@ export interface BotMemoryRecallInput {
   userNotes: string[];
 }
 
+/** The rendered Bot-first block and the parts of each source that made it in. */
 export interface RenderedBotMemoryRecall {
   block: string;
   botIndex: string;
@@ -176,6 +204,7 @@ export interface RenderedBotMemoryRecall {
   includedUserNoteTexts: string[];
 }
 
+/** Exact excerpts of each note that a clipped join of `notes` kept. */
 function includedExcerpts(notes: string[], clipped: string): string[] {
   const included: string[] = [];
   let offset = 0;
@@ -189,6 +218,12 @@ function includedExcerpts(notes: string[], clipped: string): string[] {
   return included;
 }
 
+/**
+ * The `<local_memory>` block of a Bot's own chat (BOTS-25 phase 02c): the
+ * Bot's memory first, then the person's user memory, within the same 16 KiB.
+ * The Bot's sections take at most two thirds of the block when user memory
+ * is present, and all of it when user memory is empty.
+ */
 export function renderBotMemoryRecall(
   input: BotMemoryRecallInput,
 ): RenderedBotMemoryRecall | undefined {
@@ -233,6 +268,7 @@ export function renderBotMemoryRecall(
   };
   const sections: string[] = [];
 
+  // The Bot's own sections, capped so user memory keeps a third.
   let botBytes = userPresent
     ? Math.floor((availableBytes * 2) / 3)
     : availableBytes;
@@ -255,6 +291,7 @@ export function renderBotMemoryRecall(
     if (clipped) sections.push(`${BOT_RECENT_NOTES_HEADER}${clipped}`);
   }
 
+  // The person's user memory takes what is left.
   let injectedUserIndex = '';
   let includedUserNoteTexts: string[] = [];
   if (userIndex) {

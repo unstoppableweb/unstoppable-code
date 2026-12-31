@@ -1,3 +1,4 @@
+// Seed-owned probe, executed by the checkout's matching Electron after rebuild.
 const { app, BrowserWindow } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -21,10 +22,14 @@ function finish(result) {
   clearTimeout(timeout);
   try {
     terminal?.kill();
-  } catch {}
+  } catch {
+    /* The PTY may already have exited. */
+  }
   try {
     window?.destroy();
-  } catch {}
+  } catch {
+    /* The renderer may already have exited. */
+  }
   const record = {
     schema: 1,
     platform: process.platform,

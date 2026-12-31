@@ -1,5 +1,9 @@
 import type { JSX, SVGProps } from 'react';
 
+/**
+ * Linear brand symbol.
+ * Filled shape — uses fill="currentColor" to inherit text color.
+ */
 export function LinearLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

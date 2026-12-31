@@ -44,6 +44,7 @@ import type {
 const USD_SCALE = 100_000_000;
 type ToolCountKey = keyof NonNullable<CostTurnRecord['toolCounts']>;
 
+// Typed as a full record so a new tool count must be listed before it compiles.
 const TOOL_COUNT_KEY_SET: Readonly<Record<ToolCountKey, true>> = {
   thinking: true,
   bash: true,
@@ -328,6 +329,7 @@ function addWorkContribution(
     accumulator.notPricedByBilling[contribution.billingBasis] =
       (accumulator.notPricedByBilling[contribution.billingBasis] ?? 0) + 1;
   }
+  // Every priced Codex amount is an estimate, including a partly priced one.
   const isEstimate =
     contribution.costStatus === 'estimated' ||
     (contribution.costStatus === 'partial' && contribution.isCodex);
@@ -344,6 +346,11 @@ function addWorkContribution(
   );
 }
 
+/**
+ * Credits each account that served a record with its share of the record's
+ * requests: that share of the turn and of its dollars. Rows leave the label
+ * empty; the store joins it when a view is read.
+ */
 function addProxyAccountContribution(
   target: Map<string, ProxyAccountAccumulator>,
   record: CostTurnRecord,
@@ -376,6 +383,11 @@ function addProxyAccountContribution(
   }
 }
 
+/**
+ * The per-basis unpriced counts of one or more totals, summed. Sparse: holds
+ * only bases above zero, and is omitted when none is, so no empty object
+ * reaches a view or a sealed file.
+ */
 function notPricedByBillingField(
   ...counts: readonly (
     | Readonly<Partial<Record<CostBillingBasis, number>>>
@@ -681,6 +693,8 @@ function attributionItems(
     };
     current.item = item;
     addTokens(current.tokens, item.tokens);
+    // A grouped row can combine split and total-only turns. Keep its total
+    // complete without manufacturing any missing token-kind split.
     current.totalTokens += item.totalTokens ?? costTokenCount(item.tokens);
     if (item.totalTokens !== undefined) {
       current.sawTotalTokens = true;
@@ -1224,6 +1238,7 @@ function maxTimestamp(
   return left.localeCompare(right) >= 0 ? left : right;
 }
 
+/** Empty aggregate used before any audit records have been indexed. */
 export function emptyChatAggregate(): CostChatAggregate {
   return {
     totals: createEmptyCostTotals(),
@@ -1254,6 +1269,7 @@ export function emptyChatAggregate(): CostChatAggregate {
   };
 }
 
+/** Aggregate current records on top of an already sealed aggregate. */
 export function aggregateRecords(
   records: readonly CostTurnRecord[],
   sealed?: CostChatAggregate,
@@ -1393,6 +1409,8 @@ function buildSummaryChat(file: CostChatFile): {
       models: [...aggregate.chatTurnsByModel]
         .sort(modelUsageOrder)
         .map((model) => model.model),
+      // Running and visible labels are canonical chat-store facts and are
+      // projected at read time, not baked into the cost summary.
       running: false,
       hasCodexEstimate: aggregate.hasCodexEstimate,
       ...(aggregate.byProxyAccount
@@ -1423,6 +1441,7 @@ function isUnattachedBackground(record: CostTurnRecord): boolean {
   );
 }
 
+/** Build the one-read summary, including every cached chat row fact. */
 export function buildSummary(
   location: CostScopeLocation,
   chats: readonly CostChatFile[],
@@ -1563,6 +1582,7 @@ function chatRowFromSummary(
   };
 }
 
+/** Whether a scope with no summary is still in its first build. */
 export interface CostEmptyScopeState {
   readonly building: boolean;
   readonly updatedAt: string | null;
@@ -1585,13 +1605,16 @@ function emptyScopeView(
   };
 }
 
+/** Join cached row facts with chat identity only when a scope is read. */
 export function projectScopeView(
   summary: CostSummaryFile | null,
   scope: CostScopeRef,
   identities: readonly CostChatIdentity[],
   retentionDays: number,
   options: {
+    /** How to read a scope with no activity: still building, or built and empty. */
     readonly emptyState?: CostEmptyScopeState;
+    /** Root run state from the host; the audit only knows each agent step. */
     readonly runStates?: ReadonlyMap<
       string,
       {
@@ -1641,6 +1664,8 @@ export function projectScopeView(
     scope,
     updatedAt:
       summary.updatedAt ?? (sealed ? null : (emptyState?.updatedAt ?? null)),
+    // A sealed summary is final. A live one with no activity is building only
+    // until a full scan has found nothing for it.
     building:
       !sealed && summary.updatedAt === null && (emptyState?.building ?? true),
     ...(scope.kind === 'retained' && summary.sealedAt
@@ -1694,6 +1719,10 @@ function chatRowFromAggregate(
   };
 }
 
+/**
+ * Project a stored chat file into the summary, full, or attribution DTO.
+ * Null when the requested subagent or delegation has no row in the chat.
+ */
 export function projectChatView(
   file: CostChatFile,
   summary: CostSummaryFile | null,
@@ -1723,6 +1752,7 @@ export function projectChatView(
       ...aggregate.bySource.subagents.items,
       ...aggregate.bySource.delegations.items,
     ].find((candidate) => candidate.id === request.subagentId);
+    // The chat never started it, or its cost is not recorded yet.
     if (!item) return null;
     return { kind: 'subagent', chat, item };
   }
@@ -1765,6 +1795,7 @@ function stepKey(record: CostTurnRecord): string | undefined {
 }
 
 function stepAttemptCount(records: readonly CostTurnRecord[]): number {
+  // A resumed attempt of a paused step is an attempt of its own (CAN-7305).
   const attempts = new Set<string>();
   for (const record of records) {
     const attempt = record.pipeline?.attempt;
@@ -2090,6 +2121,7 @@ function hasPipelineStep(records: readonly CostTurnRecord[]): boolean {
   return records.some((record) => record.source === 'pipeline');
 }
 
+/** Build root-run details. Nested executions contribute to their root row. */
 export function buildPipelineRunViews(
   records: readonly CostTurnRecord[],
   sealedRuns: Readonly<Record<string, PipelineRunCostView>> = {},
@@ -2116,6 +2148,8 @@ export function buildPipelineRunViews(
     const current = createPipelineRunView(root, currentRecords);
     let view = current;
     if (sealed) {
+      // An empty current view carries placeholder facts, such as an epoch
+      // start, that must not be merged into a sealed run.
       view =
         currentRecords.length === 0
           ? sealed
@@ -2135,6 +2169,7 @@ export function buildPipelineRunViews(
   );
 }
 
+/** A run's execution status as the cost views name it. */
 export function costPipelineRunStatus(
   status: ExecutionState['status'],
 ): CostPipelineRunStatus {
@@ -2178,6 +2213,12 @@ const AGENT_ACTIONS = new Set([
   'builtin/spec-writer',
 ]);
 
+/**
+ * A run's execution-state facts for its cost view: root status and name, step
+ * names and the count of steps that ran no agent, child runs included. `load`
+ * reads one execution state from the scope's executions directory, null when
+ * it is missing. Electron main and the daemon read the same facts with it.
+ */
 export async function readPipelineRunFacts(
   scope: CostScopeRef,
   executionId: string,
@@ -2231,6 +2272,7 @@ export async function readPipelineRunFacts(
   };
 }
 
+/** Project the cached cost run and attach execution-state facts read on demand. */
 export function projectPipelineRunView(
   unattached: CostUnattachedFile,
   summary: CostSummaryFile | null,
@@ -2269,6 +2311,7 @@ export function projectPipelineRunView(
       ? { pipelineName: state.pipelineName.trim() }
       : {}),
   };
+  // Names come from the run's definitions at read time; the store keeps ids.
   const stepNames = state?.stepNames;
   const steps =
     stepNames === undefined
@@ -2278,6 +2321,8 @@ export function projectPipelineRunView(
             stepNames[`${step.executionId}/${step.jobId}/${step.stepId}`];
           return name ? { ...step, label: name } : step;
         });
+  // The execution is the source while it can be read. A sealed run keeps the
+  // count it was sealed with.
   const nonAgentStepCount =
     mayUseLiveState && state?.nonAgentStepCount !== undefined
       ? Math.max(0, Math.floor(state.nonAgentStepCount))
@@ -2300,5 +2345,7 @@ export function projectPipelineRunView(
   return projection;
 }
 
+// Kept here to make the billing tuple part of the read model's compile-time
+// contract and guard the map values against accidental basis omissions.
 const _BILLING_BASES: readonly CostBillingBasis[] = COST_BILLING_BASES;
 void _BILLING_BASES;

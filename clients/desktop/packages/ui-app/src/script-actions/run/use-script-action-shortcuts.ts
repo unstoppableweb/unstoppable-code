@@ -11,17 +11,29 @@ import {
 } from './script-action-shortcuts';
 
 export interface UseScriptActionShortcutDispatcherOptions {
+  /** Mount gate: the runner is enabled for an active, writable worktree. */
   readonly enabled: boolean;
   readonly actions: readonly ScriptAction[] | null | undefined;
+  /** The executing host's platform. */
   readonly platform: ShortcutPlatform;
+  /** Host chords beyond the shared reservations (global focus shortcut). Keep it referentially stable. */
   readonly reserved?: readonly ReservedScriptActionChord[];
+  /** Runs the matched action; the caller reports failures. */
   readonly onRun: (action: ScriptAction) => void;
+  /** Where to listen. Defaults to `window`. */
   readonly target?: Pick<
     Window,
     'addEventListener' | 'removeEventListener'
   > | null;
 }
 
+/**
+ * The one script-shortcut listener for the active worktree. Mount it once per
+ * host window, not per tab or panel. It listens in the bubble phase on the
+ * window, after focused surfaces and the app's own shortcut router have had
+ * the event, and claims a chord only when exactly one eligible binding owns
+ * it.
+ */
 export function useScriptActionShortcutDispatcher({
   enabled,
   actions,

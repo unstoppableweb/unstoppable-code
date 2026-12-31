@@ -33,6 +33,23 @@ import {
 } from './build-runner';
 import { connectDaemonCodeGraphQueue } from './daemon-code-graph-route';
 
+/*
+ * Electron main's generation queue (CAN-5628) is core-daemon's (CAN-9905):
+ * `worker.codeGraph.buildQueue.get` on Electron main's code-graph session, or
+ * the queue stream while one is open there. Plan-explore and code-review
+ * placeholder workspaces still build in Electron main's scheduler (Ruling
+ * 08:25 Q5) until L3's agent-host flip, so only their items are appended:
+ * running items first, then queued ones, the daemon's before main's in each,
+ * cut to 1,000. With no daemon the queue is unavailable; main's items alone
+ * are never shown as the queue. The revision is main's counter: it moves
+ * whenever either half's revision or the daemon connection changes, so a
+ * restarted daemon whose revisions start again never takes a reorder made
+ * against the queue before it. A reorder applies each host's items in the
+ * requested order, daemon first; a later refusal after an earlier success
+ * answers `queueChanged` and leaves the applied order in place.
+ */
+
+/** Electron main's own half: its scheduler's queue and controls. */
 export interface LocalGenerationQueue {
   queue(): WorkerCodeGraphBuildQueue;
   reorder: CodeGraphBuildQueueWorker['reorder'];
@@ -41,6 +58,7 @@ export interface LocalGenerationQueue {
 
 type QueueClient = DaemonCodeGraphQueueSession['client'];
 
+/** A code-graph session's connection, which also answers the queue read. */
 export type DaemonQueueClient = QueueClient & {
   query(
     name: 'worker.codeGraph.buildQueue.get',
@@ -49,14 +67,20 @@ export type DaemonQueueClient = QueueClient & {
 };
 
 export interface MergedGenerationQueue {
+  /** Throws `codeGraphQueueUnavailableError` with no daemon. */
   queue(): Promise<WorkerCodeGraphBuildQueue>;
+  /** The items known without asking the daemon, for diagnostics. */
   knownItems(): readonly WorkerCodeGraphQueueItem[];
+  /** Throws `codeGraphQueueChangedError` or `codeGraphQueueOrderInvalidError`. */
   reorder(
     expectedRevision: number,
     orderedQueueItemIds: readonly string[],
   ): Promise<WorkerCodeGraphBuildQueue>;
+  /** Throws `codeGraphQueueItemNotFoundError` or `codeGraphQueueUnavailableError`. */
   cancel(queueItemId: string): Promise<WorkerCodeGraphBuildCancelResult>;
+  /** Electron main's scheduler changed its queue. */
   noteLocalChange(): void;
+  /** Called with the queue whenever its revision changes. */
   subscribe(listener: (queue: WorkerCodeGraphBuildQueue) => void): () => void;
 }
 
@@ -72,6 +96,7 @@ interface MergedView {
   readonly local: WorkerCodeGraphBuildQueue;
   readonly daemon: DaemonHalf;
   readonly owner: ReadonlyMap<string, Host>;
+  /** Queued ids not in the view, per host in host order, kept on reorder. */
   readonly cut: Readonly<Record<Host, readonly string[]>>;
 }
 
@@ -96,6 +121,7 @@ const sameOrder = (
   left.length === right.length &&
   left.every((id, index) => id === right[index]);
 
+/** A failed daemon call's refusal; a daemon that dropped answers `unreachable`. */
 function daemonRefusal(
   error: unknown,
   client: QueueClient,
@@ -115,6 +141,7 @@ const isUnavailable = (error: unknown): boolean =>
 export function createMergedGenerationQueue(input: {
   local: LocalGenerationQueue;
   daemon: DaemonCodeGraphQueueSource;
+  /** Electron main's code-graph session; rejects when it can't be reached. */
   connect: () => Promise<DaemonQueueClient>;
 }): MergedGenerationQueue {
   const listeners = new Set<(queue: WorkerCodeGraphBuildQueue) => void>();
@@ -123,6 +150,7 @@ export function createMergedGenerationQueue(input: {
   let revision = 0;
   let changeKey: string | null = null;
   let notifiedRevision: number | null = null;
+  // The daemon's last answer while no stream is open on its connection.
   let answered: DaemonHalf | null = null;
 
   const epoch = (client: QueueClient): number => {
@@ -152,6 +180,7 @@ export function createMergedGenerationQueue(input: {
     }
   };
 
+  /** The daemon's queue now: the open stream's, or asked on the session. */
   const read = async (): Promise<DaemonHalf> => {
     const open = streamed();
     if (open !== null) return open;
@@ -213,7 +242,9 @@ export function createMergedGenerationQueue(input: {
     for (const listener of Array.from(listeners)) {
       try {
         listener(queue);
-      } catch {}
+      } catch {
+        // A failing subscriber never stops delivery to the others.
+      }
     }
   };
 
@@ -248,6 +279,7 @@ export function createMergedGenerationQueue(input: {
     return next;
   };
 
+  // A stream that attaches, moves or detaches replaces any earlier answer.
   input.daemon.subscribe(() => {
     answered = null;
     publish();
@@ -301,6 +333,7 @@ export function createMergedGenerationQueue(input: {
       return merge(daemon).queue;
     },
     async cancel(queueItemId) {
+      // Main's own placeholder build cancels where it runs.
       if (
         input.local
           .queue()
@@ -334,8 +367,10 @@ export function createMergedGenerationQueue(input: {
 
 let desktop: MergedGenerationQueue | undefined;
 
+/** Electron main's one queue, over the daemon session and its own scheduler. */
 export function getDesktopGenerationQueue(): MergedGenerationQueue {
   if (desktop) return desktop;
+  // Only the queue, reorder and cancel of the local half are used.
   const local = createCodeGraphBuildQueueWorker({
     queueStatus: getCodeGraphBuildQueueStatus,
     reorderQueue: reorderCodeGraphGenerationQueue,

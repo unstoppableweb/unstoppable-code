@@ -17,6 +17,11 @@ export interface OrganizationTranscriptsLayoutProps {
   readonly children: ReactNode;
 }
 
+/**
+ * Every Transcripts view: the organization page shell (its header names the
+ * page and says only owners see it), then Sessions / Exports / Access
+ * history directly under the header, then the view.
+ */
 export function OrganizationTranscriptsLayout({
   team,
   view,

@@ -28,11 +28,17 @@ import {
   SpaceNotificationSpacesPublishResultSchema,
 } from './schemas';
 
+/**
+ * CAN-9905: only the launching desktop's proven peer (Electron main) holds
+ * it. Main mirrors both replicas for native delivery and the campaign
+ * scheduler, and relays its windows' reads and saves.
+ */
 export const NOTIFICATION_GRANTS = {
   desktop: 'core.notification.desktop',
 } as const;
 
 export const NOTIFICATION_ERROR_CODES = {
+  /** The notification service is shutting down. */
   CLOSED: 'core.notification.closed',
 } as const;
 
@@ -54,6 +60,8 @@ const instructionError = inherentOperationErrorSchema([
   NOTIFICATION_ERROR_CODES.CLOSED,
 ]);
 
+// The census reads each definition's fields as literals, so they are written
+// out on every definition rather than spread from a shared object.
 export const CORE_NOTIFICATION_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {

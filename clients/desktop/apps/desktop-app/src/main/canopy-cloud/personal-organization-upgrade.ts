@@ -5,10 +5,13 @@ import {
   OrganizationInviteResultSchema,
   OrganizationInviteStatusSchema,
   type OrganizationInviteStatus,
+  ShareMemberProjectResultSchema,
   type UpgradePersonalOrganizationResult,
   type OrganizationInviteResult,
+  type ShareMemberProjectResult,
   type UpgradePersonalOrganizationRequest,
   type SendOrganizationInviteRequest,
+  type ShareMemberProjectRequest,
 } from '@canopy/protocol/organizations';
 import {
   CanopyCloudClientError,
@@ -17,6 +20,7 @@ import {
 } from './client';
 import { getCanopyCloudCredentials } from '../lib/canopy-cloud-account-store';
 
+/** Caller captures this once; subsequent stages must never use another account's credentials. */
 export async function personalOrganizationUpgradeCredentials(
   accountId: string,
 ): Promise<CanopyCloudCredentialContext> {
@@ -71,6 +75,23 @@ export async function inviteToOrganization(
   return parsed.data;
 }
 
+export async function shareMemberProject(
+  request: ShareMemberProjectRequest,
+  credentialContext?: CanopyCloudCredentialContext,
+): Promise<ShareMemberProjectResult> {
+  const response = await requestCanopyCloudJson<unknown>(
+    `/api/v1/projects/${encodeURIComponent(request.projectId)}/share-with-organization`,
+    { method: 'POST', body: JSON.stringify(request), credentialContext },
+  );
+  const parsed = ShareMemberProjectResultSchema.safeParse(response);
+  if (!parsed.success || parsed.data.projectId !== request.projectId)
+    throw new CanopyCloudClientError(
+      'invalid-response',
+      'Invalid project sharing response',
+    );
+  return parsed.data;
+}
+
 export async function readOrganizationInvitationStatus(
   organizationId: string,
   email: string,
@@ -84,6 +105,7 @@ export async function readOrganizationInvitationStatus(
   );
 }
 
+/** Fresh server state fences web-only promotion and another desktop's observation. */
 export async function readPersonalProjectConversionPolicy(
   accountId: string,
 ): Promise<{

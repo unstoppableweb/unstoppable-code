@@ -5,6 +5,13 @@ export interface HydratedSourceHooksState {
   loadedSourceHooks: EditableHooks;
 }
 
+/**
+ * Merge user edits with a fresh manifest state, mirroring the source scripts
+ * hydration pattern.
+ *
+ * - If no in-flight edits (source === loaded), replace with fresh manifest.
+ * - If in-flight edits exist, preserve edited values and update unchanged ones.
+ */
 export function applyHydratedSourceHooks(
   currentSourceHooks: EditableHooks,
   currentLoadedSourceHooks: EditableHooks,
@@ -34,6 +41,7 @@ export function applyHydratedSourceHooks(
     const currentDraftValue = currentSourceHooks[triggerName];
     const currentLoadedValue = currentLoadedSourceHooks[triggerName];
 
+    // Compare arrays by JSON serialization
     if (
       JSON.stringify(currentDraftValue) === JSON.stringify(currentLoadedValue)
     ) {

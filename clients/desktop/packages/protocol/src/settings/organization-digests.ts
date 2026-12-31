@@ -1,3 +1,8 @@
+/**
+ * Structural checks for the organization digest archive and report, over the
+ * shared digest contracts in `account-digests.ts`.
+ */
+
 import { z } from 'zod';
 import type { DigestArchiveItem } from './account-digests';
 
@@ -28,6 +33,7 @@ export function isDigestArchiveItemList(
   return digestArchiveListShape.safeParse(value).success;
 }
 
+/** The report fields every protected digest detail carries. */
 export const digestReportShape = z.looseObject({
   externalId: z.string(),
   subjectType: z.string(),
@@ -40,12 +46,18 @@ export const digestReportShape = z.looseObject({
   variant: z.string(),
 });
 
+/**
+ * An organization digest as `getOrgDigest` serializes it: the report plus the
+ * org's sharing posture. `sharePath`/`shareSlug` are present only for viewers
+ * who can manage sharing.
+ */
 export const organizationDigestDetailShape = digestReportShape.extend({
   sharingEnabled: z.boolean().optional(),
   shareSlug: z.string().optional(),
   sharePath: z.string().optional(),
 });
 
+/** Funding the on-demand request form shows (`readDigestBillingForPage`). */
 export const digestRequestCreditsShape = z.looseObject({
   spendable: z.boolean(),
   balanceCredits: z.number(),

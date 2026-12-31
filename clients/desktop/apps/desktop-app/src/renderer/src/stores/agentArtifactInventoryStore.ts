@@ -21,6 +21,7 @@ interface ArtifactInventories {
   removedAgents: ReadonlyMap<string, number>;
 }
 
+/** Observations of existing inventory loads only; this store never starts a fetch. */
 export const useAgentArtifactInventoryStore = create<ArtifactInventories>(
   () => ({
     pipelines: null,
@@ -36,6 +37,7 @@ export function artifactInventoryScope(): {
 } {
   return {
     generation: useWorkspaceContextStore.getState().appliedGeneration,
+    // Filtered inventories cannot prove that another context's item was deleted.
     complete: !organizationProjectsAvailable(),
   };
 }
@@ -115,6 +117,7 @@ export function recordArtifactAgentRemoval(agentId: string): void {
   useAgentArtifactInventoryStore.setState({ removedAgents });
 }
 
+/** A later successful list can confirm that a previously removed id exists again. */
 export function clearArtifactAgentRemovals(agentIds: readonly string[]): void {
   const previous = useAgentArtifactInventoryStore.getState().removedAgents;
   if (!agentIds.some((id) => previous.has(id))) return;

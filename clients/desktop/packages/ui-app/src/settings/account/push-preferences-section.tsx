@@ -31,6 +31,17 @@ function readPushEnabled(value: unknown): boolean | null {
   return typeof record.pushEnabled === 'boolean' ? record.pushEnabled : null;
 }
 
+/**
+ * Push notifications, the "On your phone" row of the Notifications page's
+ * "Show notifications" box: one account-wide switch. The
+ * `/api/account/notification-preferences` route and its `pushEnabled` column
+ * shipped for mobile some time ago but never had a web surface, so the
+ * preference was only reachable from the phone. The Notifications tab is its
+ * home.
+ *
+ * While the value loads the switch is busy and off; a failed read shows no
+ * switch at all, because either position would claim a value nobody read.
+ */
 export function PushNotificationsRow(): JSX.Element {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(PUSH_PREFERENCES_ERROR_SCOPE);
@@ -40,8 +51,13 @@ export function PushNotificationsRow(): JSX.Element {
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
+  // Bumped by Retry so the load effect runs again.
   const [loadAttempt, setLoadAttempt] = useState(0);
+  // False while the row is unmounted or its page is kept hidden: a hidden
+  // page's effects are cleaned up and run again when it is shown.
   const mounted = useRef(true);
+  // Counts the saves: a read that started before one holds the value from
+  // before it, and must not flip the switch back.
   const savesRef = useRef(0);
 
   useEffect(() => {
@@ -78,6 +94,7 @@ export function PushNotificationsRow(): JSX.Element {
   }, [client, errorCopy, loadAttempt]);
 
   const retryLoad = useCallback((): void => {
+    // Back to the busy switch while the read runs again.
     setLoadError(null);
     setLoading(true);
     setLoadAttempt((attempt) => attempt + 1);
@@ -95,6 +112,7 @@ export function PushNotificationsRow(): JSX.Element {
         });
         const value = readPushEnabled(body);
         savesRef.current += 1;
+        // A hidden row drops the answer; it reads the value again when shown.
         if (!mounted.current) return;
         setPushEnabled(value ?? next);
       } catch (caught: unknown) {
@@ -106,6 +124,8 @@ export function PushNotificationsRow(): JSX.Element {
           }),
         );
       } finally {
+        // Never guarded: a row hidden when the save ended is shown again with
+        // this state, and nothing else would clear the flag.
         setSaving(false);
       }
     },
@@ -113,6 +133,8 @@ export function PushNotificationsRow(): JSX.Element {
   );
 
   const failed = loadError ?? error;
+  // The failure takes the subtitle's place, with its actions beside the
+  // switch (a failed load has no switch).
   const failure: SettingsRowFailure | null =
     failed === null
       ? null
@@ -164,4 +186,8 @@ export function PushNotificationsRow(): JSX.Element {
   );
 }
 
+/**
+ * The "On your phone" row under its earlier name, for the web re-export that
+ * still names it.
+ */
 export const PushPreferencesSection = PushNotificationsRow;

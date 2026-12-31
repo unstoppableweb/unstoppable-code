@@ -1,3 +1,12 @@
+/**
+ * In-memory view of one chat's transcript: the files on disk plus the effects
+ * of journal records a checkpoint has not applied yet.
+ *
+ * Each operation mirrors the matching `ChatTranscriptLog` operation, including
+ * the conditions under which it throws, so a writer can refuse a record that
+ * a checkpoint could not apply. A refused record is never journaled; an
+ * accepted one is applied by a checkpoint through the real log.
+ */
 import { createHash } from 'node:crypto';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import { activeRowBytes } from './active-turn';
@@ -5,6 +14,7 @@ import type { DeltaJournalTranscriptEffect } from './format';
 import { ChatDeltaJournalIntegrityError } from './format';
 import type { ActiveRowAnchor } from '../chat-transcript-live-positions';
 
+/** Read access to the transcript files a checkpoint last wrote. */
 export interface TranscriptOverlayBase {
   exists(chatId: string): Promise<boolean>;
   committedMessageState(
@@ -12,6 +22,10 @@ export interface TranscriptOverlayBase {
     message: PersistedChatMessage,
   ): Promise<'absent' | 'identical' | 'different'>;
   hasCommittedMessage(chatId: string, messageId: string): Promise<boolean>;
+  /**
+   * The writers' rule for an open row against a committed row with its id:
+   * the same row, or its final form (CAN-6902).
+   */
   matchesCommitted(
     chatId: string,
     open: PersistedChatMessage,
@@ -23,9 +37,11 @@ export interface TranscriptOverlayBase {
     anchors?: Map<string, ActiveRowAnchor>;
   }>;
   iterate(chatId: string): AsyncIterable<PersistedChatMessage>;
+  /** The transcript revision the chat's log index holds. */
   transcriptRevision(chatId: string): Promise<number>;
 }
 
+/** The rewrite revision a version 2 transaction assigns a replaced log. */
 export function rewriteTranscriptRevision(
   toRevision: number,
   prior: number,
@@ -62,6 +78,7 @@ function survivingAnchors(
   return new Map(Array.from(anchors).filter(([id]) => activeIds.has(id)));
 }
 
+/** Upsert by id: replace in place, append ids the projection lacks. */
 export function upsertActiveMessages(
   active: readonly PersistedChatMessage[],
   messages: readonly PersistedChatMessage[],
@@ -81,6 +98,11 @@ export function upsertActiveMessages(
 }
 
 export class ChatTranscriptOverlay {
+  /**
+   * The serialized size of the rows in `active`, maintained as they change
+   * (see {@link setActive}). The size trigger reads it after every commit,
+   * so it must not cost a pass over a long turn's rows.
+   */
   private activeRowsBytes = 0;
 
   private constructor(
@@ -92,12 +114,28 @@ export class ChatTranscriptOverlay {
     private appended: PersistedChatMessage[],
     private active: PersistedChatMessage[] | undefined,
     private deleted: boolean,
+    /**
+     * The log index's transcript revision once the effects so far are
+     * applied, following `ChatTranscriptLog`: each active write adds one,
+     * an append that finalizes rows adds one, a rewrite sets it.
+     */
     private revision: number,
+    /** The chat's transcript revision in the files the effects apply to. */
     public readonly baseRevision: number,
+    /** Sidecar-owned placement; format-3 effects deliberately carry none. */
     private activeAnchors: Map<string, ActiveRowAnchor>,
+    /**
+     * Ids the files hold no committed row for. The files do not change while
+     * an overlay lives (a checkpoint replaces every overlay), so an active
+     * row is looked up on disk once, not again on every later update.
+     */
     private baseAbsent: Set<string> = new Set(),
   ) {}
 
+  /**
+   * The chat as the files hold it. A missing transcript is an error unless
+   * the effect creates the chat, exactly as a scope transaction requires.
+   */
   public static async open(
     chatId: string,
     base: TranscriptOverlayBase,
@@ -131,6 +169,7 @@ export class ChatTranscriptOverlay {
     );
   }
 
+  /** A chat whose transcript a record deletes; its files need not exist. */
   public static deletedChat(
     chatId: string,
     base: TranscriptOverlayBase,
@@ -177,6 +216,10 @@ export class ChatTranscriptOverlay {
     return this.revision;
   }
 
+  /**
+   * Whether the effects so far change the chat's committed rows, or create
+   * or delete it, rather than only its active projection.
+   */
   public get changesCommittedRows(): boolean {
     return (
       this.deleted ||
@@ -187,6 +230,11 @@ export class ChatTranscriptOverlay {
     );
   }
 
+  /**
+   * The active rows the effects so far leave, when only the active
+   * projection changed: exactly what the active sidecar holds once they are
+   * applied. `undefined` when no effect wrote the active projection.
+   */
   public activeProjection():
     | {
         messages: PersistedChatMessage[];
@@ -203,16 +251,28 @@ export class ChatTranscriptOverlay {
     };
   }
 
+  /** Whether a journaled active projection contains any ordinary parent row. */
   public get hasOrdinaryActiveRows(): boolean {
     if (this.changesCommittedRows || !this.active) return false;
     return this.active.some((message) => !this.activeAnchors.has(message.id));
   }
 
+  /**
+   * The serialized size of the active rows {@link activeProjection} holds,
+   * or 0 when it holds none: what a checkpoint would write to the sidecar.
+   */
   public get activeBytes(): number {
     if (this.changesCommittedRows || !this.active) return 0;
     return this.activeRowsBytes;
   }
 
+  /**
+   * Replace the active rows, keeping {@link activeRowsBytes} equal to their
+   * serialized size. Only rows that enter or leave are measured: a row
+   * object kept from the previous rows keeps its size, so an upsert costs
+   * the rows it changes, not the turn's length. Row identity is what
+   * matters; the rows' ids are unique, so no object appears twice.
+   */
   private setActive(
     next: PersistedChatMessage[],
     anchors: ReadonlyMap<string, ActiveRowAnchor> = this.activeAnchors,
@@ -235,6 +295,7 @@ export class ChatTranscriptOverlay {
     this.activeAnchors = survivingAnchors(next, anchors);
   }
 
+  /** The files' committed state of a row this overlay does not change. */
   private async baseCommittedState(
     message: PersistedChatMessage,
   ): Promise<'absent' | 'identical' | 'different'> {
@@ -286,6 +347,7 @@ export class ChatTranscriptOverlay {
       : this.base.activeMessages(this.chatId);
   }
 
+  /** Committed rows in log order. */
   public async *committed(): AsyncGenerator<PersistedChatMessage> {
     if (this.hasBase)
       for await (const row of this.base.iterate(this.chatId)) {
@@ -302,6 +364,7 @@ export class ChatTranscriptOverlay {
       );
   }
 
+  /** `ChatTranscriptLog.append`. */
   private async append(
     messages: readonly PersistedChatMessage[],
   ): Promise<void> {
@@ -333,6 +396,7 @@ export class ChatTranscriptOverlay {
     this.revision += 1;
   }
 
+  /** `ChatTranscriptLog.writeActive` / `replaceActive`. */
   private async writeActive(
     messages: readonly PersistedChatMessage[],
     allowRemoval: boolean,
@@ -361,6 +425,7 @@ export class ChatTranscriptOverlay {
     this.revision += 1;
   }
 
+  /** `ChatTranscriptLog.replace`, then the mutable suffix. */
   private async replaceRows(
     rows: readonly PersistedChatMessage[],
     activeTailCount: number,
@@ -379,6 +444,11 @@ export class ChatTranscriptOverlay {
       await this.writeActive(mutable, false, anchorsBeforeRewrite);
   }
 
+  /**
+   * The scope transaction's admission checks, against the state before the
+   * record. They are stricter than the log operation only where the active
+   * projection could hold a committed row, which no writer produces.
+   */
   private async admit(effect: DeltaJournalTranscriptEffect): Promise<void> {
     if (
       effect.kind !== 'append' &&
@@ -452,6 +522,12 @@ export class ChatTranscriptOverlay {
       await this.writeActive(mutable, false, anchorsBeforeRewrite);
   }
 
+  /**
+   * Apply one effect, throwing exactly where a checkpoint applying it through
+   * `ChatTranscriptLog` would. Callers apply to a clone and keep it only
+   * once the record is durable. `toRevision` is the record's revision,
+   * which sets the transcript revision of a rewrite.
+   */
   public async apply(
     effect: DeltaJournalTranscriptEffect,
     toRevision: number,
@@ -459,6 +535,7 @@ export class ChatTranscriptOverlay {
     if (effect.chatId !== this.chatId)
       throw new Error('Transcript effect targets another chat');
     if (effect.kind === 'delete') {
+      // Deletion needs no transcript, like `ChatTranscriptLog.remove`.
       this.deleted = true;
       this.activeAnchors = new Map();
       return;

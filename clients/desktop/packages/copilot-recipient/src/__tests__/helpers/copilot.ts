@@ -128,6 +128,7 @@ export function nativeRuntime(
     },
     generation: 1,
     account: options.account ?? account,
+    // The recipient handle drives the real turn over this fixture client.
     runTurn: (turn) =>
       (options.driveTurn ?? runCopilotTurn)({ ...turn, runtime }),
     exited,

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, mkdir, readdir, stat } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { access, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import type { WorktreeRootLookup } from '@canopy/core-runtime/node';
 import type {
@@ -9,6 +9,10 @@ import type {
   GitRepositoryReader,
   GitRepositoryWritePort,
 } from '@canopy/core-runtime/node/git';
+import {
+  createWorktreeRemovalCoordinator,
+  type WorktreeRemovalCoordinator,
+} from '@canopy/core-runtime/node/git/safe-worktree-removal';
 import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
 import type {
@@ -22,10 +26,6 @@ import {
   workspaceRootRepairManifest,
 } from '@canopy/core-runtime/node/workspace/root-files';
 import { nodeWorkspaceRootFiles } from '@canopy/core-runtime/node/workspace/root-files-node';
-import {
-  createWorkspaceRootShelf,
-  type KeptRootFiles,
-} from '@canopy/core-runtime/node/workspace/root-shelf';
 import type {
   HookAction,
   HookOverrides,
@@ -35,18 +35,23 @@ import type {
   CanopyJsonValue,
   CoreWorkspaceSourceRepoInitializeResult,
 } from '@canopy/protocol/canopy-core';
-import { getDefaultWorkspaceClaudeMd } from '@canopy/protocol/workspace-templates';
 import {
   daemonRepairProjectConfig,
   desktopSharedCanopyJsonWriter,
   desktopSharedConfigFileName,
-  desktopSharedConfigFileNames,
   desktopSharedHookNormalizer,
   desktopSharedWorkspaceConfigNormalizer,
 } from './canopy-json-source';
 
 const INITIAL_COMMIT_MESSAGE = 'Initialize project source repo';
 const GIT_TIMEOUT_MS = 30_000;
+const WORKSPACE_ROOT_RESTORE_SKIP = new Set<string>([
+  '.git',
+  '.gitignore',
+  'AGENTS.md',
+  'canopy.json',
+  'CLAUDE.md',
+]);
 
 export interface DaemonSourceRepoInitInputs {
   readonly dataRoot: string;
@@ -54,12 +59,18 @@ export interface DaemonSourceRepoInitInputs {
   readonly brandId: string;
   readonly brandDisplayName?: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
+  readonly envPrefixes?: readonly string[];
+  readonly worktreeRemoval?: WorktreeRemovalCoordinator;
+  /**
+   * Matches Electron main's `pipelineHookBindingsEnabled()`
+   * (`= organizationProjectsAvailable()`). When false, `executionContext`
+   * stays in `canopy.json` and is not split into local overlays.
+   */
   readonly pipelineHookBindingsEnabled: () => boolean;
   readonly git: GitRepositoryReader;
   readonly writes: GitRepositoryWritePort;
   readonly selectGitExecutable: (signal: AbortSignal) => Promise<string>;
   readonly lookupWorktreeRoot: WorktreeRootLookup<string | undefined>;
-  readonly onKeptRootFiles: (files: KeptRootFiles) => void;
   readonly resolveReferenceRepoPath: (
     sourceRepoPath: string,
     environment?: GitChildEnvironment,
@@ -316,6 +327,15 @@ function toCanopyJsonRecord(
 export function createDaemonSourceRepoInitReach(
   inputs: DaemonSourceRepoInitInputs,
 ): W5HostedSourceRepoInitReach {
+  const worktreeRemoval =
+    inputs.worktreeRemoval ??
+    createWorktreeRemovalCoordinator({
+      platform: inputs.platform,
+      env: inputs.environment,
+      ...(inputs.envPrefixes !== undefined
+        ? { envPrefixes: inputs.envPrefixes }
+        : {}),
+    });
   const rootFiles = nodeWorkspaceRootFiles<Record<string, unknown>>(
     {
       configFileName: (root) => desktopSharedConfigFileName(root),
@@ -325,10 +345,6 @@ export function createDaemonSourceRepoInitReach(
     },
     inputs.platform,
   );
-  const rootShelf = createWorkspaceRootShelf({
-    configFileNames: desktopSharedConfigFileNames,
-    onKept: inputs.onKeptRootFiles,
-  });
   const worktreeReaders = createW5RecordImageReaders({
     root: () => join(inputs.dataRoot, 'workspaces'),
     store: { read: readNodeW5File },
@@ -535,11 +551,6 @@ export function createDaemonSourceRepoInitReach(
       const worktrees =
         listRead && listRead.authority === 'ok' ? listRead.worktrees : [];
       if (worktrees.length === 0) return;
-      const defaultInstructions = async (): Promise<string> => {
-        const index = await worktreeReaders.index(() => undefined).read();
-        const entry = index.entries.find(({ id }) => id === workspaceId);
-        return getDefaultWorkspaceClaudeMd(entry?.name ?? workspaceId);
-      };
 
       const failures: string[] = [];
       for (const worktree of worktrees) {
@@ -548,14 +559,9 @@ export function createDaemonSourceRepoInitReach(
           workspaceId,
           worktreeId,
         );
-        if (!worktreeRoot) continue;
+        if (!worktreeRoot || !(await folderExists(worktreeRoot))) continue;
         const branchName = worktree.branchName.trim() || worktreeId;
         try {
-          await rootShelf.returnDaemonShelvedFiles(
-            worktreeRoot,
-            defaultInstructions,
-          );
-          if (!(await folderExists(worktreeRoot))) continue;
           if (await isGitRepoDir(worktreeRoot, context)) {
             const existingIssues = await validateWorkspaceRoot(
               rootFiles,
@@ -584,19 +590,25 @@ export function createDaemonSourceRepoInitReach(
             continue;
           }
 
-          const putBackAfter = async (cause: unknown): Promise<never> => {
-            const reason =
-              cause instanceof Error ? cause : new Error(String(cause));
-            await rootShelf
-              .undoShelveDaemonRoot(worktreeRoot)
-              .catch((error) => {
-                throw new Error(
-                  `${reason.message}. ${error instanceof Error ? error.message : String(error)}`,
-                );
-              });
-            throw reason;
-          };
-          await rootShelf.shelveDaemonRoot(worktreeRoot).catch(putBackAfter);
+          // Shelve non-git root entries, attach worktree, restore entries.
+          const entries = await readdir(worktreeRoot, { withFileTypes: true });
+          let shelvedDir: string | null = null;
+          if (entries.length > 0) {
+            shelvedDir = join(
+              dirname(worktreeRoot),
+              `.${basename(worktreeRoot)}-root-repair`,
+            );
+            await rm(shelvedDir, { recursive: true, force: true });
+            await mkdir(shelvedDir, { recursive: true });
+            for (const entry of entries) {
+              await rename(
+                join(worktreeRoot, entry.name),
+                join(shelvedDir, entry.name),
+              );
+            }
+          }
+          await rm(worktreeRoot, { recursive: true, force: true });
+
           try {
             const addResult = await inputs.writes.run(
               {
@@ -611,6 +623,7 @@ export function createDaemonSourceRepoInitReach(
               new AbortController().signal,
             );
             if (addResult.exitCode !== 0) {
+              // Retry checking out existing branch when creation collided.
               const retryExisting = await inputs.writes.run(
                 {
                   kind: 'worktree-add',
@@ -628,13 +641,58 @@ export function createDaemonSourceRepoInitReach(
                   `Failed to attach root worktree for branch ${branchName}`,
                 );
             }
+            if (shelvedDir && (await folderExists(shelvedDir))) {
+              const shelved = await readdir(shelvedDir, {
+                withFileTypes: true,
+              });
+              for (const entry of shelved) {
+                if (WORKSPACE_ROOT_RESTORE_SKIP.has(entry.name)) continue;
+                const target = join(worktreeRoot, entry.name);
+                if (await folderExists(target)) continue;
+                await rename(join(shelvedDir, entry.name), target);
+              }
+              await rm(shelvedDir, { recursive: true, force: true });
+            }
           } catch (error) {
-            await putBackAfter(error);
+            if (await folderExists(worktreeRoot)) {
+              await worktreeRemoval
+                .removeWorktreeCheckout({
+                  repoPath: referenceRepoPath,
+                  checkoutPath: worktreeRoot,
+                  parentSignal: context.signal,
+                  fallbackRemoveOnFailure: true,
+                  runWorktreeRemove: (repo, target, signal) =>
+                    inputs.writes.run(
+                      { kind: 'worktree-remove', path: target },
+                      repo,
+                      context.execution?.childEnvironment,
+                      signal,
+                    ),
+                  pruneWorktrees: (repo, signal) =>
+                    inputs.writes.run(
+                      { kind: 'worktree-prune' },
+                      repo,
+                      context.execution?.childEnvironment,
+                      signal,
+                    ),
+                })
+                .catch(() => undefined);
+            }
+            if (shelvedDir && (await folderExists(shelvedDir))) {
+              await mkdir(worktreeRoot, { recursive: true });
+              const shelved = await readdir(shelvedDir, {
+                withFileTypes: true,
+              });
+              for (const entry of shelved) {
+                await rename(
+                  join(shelvedDir, entry.name),
+                  join(worktreeRoot, entry.name),
+                );
+              }
+              await rm(shelvedDir, { recursive: true, force: true });
+            }
+            throw error;
           }
-          await rootShelf.returnDaemonShelvedFiles(
-            worktreeRoot,
-            defaultInstructions,
-          );
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           failures.push(`${worktreeId}: ${detail}`);

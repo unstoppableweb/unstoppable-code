@@ -41,6 +41,15 @@ import {
 } from './electron-daemon-access';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
+/*
+ * `core.hookConfig.*` over `core-daemon` (CAN-9909 / CAN-3166): sources.list,
+ * list, paused.get, save, delete, pause.change and pause.set route to the
+ * daemon where `DAEMON_HOOK_CONFIG_PLATFORMS` selects it, with no local
+ * fallback on daemon error. CAN-5771 supplies the owner credential to every
+ * desktop spawn, including Windows.
+ */
+
+/** Platforms routing hooks config to core-daemon with the launch owner proof. */
 export const DAEMON_HOOK_CONFIG_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -57,6 +66,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
+/** True when `platform` is enabled in `DAEMON_HOOK_CONFIG_PLATFORMS`. */
 export function isDaemonHooksConfigPlatformSelected(
   platform: PlatformOperatingSystem | null = hostPlatform(),
 ): boolean {
@@ -69,7 +79,10 @@ export type HooksConfigDaemonClient = Pick<
 >;
 
 export interface DaemonHooksConfigRouteOptions {
+  /** Acquires a connected daemon client for a hooks-config query or instruction. */
   readonly connect: () => Promise<HooksConfigDaemonClient>;
+  /** Test-only override; production reads `hostPlatformOperatingSystem()`. */
+  readonly platform?: () => PlatformOperatingSystem | null;
 }
 
 export interface DaemonHooksConfigRoute {
@@ -152,10 +165,18 @@ function attachDaemonFailure<T extends Error>(
       enumerable: false,
       configurable: true,
     });
-  } catch {}
+  } catch {
+    // Keep the marked error if `cause` cannot be defined.
+  }
   return rebuilt;
 }
 
+/**
+ * Unwraps a daemon hooks-config error into the legacy error contract expected
+ * by desktop IPC handlers, Portal, and App Advisor callers while preserving
+ * the daemon's typed payload, retry directive, and diagnostic reference for
+ * `readIpcOperationFailure` / `readIpcOperationDiagnostic`.
+ */
 export function unwrapHookConfigError(
   error: unknown,
   options?: { readonly mapNotFoundToRemoteControl?: boolean },
@@ -189,6 +210,8 @@ export function unwrapHookConfigError(
         error,
       );
     }
+    // Preserve unmapped typed daemon errors (e.g. revisionConflict,
+    // idempotencyKeyReused, unavailable) intact so IPC retains code & retry.
     throw error;
   }
   if (
@@ -201,6 +224,7 @@ export function unwrapHookConfigError(
   throw error;
 }
 
+/** Strips undefined entries from a HookInputMap so it matches the wire schema. */
 export function definedHookEntries(
   hooks: HookInputMap,
 ): Record<string, unknown> {
@@ -211,6 +235,7 @@ export function definedHookEntries(
   return result;
 }
 
+/** Builds validated `core.hookConfig.save` params from desktop hook inputs. */
 export function buildHookConfigSaveParams(input: {
   readonly workspaceId: string;
   readonly target:
@@ -258,7 +283,11 @@ export function createDaemonHooksConfigRoute(
   options: DaemonHooksConfigRouteOptions,
 ): DaemonHooksConfigRoute {
   const connect = (): Promise<HooksConfigDaemonClient> => {
-    if (!isDaemonHooksConfigPlatformSelected()) {
+    if (
+      !isDaemonHooksConfigPlatformSelected(
+        options.platform ? options.platform() : hostPlatform(),
+      )
+    ) {
       throw new CanopyClientError({
         kind: 'capability_unavailable',
         message: 'Hooks configuration is unavailable on this platform.',
@@ -339,6 +368,19 @@ const defaultRoute: DaemonHooksConfigRoute = createDaemonHooksConfigRoute({
   connect: connectDefault,
 });
 
+let activeRoute: DaemonHooksConfigRoute | null = null;
+
+/** Returns the active hooks-config daemon route (or the default production route). */
 export function getDaemonHooksConfigRoute(): DaemonHooksConfigRoute {
-  return defaultRoute;
+  return activeRoute ?? defaultRoute;
+}
+
+/** Registers a test or custom hooks-config route; returns an unregister callback. */
+export function registerDaemonHooksConfigRoute(
+  route: DaemonHooksConfigRoute,
+): () => void {
+  activeRoute = route;
+  return (): void => {
+    if (activeRoute === route) activeRoute = null;
+  };
 }

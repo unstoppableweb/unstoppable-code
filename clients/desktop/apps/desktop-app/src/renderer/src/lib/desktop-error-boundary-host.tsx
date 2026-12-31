@@ -20,6 +20,7 @@ interface DesktopErrorBoundaryScope {
   readonly consoleMessage: string;
 }
 
+/** Invoke synchronously, propagating a failed attempt as a rejected promise. */
 function attemptReport(report: () => unknown): Promise<unknown> {
   try {
     return Promise.resolve(report());
@@ -32,9 +33,12 @@ function attemptReport(report: () => unknown): Promise<unknown> {
   }
 }
 
+/** Auxiliary sinks must not cost the failure its one canonical record. */
 function isolated(surface: AppErrorSurface, report: () => void): void {
   void Promise.allSettled([attemptReport(report)]).then(([result]) => {
     if (result?.status === 'rejected') {
+      // A failed sink gets one reporting attempt, separately from the original
+      // failure. Its settlement is consumed without recursively reporting it.
       void Promise.allSettled([
         attemptReport(() => reportClientAppError(result.reason, { surface })),
       ]);

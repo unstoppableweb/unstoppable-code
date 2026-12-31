@@ -2,6 +2,7 @@ import { appendFile, mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { redactSecrets } from '@canopy/execution-engine/lib/redaction';
 import { writeFileAtomically } from '../lib/atomic-file';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getSkillSuggestionFingerprintsFilePath } from '../lib/paths';
 import {
   MAX_PROMPT_EXCERPT_CHARS,
@@ -15,9 +16,15 @@ import {
   type TurnFingerprint,
 } from '@canopy/core-runtime/node/catalog/skill-suggestions/fingerprint-ids';
 
+/**
+ * Rebuildable, append-only request fingerprints for repeat-task skill
+ * suggestions (CAN-385). Main is the only writer. Rows are compacted at scan
+ * time; losing the file only means repeats are counted again from scratch.
+ */
 export const FINGERPRINT_RETENTION_MS = 60 * 24 * 60 * 60 * 1000;
 export const FINGERPRINT_TURN_ROW_CAP = 2000;
 
+// Moved to core-runtime (CAN-9911): core-daemon matches and purges by them.
 export {
   chainMatchId,
   localDay,
@@ -30,6 +37,7 @@ export {
   type TurnFingerprint,
 } from '@canopy/core-runtime/node/catalog/skill-suggestions/fingerprint-ids';
 export function prepareExcerpt(text: string): string {
+  // Redact before cutting, so a secret crossing the cap is still matched.
   return redactSecrets(text.slice(0, MAX_PROMPT_INPUT_CHARS)).slice(
     0,
     MAX_PROMPT_EXCERPT_CHARS,
@@ -112,6 +120,10 @@ export function parseFingerprintRow(value: unknown): FingerprintRow | null {
   return null;
 }
 
+/**
+ * Parses JSONL, skipping corrupt lines. Turn rows keep their first copy per
+ * `(chatId, userMessageId)`; chain rows keep their latest copy per chat.
+ */
 export function parseFingerprintLines(text: string): FingerprintRow[] {
   const turns = new Map<string, TurnFingerprint>();
   const chains = new Map<string, ChatChainFingerprint>();
@@ -135,30 +147,24 @@ export function parseFingerprintLines(text: string): FingerprintRow[] {
   return [...Array.from(turns.values()), ...Array.from(chains.values())];
 }
 
-export interface RetainedChats {
-  chatIds: ReadonlySet<string>;
-  unlistedProjectIds: ReadonlySet<string>;
-}
-
 export interface CompactionOptions {
   now: number;
-  retainedChats?: RetainedChats | null;
+  /** Chats that still exist; rows for other chats are pruned. */
+  liveChatIds?: ReadonlySet<string> | null;
+  /** Workspaces that still exist; rows for other workspaces are pruned. */
   liveProjectIds?: ReadonlySet<string> | null;
 }
 
+/** Retention: 60 days, 2,000 newest turn rows; chain rows follow their chat. */
 export function compactRows(
   rows: readonly FingerprintRow[],
   options: CompactionOptions,
 ): FingerprintRow[] {
   const cutoff = options.now - FINGERPRINT_RETENTION_MS;
-  const retained = options.retainedChats ?? null;
+  const live = options.liveChatIds ?? null;
   const projects = options.liveProjectIds ?? null;
   const exists = (row: FingerprintRow): boolean =>
-    (retained === null ||
-      retained.unlistedProjectIds.has(row.projectId) ||
-      retained.chatIds.has(row.chatId) ||
-      (row.kind === 'turn' ? row.createdAt : row.lastActivityAt) >=
-        options.now) &&
+    (live === null || live.has(row.chatId)) &&
     (projects === null || projects.has(row.projectId));
   const turns = rows
     .filter(
@@ -185,7 +191,12 @@ function serializeRows(rows: readonly FingerprintRow[]): string {
 
 export class FingerprintStore {
   private chain: Promise<unknown> = Promise.resolve();
+  /** Turn keys already on disk, loaded once; avoids re-reading per append. */
   private knownTurnKeys: Set<string> | null = null;
+
+  constructor(
+    private readonly path: () => string = getSkillSuggestionFingerprintsFilePath,
+  ) {}
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const pending = this.chain.then(operation, operation);
@@ -195,7 +206,7 @@ export class FingerprintStore {
 
   private async readText(): Promise<string> {
     try {
-      return await readFile(getSkillSuggestionFingerprintsFilePath(), 'utf8');
+      return await readFile(this.path(), 'utf8');
     } catch (error) {
       if (isRecord(error) && error.code === 'ENOENT') return '';
       throw error;
@@ -212,11 +223,14 @@ export class FingerprintStore {
     return keys;
   }
 
+  /** Appends rows, skipping turn rows already recorded. Returns rows written. */
   append(rows: readonly FingerprintRow[]): Promise<number> {
     return this.enqueue(async () => {
       if (rows.length === 0) return 0;
       const known = await this.loadKnownTurnKeys();
       const fresh: FingerprintRow[] = [];
+      // Keys are remembered only once the write succeeds, so a failed append
+      // can be retried.
       const freshKeys = new Set<string>();
       for (const row of rows) {
         if (row.kind === 'turn') {
@@ -232,7 +246,7 @@ export class FingerprintStore {
         }
       }
       if (fresh.length === 0) return 0;
-      const path = getSkillSuggestionFingerprintsFilePath();
+      const path = this.path();
       await mkdir(dirname(path), { recursive: true });
       await appendFile(path, serializeRows(fresh), {
         encoding: 'utf8',
@@ -249,6 +263,7 @@ export class FingerprintStore {
     );
   }
 
+  /** Rewrites the file through a temporary file and rename. */
   compact(options: CompactionOptions): Promise<FingerprintRow[]> {
     return this.enqueue(async () => {
       const rows = parseFingerprintLines(await this.readText());
@@ -258,6 +273,7 @@ export class FingerprintStore {
     });
   }
 
+  /** Drops a deleted workspace's rows and its private partition. */
   purgeWorkspace(workspaceId: string): Promise<number> {
     return this.enqueue(async () => {
       const rows = parseFingerprintLines(await this.readText());
@@ -273,15 +289,16 @@ export class FingerprintStore {
     });
   }
 
+  /** Deletes every fingerprint (the preference was turned off). */
   clear(): Promise<void> {
     return this.enqueue(async () => {
       this.knownTurnKeys = new Set();
-      await rm(getSkillSuggestionFingerprintsFilePath(), { force: true });
+      await rm(this.path(), { force: true });
     });
   }
 
   private async rewrite(rows: readonly FingerprintRow[]): Promise<void> {
-    const path = getSkillSuggestionFingerprintsFilePath();
+    const path = this.path();
     await mkdir(dirname(path), { recursive: true });
     if (rows.length === 0) {
       await rm(path, { force: true });
@@ -301,4 +318,13 @@ let defaultStore: FingerprintStore | null = null;
 export function getFingerprintStore(): FingerprintStore {
   defaultStore ??= new FingerprintStore();
   return defaultStore;
+}
+
+export function logFingerprintFailureOnce(): (error: unknown) => void {
+  let logged = false;
+  return (error) => {
+    if (logged) return;
+    logged = true;
+    logMainProcessWarn('[skill-suggestions] fingerprint write failed', error);
+  };
 }

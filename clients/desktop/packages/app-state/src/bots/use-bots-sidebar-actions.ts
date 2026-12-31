@@ -12,28 +12,66 @@ import type {
   BotRecord,
 } from '@canopy/protocol/canopy-core/core';
 
+/** The longest a row waits for its acknowledged revision after a write. */
 export const BOTS_PENDING_FALLBACK_MS = 5_000;
 
 export interface BotsSidebarActionsOptions {
+  /** A write was refused or failed; the host says why. */
   readonly onWriteFailed?: (reason: BotsWriteFailureReason) => void;
+  /** A write succeeded, so the host can clear an earlier failure. */
   readonly onWriteSucceeded?: () => void;
+  /**
+   * Archive from a row menu (BOTS-56): the host shows the confirmation and
+   * the progress where it can. Omitted, rows offer no Archive.
+   */
   readonly onArchive?: (bot: BotRecord) => void;
 }
 
+/**
+ * The person's sidebar placement of a Bot (BOTS-08). `writable` is false
+ * while the snapshot is not writable or the host offers no placement writes;
+ * shared UI then renders read-only and every action is a no-op.
+ */
 export interface BotsSidebarActions {
   readonly writable: boolean;
+  /**
+   * Whether the host serves the person's placement writes
+   * (`BotsClient.servesPlacement`): Pin to top, Pin to project, Hide from
+   * sidebar and Hidden Bots. Shared UI omits those controls when false;
+   * Settings and Archive follow `writable` and the host's own props.
+   */
   readonly placementWritable: boolean;
   readonly setPinnedToTop: (bot: BotRecord, next: boolean) => void;
+  /**
+   * Hide from sidebar: hides the Bot's Bots section row only. The Bot keeps
+   * running and is never deleted or archived; Archive is `archive`.
+   */
   readonly hideFromSidebar: (bot: BotRecord) => void;
+  /**
+   * Archive (BOTS-56), which stops all of a custom Bot's activity first;
+   * `null` when the host offers none here.
+   */
   readonly archive: ((bot: BotRecord) => void) | null;
+  /** Lists a hidden Bot in the Bots section again (Hidden Bots). */
   readonly showInSidebar: (bot: BotRecord, next: boolean) => void;
+  /** Pins the Bot to a project, or unpins it, keeping other pins in order. */
   readonly togglePin: (bot: BotRecord, projectId: string) => void;
   readonly unpinFromProject: (bot: BotRecord, projectId: string) => void;
+  /** Bots with a write in flight; their write controls are disabled. */
   readonly pendingBotIds: ReadonlySet<string>;
 }
 
 type KeyedWrite = (idempotencyKey: string) => Promise<BotsWriteResult>;
 
+/**
+ * Sidebar placement writes through the host's Bot registry
+ * (`core.bots.placement.update` and `.pins.set`). One write per Bot at a
+ * time: a second action on a pending Bot is ignored. Each action makes one
+ * idempotency key and replays it once when the outcome is unknown
+ * (`offline`). After a success the row stays pending until the snapshot
+ * holds the acknowledged revision (or a fallback passes), so the next action
+ * never sends the old revision. Never writes locally.
+ */
 export function useBotsSidebarActions(
   bots: BotsClient | undefined,
   snapshot: BotsSnapshot,
@@ -83,6 +121,8 @@ export function useBotsSidebarActions(
     };
   }, []);
 
+  // Release a row once the snapshot shows its acknowledged revision, or the
+  // Bot is gone, or Bots became unavailable.
   useEffect(() => {
     for (const [botId, revision] of [...awaiting.current]) {
       if (snapshot.status !== 'ready') {

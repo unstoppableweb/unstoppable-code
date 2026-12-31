@@ -1,13 +1,5 @@
 import { SourceLayerSurface } from '@canopy/ui-shared/components';
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type JSX,
-  type ReactNode,
-} from 'react';
-import { useStoreWithEqualityFn } from 'zustand/traditional';
+import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import {
   ScriptsSectionBody,
   ScriptOutputModal as SharedScriptOutputModal,
@@ -62,44 +54,21 @@ import {
   hasActiveWorkspaceLifecycleRun,
   isScriptRunActive,
   useScriptsStore,
+  type ScriptRunState,
 } from '@/stores/scriptsStore';
-import { sameRunsApartFromOutput } from '@/lib/run-output-equality';
 import { useWorktreeEffective } from '@/hooks/useWorktreeEffective';
 
-const NO_OUTPUT_LINES: readonly string[] = [];
-
-function LiveScriptOutput({
-  worktreeKey,
-  scriptKey,
-  renderLines,
-}: {
-  worktreeKey: string;
-  scriptKey: string;
-  renderLines: (lines: readonly string[]) => ReactNode;
-}): JSX.Element {
-  const lines = useScriptsStore(
-    (state) =>
-      state.runs[worktreeKey]?.[scriptKey]?.outputLines ?? NO_OUTPUT_LINES,
-  );
-  return <>{renderLines(lines)}</>;
-}
-
 function ScriptOutputModal({
-  scriptKey,
+  run,
   context,
   onClose,
   onStop,
 }: {
-  scriptKey: string;
+  run: ScriptRunState;
   context: DevServerOpenContext;
   onClose: () => void;
   onStop?: () => void;
-}): JSX.Element | null {
-  const run = useScriptsStore(
-    (state) =>
-      state.runs[`${context.projectId}/${context.worktreeId}`]?.[scriptKey],
-  );
-  if (!run) return null;
+}): JSX.Element {
   return (
     <SharedScriptOutputModal
       run={run}
@@ -407,10 +376,8 @@ export function useScriptsHeaderChrome({
   const applied = useProjectsStore(
     (state) => state.appliedProjectWorktreeScripts,
   );
-  const running = useScriptsStore((state) =>
-    Object.values(state.runs[`${projectId}/${worktreeId}`] ?? {}).some((run) =>
-      isScriptRunActive(run.status),
-    ),
+  const runs = useScriptsStore(
+    (state) => state.runs[`${projectId}/${worktreeId}`],
   );
   const historyError = useScriptsStore(
     (state) => state.historyErrors[`${projectId}/${worktreeId}`],
@@ -418,6 +385,9 @@ export function useScriptsHeaderChrome({
   const count = project
     ? buildScriptEntries(project, worktreeId, applied).length
     : 0;
+  const running = runs
+    ? Object.values(runs).some((run) => isScriptRunActive(run.status))
+    : false;
   return {
     subtitle: count > 0 ? `${count} configured` : 'None configured',
     collapsedIconColor:
@@ -485,11 +455,7 @@ export function useScriptsSectionHostModel({
     (state) => state.appliedProjectWorktreeScripts,
   );
   const worktreeKey = `${projectId}/${worktreeId}`;
-  const scriptRuns = useStoreWithEqualityFn(
-    useScriptsStore,
-    (state) => state.runs[worktreeKey],
-    sameRunsApartFromOutput,
-  );
+  const scriptRuns = useScriptsStore((state) => state.runs[worktreeKey]);
   const historyError = useScriptsStore(
     (state) => state.historyErrors[worktreeKey],
   );
@@ -513,6 +479,8 @@ export function useScriptsSectionHostModel({
     setLifecycleInfo(null);
   }, [worktreeKey]);
 
+  // Memoized so WorkspaceLifecycleInfoModal's data-loading effect (keyed on
+  // entriesByKey identity) does not refetch IPC on unrelated parent renders.
   const entries = useMemo(
     () => (project ? buildScriptEntries(project, worktreeId, applied) : []),
     [project, worktreeId, applied],
@@ -557,12 +525,14 @@ export function useScriptsSectionHostModel({
       ...(run.lostFrom && { lostFrom: run.lostFrom }),
     };
   }
+  /** The persisted run a Stop or Remove names, as the store last read it. */
   const persistedRun = (scriptKey: string): ScriptRunTarget => {
     const executionId = runs[scriptKey]?.executionId;
     if (executionId === undefined)
       throw new Error('This run changed. Refresh the list and try again.');
     return { projectId, worktreeId, scriptKey, executionId };
   };
+  /** Records the persisted run `target` names as lost: its process is gone. */
   const settleLost = (target: ScriptRunTarget): void =>
     settlePersistedRun(
       projectId,
@@ -593,11 +563,13 @@ export function useScriptsSectionHostModel({
         members,
         () => settleLost(target),
       );
+      // The whole group is gone: the run is recorded lost.
       if (result.outcome === 'stopped') settleLost(target);
       return result;
     };
   const removeRun = async (scriptKey: string): Promise<void> => {
     const target = persistedRun(scriptKey);
+    // False: the key's latest run is another one now, so this one is gone.
     await clearScriptRun(target);
     settlePersistedRun(
       projectId,
@@ -709,21 +681,17 @@ export function useScriptsSectionHostModel({
         />
       ) : null;
     },
-    renderOutputModal: (run, onClose, onStop): JSX.Element => (
-      <ScriptOutputModal
-        scriptKey={run.scriptKey}
-        context={{ projectId, worktreeId }}
-        onClose={onClose}
-        onStop={onStop}
-      />
-    ),
-    renderLiveOutput: (scriptKey, renderLines): JSX.Element => (
-      <LiveScriptOutput
-        worktreeKey={worktreeKey}
-        scriptKey={scriptKey}
-        renderLines={renderLines}
-      />
-    ),
+    renderOutputModal: (run, onClose, onStop): JSX.Element | null => {
+      const sourceRun = runs[run.scriptKey];
+      return sourceRun ? (
+        <ScriptOutputModal
+          run={sourceRun}
+          context={{ projectId, worktreeId }}
+          onClose={onClose}
+          onStop={onStop}
+        />
+      ) : null;
+    },
     supplementaryContent: (
       <>
         {historyError !== undefined && (
@@ -738,6 +706,8 @@ export function useScriptsSectionHostModel({
             historyError.error.code ===
               'external.background_service_unavailable'
               ? {
+                  // The catalog's fix_first hides onRetry's Try again here, so
+                  // this one applies the operation's retry advice itself.
                   ...(refusesTryAgain(historyError.error)
                     ? {}
                     : {

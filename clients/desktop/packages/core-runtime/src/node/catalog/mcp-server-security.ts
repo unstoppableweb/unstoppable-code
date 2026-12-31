@@ -1,10 +1,6 @@
 import {
-  hasMcpServerVaultSlots,
   isMcpServerCommandAllowed,
-  isMcpServerVaultSlot,
   mcpServerCommandRefusal,
-  NO_MCP_SERVER_VAULT_SLOTS,
-  type McpServerVaultSlots,
   type McpOAuthConfigData,
   type McpServerConfigData,
   type McpServerData,
@@ -15,6 +11,12 @@ import { storedSecretRef } from '../execution-secrets/stored-secret-ref';
 
 export const SAFE_MCP_SERVER_ID_RE = /^[a-f0-9-]+$/;
 
+/**
+ * Whether a device index row is listed: a row whose id no server file can
+ * have always is, any other only while `server-<id>.json` is among
+ * `definitionNames` (the server directory's entries, lowercased). Shared by
+ * `index.list` and the plugin catalog so the two pickers agree (CAN-10371).
+ */
 export function mcpIndexRowHasDefinition(
   id: string,
   definitionNames: ReadonlySet<string>,
@@ -205,6 +207,10 @@ export function validateMcpOAuthDefinition(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Stored-secret projection & resolution (CAN-4411 F4 — exact parity with main)
+// ---------------------------------------------------------------------------
+
 export interface McpStoredSecretValue {
   kind: 'stored-secret';
   ref: string;
@@ -244,9 +250,8 @@ function toStoredSecretValue(
   serverId: string,
   slot: string,
   value: string,
-  marked: McpServerVaultSlots = NO_MCP_SERVER_VAULT_SLOTS,
 ): McpSecretValueInput {
-  if (value.length === 0 && !isMcpServerVaultSlot(marked, slot)) return '';
+  if (value.length === 0) return '';
   return {
     kind: 'stored-secret',
     ref: storedSecretRef('mcp.server', serverId, slot),
@@ -292,6 +297,7 @@ function configDestination<S>(
     : httpDestination(definition);
 }
 
+/** The OAuth client secret's slot; it stays with the OAuth client and is never an execution secret (CAN-4125). */
 export const MCP_OAUTH_CLIENT_SECRET_SLOT = 'definition/oauth/clientSecret';
 
 const SECRET_SLOTS = {
@@ -317,7 +323,6 @@ function mapRecord<A, B>(
 function projectMcpServerOAuthView(
   id: string,
   oauth: McpOAuthConfigData,
-  marked: McpServerVaultSlots,
 ): NonNullable<McpServerDefinitionView['oauth']> {
   return {
     ...(oauth.clientId !== undefined ? { clientId: oauth.clientId } : {}),
@@ -327,7 +332,6 @@ function projectMcpServerOAuthView(
             id,
             SECRET_SLOTS.clientSecret,
             oauth.clientSecret,
-            marked,
           ),
         }
       : {}),
@@ -374,15 +378,17 @@ function projectMcpServerCuratedView(
 
 export function projectMcpServerDataView(
   server: McpServerData,
-  marked: McpServerVaultSlots = NO_MCP_SERVER_VAULT_SLOTS,
 ): McpServerDataView {
   const id = server.definition.id;
   const project = (slot: string, value: string): McpSecretValueInput =>
-    toStoredSecretValue(id, slot, value, marked);
+    toStoredSecretValue(id, slot, value);
   const { definition } = server;
   const headers = mapRecord(definition.headers, (name, value) =>
     project(SECRET_SLOTS.header(name), value),
   );
+  // Names and descriptions are truncated to the save bounds, as the index list
+  // does, so a view saves back; every other value is served whole under the
+  // stored reply bounds (CAN-10371).
   const projectedDefinition: McpServerDefinitionView = {
     id: definition.id,
     name: definition.name.slice(0, 512),
@@ -395,7 +401,7 @@ export function projectMcpServerDataView(
     ...(definition.url !== undefined ? { url: definition.url } : {}),
     ...(headers !== undefined ? { headers } : {}),
     ...(definition.oauth !== undefined
-      ? { oauth: projectMcpServerOAuthView(id, definition.oauth, marked) }
+      ? { oauth: projectMcpServerOAuthView(id, definition.oauth) }
       : {}),
     ...(definition.curated !== undefined
       ? { curated: projectMcpServerCuratedView(definition.curated) }
@@ -436,28 +442,14 @@ export function projectMcpServerDataView(
   };
 }
 
-export function projectMcpServerFileView(
-  file: {
-    version: 1;
-    server: McpServerData;
-  },
-  marked: McpServerVaultSlots = NO_MCP_SERVER_VAULT_SLOTS,
-): CatalogMcpServerFileView {
+export function projectMcpServerFileView(file: {
+  version: 1;
+  server: McpServerData;
+}): CatalogMcpServerFileView {
   return {
     version: file.version,
-    server: projectMcpServerDataView(file.server, marked),
+    server: projectMcpServerDataView(file.server),
   };
-}
-
-export function mcpServerConfigHasAuthToken(
-  config: Pick<McpServerConfigData, 'id' | 'authToken'>,
-  marked: McpServerVaultSlots,
-): boolean {
-  if (config.authToken === undefined) return false;
-  return (
-    config.authToken.length > 0 ||
-    isMcpServerVaultSlot(marked, SECRET_SLOTS.authToken(config.id))
-  );
 }
 
 interface StoredSecretSlot {
@@ -466,203 +458,83 @@ interface StoredSecretSlot {
   destination: string;
 }
 
-export interface McpServerLazySecretSlot {
-  readonly slot: string;
-  readonly value: string;
-  readonly destination: () => string;
-}
-
-function cachedDestination(encode: () => string): () => string {
-  let destination: string | undefined;
-  return () => (destination ??= encode());
-}
-
-export function* mcpServerStoredSecretSlotsLazy(
-  server: McpServerData,
-): Generator<McpServerLazySecretSlot> {
+function collectStoredSlots(server: McpServerData): StoredSecretSlot[] {
   const { definition } = server;
-  const http = cachedDestination(() => httpDestination(definition));
+  const result: StoredSecretSlot[] = [];
+  const http = httpDestination(definition);
   for (const [name, value] of Object.entries(definition.headers ?? {})) {
-    yield { slot: SECRET_SLOTS.header(name), value, destination: http };
+    result.push({ slot: SECRET_SLOTS.header(name), value, destination: http });
   }
   if (definition.oauth?.clientSecret !== undefined) {
-    yield {
+    result.push({
       slot: SECRET_SLOTS.clientSecret,
       value: definition.oauth.clientSecret,
       destination: http,
-    };
+    });
   }
   for (const config of server.configs) {
-    const destination = cachedDestination(() =>
-      configDestination(definition, config),
-    );
+    const destination = configDestination(definition, config);
     for (const [key, value] of Object.entries(config.envVars ?? {})) {
-      yield { slot: SECRET_SLOTS.envVar(config.id, key), value, destination };
+      result.push({
+        slot: SECRET_SLOTS.envVar(config.id, key),
+        value,
+        destination,
+      });
     }
     for (const [name, value] of Object.entries(config.extraHeaders ?? {})) {
-      yield {
+      result.push({
         slot: SECRET_SLOTS.extraHeader(config.id, name),
         value,
         destination,
-      };
+      });
     }
     if (config.authToken !== undefined) {
-      yield {
+      result.push({
         slot: SECRET_SLOTS.authToken(config.id),
         value: config.authToken,
         destination,
-      };
+      });
     }
   }
+  return result;
 }
 
-function collectStoredSlots(server: McpServerData): StoredSecretSlot[] {
-  return Array.from(
-    mcpServerStoredSecretSlotsLazy(server),
-    ({ slot, value, destination }) => ({
-      slot,
-      value,
-      destination: destination(),
-    }),
-  );
-}
-
+/** One stored-secret slot, with the destination a saved reference is bound to. */
 export interface McpServerStoredSecretSlot {
   readonly slot: string;
   readonly value: string;
   readonly destination: string;
 }
 
+/**
+ * Every stored-secret slot the server holds, with its value, as main's
+ * `mcpServerStoredSecretSlots`, and the destination the save resolver checks.
+ */
 export function mcpServerStoredSecretSlots(
   server: McpServerData,
 ): readonly McpServerStoredSecretSlot[] {
   return collectStoredSlots(server);
 }
 
-export function mcpServerHasUnfilledVaultSlot(
-  server: McpServerData,
-  marked: McpServerVaultSlots,
-): boolean {
-  if (!hasMcpServerVaultSlots(marked)) return false;
-  for (const { slot, value } of mcpServerStoredSecretSlotsLazy(server))
-    if (value.length === 0 && isMcpServerVaultSlot(marked, slot)) return true;
-  return false;
-}
-
-export function mapMcpServerStoredSecretValues(
-  server: McpServerData,
-  map: (slot: McpServerStoredSecretSlot) => string,
-): McpServerData {
-  const { definition } = server;
-  const http = httpDestination(definition);
-  const headers = mapRecord(definition.headers, (name, value) =>
-    map({ slot: SECRET_SLOTS.header(name), value, destination: http }),
-  );
-  const { oauth } = definition;
-  return {
-    definition: {
-      ...definition,
-      ...(headers !== undefined ? { headers } : {}),
-      ...(oauth?.clientSecret !== undefined
-        ? {
-            oauth: {
-              ...oauth,
-              clientSecret: map({
-                slot: SECRET_SLOTS.clientSecret,
-                value: oauth.clientSecret,
-                destination: http,
-              }),
-            },
-          }
-        : {}),
-    },
-    configs: server.configs.map((config) => {
-      const destination = configDestination(definition, config);
-      const { authToken } = config;
-      return {
-        ...config,
-        envVars:
-          mapRecord(config.envVars, (key, value) =>
-            map({
-              slot: SECRET_SLOTS.envVar(config.id, key),
-              value,
-              destination,
-            }),
-          ) ?? {},
-        extraHeaders:
-          mapRecord(config.extraHeaders, (name, value) =>
-            map({
-              slot: SECRET_SLOTS.extraHeader(config.id, name),
-              value,
-              destination,
-            }),
-          ) ?? {},
-        ...(authToken !== undefined
-          ? {
-              authToken: map({
-                slot: SECRET_SLOTS.authToken(config.id),
-                value: authToken,
-                destination,
-              }),
-            }
-          : {}),
-      };
-    }),
-  };
-}
-
-export function mcpServerFileKeptSlots(
-  server: McpServerData,
-): ReadonlySet<string> {
-  const kept = new Set<string>();
-  for (const config of server.configs)
-    for (const key of Object.keys(config.envVars ?? {}))
-      kept.add(SECRET_SLOTS.envVar(config.id, key));
-  return kept;
-}
-
-export function mcpServerRedactedForRevision(
-  server: McpServerData,
-): McpServerData {
-  return mapMcpServerStoredSecretValues(server, () => '');
-}
-
-export interface McpStoredSecretVaultResolution {
-  readonly marked: McpServerVaultSlots;
-  readonly carried?: Set<string>;
-}
-
-const STRIPPED_SECRET_UNAVAILABLE =
-  "A saved secret couldn't be read. Re-enter it, then save again.";
-
 export function resolveMcpServerSecretInputs(
   serverId: string,
   next: McpServerDataView,
   current: McpServerData | undefined,
-  vault?: McpStoredSecretVaultResolution,
 ): McpServerData {
   if (!Array.isArray(next.configs)) {
     throw new Error('Invalid server: configs must be an array');
   }
   const byRef = new Map<string, StoredSecretSlot>();
-  const stripped = new Map<string, StoredSecretSlot>();
   if (current) {
     for (const stored of collectStoredSlots(current)) {
-      const ref = storedSecretRef('mcp.server', serverId, stored.slot);
       if (stored.value.length > 0) {
-        byRef.set(ref, stored);
-      } else if (
-        vault !== undefined &&
-        isMcpServerVaultSlot(vault.marked, stored.slot)
-      ) {
-        stripped.set(ref, stored);
+        byRef.set(storedSecretRef('mcp.server', serverId, stored.slot), stored);
       }
     }
   }
   const resolveValue = (
     input: McpSecretValueInput,
     destination: string,
-    slot: string,
   ): string => {
     if (typeof input === 'string') return input;
     if (!isStoredSecretValue(input)) {
@@ -673,23 +545,6 @@ export function resolveMcpServerSecretInputs(
     }
     const stored = byRef.get(input.ref);
     if (stored === undefined) {
-      const unread = stripped.get(input.ref);
-      if (unread !== undefined) {
-        if (
-          unread.slot === slot &&
-          unread.destination === destination &&
-          vault?.carried
-        ) {
-          vault.carried.add(unread.slot);
-          return '';
-        }
-        throw new McpStoredSecretError(
-          'stored_secret_destination_changed',
-          unread.destination === destination
-            ? STRIPPED_SECRET_UNAVAILABLE
-            : 'Re-enter saved secrets after changing where this server connects or what it runs.',
-        );
-      }
       throw new McpStoredSecretError(
         'stored_secret_unknown',
         'A saved secret changed or was removed. Reload and try again.',
@@ -706,15 +561,12 @@ export function resolveMcpServerSecretInputs(
   const resolveRecord = (
     record: Record<string, McpSecretValueInput> | undefined,
     destination: string,
-    slotOf: (key: string) => string,
   ): Record<string, string> | undefined =>
-    mapRecord(record, (key, value) =>
-      resolveValue(value, destination, slotOf(key)),
-    );
+    mapRecord(record, (_key, value) => resolveValue(value, destination));
 
   const { headers: headerInputs, oauth, ...definition } = next.definition;
   const http = httpDestination(next.definition);
-  const headers = resolveRecord(headerInputs, http, SECRET_SLOTS.header);
+  const headers = resolveRecord(headerInputs, http);
   const resolvedOAuth =
     oauth === undefined
       ? undefined
@@ -722,17 +574,10 @@ export function resolveMcpServerSecretInputs(
           const { clientSecret, ...rest } = oauth;
           return clientSecret === undefined
             ? rest
-            : {
-                ...rest,
-                clientSecret: resolveValue(
-                  clientSecret,
-                  http,
-                  SECRET_SLOTS.clientSecret,
-                ),
-              };
+            : { ...rest, clientSecret: resolveValue(clientSecret, http) };
         })();
 
-  const resolved: McpServerData = {
+  return {
     definition: {
       ...definition,
       ...(headers !== undefined ? { headers } : {}),
@@ -743,39 +588,19 @@ export function resolveMcpServerSecretInputs(
       const { envVars, extraHeaders, authToken, ...rest } = config;
       return {
         ...rest,
-        envVars:
-          resolveRecord(envVars, destination, (key) =>
-            SECRET_SLOTS.envVar(config.id, key),
-          ) ?? {},
-        extraHeaders:
-          resolveRecord(extraHeaders, destination, (name) =>
-            SECRET_SLOTS.extraHeader(config.id, name),
-          ) ?? {},
+        envVars: resolveRecord(envVars, destination) ?? {},
+        extraHeaders: resolveRecord(extraHeaders, destination) ?? {},
         ...(authToken !== undefined
-          ? {
-              authToken: resolveValue(
-                authToken,
-                destination,
-                SECRET_SLOTS.authToken(config.id),
-              ),
-            }
+          ? { authToken: resolveValue(authToken, destination) }
           : {}),
       };
     }),
   };
-  if (vault?.carried !== undefined && vault.carried.size > 0) {
-    const seen = new Set<string>();
-    for (const { slot } of mcpServerStoredSecretSlotsLazy(resolved)) {
-      if (seen.has(slot) && vault.carried.has(slot))
-        throw new McpStoredSecretError(
-          'stored_secret_destination_changed',
-          STRIPPED_SECRET_UNAVAILABLE,
-        );
-      seen.add(slot);
-    }
-  }
-  return resolved;
 }
+
+// ---------------------------------------------------------------------------
+// Controller URL merge (CAN-7082 — exact parity with controller-remote-urls)
+// ---------------------------------------------------------------------------
 
 const CONTROLLER_SAFE_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'ref',
@@ -953,7 +778,7 @@ function hasControllerCredentialParts(value: string): boolean {
     .some((pair) => pair !== '' && !isSafeQueryPair(pair));
 }
 
-export const CONTROLLER_SERVER_URL_CHANGED =
+const CONTROLLER_SERVER_URL_CHANGED =
   "Couldn't save this server. Its saved URLs hold a credential, so change them on the computer you're controlling.";
 
 function mergeOneControllerUrl(

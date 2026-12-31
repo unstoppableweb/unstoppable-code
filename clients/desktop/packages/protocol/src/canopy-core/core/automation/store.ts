@@ -21,12 +21,16 @@ import {
   CoreAutomationRunTargetSchema,
 } from './runs';
 
+// Read older and newer JSONL rows into the strict wire shape without
+// forwarding additive fields to a client that does not understand them.
 export const StoredAutomationRunSchema = z.object({
   ...CoreAutomationRunRecordSchema.shape,
   result: z.object(CoreAutomationRunResultSchema.shape).optional(),
   target: z.object(CoreAutomationRunTargetSchema.shape).optional(),
 });
 
+// Only the verified launching desktop may see private scheduler records. The
+// window-facing projection and the hosted account checks precede this port.
 export const AUTOMATION_STORE_GRANT = 'core.automation.store';
 const revision = z
   .string()
@@ -69,6 +73,10 @@ const mutation = {
 const meta = CanopyRequestMetadataSchema.optional();
 const queryMeta = CanopyQueryRequestMetadataSchema.optional();
 const empty = z.strictObject({});
+// A load must also carry older rows for the desktop's v1 compatibility
+// normalization. Commits require the current record shape. A v1 file that a
+// newer desktop wrote may carry top-level fields this one does not know:
+// they load (and the daemon keeps them on commit) rather than block saves.
 export const AUTOMATION_STATE_KNOWN_FIELDS = [
   'version',
   'updatedAt',
@@ -94,6 +102,7 @@ export const AutomationStateResultSchema = z.strictObject({
 export const AutomationStateCommitSchema = z.strictObject({
   expectedRevision: revision,
   activities: z.array(activity).max(10000),
+  // Running entries do not consume the 100 terminal slots.
   recentRuns: z
     .array(CoreAutomationRunRecordSchema)
     .max(10100)
@@ -104,6 +113,9 @@ export const AutomationStateCommitSchema = z.strictObject({
   pendingGrantRevocations: z.array(grant).max(10000).optional(),
   _meta: meta,
 });
+// A schedule edit may also hand off a shared installation, archive its
+// provenance or clear a grant in the same transaction. The target id names
+// the only permitted change to the set of activities.
 const edit = AutomationStateCommitSchema.extend({ activityId });
 export type AutomationEdit = {
   kind: 'create' | 'update' | 'delete';
@@ -125,6 +137,12 @@ export const AutomationSettlementSchema = z.strictObject({
   newer: z.boolean(),
   failures: z.int().nonnegative(),
 });
+/**
+ * CAN-9910 A2-core: Electron main's decisions for one run's end. The daemon
+ * ends the run, appends it to history and applies its result to the routine
+ * in one commit. `review` is main's shared workflow review hold: the review
+ * to record and whether a one-time schedule turns back on.
+ */
 export const AutomationRunSettleSchema = z.strictObject({
   run: CoreAutomationRunRecordSchema.extend({ activityId }).refine(
     (run) => run.status !== 'running' && run.status !== 'missed',
@@ -141,6 +159,10 @@ export const AutomationRunSettleSchema = z.strictObject({
     .optional(),
   _meta: meta,
 });
+/**
+ * `settled: false`: the run had already ended, so nothing changed and `run`
+ * is its first end. `previousRevision` is the state this commit replaced.
+ */
 export const AutomationRunSettledSchema = z.strictObject({
   settled: z.boolean(),
   run: CoreAutomationRunRecordSchema,
@@ -180,7 +202,10 @@ export const CORE_AUTOMATION_STORE_QUERY_DEFINITIONS =
       ...query,
       plane: 'core',
       domain: 'automation',
-      version: 6,
+      // 2: `host_unavailable` skip reason (CAN-9910 A1).
+      // 3: `service_unavailable` failure reason (CAN-10252).
+      // 4: `artifact_not_published` failure reason (CAN-10634).
+      version: 4,
       placement: 'core-only',
       requiredGrants: [AUTOMATION_STORE_GRANT],
       params: AutomationRunFindSchema,
@@ -246,7 +271,9 @@ export const CORE_AUTOMATION_STORE_INSTRUCTION_DEFINITIONS =
       ...mutation,
       plane: 'core',
       domain: 'automation',
-      version: 5,
+      // 2: `service_unavailable` failure reason (CAN-10252).
+      // 3: `artifact_not_published` failure reason (CAN-10634).
+      version: 3,
       placement: 'core-only',
       requiredGrants: [AUTOMATION_STORE_GRANT],
       params: AutomationRunSettleSchema,

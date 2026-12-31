@@ -18,6 +18,7 @@ export function notifyWorktreeRemoved(worktreeKey: string): void {
     try {
       listener(worktreeKey);
     } catch (error) {
+      // Observer cleanup must not turn a confirmed removal into a failed archive.
       reportClientAppError(error);
     }
   }

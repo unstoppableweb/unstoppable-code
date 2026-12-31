@@ -1,4 +1,4 @@
-import type { ContentBlock } from '@agentclientprotocol/sdk/unstable';
+import type { ContentBlock } from '@agentclientprotocol/sdk';
 import {
   readAcpAttachments,
   type AcpAttachmentSelection,

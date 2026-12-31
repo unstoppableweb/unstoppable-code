@@ -1,3 +1,10 @@
+// Icon button + anchored popover for setting an optional follow-up instruction
+// on a watcher (the text sent to the notified chat when the watcher fires).
+// Shows the "assignment add" glyph in default colors when no instruction is set
+// and the filled "assignment" glyph in the primary color once one is. Clicking
+// opens the shared `Popover` with a textarea; the popover portals itself, so an
+// ancestor's `overflow-hidden` (e.g. the pipeline-run modal) never clips it.
+
 import { useRef, useState, type JSX } from 'react';
 import { AssignmentAddIcon, AssignmentIcon } from '@canopy/ui-shared/icons';
 import { Popover, Tooltip } from '@canopy/ui-shared';
@@ -6,6 +13,7 @@ import { Button, TextArea } from '@canopy/ui-shared/components';
 export interface WatcherFollowUpButtonProps {
   value: string;
   onChange: (value: string) => void;
+  /** Open the popover above (`top`) or below (`bottom`). Defaults to top. */
   placement?: 'top' | 'bottom';
   dataTestId?: string;
 }
@@ -29,6 +37,8 @@ export function WatcherFollowUpButton({
       <Tooltip label="Set follow-up instructions">
         <Button
           ref={triggerRef}
+          // Set, it takes the accent ink beside the filled glyph; unset, the
+          // routine secondary surface.
           variant={hasInstruction ? 'ghost' : 'secondary'}
           size="sm"
           iconOnly
@@ -48,6 +58,7 @@ export function WatcherFollowUpButton({
         onOpenChange={setOpen}
         anchorRef={triggerRef}
         initialFocusRef={textAreaRef}
+        // Right edges line up with the trigger, above it unless asked below.
         placement={placement === 'top' ? 'top-right' : 'bottom-right'}
         aria-label="Follow-up instruction"
         data-testid={`${dataTestId}-popover`}
@@ -55,7 +66,7 @@ export function WatcherFollowUpButton({
         <div className="electron-no-drag flex flex-col gap-1.5">
           <div
             id={`${dataTestId}-label`}
-            className="text-3xs font-medium fg-secondary"
+            className="text-3xs font-semibold fg-secondary"
           >
             Follow-up instruction
           </div>

@@ -1,3 +1,17 @@
+/**
+ * Standard chat tab previews.
+ * Resting on a background chat tab opens the shared `ChatTabPreviewCard`
+ * under it: the last prompt, the agent's latest reply and the turn's status,
+ * live while the card is open. Browser tabs get theirs from
+ * `browser-tab-preview.tsx`.
+ *
+ * Cheap by construction: the tab bar asks for a card element per background
+ * tab, but its content mounts only while the card is open, so only the
+ * hovered chat subscribes, and only to that chat's tab and runtime. Hovering
+ * the tab already warms its transcript through `noteChatIntent` (the panel
+ * grid's tab intent), so a chat whose body is not loaded shows its status and
+ * cached reply preview first, then its prompt once the body arrives.
+ */
 /* eslint-disable react-refresh/only-export-components */
 import { useEffect, useMemo, type JSX, type ReactNode } from 'react';
 import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
@@ -20,6 +34,7 @@ import type { ChatMessage } from '@/stores/chat/types';
 import { noteChatIntent } from '@/stores/chat/chat-prefetch';
 import { warmUpChat } from '@/lib/chat-interest';
 
+/** What the user waits on, if anything; it outranks every other status. */
 export type ChatTabPreviewWaiting = 'question' | 'approval' | 'plan' | null;
 
 const WORKING_RUNTIME: ReadonlySet<ChatRuntimeStatus> =
@@ -34,12 +49,17 @@ function textOf(message: ChatMessage): string {
     .trim();
 }
 
+/** A message a sub-agent sent or received inside one of the chat's calls. */
 function isDelegatedMessage(message: ChatMessage): boolean {
   return (
     message.parentToolUseId !== undefined || message.parentBlockId !== undefined
   );
 }
 
+/**
+ * The user's prompt that opened a turn. Hidden deliveries continue a turn, and
+ * a sub-agent's instructions belong to its call, not to the chat.
+ */
 function isPromptMessage(message: ChatMessage): boolean {
   return (
     message.hidden !== true &&
@@ -49,6 +69,7 @@ function isPromptMessage(message: ChatMessage): boolean {
   );
 }
 
+/** A sub-agent's own messages belong to its call, not to the chat's reply. */
 function isOwnAssistantMessage(message: ChatMessage): boolean {
   return (
     message.role === 'assistant' &&
@@ -57,6 +78,11 @@ function isOwnAssistantMessage(message: ChatMessage): boolean {
   );
 }
 
+/**
+ * Whether the latest turn has rows that are not in memory: its own summary
+ * still has an older cursor, or its prompt was not loaded while older rows
+ * exist.
+ */
 function latestTurnPartlyLoaded(
   tab: ChatTabRenderEntry['tab'],
   promptLoaded: boolean,
@@ -76,6 +102,10 @@ function latestTurnPartlyLoaded(
   return !promptLoaded && transcriptWindow.before !== undefined;
 }
 
+/**
+ * The card's facts for one chat. Pure, so the unit tests can pin every
+ * state; `waiting` comes from the store's pending questions and approvals.
+ */
 export function deriveChatTabPreview(
   entry: ChatTabRenderEntry,
   waiting: ChatTabPreviewWaiting,
@@ -92,6 +122,9 @@ export function deriveChatTabPreview(
     }
   }
   const promptMessage = promptIndex >= 0 ? messages[promptIndex] : undefined;
+  // The chat's own rows in the latest turn. Tool calls can sit on system rows
+  // (Codex stores commands, file changes and searches there); the reply is
+  // only the assistant's words.
   const turnRows = messages
     .slice(promptIndex + 1)
     .filter((row) => row.hidden !== true && !isDelegatedMessage(row));
@@ -102,6 +135,8 @@ export function deriveChatTabPreview(
     ? turn.map(textOf).filter((text) => text.length > 0)
     : [];
   const cachedReply = tab?.transcript?.lastAssistantPreview?.trim() ?? '';
+  // Only a fully loaded turn can be counted: a long turn keeps just its
+  // latest rows in memory, and a count of those would read as the total.
   const toolCount =
     bodyKnown && !latestTurnPartlyLoaded(tab, promptIndex >= 0)
       ? turnRows.reduce(
@@ -114,21 +149,15 @@ export function deriveChatTabPreview(
 
   const turnEnd =
     promptMessage !== undefined ? tab?.turnEnds?.[promptMessage.id] : undefined;
-  const unacceptedEnd =
-    promptMessage !== undefined && turnEnd === undefined && turn.length === 0
-      ? tab?.unacceptedTurnEnds?.[promptMessage.id]
-      : undefined;
   const lastMessageAt =
     tab?.transcript?.lastMessageAt ?? messages[messages.length - 1]?.timestamp;
-  const endedAt =
-    unacceptedEnd !== undefined
-      ? undefined
-      : (turnEnd?.endedAt ?? runtime?.lastActivityAt ?? lastMessageAt);
+  const endedAt = turnEnd?.endedAt ?? runtime?.lastActivityAt ?? lastMessageAt;
 
   const status = previewStatus(entry, waiting, {
     startedAt: runtime?.activeTurn?.startedAt ?? promptMessage?.timestamp,
     endedAt,
-    endedOutcome: turnEnd?.outcome ?? unacceptedEnd,
+    // Main's record of how the latest turn ended, which outlives a restart.
+    endedOutcome: turnEnd?.outcome,
     hasHistory:
       bodyKnown ||
       (tab?.transcript?.messageCount ??
@@ -138,6 +167,7 @@ export function deriveChatTabPreview(
 
   return {
     prompt: promptMessage ? textOf(promptMessage) : null,
+    // Until the body loads, the cached preview of the agent's last words.
     replies:
       replies.length > 0 || bodyKnown ? replies : cachedReplyList(cachedReply),
     status,
@@ -169,6 +199,8 @@ function previewStatus(
       : { kind: 'working', startedAt: times.startedAt };
   }
   if (!times.hasHistory) return { kind: 'empty' };
+  // Only an error reads as failed; a turn the user stopped or a restart cut
+  // short is just stopped.
   const kind =
     times.endedOutcome === 'failed' ||
     tab?.status === 'error' ||
@@ -221,6 +253,7 @@ function useChatTabPreviewWaiting(
 
 const selectEntry = (entry: ChatTabRenderEntry): ChatTabRenderEntry => entry;
 
+/** The open card's live content for one chat. */
 function DesktopChatTabPreview({
   target,
 }: {
@@ -229,9 +262,14 @@ function DesktopChatTabPreview({
   const entry = useChatTabRenderState(target, selectEntry);
   const waiting = useChatTabPreviewWaiting(target);
   const { projectId, worktreeId, chatId } = target;
+  // Main sends a chat's new messages only to windows interested in it. Keep
+  // the previewed chat warm while the card is open, so a running chat's
+  // replies keep arriving even when it is not among the recently shown ones.
   useEffect(() => {
     warmUpChat({ projectId, worktreeId, chatId }).catch((): void => undefined);
   }, [projectId, worktreeId, chatId]);
+  // Messages main left out before the chat was warm make the transcript
+  // stale; the prefetch catches it up.
   const stale = entry.tab?.transcriptStale === true;
   useEffect(() => {
     if (stale) {
@@ -245,6 +283,10 @@ function DesktopChatTabPreview({
   return <ChatTabPreviewCard {...props} />;
 }
 
+/**
+ * The panel tab bar's `renderTabHoverCard` for one worktree's grid: a preview
+ * card for chat tabs, nothing for any other kind (they keep their tooltip).
+ */
 export function createChatTabHoverCardRenderer(
   projectId: string,
   worktreeId: string,

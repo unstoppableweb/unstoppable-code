@@ -4,17 +4,16 @@ import {
   memberCheckoutFolder,
   memberFolderExists,
   readRecordedCheckouts,
-  sharedFolderRepoRemovalMessage,
   type MemberCheckoutRepo,
   type RecordedCheckout,
 } from '@canopy/core-runtime/node/workspace/member-checkouts';
 
+// Moved to core-runtime so the daemon's repair restores the same folders (CAN-10303).
 export {
   memberCheckoutRepairTargets,
   type MemberCheckoutRepairTarget,
 } from '@canopy/core-runtime/node/workspace/member-checkouts';
-export { memberFolderExists, sharedFolderRepoRemovalMessage };
-import { anotherWorktreeHasCheckout } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+export { memberFolderExists };
 import type { WorktreeData } from '@canopy/desktop-shared/types';
 import { getWorkspaceWorktreeReposDir } from './paths';
 import { isErrnoException } from './type-guards';
@@ -24,6 +23,7 @@ import {
   readWorkspaceWorktreesDetailed,
 } from './workspace-persistence';
 
+/** A worktree's row, read at most once however many members resolve. */
 export function memberCheckoutRowReader(
   workspaceId: string,
   worktreeId: string,
@@ -37,6 +37,16 @@ export function memberCheckoutRowReader(
       .catch(() => undefined));
 }
 
+/**
+ * A member's checkout in a multi-repo worktree, by
+ * `presentMemberCheckoutDirName` when the worktree's row has a creation
+ * record. With none, as before records: its own folder for a member that
+ * shares no repository; else its own folder if present, else the raw-order
+ * owner's when that is a valid id. `readConfiguredRepos` lists the raw
+ * `workspace.json` members; the row is read only for a configured member. A
+ * caller resolving several members passes one `memberCheckoutRowReader` as
+ * `readRow`.
+ */
 export async function resolveMemberCheckoutPath(
   workspaceId: string,
   worktreeId: string,
@@ -64,28 +74,27 @@ export async function resolveMemberCheckoutPath(
 
 export type StaleCheckoutUse =
   | { kind: 'unused' }
-  | { kind: 'shared' }
   | { kind: 'used'; memberName: string }
   | { kind: 'unknown'; reason: string; cause: unknown };
 
+/**
+ * Whether a configured member other than `dirName` itself reads
+ * `repos/<dirName>` by `resolveMemberCheckoutPath`'s rule, so removing the
+ * folder would delete that member's checkout. `dirName` may be a removed
+ * member's id or a configured one (a suppressed member stays in settings).
+ * `unused` only when every read the answer needs succeeded; any failure, or
+ * a creation record the readers would skip as unusable, is `unknown`.
+ */
 export async function staleCheckoutUse(
   workspaceId: string,
   worktreeId: string,
   dirName: string,
 ): Promise<StaleCheckoutUse> {
   try {
-    const { worktrees, complete } = await readRowsStrictly(workspaceId);
-    if (anotherWorktreeHasCheckout(worktrees, worktreeId))
-      return { kind: 'shared' };
-    if (!complete)
-      throw new UnreadForCheckoutUse(
-        'a row of the worktree list is unreadable',
-      );
     const member = await memberReadingStaleCheckout(
       workspaceId,
       worktreeId,
       dirName,
-      worktrees,
     );
     return member
       ? { kind: 'used', memberName: member.name }
@@ -99,6 +108,7 @@ export async function staleCheckoutUse(
   }
 }
 
+/** A read `staleCheckoutUse` needed and could not make. */
 class UnreadForCheckoutUse extends Error {
   constructor(
     message: string,
@@ -108,11 +118,11 @@ class UnreadForCheckoutUse extends Error {
   }
 }
 
+/** Throws whenever a read cannot rule a member out; see `staleCheckoutUse`. */
 async function memberReadingStaleCheckout(
   workspaceId: string,
   worktreeId: string,
   dirName: string,
-  worktrees: readonly WorktreeData[],
 ): Promise<{ name: string } | undefined> {
   const settings = await readWorkspaceConfigDetailed(workspaceId).catch(
     (cause: unknown) => {
@@ -125,16 +135,9 @@ async function memberReadingStaleCheckout(
       settings.unserved,
     );
   const configured = settings.config.repos;
-  const creation = worktrees.find(({ uuid }) => uuid === worktreeId)?.creation;
-  const recorded = readRecordedCheckouts(creation);
+  let recorded: Promise<RecordedCheckout[] | undefined> | undefined;
   const readRecorded = (): Promise<RecordedCheckout[] | undefined> =>
-    recorded === undefined && creation !== undefined
-      ? Promise.reject(
-          new UnreadForCheckoutUse(
-            "the worktree's creation record is unreadable",
-          ),
-        )
-      : Promise.resolve(recorded);
+    (recorded ??= readRecordedStrictly(workspaceId, worktreeId));
   const reposDir = getWorkspaceWorktreeReposDir(workspaceId, worktreeId);
   const exists = (name: string): Promise<boolean> =>
     lstat(join(reposDir, name)).then(
@@ -145,6 +148,7 @@ async function memberReadingStaleCheckout(
       },
     );
   for (const member of configured) {
+    // The member being removed; a suppressed one stays configured.
     if (member.id === dirName) continue;
     const memberDirName = await memberCheckoutFolder(
       configured,
@@ -157,9 +161,15 @@ async function memberReadingStaleCheckout(
   return undefined;
 }
 
-async function readRowsStrictly(
+/**
+ * The row's recorded checkouts as `memberCheckoutRowReader` would find
+ * them, except that a read it would treat as no row or no record throws.
+ * An absent list, or a complete one without the row, has no record.
+ */
+async function readRecordedStrictly(
   workspaceId: string,
-): Promise<{ worktrees: readonly WorktreeData[]; complete: boolean }> {
+  worktreeId: string,
+): Promise<RecordedCheckout[] | undefined> {
   const list = await readWorkspaceWorktreesDetailed(workspaceId, {
     persistRemovalCleanup: false,
   }).catch((cause: unknown) => {
@@ -170,8 +180,14 @@ async function readRowsStrictly(
       'the worktree list is unreadable',
       list.unserved,
     );
-  return {
-    worktrees: list.worktrees,
-    complete: list.authority !== 'partial',
-  };
+  const row = list.worktrees.find(({ uuid }) => uuid === worktreeId);
+  // A partial list leaves out rows this version cannot read.
+  if (row === undefined && list.authority === 'partial')
+    throw new UnreadForCheckoutUse("the worktree's row is unreadable");
+  const recorded = readRecordedCheckouts(row?.creation);
+  if (recorded === undefined && row?.creation !== undefined)
+    throw new UnreadForCheckoutUse(
+      "the worktree's creation record is unreadable",
+    );
+  return recorded;
 }

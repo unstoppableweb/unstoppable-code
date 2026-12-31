@@ -38,9 +38,19 @@ function readExplicitScrollbarBehavior(
     : null;
 }
 
+/**
+ * Whether the OS is set to keep scrollbars permanently visible (macOS
+ * "Show scroll bars: Always"; also the effective mode with a mouse attached
+ * under "Automatically based on mouse or trackpad").
+ *
+ * There is no media query or Electron API for the scroller style, so this
+ * probes the behavior itself: an `overflow: scroll` element reserves layout
+ * width for a classic scrollbar and reserves none for an overlay one.
+ */
 export function measureNativeScrollbarWidth(): number {
   if (typeof document === 'undefined' || document.body === null) return 0;
   const probe = document.createElement('div');
+  // See SCROLLBAR_PROBE_ATTRIBUTE: the global scrollbar styles skip it.
   probe.setAttribute(SCROLLBAR_PROBE_ATTRIBUTE, '');
   probe.style.cssText = SCROLLBAR_PROBE_STYLE;
   document.body.appendChild(probe);
@@ -49,6 +59,22 @@ export function measureNativeScrollbarWidth(): number {
   return width;
 }
 
+export function detectAlwaysVisibleScrollbars(): boolean {
+  return measureNativeScrollbarWidth() > 0;
+}
+
+/**
+ * Publishes the detected mode on the document root so stylesheets can size
+ * every scrollbar — the overlay rails AND the native `::-webkit-scrollbar`
+ * long tail — from one source:
+ *
+ *  - `data-scrollbars="always" | "overlay"` switches the geometry. The web
+ *    root layout publishes the same value before first paint with
+ *    `buildScrollbarModeScript`, so hydration does not change it.
+ *  - `--canopy-native-scrollbar-width` carries the platform's own track width
+ *    (15px on macOS) so the always-visible thumb matches native thickness
+ *    instead of hard-coding a number.
+ */
 function publishScrollbarMode(
   behavior: ResolvedScrollbarBehavior,
   nativeWidth?: number,
@@ -66,6 +92,15 @@ function publishScrollbarMode(
   }
 }
 
+/**
+ * One probe per document per task. Each probe forces a layout of the whole
+ * document, and every scroll area resolves the behavior on mount and on every
+ * window focus, so without sharing one focus costs one layout per scroll area.
+ * An entry lives until the end of the task that measured it, so the scroll
+ * areas mounting in one React flush share it. A focus clears it first (see
+ * `installFocusInvalidation`), because a hidden window's timers can be
+ * throttled for seconds and the setting usually changes while unfocused.
+ */
 interface SharedScrollbarWidth {
   width: number;
 }
@@ -86,6 +121,7 @@ function sharedNativeScrollbarWidth(ownerDocument: Document): number {
   return entry.width;
 }
 
+/** Once per document, ahead of every scroll area's own focus listener. */
 function installFocusInvalidation(ownerDocument: Document, view: Window): void {
   if (focusInvalidatedDocuments.has(ownerDocument)) return;
   focusInvalidatedDocuments.add(ownerDocument);
@@ -226,12 +262,27 @@ function subscribeToNativeScrollbarActivity(
   };
 }
 
+/**
+ * Live version of {@link detectAlwaysVisibleScrollbars} for the overlay scroll
+ * areas: when the OS keeps scrollbars visible, they stop auto-hiding and stay
+ * shown for as long as their content overflows.
+ *
+ * The setting can change while the app runs, and macOS sends no event for it,
+ * so the probe re-runs whenever the window regains focus — the earliest moment
+ * after a trip to System Settings.
+ */
 export function useAlwaysVisibleScrollbars(
   ownerElementRef?: RefObject<Element | null>,
 ): boolean {
   return useScrollbarBehavior(ownerElementRef) === 'always';
 }
 
+/**
+ * Resolves the configured scrollbar policy. Explicit preferences are applied
+ * directly and never invoke the native-scroller probe; only System performs
+ * behavior detection. A root-attribute observer makes settings changes live,
+ * while the focus listener refreshes System after visiting OS settings.
+ */
 export function useScrollbarBehavior(
   ownerElementRef?: RefObject<Element | null>,
 ): ResolvedScrollbarBehavior {

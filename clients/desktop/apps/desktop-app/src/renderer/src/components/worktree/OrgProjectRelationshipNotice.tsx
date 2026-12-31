@@ -9,6 +9,7 @@ interface OrgProjectRelationshipNoticeProps {
   actions: OrgProjectRelationshipActions;
   onSetupSeparately: () => void;
 }
+/** Private desktop UI. Never included in App Advisor or Portal snapshots. */
 export function OrgProjectRelationshipNotice({
   actions,
   onSetupSeparately,
@@ -25,6 +26,11 @@ export function OrgProjectRelationshipNotice({
   return (
     <Notice
       data-testid="org-project-relationship-notice"
+      // The standing copy is not news: it sits beside the row for as long as
+      // the relationship exists, so announcing it on every render would talk
+      // over a member who did not just enter that state. A failed action IS
+      // news, and it arrives asynchronously after a button press, so it
+      // carries its own live region rather than making the whole notice live.
       role="none"
       actionsPlacement="below"
       detail={error ?? undefined}

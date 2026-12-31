@@ -2,11 +2,11 @@
 
 import { useCallback, type RefCallback } from 'react';
 
+/** Visible active indicators keep moving. Only visibility, document lifecycle
+ * and the viewer's reduced-motion preference may pause them. */
 interface Entry {
   element: HTMLElement;
   visible: boolean;
-  start: (() => Animation | undefined) | undefined;
-  animation?: Animation | undefined;
   cleanup(): void;
 }
 interface VisibilityController {
@@ -30,14 +30,14 @@ function createVisibilityController(document: Document): VisibilityController {
       const value = String(active);
       if (element.getAttribute('data-canopy-motion-active') !== value) {
         element.setAttribute('data-canopy-motion-active', value);
-        if (active) {
-          entry.animation = entry.start?.();
-          started.push(entry.element);
-        } else entry.animation?.cancel();
+        if (active) started.push(entry.element);
       }
     }
+    // Read after every write, so the style flush runs once per batch.
     for (const element of started) alignToDocumentClock(element);
   };
+  // Ref callbacks arrive in batches. Avoid scanning a large mounted list
+  // once per ref; IntersectionObserver already batches visibility changes.
   let updatePending = false;
   const scheduleUpdate = (): void => {
     if (updatePending) return;
@@ -56,6 +56,8 @@ function createVisibilityController(document: Document): VisibilityController {
         update();
       })
     : null;
+  // Adoption preserves React refs. Rebind after a subtree leaves this
+  // document, even when neither window changes visibility.
   const adoptionObserver = view?.MutationObserver
     ? new view.MutationObserver((changes) => {
         if (changes.some((change) => change.removedNodes.length > 0)) update();
@@ -66,12 +68,16 @@ function createVisibilityController(document: Document): VisibilityController {
   motion?.addEventListener('change', update);
   return {
     add(element, entry) {
+      // In view until the observer says otherwise. Its first report lands a
+      // frame or more after mount, and an indicator marked paused until then
+      // painted its resting look first: every new shimmering step row
+      // flashed in plain ink before it dimmed. The microtask marks it before
+      // that paint; a hidden document or reduced motion still rests it.
       entry.visible = true;
       entries.set(element, entry);
       observer?.observe(element);
       scheduleUpdate();
       return (): void => {
-        entry.animation?.cancel();
         observer?.unobserve(element);
         entries.delete(element);
         element.removeAttribute('data-canopy-motion-active');
@@ -88,6 +94,14 @@ function createVisibilityController(document: Document): VisibilityController {
   };
 }
 
+/**
+ * A CSS animation starts when its element starts animating: on mount, and
+ * again each time it returns to view, since inactive indicators drop their
+ * animations. Start every looping indicator at the document timeline's
+ * origin instead, so all of them turn in step however late each began. Each
+ * keeps its own `animation-delay`, so staggered dots stay staggered. Finite
+ * animations, such as an entrance, keep their own start.
+ */
 function alignToDocumentClock(element: HTMLElement): void {
   if (typeof element.getAnimations !== 'function') return;
   for (const animation of element.getAnimations({ subtree: true })) {
@@ -109,22 +123,18 @@ function attach(element: HTMLElement, entry: Entry): void {
   entry.cleanup = controller.add(element, entry);
 }
 
+/** Callback refs follow remounted spinner styles and StrictMode cleanup without
+ * React renders on scroll, animation frames, or visibility changes. */
 export function useContinuousMotion<T extends HTMLElement>(
   enabled = true,
-  start?: () => Animation | undefined,
 ): RefCallback<T> {
   return useCallback(
     (element) => {
       if (!element || !enabled) return;
-      const entry: Entry = {
-        element,
-        start,
-        visible: false,
-        cleanup: () => {},
-      };
+      const entry: Entry = { element, visible: false, cleanup: () => {} };
       attach(element, entry);
       return (): void => entry.cleanup();
     },
-    [enabled, start],
+    [enabled],
   );
 }

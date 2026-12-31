@@ -1,3 +1,31 @@
+/**
+ * Integration identity for Customize catalog entries (CAN-6808).
+ *
+ * The same integration reaches the catalog from several places: the Claude
+ * and Codex marketplaces, the curated MCP catalog, curated plugins, provider
+ * connectors and installed servers. This module decides which entries are the
+ * same integration, so a surface can show one row per integration. It is
+ * pure and deterministic: the same sources give the same groups and keys in
+ * any input order, on desktop and in the Portal.
+ *
+ * Grouping uses the publisher brand (the registrable domain label of a
+ * publisher or MCP address, so `sentry.io` and `sentry.dev` are both
+ * `sentry`) and the MCP server host:
+ *
+ * 1. Entries with the same normalized name join, unless their brands or MCP
+ *    domains disagree (`apollo` on apollo.io is not `apollo-skills` on
+ *    apollographql.com).
+ * 2. An entry whose name contains another's joins it when both share a brand
+ *    and, where both name an MCP host, the same host. That keeps one
+ *    publisher's products apart (Adobe Express and Adobe Workfront both sit
+ *    on adobe.io, on different hosts). An entry with no MCP host that would
+ *    reach several such products joins none of them: it is ambiguous.
+ *
+ * Generic hosting domains (github.com, googleapis.com, workers.dev, …) are
+ * never a brand, so Google and Microsoft products never join by domain.
+ */
+
+/** Where a copy comes from, which orders the preferred-endpoint choice. */
 export type CatalogIntegrationSourceKind =
   | 'mcp-catalog'
   | 'connector'
@@ -5,20 +33,33 @@ export type CatalogIntegrationSourceKind =
   | 'marketplace-plugin'
   | 'installed';
 
+/** One catalog entry as the grouping sees it. */
 export interface CatalogIntegrationSource {
+  /** The entry id; never changed by grouping. */
   readonly id: string;
   readonly kind: CatalogIntegrationSourceKind;
+  /** Display and package names; each is normalized and compared. */
   readonly names: readonly string[];
+  /** Publisher addresses: homepage, author, docs or package source URLs. */
   readonly publisherUrls: readonly string[];
+  /**
+   * MCP servers the entry connects to: an http(s) URL, a bare host, or a
+   * command line (only an npm scope in it is read).
+   */
   readonly mcpEndpoints: readonly string[];
 }
 
+/** One integration: every copy of it, and the endpoint to prefer. */
 export interface CatalogIntegration {
+  /** Stable for the same members; the optional `integrationKey` field. */
   readonly key: string;
+  /** Member entry ids, in input order. */
   readonly memberIds: readonly string[];
+  /** The http MCP endpoint to prefer when copies point at different URLs. */
   readonly preferredEndpoint?: string;
 }
 
+/** Not a publisher brand: hosting, package and social domains. */
 const GENERIC_DOMAINS = new Set([
   'amazonaws.com',
   'anthropic.com',
@@ -58,8 +99,10 @@ const GENERIC_DOMAINS = new Set([
   'youtube.com',
 ]);
 
+/** Second-level labels under which a country code is the public suffix. */
 const SECOND_LEVEL_SUFFIXES = new Set(['co', 'com', 'org', 'net', 'ac', 'gov']);
 
+/** Containment shorter than this is a coincidence, not a product name. */
 const MIN_CONTAINED_NAME_LENGTH = 3;
 
 const SOURCE_RANK: Record<CatalogIntegrationSourceKind, number> = {
@@ -76,6 +119,13 @@ const TRAILING_KIND_WORDS =
 const TRAILING_PACKAGE_WORDS =
   /[-_ ]?(?:mcp|plugins?|skills?|server|official)$/;
 
+/**
+ * The name two copies of one integration share: lowercased, without
+ * qualifiers (`for Claude`, `by Acme`), one trailing kind word (`plugin`,
+ * `skills`, `cli`, …) and then one more package word, and punctuation.
+ * `vanta-mcp-plugin`, `Zoom for Claude` and `huggingface-skills` become
+ * `vanta`, `zoom` and `huggingface`.
+ */
 function catalogIntegrationNameKey(name: string): string {
   let key = name.toLowerCase().replace(QUALIFIER_PHRASES, '');
   key = key.trim().replace(TRAILING_KIND_WORDS, '');
@@ -108,10 +158,12 @@ function parseCatalogWebUrl(value: string): URL | undefined {
   }
 }
 
+/** Canonical identity for a catalog URL, including its full path and query. */
 export function canonicalCatalogEndpoint(value: string): string | undefined {
   return parseCatalogWebUrl(value)?.href;
 }
 
+/** `mcp.eu.vanta.com` → `vanta.com`; `bbc.co.uk` stays `bbc.co.uk`. */
 function registrableDomain(hostname: string): string {
   const parts = hostname.replace(/^www\./, '').split('.');
   if (
@@ -124,6 +176,7 @@ function registrableDomain(hostname: string): string {
   return parts.slice(-2).join('.');
 }
 
+/** Hosts that only resolve inside a private network. */
 const PRIVATE_HOST_SUFFIXES = [
   '.local',
   '.internal',
@@ -137,6 +190,7 @@ const PRIVATE_HOST_SUFFIXES = [
   '.example',
 ];
 
+/** A public, named host: never localhost, an IP or an intranet name. */
 function publicHostname(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   const host = urlHostname(value);
@@ -152,6 +206,10 @@ function publicHostname(value: string | undefined): string | undefined {
   return host;
 }
 
+/**
+ * Brand domains whose own icon names their maker. They group nothing as
+ * integrations (`GENERIC_DOMAINS`), but their site icon is still right.
+ */
 const SITE_ICON_BRAND_DOMAINS = new Set([
   'anthropic.com',
   'apple.com',
@@ -162,6 +220,13 @@ const SITE_ICON_BRAND_DOMAINS = new Set([
   'openai.com',
 ]);
 
+/**
+ * A publisher name from an MCP server's address (Sergii's Customize QA):
+ * `https://mcp.sentry.dev/mcp` reads "Sentry". `properName` (the server's or
+ * listing's own name) supplies the casing when it is the same word
+ * ("DeepWiki", not "Deepwiki"). Private hosts, hosting, package and social
+ * domains name nobody.
+ */
 export function endpointPublisherName(
   endpoint: string | undefined,
   properName?: string,
@@ -185,6 +250,11 @@ export function endpointPublisherName(
     .join(' ');
 }
 
+/**
+ * The brand an item's homepage or MCP server host names (`mcp.deepwiki.com`
+ * reads `deepwiki`), for the bundled brand marks. Private, hosting, package
+ * and social hosts name none.
+ */
 export function siteBrandKey(site: string | undefined): string | undefined {
   const host = publicHostname(site);
   if (host === undefined) return undefined;
@@ -195,6 +265,14 @@ export function siteBrandKey(site: string | undefined): string | undefined {
   return label === '' ? undefined : label;
 }
 
+/**
+ * The site icon address for an item's homepage or MCP server URL (Sergii's
+ * Customize QA, logo step 4): `https://<registrable domain>/favicon.ico`.
+ * The desktop resolves it in main, trying the apple-touch-icon first, and
+ * caches it on disk. Private hosts (localhost, IP addresses, `.local`,
+ * `.internal` and other intranet names), single-label hosts and hosting,
+ * package or social domains get none.
+ */
 export function siteIconUrl(site: string | undefined): string | undefined {
   const host = publicHostname(site);
   if (host === undefined) return undefined;
@@ -213,6 +291,10 @@ function npmScope(command: string): string | undefined {
   return match ? `npm:${match[1].toLowerCase()}` : undefined;
 }
 
+/**
+ * An endpoint as a preferred-endpoint candidate: an http(s) URL with its
+ * trailing `/` off. A bare host or a command line is never preferred.
+ */
 function endpointUrl(value: string): string | undefined {
   const trimmed = value.trim();
   if (!/^https?:\/\//i.test(trimmed)) return undefined;
@@ -224,8 +306,11 @@ interface Profile {
   readonly index: number;
   readonly source: CatalogIntegrationSource;
   readonly names: ReadonlySet<string>;
+  /** Exact MCP hosts. */
   readonly hosts: ReadonlySet<string>;
+  /** Registrable domains of MCP endpoints, generic ones included. */
   readonly endpointDomains: ReadonlySet<string>;
+  /** Non-generic brand labels from MCP endpoints and publisher URLs. */
   readonly brands: ReadonlySet<string>;
 }
 
@@ -270,10 +355,12 @@ function intersects(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return false;
 }
 
+/** Either side knows nothing, or the two agree on something. */
 function agree(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return a.size === 0 || b.size === 0 || intersects(a, b);
 }
 
+/** A union-find component and what its members know together. */
 interface Component {
   parent: number;
   readonly names: Set<string>;
@@ -313,6 +400,7 @@ class Components {
     const ra = this.root(a);
     const rb = this.root(b);
     if (ra === rb) return;
+    // The lower index stays the root, so results do not depend on edge order.
     const [keep, drop] = ra < rb ? [ra, rb] : [rb, ra];
     const kept = this.items[keep];
     const dropped = this.items[drop];
@@ -331,6 +419,7 @@ function compareIds(a: Profile, b: Profile): number {
   return a.index - b.index;
 }
 
+/** Same normalized name, and neither brands nor MCP domains disagree. */
 function joinSameNames(
   profiles: readonly Profile[],
   components: Components,
@@ -383,6 +472,7 @@ function sharesHost(a: Component, b: Component): boolean {
   return intersects(a.hosts, b.hosts);
 }
 
+/** Pairs of current roots, each pair once, lower root first. */
 function rootPairs(
   profiles: readonly Profile[],
   components: Components,
@@ -399,6 +489,14 @@ function rootPairs(
   return pairs;
 }
 
+/**
+ * Containing names under one brand join. Copies on the same MCP host always
+ * do (`atlassian` and `Atlassian Rovo` on mcp.atlassian.com). When one side
+ * names no host, the join is only safe if it is unambiguous: a component
+ * whose partners are separate products (different hosts, or unrelated names
+ * and no shared host) is a publisher suite, so it joins none of them. That keeps Carta CRM and
+ * Carta Cap Table apart, and a bare `adobe` plugin out of every Adobe server.
+ */
 function joinContainedNames(
   profiles: readonly Profile[],
   components: Components,
@@ -429,6 +527,8 @@ function joinContainedNames(
       linked.slice(i + 1).some((second) => {
         const a = components.get(first);
         const b = components.get(second);
+        // Two hosts that differ are two products, however alike their
+        // names (`Acme Cloud` and `Acme Cloud Enterprise`).
         if (a.hosts.size > 0 && b.hosts.size > 0) return !sharesHost(a, b);
         return !namesRelated(a.names, b.names) && !sharesHost(a, b);
       }),
@@ -442,6 +542,7 @@ function joinContainedNames(
       const a = components.get(root);
       const b = components.get(other);
       if (a === b) continue;
+      // Re-checked: an earlier join may have given either side a host.
       if (a.hosts.size > 0 && b.hosts.size > 0 && !sharesHost(a, b)) continue;
       if (!agree(a.endpointDomains, b.endpointDomains)) continue;
       components.union(root, other);
@@ -449,6 +550,11 @@ function joinContainedNames(
   }
 }
 
+/**
+ * The endpoint to prefer: on the integration's own brand first, then without
+ * a query (`?utm_source=…`, `?client=…` tag one source's copy), then by
+ * source (the curated MCP catalog first), then the most-shared, shortest URL.
+ */
 function preferredEndpoint(
   members: readonly Profile[],
   brands: ReadonlySet<string>,
@@ -491,6 +597,7 @@ function preferredEndpoint(
   return ranked[0]?.url;
 }
 
+/** Shortest name, then alphabetical: the integration's readable label. */
 function labelOf(members: readonly Profile[]): string {
   let best = '';
   for (const member of members) {
@@ -518,9 +625,16 @@ function qualifierOf(
   return [...members].sort(compareIds)[0]?.source.id ?? '';
 }
 
+/**
+ * Groups catalog sources into integrations. Every source lands in exactly one
+ * integration; a source that matches nothing is an integration of its own.
+ * Returns integrations in the order of their first member.
+ */
 export function groupCatalogIntegrations(
   sources: readonly CatalogIntegrationSource[],
 ): CatalogIntegration[] {
+  // Every pass runs in id order, so the groups, keys and endpoints never
+  // depend on the order the host listed its entries in.
   const ordered = sources
     .map((source, position) => ({ source, position }))
     .sort(
@@ -541,6 +655,7 @@ export function groupCatalogIntegrations(
     if (members) members.push(p);
     else membersByRoot.set(root, [p]);
   }
+  // Colliding keys are numbered in id order of each group's first member.
   const usedKeys = new Map<string, number>();
   const groups = [...membersByRoot.values()].map((members) => {
     const component = components.get(members[0].index);
@@ -560,11 +675,13 @@ export function groupCatalogIntegrations(
   });
   return groups
     .sort((a, b) => positionOf(a.members[0]) - positionOf(b.members[0]))
-    .map((group): CatalogIntegration => ({
-      key: group.key,
-      memberIds: group.members.map((m) => m.source.id),
-      ...(group.preferred !== undefined
-        ? { preferredEndpoint: group.preferred }
-        : {}),
-    }));
+    .map(
+      (group): CatalogIntegration => ({
+        key: group.key,
+        memberIds: group.members.map((m) => m.source.id),
+        ...(group.preferred !== undefined
+          ? { preferredEndpoint: group.preferred }
+          : {}),
+      }),
+    );
 }

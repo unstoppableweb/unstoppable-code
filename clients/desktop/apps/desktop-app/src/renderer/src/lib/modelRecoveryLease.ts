@@ -1,7 +1,9 @@
+/** Freshness of the originating host, excluding display-only defaults. */
 export type ModelRecoveryFreshness = (pendingRequestId?: string) => boolean;
 
 export interface ModelRecoveryTarget {
   readonly key: string;
+  /** Missing/unprovable targets refuse recovery rather than using the active chat. */
   readonly capture: () => ModelRecoveryFreshness | undefined;
 }
 
@@ -10,6 +12,8 @@ export interface ModelRecoveryLease {
   readonly revoke: () => void;
 }
 
+// Only live recoveries are registered. Dismissed checkout keeps its lease until
+// supersession/unmount; closing its modal alone is not a new selection command.
 const leases = new Map<string, Set<ModelRecoveryLease>>();
 
 export function supersedeModelRecovery(key: string): void {

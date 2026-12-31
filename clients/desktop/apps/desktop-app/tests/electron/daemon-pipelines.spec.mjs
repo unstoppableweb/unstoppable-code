@@ -1,3 +1,11 @@
+// Daemon workflows acceptance (CAN-5086) against the daemon the lane bridges
+// into the product's lookup paths. With no Labs switch (CAN-5960), a workflow
+// the main window starts runs in the daemon's pipeline host: its step's
+// grandparent is the daemon and its output streams live. A workflow with a
+// child pipeline step, which the route excludes in code, runs in process
+// while the earlier daemon run still opens; its TypeScript step runs there too.
+// A run keeps going after the app quits, with the harness keeping the daemon
+// across the close (CAN-5862), and the next launch shows its result.
 import {
   existsSync,
   mkdirSync,
@@ -74,6 +82,7 @@ function fixtureApp(prefix) {
       '',
     ].join('\n'),
   });
+  // A child pipeline step keeps the whole run in process (`child_pipeline`).
   seedStoredPipeline({
     userDataDir,
     id: 'e2e-child-workflow',
@@ -100,6 +109,7 @@ function fixtureApp(prefix) {
       '              child:',
       '                steps:',
       '                  - run: echo child-ran',
+      // CAN-6026: an in-process TypeScript step must run tsx as Node.
       '      - id: typescript',
       '        name: TypeScript',
       '        shell: tsx',
@@ -134,36 +144,6 @@ async function openRunningStep(window, runCard, executionId) {
   return window.getByTestId('pipeline-step-log-output-emit');
 }
 
-async function expectNarrowRunPanelOpensWithJobsHidden(
-  window,
-  runCard,
-  executionId,
-) {
-  await window.evaluate(() => {
-    const NativeResizeObserver = globalThis.ResizeObserver;
-    globalThis.ResizeObserver = class extends NativeResizeObserver {
-      constructor(callback) {
-        super((entries, observer) => {
-          const kept = entries.filter(
-            (entry) =>
-              entry.target.getAttribute('data-testid') !==
-              'pipeline-execution-panel',
-          );
-          if (kept.length > 0) callback(kept, observer);
-        });
-      }
-    };
-  });
-  await runCard.click({ position: { x: 10, y: 10 } });
-  const panel = await expectPipelineRunPanel(window, executionId);
-  await expect(panel).toHaveAttribute('data-panel-width', 'narrow');
-  await expect(panel.getByTestId('pipeline-panel-nav-toggle')).toHaveAttribute(
-    'data-nav-state',
-    'collapsed',
-  );
-  await expect(panel.getByTestId('pipeline-details-nav')).toHaveCount(0);
-}
-
 async function grandparentOf(output) {
   await expect(output).toContainText('marker-1', { timeout: 60_000 });
   const match = /marker-1 grandparent=(\d+)/.exec(
@@ -177,6 +157,7 @@ function count(text, marker) {
   return text.split(marker).length - 1;
 }
 
+/** The run's stored status, read from the execution store without the app. */
 function storedStatus(userDataDir, executionId) {
   const file = path.join(
     realpathSync(userDataDir),
@@ -200,6 +181,7 @@ test.describe('daemon workflows', () => {
       hold(worktreePath);
       const { executionId, runCard } = await dispatch(window);
       const output = await openRunningStep(window, runCard, executionId);
+      // marker-1 arrives live, before the step is released.
       const grandparent = await grandparentOf(output);
       expect(grandparent).toBe(daemonPid(userDataDir));
       await expect(output).not.toContainText('marker-2');
@@ -218,9 +200,9 @@ test.describe('daemon workflows', () => {
     }
   });
 
-  test('a workflow with a child workflow runs in core-daemon after a relaunch and the earlier run still opens', async () => {
+  test('a workflow with a child pipeline step runs in process and the earlier daemon run still opens', async () => {
     test.setTimeout(300_000);
-    const { userDataDir, worktreePath } = fixtureApp('c9910-child-');
+    const { userDataDir, worktreePath } = fixtureApp('c5086-off-');
     let electronApp;
     try {
       const first = await launch(userDataDir);
@@ -248,42 +230,29 @@ test.describe('daemon workflows', () => {
       const second = await launch(userDataDir);
       electronApp = second.electronApp;
       const { window } = second;
-      const childWorkflowRun = await dispatch(window, CHILD_PIPELINE_NAME);
-      expect(childWorkflowRun.executionId).not.toBe(daemonRun.executionId);
-      await expect(childWorkflowRun.runCard).toHaveAttribute(
+      const appRun = await dispatch(window, CHILD_PIPELINE_NAME);
+      expect(appRun.executionId).not.toBe(daemonRun.executionId);
+      await expect(appRun.runCard).toHaveAttribute(
         'data-run-status',
         'success',
         {
           timeout: 60_000,
         },
       );
-      const emitStep = await reopenCompletedStep(
+      const appStep = await reopenCompletedStep(
         window,
-        childWorkflowRun.runCard,
+        appRun.runCard,
         'work',
         'emit',
       );
-      const relaunchedDaemon = daemonPid(userDataDir);
-      expect(relaunchedDaemon).not.toBe(daemon);
-      expect(
-        await grandparentOf(
-          emitStep.getByTestId('pipeline-step-log-output-emit'),
-        ),
-      ).toBe(relaunchedDaemon);
-      const childStep = await reopenCompletedStep(
-        window,
-        childWorkflowRun.runCard,
-        'work',
-        'child',
+      const appGrandparent = await grandparentOf(
+        appStep.getByTestId('pipeline-step-log-output-emit'),
       );
-      await expect(
-        childStep.getByTestId('pipeline-step-log-output-child'),
-      ).toContainText('[run-pipeline] completed inline-pipeline with success', {
-        timeout: 30_000,
-      });
+      expect(appGrandparent).not.toBe(daemon);
+      expect(appGrandparent).not.toBe(daemonPid(userDataDir));
       const typescriptStep = await reopenCompletedStep(
         window,
-        childWorkflowRun.runCard,
+        appRun.runCard,
         'work',
         'typescript',
       );
@@ -331,6 +300,7 @@ test.describe('daemon workflows', () => {
       });
       electronApp = undefined;
 
+      // The app is gone; the daemon and its run are not.
       expect(isAlive(daemon)).toBe(true);
       expect(storedStatus(userDataDir, executionId)).toBe('running');
       release(worktreePath);
@@ -372,14 +342,13 @@ const survivalCompositions = [
   'native',
   'governed-native',
   'ai-credits',
-  'org-gateway',
-  'device-gateway',
 ].flatMap((mode) =>
   ['claude', 'codex'].map((provider) => ({ mode, provider })),
 );
 for (const { mode, provider } of survivalCompositions) {
   test(`${mode} ${provider} from the main window survives quit, finishes and cancels through a fresh client`, async ({}, testInfo) => {
     test.setTimeout(mode === 'native' ? 480_000 : 360_000);
+    // Managed lease waits run in daemon-survival-leases.spec.mjs.
     await runNativeSurvivalBatch(
       {
         mode,
@@ -392,6 +361,8 @@ for (const { mode, provider } of survivalCompositions) {
   });
 }
 
+// Each dependency is part of the authored launch, not an injected assessment.
+// Hold the first native turn so quitting cannot race with the later dependency.
 for (const dependency of [
   'host-step',
   'owner-mcp',
@@ -482,10 +453,9 @@ for (const dependency of [
         ...(dependency === 'host-step'
           ? [
               '      - id: desktop',
-              '        uses: builtin/create-project-entry',
+              '        uses: builtin/move-to-group',
               '        with:',
-              '          project_id: demo-ts-pnpm-vite',
-              '          title: Finished workflow',
+              '          group: Finished workflows',
             ]
           : [
               '      - id: after',
@@ -530,6 +500,8 @@ for (const dependency of [
       const first = await launch(userDataDir, options);
       electronApp = first.electronApp;
       if (dependency === 'ollama') {
+        // Startup installation discovery precedes publishing the cached model
+        // registry. Dispatching before that point takes the unknown-model path.
         await expect
           .poll(
             () =>
@@ -558,13 +530,6 @@ for (const dependency of [
         initial.execution.survival.blockers.map((blocker) => blocker.code),
       ).toContain(expectedCode);
       await waitingAt(key, 'pause', state);
-      if (dependency === 'unknown') {
-        await expectNarrowRunPanelOpensWithJobsHidden(
-          first.window,
-          run.runCard,
-          run.executionId,
-        );
-      }
       await openRunningStep(first.window, run.runCard, run.executionId);
       await expect(
         first.window.getByTestId('pipeline-run-background-notice'),
@@ -603,6 +568,10 @@ for (const dependency of [
       await expect(notice).toContainText(expectedCopy);
       await expect(notice).toContainText('Checkpoint saved');
       await expect(notice.getByRole('button')).toHaveCount(0);
+      // The relaunch adopts the surviving daemon's provider auth state. An
+      // unverified sign-in raises the Claude unreachable card seconds later,
+      // after a fast runner has already checked for dialogs (CAN-10353). A
+      // forced probe skips main's cached answer.
       await expect
         .poll(() =>
           second.window.evaluate(
@@ -612,6 +581,8 @@ for (const dependency of [
           ),
         )
         .not.toBe(true);
+      // The card waits out a 5 s confirmation probe before it shows, so it
+      // must stay away for longer than that.
       const unreachable = second.window.getByTestId(
         'standing-conditions-toast',
       );

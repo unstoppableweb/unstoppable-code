@@ -27,6 +27,8 @@ function useCostViewStoreInternal<Value>(
   createStore: () => CostViewStore<Value>,
   enabled: boolean,
 ): CostViewStore<Value> {
+  // The factory's identity is not a key; callers commonly pass an inline
+  // closure, and `key` carries every value that changes the store's target.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const store = useMemo(() => createStore(), [client, key]);
   const pendingDisposals = useRef(
@@ -59,6 +61,11 @@ function useCostViewStoreInternal<Value>(
   return store;
 }
 
+/**
+ * Creates a store for (client, key) once, attaches it while mounted, disposes
+ * it on unmount or when client/key change. `key` must identify the scope and
+ * target (e.g. costScopeKey(scope) + chatId).
+ */
 export function useCostViewStore<Value>(
   client: CostClient,
   key: string,

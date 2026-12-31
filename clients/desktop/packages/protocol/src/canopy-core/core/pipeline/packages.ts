@@ -18,34 +18,48 @@ import {
   keyedOperationErrorSchema,
 } from '../shared';
 
+/*
+ * Pipeline package installs, readiness, and analysis dismissals (CAN-9910 S6).
+ * Served by core-daemon under narrow package grants (`core.pipeline.package.read`
+ * and `core.pipeline.package.write`) so granting package access never widens
+ * pipeline definition grants.
+ */
+
 export const PIPELINE_PACKAGE_GRANTS = {
   read: 'core.pipeline.package.read',
   write: 'core.pipeline.package.write',
 } as const;
 
+/** The workspace, worktree and repository id charset, with the catalog bound. */
 const DismissalIdSchema = z
   .string()
   .min(1)
   .max(512)
   .regex(/^[a-z0-9][a-z0-9-]*$/);
 
+/** The source-backed root of a multi-repo worktree. */
 const WORKSPACE_ROOT_REPO_ID = '__workspace_root__';
 
+/** A saved pipeline's id, as the package analysis request carries it. */
 const DismissalPipelineIdSchema = z.string().min(1).max(512);
 
+/** An unsaved draft: the sha-256 hex of its YAML (`hashPipelinePackageYaml`). */
 const DismissalDraftHashSchema = z.string().regex(/^[0-9a-f]{64}$/);
 
+/** A saved automation's id, as automation package analysis carries it. */
 const DismissalAutomationIdSchema = z
   .string()
   .min(1)
   .max(512)
   .regex(/^[A-Za-z0-9_-]+$/);
 
+/** A local skill scope (`skill:<sourceId>:<skillName>`). */
 const DismissalSkillScopeSchema = z.strictObject({
   sourceId: z.string().min(1).max(512),
   skillName: z.string().min(1).max(512),
 });
 
+/** A step-less subject scope (`collection`, `agent`, `blueprint`, `plugin-reference`). */
 const DismissalSubjectScopeSchema = z.strictObject({
   kind: z.enum(['collection', 'agent', 'blueprint', 'plugin-reference']),
   id: z.string().min(1).max(512),
@@ -164,6 +178,10 @@ export const PipelinePackageInstallRecordSchema = z.union([
 
 const PackageInstallLocalIdSchema = z.string().min(1).max(512);
 
+/**
+ * The owner of one `pipeline-package-installs.json` row (CAN-9910): a
+ * pipeline, an automation, or one of the uniform `localId` kinds.
+ */
 export const CapabilityPackageInstallOwnerSchema = z.union([
   z.strictObject({
     kind: z.literal('pipeline'),
@@ -198,6 +216,7 @@ const CapabilityPackageInstallRecordCommonSchema = z.strictObject({
   supportingFilesComplete: z.boolean().optional(),
 });
 
+/** One install ledger row as the daemon writer accepts it (CAN-9910). */
 export const CapabilityPackageInstallRecordSchema = z.union([
   CapabilityPackageInstallRecordCommonSchema.extend({
     distributionMode: z.literal('package').optional(),
@@ -216,7 +235,9 @@ export const PipelinePackageInstallUpsertResultSchema = z.strictObject({});
 
 export const PipelinePackageInstallRemoveParamsSchema = z.strictObject({
   owner: CapabilityPackageInstallOwnerSchema,
+  /** Remove only while the row still pins this package. */
   ifPackageDigest: PipelinePackageDigestSchema.optional(),
+  /** A delayed cleanup must not remove a newer pin for the same package. */
   ifRecord: CapabilityPackageInstallRecordSchema.optional(),
 });
 
@@ -240,9 +261,12 @@ export const PipelinePackageInstallRepinResultSchema = z.strictObject({
   repinned: z.boolean(),
 });
 
+/** Compare-and-swap of one owner's row (an install's undo). */
 export const PipelinePackageInstallRestoreParamsSchema = z.strictObject({
   owner: CapabilityPackageInstallOwnerSchema,
+  /** The row the undo expects to find; null: the owner has none. */
   expected: CapabilityPackageInstallRecordSchema.nullable(),
+  /** The row to put in its place; null: remove the owner's row. */
   replacement: CapabilityPackageInstallRecordSchema.nullable(),
 });
 
@@ -250,10 +274,13 @@ export const PipelinePackageInstallRestoreResultSchema = z.strictObject({
   restored: z.boolean(),
 });
 
+/** The most pipeline rows one package release names. */
 export const PIPELINE_PACKAGE_RELEASE_MAX_ROWS = 1024;
 
+/** Releases a package's pipeline rows in one write. */
 export const PipelinePackageInstallReleaseParamsSchema = z.strictObject({
   packageDigest: PipelinePackageDigestSchema,
+  /** The pipeline rows the caller read; only these exact rows go. */
   observed: z
     .array(CapabilityPackageInstallRecordSchema)
     .max(PIPELINE_PACKAGE_RELEASE_MAX_ROWS),
@@ -287,6 +314,8 @@ export const PipelinePackageReadinessRequirementSchema = z.strictObject({
   detail: z.string().optional(),
 });
 
+// Device observations only. Credentials, paths, availability decisions and
+// user-visible details never come from the requester.
 export const PipelinePackageProbeFactSchema = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('unknown') }),
   z.strictObject({ source: z.literal('github'), connected: z.boolean() }),
@@ -382,6 +411,12 @@ export const PipelinePackageReadinessGetResultSchema = z.strictObject({
   distributionMode: z.enum(['package', 'definition_only']).optional(),
   requirements: z.array(PipelinePackageReadinessRequirementSchema),
   publisherNotes: z.array(PipelinePackagePublisherNoteSchema).optional(),
+  /**
+   * True when an install record exists for the pipeline but no longer matches
+   * the stored pipeline YAML or cached manifest. The daemon never mutates the
+   * main-owned install ledger. This flag is informational; readiness reads never
+   * remove or repair install records.
+   */
   staleInstall: z.boolean().optional(),
 });
 
@@ -389,6 +424,7 @@ export const PIPELINE_PACKAGE_ERROR_CODES = [
   'core.pipeline.callerRefused',
 ] as const;
 
+/** Install ledger writes: the caller check, plus a ledger no write may replace. */
 export const PIPELINE_PACKAGE_INSTALL_WRITE_ERROR_CODES = [
   'core.pipeline.callerRefused',
   'core.pipeline.packageInstalls.ledgerRefused',

@@ -26,6 +26,10 @@ export const PIPELINE_SCOPE_META: Record<PipelineDisplayScope, ScopeMeta> = {
   },
 };
 
+/**
+ * Coerce a stored scope into a display scope. Private is a storage value, not
+ * an audience label; older rows that omit scope use the same neutral label.
+ */
 export function normalizePipelineShareScope(
   shareScope: PipelineShareScope | undefined,
 ): PipelineDisplayScope {
@@ -35,6 +39,10 @@ export function normalizePipelineShareScope(
   return 'shared';
 }
 
+/**
+ * Resolve the visible label for a `PipelineScopeBadge`. Missing or unknown
+ * scope values fall back to a neutral `Shared` label.
+ */
 export function getPipelineScopeBadgeLabel(
   shareScope: PipelineShareScope | undefined,
   owner?: PipelineShareOwner,
@@ -50,6 +58,12 @@ export function getPipelineScopeBadgeLabel(
       );
 }
 
+/**
+ * Resolve the tooltip lines for a `PipelineScopeBadge`. Returns an empty
+ * array when no tooltip should be rendered (the neutral shared scope). For
+ * team / organization scopes the function falls back to the scope label
+ * when `owner` is missing or its `name` field is empty.
+ */
 export function getPipelineScopeBadgeTooltipLines(
   shareScope: PipelineShareScope | undefined,
   owner: PipelineShareOwner | undefined,
@@ -65,6 +79,7 @@ export function getPipelineScopeBadgeTooltipLines(
     }
     return ['Team'];
   }
+  // Organization
   if (owner && owner.type === 'organization' && owner.name) {
     return [owner.name];
   }

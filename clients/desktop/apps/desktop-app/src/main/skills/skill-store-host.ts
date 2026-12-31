@@ -1,3 +1,13 @@
+/**
+ * Binds the core-runtime `<data>/skills` store (CAN-10017 B' PR2) to
+ * Electron main: data root, platform, brand, logging, atomic writes and the
+ * GitHub reads the lock and installer use. Main stays the only writer; the
+ * core runs in this process. Every port resolves its module at call time, so
+ * tests can stub these dependencies after binding. For calls between moved
+ * modules, spy on the core-runtime export the service imports. Main's
+ * re-export shims only intercept callers in main. The service's own ports
+ * are bound by ./skill-service-host.
+ */
 import { BRAND } from '@canopy/brand/current';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import * as atomicFile from '@canopy/execution-engine/node/lib/atomic-file';
@@ -15,6 +25,7 @@ import * as configPaths from '../pipelines/config-paths';
 import * as discovery from './skill-discovery';
 import * as sourceParser from './source-parser';
 
+/** The store ports; ./skill-service-host binds the rest. */
 export type SkillStoreHostPortName =
   | 'dataDir'
   | 'platform'

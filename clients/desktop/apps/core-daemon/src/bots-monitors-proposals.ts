@@ -10,11 +10,8 @@ import {
 } from '@canopy/core-runtime/node/bots/monitors-proposals-module';
 import { BotInstructionsConflictError } from '@canopy/core-runtime/node/bots/bot-home';
 import type { BotInstructionsIo } from '@canopy/core-runtime/node/bots/instructions-change';
-import type { LabsBotsGateState } from '@canopy/core-runtime/node/bots/labs-gate';
 import {
   BotMonitorHostUnavailableError,
-  BotMonitorRecipientHeldError,
-  BotMonitorRecipientNotSentError,
   type BotMonitorDestination,
   type BotMonitorTimer,
 } from '@canopy/core-runtime/node/bots/monitors';
@@ -29,9 +26,6 @@ import {
   type BotProposer,
 } from '@canopy/core-runtime/node/bots/proposal-store';
 import { BotRegistryError } from '@canopy/core-runtime/node/bots/registry-store';
-import { createBotChatTurnCheck } from './bots-chat-turn-access';
-import { followBotChatTurnEnds } from './bots-chat-turn-ends';
-import { createHeldTurnEnds } from './bots-held-turn-ends';
 import {
   BotTaskResultHostUnavailableError,
   type AppendOutcome,
@@ -48,29 +42,24 @@ import {
   PipelineHostUnavailableError,
   type PipelineOwnerChannel,
 } from '@canopy/core-runtime/node/pipeline';
-import { readLedgerChatArchived } from '@canopy/core-runtime/node/ledger/session-end-sweep-ports';
 import { UnsupportedInstructionLayoutError } from '@canopy/core-runtime/node/workspace/instruction-files';
 import {
   canopyJsonObjectSchemaWithin,
   WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
-  workerPipelineOwnerRequestRevision,
   type BotHeldTasksListResult,
-  type WorkerPipelineHostResult,
   type WorkerPipelineOwnerRequest,
   type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
 import { isBotId, type BotId } from '@canopy/protocol/chat-targets';
-import type { DaemonAgentHost } from './agent-host';
 import type { DaemonBotsCoreBundle } from './bots';
-import {
-  createDaemonBotTaskResultChats,
-  type BotTaskResultReadAccess,
-} from './bots-task-result-chats';
 
 const BOT_OWNER_SCOPE = 'core:bots';
 const BOT_OWNER_REQUEST_DEADLINE_MS = 30_000;
+/**
+ * CAN-9953: nothing is saved under a hold on the routines older than this,
+ * so it ends before main lets go by itself (`PLAIN_ROUTINES_HOLD_MS`).
+ */
 const PLAIN_ROUTINES_USABLE_MS = 10_000;
-const CHAT_HOST_READY_POLL_MS = 500;
 
 export interface DaemonBotsMonitorsProposalsModuleOptions {
   readonly dataRoot: string;
@@ -82,9 +71,8 @@ export interface DaemonBotsMonitorsProposalsModuleOptions {
   };
   readonly owner?: Pick<
     PipelineOwnerChannel,
-    'broker' | 'ownerSubscribed' | 'onOwnerChange' | 'onOwnerEpochEnd'
+    'broker' | 'ownerSubscribed' | 'onOwnerChange'
   >;
-  readonly chatHost?: () => DaemonAgentHost | undefined;
   readonly ownerRequestDeadlineMs?: number;
   readonly scheduleMonitorBatch?: (
     run: () => void,
@@ -96,77 +84,10 @@ export interface DaemonBotsMonitorsProposalsModuleOptions {
 
 export { raiseOwner as raiseBotOwnerRequest };
 
-export function requestBot(
-  options: Pick<DaemonBotsMonitorsProposalsModuleOptions, 'botsBundle'> & {
-    readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
-  },
-  request: WorkerPipelineOwnerRequest,
-  deadlineMs: number,
-): Promise<WorkerPipelineOwnerResult> {
-  const local = options.botsBundle.answerWithoutApp;
-  if (!options.owner?.ownerSubscribed() && local)
-    return local(request, AbortSignal.timeout(deadlineMs));
-  return raiseOwner(options.owner, request, deadlineMs);
-}
-
-export async function readMonitorPrimary(
-  options: Pick<
-    DaemonBotsMonitorsProposalsModuleOptions,
-    'owner' | 'botsBundle'
-  >,
-  botId: BotId,
-  deadlineMs: number,
-): Promise<BotMonitorDestination | null> {
-  const { owner, botsBundle } = options;
-  const request = { action: 'owner.bots.readPrimary', botId } as const;
-  const deadline = Date.now() + deadlineMs;
-  try {
-    if (!owner?.ownerSubscribed() && botsBundle.answerWithoutApp) {
-      const answer = await botsBundle.answerWithoutApp(
-        request,
-        AbortSignal.timeout(deadlineMs),
-      );
-      if (answer.kind !== 'bots.readPrimary')
-        throw new Error(
-          'Unexpected local response for owner.bots.readPrimary.',
-        );
-      if (answer.primary !== null) return answer.primary;
-    }
-    const answer = await raiseOwner(
-      owner,
-      request,
-      Math.max(0, deadline - Date.now()),
-    );
-    if (answer.kind !== 'bots.readPrimary')
-      throw new Error('Unexpected owner response for owner.bots.readPrimary.');
-    if (answer.primary === null && !owner?.ownerSubscribed())
-      throw new BotMonitorHostUnavailableError();
-    return answer.primary;
-  } catch (error) {
-    if (error instanceof PipelineHostUnavailableError)
-      throw new BotMonitorHostUnavailableError();
-    throw error;
-  }
-}
-
-export class BotOwnerRequestFailedError extends Error {
-  constructor(
-    message: string,
-    readonly reason: Extract<
-      WorkerPipelineHostResult,
-      { status: 'failure' }
-    >['failureReason'],
-  ) {
-    super(message);
-    this.name = 'BotOwnerRequestFailedError';
-  }
-}
-
 async function raiseOwner(
   owner: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'> | undefined,
   request: WorkerPipelineOwnerRequest,
   deadlineMs: number,
-  signal?: AbortSignal,
 ): Promise<WorkerPipelineOwnerResult> {
   if (!owner || !owner.ownerSubscribed()) {
     throw new PipelineHostUnavailableError();
@@ -186,10 +107,7 @@ async function raiseOwner(
         deadlineAt: new Date(Date.now() + deadlineMs).toISOString(),
         request,
       },
-      AbortSignal.any([
-        AbortSignal.timeout(deadlineMs),
-        ...(signal ? [signal] : []),
-      ]),
+      AbortSignal.timeout(deadlineMs),
     );
   } catch (error) {
     if (!owner.ownerSubscribed()) {
@@ -202,28 +120,47 @@ async function raiseOwner(
       settlement.result.status === 'failure' && settlement.result.message
         ? settlement.result.message
         : `Desktop owner failed request ${request.action}.`;
-    throw new BotOwnerRequestFailedError(
-      message,
-      settlement.result.status === 'failure'
-        ? settlement.result.failureReason
-        : null,
-    );
+    throw new Error(message);
   }
   return settlement.result.value;
 }
 
+/**
+ * Core-daemon Bot monitors, proposals, and background task-result delivery
+ * module (CAN-9910, Slice B2). Shares B1's Bots registry/home/visibility/events
+ * bundle and routes cross-lane ports (watcher chat delivery, automations wake
+ * checks, chat turns/archive checks, proposer project discovery, primary lookup)
+ * to Electron main via `worker.pipeline.hostRequests` in scope `core:bots`.
+ */
 export function createDaemonBotsMonitorsProposalsModule(
   options: DaemonBotsMonitorsProposalsModuleOptions,
 ): RuntimeModule {
   const deadlineMs =
     options.ownerRequestDeadlineMs ?? BOT_OWNER_REQUEST_DEADLINE_MS;
   const owner = options.owner;
-  const { chatHost } = options;
-  const { gate } = options.botsBundle;
-  let stopped = false;
 
-  const readPrimary = (botId: BotId): Promise<BotMonitorDestination | null> =>
-    readMonitorPrimary(options, botId, deadlineMs);
+  const readPrimary = async (
+    botId: BotId,
+  ): Promise<BotMonitorDestination | null> => {
+    try {
+      const answer = await raiseOwner(
+        owner,
+        { action: 'owner.bots.readPrimary', botId },
+        deadlineMs,
+      );
+      if (answer.kind !== 'bots.readPrimary') {
+        throw new Error(
+          'Unexpected owner response for owner.bots.readPrimary.',
+        );
+      }
+      return answer.primary;
+    } catch (error) {
+      if (error instanceof PipelineHostUnavailableError) {
+        throw new BotMonitorHostUnavailableError();
+      }
+      throw error;
+    }
+  };
 
   const deliverWatcherMessage = async (
     message: BotProposalNoticeMessage,
@@ -243,18 +180,6 @@ export function createDaemonBotsMonitorsProposalsModule(
     } catch (error) {
       if (error instanceof PipelineHostUnavailableError) {
         throw new BotMonitorHostUnavailableError();
-      }
-      if (
-        error instanceof BotOwnerRequestFailedError &&
-        error.reason === 'target_not_ready'
-      ) {
-        throw new BotMonitorRecipientHeldError(error.message);
-      }
-      if (
-        error instanceof BotOwnerRequestFailedError &&
-        error.reason === 'turn_failed'
-      ) {
-        throw new BotMonitorRecipientNotSentError(error.message);
       }
       throw error;
     }
@@ -281,11 +206,6 @@ export function createDaemonBotsMonitorsProposalsModule(
   const readChatArchived = async (
     proposer: BotProposer,
   ): Promise<boolean | null> => {
-    if (chatHost)
-      return readLedgerChatArchived(
-        { projectId: proposer.projectId, worktreeId: proposer.worktreeId },
-        proposer.chatId,
-      );
     if (!owner || !owner.ownerSubscribed()) return null;
     try {
       const answer = await raiseOwner(
@@ -305,12 +225,11 @@ export function createDaemonBotsMonitorsProposalsModule(
     }
   };
 
-  const canAnswer = owner || options.botsBundle.answerWithoutApp;
-  const defaultBotInstructions: BotInstructionsIo | undefined = canAnswer
+  const defaultBotInstructions: BotInstructionsIo | undefined = owner
     ? {
         read: async (botId) => {
-          const answer = await requestBot(
-            options,
+          const answer = await raiseOwner(
+            owner,
             { action: 'owner.bots.instructions.read', botId },
             deadlineMs,
           );
@@ -333,8 +252,8 @@ export function createDaemonBotsMonitorsProposalsModule(
           throw new BotRegistryError('unknown_bot');
         },
         save: async (botId, request) => {
-          const answer = await requestBot(
-            options,
+          const answer = await raiseOwner(
+            owner,
             {
               action: 'owner.bots.instructions.save',
               botId,
@@ -543,6 +462,7 @@ export function createDaemonBotsMonitorsProposalsModule(
             ),
           };
         } finally {
+          // Also after a hold whose answer was lost; main lets go anyway.
           void raiseOwner(
             owner,
             { ...request, op: 'release' },
@@ -573,6 +493,7 @@ export function createDaemonBotsMonitorsProposalsModule(
           pendingInstructionsChanged.delete(botId);
         }
       } catch {
+        // Retry on the next owner reconnect; never surface post-commit refresh failure.
         break;
       }
     }
@@ -592,12 +513,15 @@ export function createDaemonBotsMonitorsProposalsModule(
           }
           pendingInstructionsChanged.delete(botId);
         } catch {
+          // Instructions are already durably committed; queue for replay on
+          // owner reconnect so a timeout or transient error never turns a
+          // committed accept into a retryable error.
           pendingInstructionsChanged.add(botId);
         }
       }
     : undefined;
 
-  const mainTaskResultHost = owner
+  const taskResultHost = owner
     ? {
         readTurn: async (
           source: ChatStorage,
@@ -729,72 +653,7 @@ export function createDaemonBotsMonitorsProposalsModule(
       }
     : undefined;
 
-  let chatHostPoll: ReturnType<typeof setTimeout> | undefined;
-  const resumeWhenChatHostReady = (): void => {
-    if (stopped || chatHostPoll !== undefined) return;
-    chatHostPoll = setTimeout(() => {
-      chatHostPoll = undefined;
-      if (stopped) return;
-      if (chatHost?.()?.repository?.()) void composed.taskResults.resume();
-      else resumeWhenChatHostReady();
-    }, CHAT_HOST_READY_POLL_MS);
-    chatHostPoll.unref();
-  };
-  const markTaskResultRead = async (
-    chat: ChatStorage,
-  ): Promise<BotTaskResultReadAccess> => {
-    const request: Extract<
-      WorkerPipelineOwnerRequest,
-      { action: 'owner.bots.chatTurn.check' }
-    > = {
-      action: 'owner.bots.chatTurn.check',
-      chat: {
-        projectId: chat.projectId,
-        worktreeId: chat.worktreeId,
-        chatId: chat.chatId,
-      },
-      sharesText: true,
-    };
-    const unavailable = (): BotTaskResultHostUnavailableError =>
-      new BotTaskResultHostUnavailableError(
-        "No desktop app is connected that can mark a task's chat before a Bot reads it.",
-      );
-    if (
-      !owner?.ownerSubscribed() ||
-      !owner.broker.servesOwner(
-        request.action,
-        workerPipelineOwnerRequestRevision(request) ?? 1,
-      )
-    )
-      throw unavailable();
-    let answer: WorkerPipelineOwnerResult;
-    try {
-      answer = await raiseOwner(owner, request, deadlineMs);
-    } catch (error) {
-      if (error instanceof PipelineHostUnavailableError) throw unavailable();
-      throw error;
-    }
-    if (answer.kind !== 'bots.chatTurn.check') {
-      throw new Error(
-        'Unexpected owner response for owner.bots.chatTurn.check.',
-      );
-    }
-    return answer.access;
-  };
-  const taskResultHost = chatHost
-    ? createDaemonBotTaskResultChats({
-        dataRoot: options.dataRoot,
-        chatHost,
-        readBotsSwitch:
-          gate.refreshState ??
-          (async (): Promise<LabsBotsGateState> =>
-            (await gate.refresh()) ? 'enabled' : 'disabled'),
-        onPaused: resumeWhenChatHostReady,
-        markRead: markTaskResultRead,
-      })
-    : mainTaskResultHost;
-
-  const briefs: BotProposalBriefPort | undefined = canAnswer
+  const briefs: BotProposalBriefPort | undefined = owner
     ? {
         send: async (brief) => {
           const answer = await raiseOwner(
@@ -810,8 +669,8 @@ export function createDaemonBotsMonitorsProposalsModule(
           return answer.outcome;
         },
         held: async (brief) => {
-          const answer = await requestBot(
-            options,
+          const answer = await raiseOwner(
+            owner,
             { action: 'owner.bots.proposal.brief.held', brief },
             deadlineMs,
           );
@@ -986,9 +845,6 @@ export function createDaemonBotsMonitorsProposalsModule(
     ...(whileNoElevatedRoutine ? { whileNoElevatedRoutine } : {}),
     ...(onInstructionsChanged ? { onInstructionsChanged } : {}),
     ...(wakeChecks ? { wakeChecks } : {}),
-    ...(options.botsBundle.browserProfiles
-      ? { browserProfiles: options.botsBundle.browserProfiles }
-      : {}),
     ...(taskResultHost ? { taskResultHost } : {}),
     ...(readHeldTasks ? { readHeldTasks } : {}),
     ...(routineUndo ? { routineUndo } : {}),
@@ -1006,49 +862,8 @@ export function createDaemonBotsMonitorsProposalsModule(
       : {}),
   });
 
+  let stopped = false;
   let unsubscribeOwnerChange: (() => void) | null = null;
-  let unsubscribeOwnerEpochEnd: (() => void) | null = null;
-  const logTurnEnds = (message: string, error?: unknown): void => {
-    process.stderr.write(
-      `${JSON.stringify({ level: 'warn', message, ...(error === undefined ? {} : { error: error instanceof Error ? error.name : 'error' }) })}\n`,
-    );
-  };
-  const turnEnds = owner
-    ? followBotChatTurnEnds({
-        dataRoot: options.dataRoot,
-        readSwitch: async () =>
-          (await options.botsBundle.gate.refreshState?.()) ??
-          ((await options.botsBundle.gate.refresh()) ? 'enabled' : 'disabled'),
-        access: createBotChatTurnCheck({
-          owner,
-          raise: (request) => raiseOwner(owner, request, deadlineMs),
-          log: logTurnEnds,
-        }),
-        isMonitored: ({ projectId, taskId }) =>
-          composed.monitorStore
-            .run((tx) =>
-              Promise.resolve(
-                !tx.readable ||
-                  tx.records.some(
-                    (record) =>
-                      record.projectId === projectId &&
-                      record.taskId === taskId,
-                  ),
-              ),
-            )
-            .catch(() => true),
-        monitors: composed.monitors,
-        taskResults: composed.taskResults,
-        held: createHeldTurnEnds({
-          dataRoot: options.dataRoot,
-          syncDirectory: async (directory) => {
-            await flushDirectory(directory, { os: options.os });
-          },
-          log: logTurnEnds,
-        }),
-        log: logTurnEnds,
-      })
-    : undefined;
   if (owner) {
     const triggerBackgroundWork = (): void => {
       void options.botsBundle.gate
@@ -1057,7 +872,6 @@ export function createDaemonBotsMonitorsProposalsModule(
         .then(() => {
           if (stopped) return;
           void flushPendingInstructionsChanged();
-          turnEnds?.connected();
           void composed.monitors.flushAll();
           void composed.notices.flush();
           void composed.taskResults.resume();
@@ -1065,14 +879,6 @@ export function createDaemonBotsMonitorsProposalsModule(
     };
     unsubscribeOwnerChange = owner.onOwnerChange((subscribed) => {
       if (subscribed && !stopped) triggerBackgroundWork();
-    });
-    unsubscribeOwnerEpochEnd = owner.onOwnerEpochEnd((replaced) => {
-      if (!replaced) return;
-      queueMicrotask(() => {
-        if (stopped || !owner.ownerSubscribed()) return;
-        turnEnds?.connected();
-        void composed.taskResults.resume();
-      });
     });
     if (owner.ownerSubscribed()) {
       triggerBackgroundWork();
@@ -1084,27 +890,13 @@ export function createDaemonBotsMonitorsProposalsModule(
     services: [
       ...(composed.module.services ?? []),
       {
-        name: 'core.bots.monitorsProposals.turnEnds',
-        plane: 'core',
-        stop: {
-          3: (): void => turnEnds?.pause(),
-          6: (): Promise<void> | undefined => turnEnds?.close(),
-        },
-      },
-      {
         name: 'core.bots.monitorsProposals.ownerSubscription',
         plane: 'core',
-        start: (): void => {
-          if (chatHost) resumeWhenChatHostReady();
-        },
         stop: {
           3: (): void => {
             stopped = true;
-            clearTimeout(chatHostPoll);
             unsubscribeOwnerChange?.();
             unsubscribeOwnerChange = null;
-            unsubscribeOwnerEpochEnd?.();
-            unsubscribeOwnerEpochEnd = null;
           },
         },
       },

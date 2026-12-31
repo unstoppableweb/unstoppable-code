@@ -54,7 +54,6 @@ import {
 import {
   copyPackageInstall,
   flushPendingPipelinePackageDetaches,
-  keepInstalledWorkflowMark,
   listPackageInstalls,
   removePackageInstall,
 } from './pipeline-package-service';
@@ -62,6 +61,14 @@ import { bindPipelinePackageRetirementInStore } from './pipeline-package-install
 import { getDataDir } from '../lib/paths';
 import { pipelineResourceContextEnabled } from './resource-lanes';
 import { assertStoredPipelineContext } from './pipeline-install-context';
+
+/*
+ * Electron main answers the definitions' owner requests (CAN-7522) for a
+ * daemon that commits definition writes: the checks it runs before an
+ * in-process write, the desktop's own effects around the commit, and a
+ * reconcile pass whenever it attaches. Every effect is keyed by the
+ * definition, so applying one twice leaves the same state.
+ */
 
 type DefinitionAction = Extract<
   WorkerPipelineHostRequest['request'],
@@ -99,11 +106,7 @@ async function packageInstallOf(
   );
 }
 
-async function keepInstalledMark(definitionId: string): Promise<void> {
-  if (await packageInstallOf(definitionId))
-    await keepInstalledWorkflowMark(definitionId);
-}
-
+/** Whether `id`'s stored bytes are the ones `contentHash` pins. */
 function holdsPinnedBytes(id: string, contentHash: string): boolean {
   const text = getStoredPipelineText(id);
   return (
@@ -113,6 +116,11 @@ function holdsPinnedBytes(id: string, contentHash: string): boolean {
   );
 }
 
+/**
+ * The pin of a copy's package-installed source (CAN-7590): the hash its
+ * install record pins, bound to the source, while the source still holds
+ * those bytes. A stored source with no install record has none.
+ */
 async function sourcePin(origin: CopyOrigin): Promise<CopyPin | 'moved'> {
   if (origin.source !== 'user' && origin.source !== 'bundled') return undefined;
   const record = await packageInstallOf(origin.definitionId);
@@ -129,6 +137,11 @@ function precheckResult(answer: PrecheckAnswer): WorkerPipelineHostResult {
   return { status: 'owner', value: { kind: 'definition.precheck', answer } };
 }
 
+/**
+ * A stored workflow a copy reads must be one the copy's workspace may use,
+ * as main's read of it checked before the daemon held the definitions
+ * (CAN-9910); one it may not is refused as a context mismatch.
+ */
 async function assertStoredCopyContext(
   definitionId: string,
   workspaceId: string | undefined,
@@ -150,11 +163,14 @@ async function precheck(
   try {
     if (action.op === 'duplicate') {
       if (!action.origin) throw new Error('A copy names its source.');
+      // An organization's project workflow is never copied out as Personal.
       if (
         action.origin.source === 'project' &&
         pipelineResourceContextEnabled()
       )
         await assertPersonalProjectCopy(action.scope.workspaceId);
+      // The daemon reads a stored source itself, so the copy's workspace
+      // check is made here, as main's own read of it made it (CAN-9910).
       if (action.origin.source === 'user')
         await assertStoredCopyContext(
           action.origin.definitionId,
@@ -178,6 +194,9 @@ async function precheck(
         ...(pinned && { pinned }),
       });
     }
+    // A share link (CAN-7524, precheck revision 3): the share flow already
+    // checked the share's context and audience, so a link on a definition
+    // runs its context check, as an edit does, and a clear only unlinks.
     if (action.op === 'remoteClear') return precheckResult({ allowed: true });
     if (action.op === 'remoteSet') {
       if (action.definitionId === null)
@@ -187,6 +206,9 @@ async function precheck(
     }
     if (action.definitionId === null)
       throw new Error('An edit or delete names its definition.');
+    // The install journal undo this app sent puts back the state from before
+    // the install, so its context check is skipped (CAN-7524). Every other
+    // edit or delete runs it.
     const compensation = pendingCompensation(
       action.ownerKey,
       action.definitionId,
@@ -265,7 +287,6 @@ async function applyEffects(
   switch (action.op) {
     case 'upsert':
       if (action.phase === 'beforeCommit') {
-        await keepInstalledMark(definitionId);
         if (
           action.ownerKey !== undefined &&
           !pendingCompensation(action.ownerKey, definitionId, action.op)
@@ -317,19 +338,25 @@ async function applyEffects(
       }
       return;
     case 'duplicate':
+      // A copy refused before its commit leaves no package install.
       if (action.phase === 'rollback') {
         const observed = await packageInstallOf(definitionId);
         if (observed && readDefinitionPresence(definitionId) === 'absent')
-          await removePackageInstall(observed);
+          await removePackageInstall(definitionId, observed);
         return;
       }
       if (action.phase === 'beforeCommit' && action.origin) {
         await recordPipelineCopyOrigin(action.origin, definitionId);
+        // A stored source's package install carries over before the copy
+        // commits (CAN-7590), so no committed copy lacks its record.
         if (
           action.origin.source === 'user' ||
           action.origin.source === 'bundled'
         ) {
           await copyPackageInstall(action.origin.definitionId, definitionId);
+          // A run can drop the record before the copy holds the bytes it
+          // pins; the copy is refused for a resend rather than committed
+          // without it.
           if (
             (await packageInstallOf(action.origin.definitionId)) &&
             !(await packageInstallOf(definitionId))
@@ -345,6 +372,13 @@ async function applyEffects(
   }
 }
 
+/**
+ * A write main sent is marked as its own (CAN-7524, CAN-7729): its effect is
+ * refused, so nothing commits, unless main still holds what it registered
+ * for it, an owner or no owner to record. Lost on a restart, or gone once
+ * expired or released, it is resent with the same key. Another client's
+ * write is never marked.
+ */
 function assertOwnerRegistered(ownerKey: string, required: boolean): void {
   if (
     required &&
@@ -357,6 +391,18 @@ function assertOwnerRegistered(ownerKey: string, required: boolean): void {
     );
 }
 
+/**
+ * Records the owner main registered for a routed create, import or copy
+ * before its commit (CAN-7507). A key with no owner registered in this
+ * owner session, such as another client's write, records nothing. A save
+ * that can't be shown durable refuses the write for a same-key resend, so
+ * nothing is committed without its owner. An agent write, an edit included,
+ * is only marked pending here, as an in-process marker write is before its
+ * commit: its content is refused for runs until main records its author
+ * once it answers, and a person's approval stays until then. Main takes
+ * the mark back when the daemon refuses the commit. A person's write has
+ * only its owner recorded here.
+ */
 function recordPendingOwner(ownerKey: string, definitionId: string): void {
   const pending = pendingDefinitionOwner(ownerKey);
   if (!pending) return;
@@ -384,8 +430,15 @@ function recordPendingOwner(ownerKey: string, definitionId: string): void {
 
 type DefinitionPresence = 'present' | 'absent' | 'unreadable';
 
+/**
+ * Whether the user store holds a definition, as the store reads it: a row
+ * whose document is gone, or a document no row lists, holds none. A
+ * malformed row, a read that fails, a document that doesn't parse, or an
+ * index that isn't sound is unreadable.
+ */
 function readDefinitionPresence(id: string): DefinitionPresence {
   const indexed = readStoredPipelinePresence(id);
+  // Read after the presence, so an index that went missing during it counts.
   if (readStoredPipelineIndexStatus() !== 'ok') return 'unreadable';
   if (indexed !== 'present') return indexed;
   return getStoredPipelineBySource('user', id).success
@@ -393,6 +446,19 @@ function readDefinitionPresence(id: string): DefinitionPresence {
     : 'unreadable';
 }
 
+/**
+ * Leaves the desktop's state as if every committed write's effects had run
+ * (CAN-7522): the local metadata, plugin collection preferences,
+ * subscription-ledger entries and package installs of a definition the store
+ * no longer holds go, as does a package install whose copy was edited.
+ *
+ * Each definition's absence is read from the store right before its
+ * sidecar is removed, never inferred from a listing. A definition that can't
+ * be read keeps everything, and the pass fails so the next attach asks
+ * again. A definition an open install names keeps all of them until the
+ * install settles (CAN-7524). A withdrawn request stops before its next
+ * removal.
+ */
 export async function reconcileDaemonDefinitionOwnerState(
   signal: AbortSignal,
 ): Promise<void> {
@@ -401,12 +467,17 @@ export async function reconcileDaemonDefinitionOwnerState(
     throw new Error(
       `The workflow list is ${status}, so nothing was reconciled.`,
     );
+  // A definition an open install names is mid-change: its install record,
+  // local metadata and other records are the install journal's to put back
+  // or finish (CAN-7524). The installs are read from their records on disk,
+  // so this holds at startup, before recovery has listed them.
   const open = await openInstallDefinitionIds();
   if (open === null)
     throw new Error(
       'An install record could not be read, so nothing was reconciled.',
     );
   const unreadable = new Set<string>();
+  // Each read and the removal it allows run with no await between them.
   const absent = (id: string): boolean => {
     signal.throwIfAborted();
     if (open.has(id)) return false;
@@ -415,14 +486,17 @@ export async function reconcileDaemonDefinitionOwnerState(
     return presence === 'absent';
   };
 
+  // Drain durable pending-detach markers from edits/deletes whose daemon
+  // removal did not complete before an outage or desktop restart (CAN-9910).
   await flushPendingPipelinePackageDetaches(signal, open);
 
   for (const install of await listPackageInstalls()) {
     const id = install.localPipelineId;
     if (open.has(id)) continue;
     if (absent(id)) {
+      // A bundled definition keeps its install; a user copy shadows it.
       if (getStoredPipelineIndexEntry(id, 'bundled') === null)
-        await removePackageInstall(install);
+        await removePackageInstall(id, install);
       continue;
     }
     if (unreadable.has(id)) continue;
@@ -433,8 +507,7 @@ export async function reconcileDaemonDefinitionOwnerState(
       hashPipelinePackageYaml(text.data) !== install.pipelineContentHash
     ) {
       signal.throwIfAborted();
-      await keepInstalledMark(id);
-      await removePackageInstall(install);
+      await removePackageInstall(id, install);
     }
   }
 
@@ -483,6 +556,13 @@ export async function reconcileDaemonDefinitionOwnerState(
     );
 }
 
+/*
+ * A reconcile runs alone: the checks and effects of writes wait for it, and
+ * it waits for those in flight. The daemon asks for no write's check while
+ * its reconcile request is pending, but it stops waiting at the deadline or
+ * a withdrawal; until this side's pass has stopped too, no edit, delete or
+ * copy can be checked, so none can commit under it.
+ */
 let reconciling: Promise<void> | null = null;
 let requestsInFlight = 0;
 const requestsDone: (() => void)[] = [];
@@ -506,6 +586,7 @@ async function alone(run: () => Promise<void>): Promise<void> {
       await new Promise<void>((done) => requestsDone.push(done));
     await run();
   })();
+  // Every later caller waits while this is set, so nothing else replaces it.
   const ended = (): void => {
     reconciling = null;
   };
@@ -513,6 +594,13 @@ async function alone(run: () => Promise<void>): Promise<void> {
   return turn;
 }
 
+/**
+ * Finishes the package install of a resent copy this app sent (CAN-7590):
+ * carried over when a crash or an older build left the copy without it,
+ * taken back when the source no longer holds the bytes it pins. Answers the
+ * pin the copy's record holds now. A key this app holds no registration
+ * for, as for another client's copy, is refused.
+ */
 async function finishCopy(
   action: Extract<DefinitionAction, { action: 'owner.definition.effects' }>,
 ): Promise<CopyPin> {
@@ -545,8 +633,7 @@ async function finishCopy(
     );
   }
   if (!holdsPinnedBytes(origin.definitionId, record.pipelineContentHash)) {
-    await keepInstalledWorkflowMark(definitionId);
-    await removePackageInstall(record);
+    await removePackageInstall(definitionId, record);
     throw new PipelineDefinitionSourceError(
       'core.pipeline.sourceUnavailable',
       PACKAGE_MOVED,
@@ -558,6 +645,7 @@ async function finishCopy(
   };
 }
 
+/** One definition owner request, answered (CAN-7522). */
 export async function answerDaemonDefinitionOwnerRequest(
   request: WorkerPipelineHostRequest,
   signal: AbortSignal,
@@ -581,6 +669,7 @@ export async function answerDaemonDefinitionOwnerRequest(
     } else await besideOtherRequests(() => applyEffects(action, signal));
     return { result: EFFECTS_APPLIED };
   }
+  // The daemon's reads of what only main reads (CAN-9910).
   if (
     action.action === 'owner.definition.sources' ||
     action.action === 'owner.definition.visibility'
@@ -599,6 +688,7 @@ export async function answerDaemonDefinitionOwnerRequest(
   };
 }
 
+/** Answers the definitions' owner requests from now on; set once. */
 export function registerDaemonDefinitionOwnerRequests(): void {
   setDaemonPipelineOwnerScopeHandler(
     'core:pipeline-definitions',

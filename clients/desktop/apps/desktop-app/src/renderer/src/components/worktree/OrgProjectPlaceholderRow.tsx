@@ -1,4 +1,3 @@
-import { sidebarFailureMeta } from '@/lib/sidebar-failure-toast';
 import { Surface } from '@canopy/ui-shared/components';
 import {
   OrgProjectRelationshipNotice,
@@ -17,6 +16,11 @@ import type {
 import { ORG_PROJECT_STATE_TEXT } from './orgProjectStateText';
 import { useGitHubStore } from '@/stores/githubStore';
 
+/**
+ * A bound project whose setup never finished. Its files are on disk, so
+ * "Ready to set up" would be wrong twice over: the work is partly done, and
+ * the action that sentence points at is deliberately not offered.
+ */
 const UNFINISHED_TEXT = 'Setup did not finish';
 
 interface OrgProjectPlaceholderRowProps {
@@ -24,6 +28,7 @@ interface OrgProjectPlaceholderRowProps {
   project: OrgProjectSummary;
   state: OrgProjectPlaceholderState;
   progress?: OrgProjectSetupProgress;
+  /** The project is already a workspace whose setup never finished. */
   unfinished?: boolean;
   onSetup: (
     projectId: string,
@@ -32,6 +37,7 @@ interface OrgProjectPlaceholderRowProps {
   onCancel: (projectId: string) => Promise<void>;
 }
 
+/** Catalog metadata only: no worktree selection, loaders, or workspace actions. */
 export function OrgProjectPlaceholderRow({
   project,
   relationship,
@@ -45,36 +51,38 @@ export function OrgProjectPlaceholderRow({
   const running =
     progress?.state === 'claiming' || progress?.state === 'materializing';
   const failed = progress?.state === 'failed';
+  // A lapsed claim (CAN-3129) is the one failure after binding that Retry can
+  // finish: it reclaims the claim and completes, without cloning again.
   const reclaimable = failed && progress?.errorCode === 'claim-expired';
+  // An offline completion also lands after the checkout is bound. The next
+  // launch finishes it (CAN-3130), so the row offers no action of its own.
   const retryable =
     failed && !reclaimable && progress?.errorCode !== 'completion-pending';
+  // After a restart there is no progress event to read a reason from, but the
+  // workspace on disk says the same thing: setup is refused for a project that
+  // is already a workspace, so neither Set up nor Retry can do anything here.
+  // Dismissal withdraws the offer, and Retry is an offer. Re-list the project
+  // from the Add project catalog and retry there; retained rows report setup.
   const actionable =
     project.listed && (reclaimable || (!unfinished && (!failed || retryable)));
   const statusText = unfinished
     ? UNFINISHED_TEXT
     : ORG_PROJECT_STATE_TEXT[state];
+  // `choose-folder` opens the same setup dialog, which asks for the folder.
   const available =
     state === 'ready-to-set-up' ||
     state === 'choose-folder' ||
     state === 'needs-github-access';
-  const actOnSetup = (
-    action: (projectId: string) => Promise<void>,
-    failure = {
-      title: "Couldn't set up the project",
-      message: `“${project.name}” isn't set up on this computer yet.`,
-    },
-  ): void => {
+  const actOnSetup = (action: (projectId: string) => Promise<void>): void => {
     void action(project.id).catch((error: unknown): void => {
-      useGitHubStore.getState().addToast(
-        failure.message,
-        'error',
-        undefined,
-        sidebarFailureMeta({
-          title: failure.title,
-          caught: error,
-          retry: () => actOnSetup(action, failure),
-        }),
-      );
+      useGitHubStore
+        .getState()
+        .addToast(
+          error instanceof Error ? error.message : 'Project setup failed',
+          'error',
+          undefined,
+          { caught: error },
+        );
     });
   };
   const setup = (): void =>
@@ -111,6 +119,12 @@ export function OrgProjectPlaceholderRow({
       data-testid={`sidebar-org-project-placeholder-${project.id}`}
     >
       <Tooltip label={statusText}>
+        {/*
+          The dash is the point — it reads as "not on this machine yet" — and
+          `ring-*` cannot be dashed, so this one stays a border. It names no
+          `border-<color>` utility: the base-layer default already draws it in
+          `--line-base`.
+        */}
         <Surface
           as="span"
           variant="dashed"
@@ -156,12 +170,7 @@ export function OrgProjectPlaceholderRow({
             size="sm"
             variant="secondary"
             data-testid={`sidebar-org-project-cancel-${project.id}`}
-            onClick={(): void =>
-              actOnSetup(onCancel, {
-                title: "Couldn't cancel the setup",
-                message: `“${project.name}” is still being set up.`,
-              })
-            }
+            onClick={(): void => actOnSetup(onCancel)}
           >
             Cancel
           </Button>
@@ -176,6 +185,7 @@ interface OrgProjectPlaceholderSectionProps {
   children: ReactNode;
 }
 
+/** Shared grouping for the native and shared desktop sidebar hosts. */
 export function OrgProjectPlaceholderSection({
   children,
 }: OrgProjectPlaceholderSectionProps): JSX.Element {

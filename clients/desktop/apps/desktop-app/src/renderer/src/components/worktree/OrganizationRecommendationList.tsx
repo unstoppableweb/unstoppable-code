@@ -30,6 +30,14 @@ const KNOWN: readonly KnownSettingsError[] = [
   },
 ];
 
+/**
+ * An organization project's repository recommendations (CAN-6241), for
+ * someone who may administer the project: each is added for everyone in the
+ * project's shared setup, or dismissed there, so nobody is asked again. Each
+ * decision reads the setup first and writes at its revision with a fresh key,
+ * so a recommendation someone else already decided on just leaves the list;
+ * a write that conflicts is not retried, and the next press reads again.
+ */
 export function OrganizationRecommendationList({
   setupProjectId,
   items,
@@ -38,11 +46,15 @@ export function OrganizationRecommendationList({
 }: {
   setupProjectId: string;
   items: readonly RecommendedPluginItem[];
+  /** Called with the keys no longer open, once each decision settles. */
   onDecided: (keys: readonly string[]) => void;
+  /** The person can no longer change the project's setup; says why. */
   onLostAccess: (message: string) => void;
 }): JSX.Element {
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // A decision still running when the list goes (another prompt replaced
+  // it) reports nothing.
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -77,6 +89,8 @@ export function OrganizationRecommendationList({
       });
       return 'decided';
     };
+    // The failure is shown in the list's ErrorBanner, which records it; it
+    // is not reported again here.
     await run().then(
       (outcome) => {
         if (!mounted.current) return;
@@ -92,6 +106,8 @@ export function OrganizationRecommendationList({
             known: KNOWN,
           }),
         );
+        // A save that may have landed is never sent again; reading the setup
+        // shows whether it did.
         if (!settingsErrorFacts(failure).uncertain) return;
         const setup = await client
           .read('organization.projects.setup', { projectId: setupProjectId })

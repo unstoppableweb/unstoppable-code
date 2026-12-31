@@ -1,12 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
+/**
+ * What the public link of a Collection currently publishes (CAN-10145): read
+ * for a Collection installed from a public link, which is never in the
+ * person's shared list, so Customize can offer Update when it changed.
+ */
 export interface PublicCollectionShareFreshness {
   contentHash: string;
+  /** Skills include custom skills, as the shared list counts them. */
   itemCounts?: { skills: number; plugins: number };
   updatedAt?: string;
   authorUsername?: string;
 }
 
+/** The host's anonymous public snapshot read; returns the raw answer. */
 export type PublicCollectionShareLoad = (remoteId: string) => Promise<unknown>;
 
 interface FreshnessSource {
@@ -22,10 +29,12 @@ interface FreshnessRequest {
   remoteId: string;
 }
 
+/** Per open of Customize: at most this many public links are read. */
 export const PUBLIC_COLLECTION_FRESHNESS_MAX_READS = 50;
 const CONCURRENCY = 4;
 const TIMEOUT_MS = 10_000;
 
+/** Keyed by the installed hash too, so an applied update reads once more. */
 export function publicCollectionFreshnessKey(
   remoteId: string,
   installedContentHash: string,
@@ -41,6 +50,7 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
+/** Validates a public snapshot answer; anything else reads as no result. */
 export function parsePublicCollectionFreshness(
   remoteId: string,
   value: unknown,
@@ -72,6 +82,7 @@ export function parsePublicCollectionFreshness(
   };
 }
 
+/** One read per distinct public link and installed hash, in list order. */
 export function publicCollectionFreshnessRequests(
   collections: readonly FreshnessSource[],
 ): FreshnessRequest[] {
@@ -99,6 +110,10 @@ function withTimeout(
   return Promise.race([read, timeout]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * Reads each request at most once, a few at a time, each bounded by a
+ * timeout. A failure, timeout or malformed answer settles as null.
+ */
 export async function loadPublicCollectionFreshness(
   requests: readonly FreshnessRequest[],
   load: PublicCollectionShareLoad,
@@ -109,6 +124,7 @@ export async function loadPublicCollectionFreshness(
   options: {
     concurrency?: number;
     timeoutMs?: number;
+    /** False once the page closed: the remaining reads are not started. */
     isActive?: () => boolean;
   } = {},
 ): Promise<void> {
@@ -125,7 +141,9 @@ export async function loadPublicCollectionFreshness(
           request.remoteId,
           await withTimeout(load(request.remoteId), timeoutMs),
         );
-      } catch {}
+      } catch {
+        // Unshared, offline or slow: no Update, and no error to show.
+      }
       onSettled(request.key, value);
     }
   }
@@ -133,6 +151,11 @@ export async function loadPublicCollectionFreshness(
   await Promise.all(Array.from({ length: workers }, worker));
 }
 
+/**
+ * The public links of Collections installed from them, read once per open of
+ * the page (per installed hash). Keys come from
+ * {@link publicCollectionFreshnessKey}.
+ */
 export function usePublicCollectionShareFreshness(
   collections: readonly FreshnessSource[] | undefined,
   load: PublicCollectionShareLoad | null,
@@ -142,6 +165,7 @@ export function usePublicCollectionShareFreshness(
     [collections],
   );
   const signature = requests.map((request) => request.key).join('\n');
+  // Every key started this mount, settled or not: a key is read once.
   const started = useRef(new Set<string>());
   const mounted = useRef(true);
   const [results, setResults] = useState<
@@ -172,6 +196,7 @@ export function usePublicCollectionShareFreshness(
       },
       { isActive: () => mounted.current },
     );
+    // `signature` is the complete identity of `requests`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [signature, load]);
 

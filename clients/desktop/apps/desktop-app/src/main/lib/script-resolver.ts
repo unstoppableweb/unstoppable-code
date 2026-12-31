@@ -43,6 +43,15 @@ import { isMissingFileError } from './fs-utils';
 import { getBaselineReadPath } from './workspace-reference-repo';
 import { readWorkspaceConfig } from './workspace-persistence';
 
+/*
+ * The desktop host of script source precedence. Source precedence is
+ * core's (`@canopy/core-runtime/node/script/definitions`, CAN-4153); this
+ * module only reads the sources it ranks: local settings, the workspace
+ * manifest, `canopy.json` candidates and `conductor.json`. A workspace
+ * root reads its checkout through the `repo_shadows` baseline
+ * (`getBaselineReadPath`), whose Git writer moves with CAN-4108.
+ */
+
 export type { ResolvedScriptField, ResolvedScriptMap };
 
 export interface WorkspaceScriptResolutionPaths {
@@ -55,6 +64,7 @@ function conductorReader(path: string): ConductorScriptsReader {
   return () => readCachedConductorJson(path);
 }
 
+/** The workspace root checkout, through the `repo_shadows` baseline. */
 async function workspaceRootReadPath(
   localConfig: Pick<WorkspaceConfigFile, 'sourceRepoPath'>,
   paths: WorkspaceScriptResolutionPaths | undefined,
@@ -115,6 +125,13 @@ export async function resolveWorkspaceRootScripts(
   });
 }
 
+export function getResolvedScriptCommand(
+  resolved: ResolvedScriptMap,
+  scriptName: string,
+): string | undefined {
+  return getResolvedScriptDefinition(resolved, scriptName)?.command;
+}
+
 export function getResolvedScriptDefinition(
   resolved: ResolvedScriptMap,
   scriptName: string,
@@ -122,11 +139,22 @@ export function getResolvedScriptDefinition(
   return resolved[scriptName]?.definition;
 }
 
+export function getResolvedScriptTimeoutSeconds(
+  resolved: ResolvedScriptMap,
+  scriptName: string,
+): number | null | undefined {
+  return getResolvedScriptDefinition(resolved, scriptName)?.timeoutSeconds;
+}
+
 export function toScriptOverrides(
   resolved: ResolvedScriptMap,
 ): ScriptOverrides | undefined {
   return coreToScriptOverrides(resolved);
 }
+
+// ---------------------------------------------------------------------------
+// Source layers: every source for a given script, without collapsing.
+// ---------------------------------------------------------------------------
 
 interface ConfigCandidateSource {
   fileName: string;
@@ -192,6 +220,7 @@ const NOTE_SUFFIX: Record<
   'used-config': ' (used config)',
 };
 
+/** The desktop's label for a core source layer. */
 export function scriptSourceLayerLabel(layer: CoreScriptSourceLayer): string {
   if (layer.source === 'local-override') {
     return `${BRAND.displayName} Local Override`;
@@ -286,4 +315,44 @@ export async function collectWorkspaceRepoScriptSourceLayers(
     ),
     readConductor: conductorReader(repoPath),
   });
+}
+
+export async function collectProjectScriptLayers(
+  project: Pick<ProjectData, 'repoPath' | 'scripts'>,
+  scriptName: string,
+  repoPathOverride?: string,
+): Promise<ScriptSourceLayer[]> {
+  return (
+    await collectProjectScriptSourceLayers(
+      project,
+      scriptName,
+      repoPathOverride,
+    )
+  ).map(toScriptSourceLayer);
+}
+
+export async function collectWorkspaceRootScriptLayers(
+  workspaceId: string,
+  scriptName: string,
+  paths?: WorkspaceScriptResolutionPaths,
+): Promise<ScriptSourceLayer[]> {
+  return (
+    await collectWorkspaceRootScriptSourceLayers(workspaceId, scriptName, paths)
+  ).map(toScriptSourceLayer);
+}
+
+export async function collectWorkspaceRepoScriptLayers(
+  workspaceId: string,
+  repoId: string,
+  scriptName: string,
+  paths?: WorkspaceScriptResolutionPaths,
+): Promise<ScriptSourceLayer[]> {
+  return (
+    await collectWorkspaceRepoScriptSourceLayers(
+      workspaceId,
+      repoId,
+      scriptName,
+      paths,
+    )
+  ).map(toScriptSourceLayer);
 }

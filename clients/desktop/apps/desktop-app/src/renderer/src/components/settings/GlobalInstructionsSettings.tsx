@@ -171,10 +171,12 @@ function ScopeCheckbox({
 
 interface ScopeOptionColumnProps {
   title: string;
+  /** Long model lists scroll inside the column instead of stretching it. */
   scrolls?: boolean;
   children: ReactNode;
 }
 
+/** One multi-select column of the "Applies to" block: a caption over boxes. */
 function ScopeOptionColumn({
   title,
   scrolls = false,
@@ -185,6 +187,7 @@ function ScopeOptionColumn({
       <span aria-hidden="true" className="text-xs fg-tertiary">
         {title}
       </span>
+      {/* A long list scrolls inside the box instead of stretching it. */}
       <div
         className={scrolls ? 'flex max-h-32 min-h-0 flex-col' : 'flex flex-col'}
       >
@@ -194,6 +197,7 @@ function ScopeOptionColumn({
   );
 }
 
+/** What a scoped instruction narrows to, in words, for its list row. */
 function scopeSummary(
   kind: SectionKind,
   item: ScopedGlobalInstruction,
@@ -223,6 +227,7 @@ function scopeSummary(
     : `Replaces the instructions above for ${scope}`;
 }
 
+/** The first line with text in it, or undefined when there is none. */
 function firstLine(text: string): string | undefined {
   return text
     .split('\n')
@@ -230,6 +235,7 @@ function firstLine(text: string): string | undefined {
     .find((line) => line.length > 0);
 }
 
+/** The instruction's first line, or a stand-in while it is empty. */
 function scopedInstructionTitle(item: ScopedGlobalInstruction): string {
   return firstLine(item.text) ?? 'New instruction';
 }
@@ -243,6 +249,10 @@ interface ScopedInstructionRowProps {
   onDelete: () => void;
 }
 
+/**
+ * One scoped instruction in its kind's list: its first line over what it
+ * applies to, Edit and remove. Edit opens the instruction in a dialog.
+ */
 function ScopedInstructionRow({
   kind,
   index,
@@ -291,8 +301,10 @@ function ScopedInstructionRow({
   );
 }
 
+/** The instruction a dialog edits: a new one, or the one at `index`. */
 interface EditedInstruction {
   readonly item: ScopedGlobalInstruction;
+  /** Where it sits in the list; a new one starts at the end. */
   readonly index: number;
   readonly isNew: boolean;
 }
@@ -300,11 +312,18 @@ interface EditedInstruction {
 interface ScopedInstructionDialogProps {
   kind: SectionKind;
   edited: EditedInstruction;
+  /** How many instructions the list holds with this one in it. */
   count: number;
   onSave: (item: ScopedGlobalInstruction, index: number) => void;
   onClose: () => void;
 }
 
+/**
+ * A scoped instruction's text, mode, place in the order and scope, in a
+ * dialog. It edits a draft: nothing reaches the list until Save, and Cancel
+ * leaves the list as it was. The order matters because the first matching
+ * Replace wins.
+ */
 function ScopedInstructionDialog({
   kind,
   edited,
@@ -366,6 +385,8 @@ function ScopedInstructionDialog({
                   size="compact"
                   variant="secondary"
                   iconOnly
+                  // `aria-disabled` keeps the secondary surface; `disabled`
+                  // would paint the shared disabled fill on the first arrow.
                   aria-disabled={index === 0}
                   onClick={(): void => setIndex(Math.max(0, index - 1))}
                   data-testid={`${idPrefix}-move-up`}
@@ -402,6 +423,8 @@ function ScopedInstructionDialog({
           data-testid={`${idPrefix}-text`}
         />
 
+        {/* Narrowing scope: one grouped multi-select; the instruction
+            applies when the session matches ANY selected option. */}
         <div className="flex flex-col gap-2">
           <p className="text-xs fg-secondary">
             Applies when the session matches any selected option. Leave all
@@ -476,18 +499,37 @@ function ScopedInstructionDialog({
 
 interface InstructionKindRowProps {
   kind: SectionKind;
+  /** The kind's name on its row. */
   label: string;
+  /** What the kind's instructions are, while it has none to show. */
   description: string;
+  /** The dialog's title. */
   title: string;
+  /** Names the text every session of the kind gets, inside the dialog. */
   everyLabel: string;
   placeholder: string;
+  /** Names the scoped instructions, inside the dialog: "For some chats". */
   scopedLabel: string;
+  /** What a scoped instruction is, under its list. */
   scopedHint: string;
+  /** How the row counts the scoped instructions: "2 for some chats". */
   scopedNoun: string;
   section: GlobalInstructionsSection;
   onChange: (section: GlobalInstructionsSection) => void;
 }
 
+/**
+ * One kind's instructions as one row of the Instructions group: its name
+ * over the first line of what every session of the kind gets (or what the
+ * instructions are for, while there are none), with how many scoped
+ * instructions it has. The row opens a dialog laid out as a dialog's form,
+ * not as Settings rows (a Settings row's highlight runs to the edges of a
+ * Settings box, and overshoots in a dialog): the text every session gets, a
+ * label over its field, then the scoped instructions added only when a
+ * session matches, each a row of a box, and the button that adds one. The
+ * text saves as it is typed, so the dialog ends with Done; a scoped
+ * instruction is added and edited in a dialog of its own.
+ */
 function InstructionKindRow({
   kind,
   label,
@@ -519,6 +561,8 @@ function InstructionKindRow({
   const addId = `global-instructions-${kind}-add`;
   const dialog = useSettingsRowDialog([overallId, addId]);
 
+  // The saved instruction takes its place in the order: a new one is put
+  // there, and an edited one is moved there from where it was.
   const save = (item: ScopedGlobalInstruction, index: number): void => {
     const others = section.scoped.filter(
       (candidate) => candidate.id !== item.id,
@@ -573,6 +617,8 @@ function InstructionKindRow({
             </Button>
           }
         >
+          {/* Blocked from session replay from mount: the instruction text
+              and the scoped rules. The dialog's title stays recorded. */}
           <div className={`flex flex-col gap-5 ${POSTHOG_REPLAY_BLOCK_CLASS}`}>
             <FormField label={everyLabel} id={overallId}>
               <SettingsTextArea
@@ -639,6 +685,7 @@ function InstructionKindRow({
       ) : null}
       {edited === null ? null : (
         <ScopedInstructionDialog
+          // A dialog holds one instruction's draft.
           key={edited.item.id}
           kind={kind}
           edited={edited}
@@ -656,6 +703,11 @@ interface GlobalInstructionsRowsProps {
   onChange: (config: GlobalInstructionsConfig) => void;
 }
 
+/**
+ * The Chats and Workflows instructions, a row each in Personalization's
+ * Instructions group; each opens its instructions in a dialog. They reach a
+ * session only when it starts.
+ */
 export function GlobalInstructionsRows({
   config,
   onChange,

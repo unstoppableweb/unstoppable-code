@@ -23,6 +23,11 @@ import {
 } from './model-semantics';
 import type { BrowserPageModel } from './model-types';
 
+/**
+ * The deleted preload's `fillElement` and `setNativeInputValue`, unchanged, run on
+ * the target in the frame's host world (D8): page overrides of `value`,
+ * `InputEvent` or `dispatchEvent` in the main world cannot change it.
+ */
 export const FILL_FUNCTION = `function(text) {
   const element = this;
   const owner = element.ownerDocument;
@@ -44,6 +49,12 @@ export const FILL_FUNCTION = `function(text) {
   return 'filled';
 }`;
 
+/**
+ * An editing host's text, with a line break between blocks and at each `<br>`,
+ * the way pressing Enter makes them; `textContent` runs the lines together. An
+ * empty block is an empty line, and a `<br>` that ends a block only holds it
+ * open, so a trailing line the user typed is kept.
+ */
 export const EDITOR_TEXT_FUNCTION = `function() {
   const root = this;
   const blocks = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TR', 'UL']);
@@ -77,6 +88,7 @@ export const EDITOR_TEXT_FUNCTION = `function() {
       } else if (child.nodeType !== 1 || skipped.has(child.tagName)) continue;
       else if (child.tagName === 'BR') {
         mark();
+        // A <br> with nothing after it in its block holds the line open.
         if (hasContentAfter(child)) lines.push({ text: '', present: false });
       } else if (blocks.has(child.tagName)) {
         endLine();
@@ -91,6 +103,16 @@ export const EDITOR_TEXT_FUNCTION = `function() {
   return lines.filter(line => line.present).map(line => line.text).join('\\n').replace(/\\u00a0/g, ' ');
 }`;
 
+/**
+ * What the deleted preload's `preparedTargetState` read from the element, in the
+ * host world. `focused` is within the element's document, through the
+ * hosts of the shadow roots it is in.
+ */
+/**
+ * The option elements a list root holds: the root itself when it is an
+ * option, since a combobox can name one directly, and its descendants
+ * otherwise. The action and the receipt read a list by this one rule.
+ */
 export const ARIA_OPTION_ELEMENTS_FUNCTION = `(root) => root.matches('[role="option"]')
   ? [root]
   : Array.from(root.querySelectorAll('[role="option"]'))`;
@@ -184,6 +206,7 @@ export const DESCRIBE_FUNCTION = `function(secret) {
   return description;
 }`;
 
+/** An ancestor document's frame owner is that document's active element. */
 const OWNER_FOCUSED_FUNCTION = `function() {
   const owner = this.ownerDocument;
   for (let node = this; node; ) {
@@ -317,6 +340,7 @@ function decodeDescription(value: unknown): Description | undefined {
   };
 }
 
+/** The node as an object of its frame's host world, in `objectGroup`. */
 export async function hostWorldObject(
   deps: ActionTargetDeps,
   identity: NodeIdentity,
@@ -380,6 +404,11 @@ function idReferences(node: BrowserPageModel['nodes'][number]): string[] {
     .filter((id) => id.length > 0);
 }
 
+/**
+ * Redacts a live readback from the model's authoritative secrecy markers.
+ * Controlled ARIA lists are linked by ids in the already-built model; this
+ * lookup intentionally performs no live page value read.
+ */
 export function isActionTargetSecret(
   model: BrowserPageModel,
   target: ResolvedActionTarget,
@@ -397,6 +426,8 @@ export function isActionTargetSecret(
     hasSecretNodeInSubtree(model, targetIndex)
   )
     return true;
+  // Anything inside a secret element is secret: a child of a secret editing
+  // host shows part of the host's text.
   const seen = new Set<number>();
   for (
     let parentIndex = node.parentIndex;
@@ -407,6 +438,8 @@ export function isActionTargetSecret(
     if (model.nodes[parentIndex]?.secret) return true;
   }
 
+  // IDs resolve within the target's own tree scope, its document or its
+  // shadow root, as the page does: another component can reuse an id.
   const sameScopeNodes = model.nodes
     .map((candidate, index) => ({ candidate, index }))
     .filter(
@@ -422,6 +455,10 @@ export function isActionTargetSecret(
   const foundIds = new Set(
     controlledLists.map(({ candidate }) => candidate.attributes.id),
   );
+  // A list that mounts only when it opens is not secret for being absent:
+  // select_option asks again once it opens, and the receipt is described
+  // from the page after the action. The model withholds the ids inside a
+  // secret subtree, though, so an id it cannot find may be one of those.
   if (
     foundIds.size < controlledIds.size &&
     sameScopeNodes.some(
@@ -439,6 +476,8 @@ export function isActionTargetSecret(
   )
     return true;
 
+  // A call on the list itself is just as sensitive as a call on its
+  // combobox. Also cover a target whose linked control marks its list secret.
   if (id !== undefined) {
     const controls = sameScopeNodes.filter(({ candidate }) =>
       idReferences(candidate).includes(id),
@@ -463,6 +502,7 @@ export function isActionTargetSecret(
   return false;
 }
 
+/** Whether every ancestor document's active element is the frame's owner. */
 async function ownersFocused(
   deps: ActionTargetDeps,
   identity: NodeIdentity,
@@ -531,6 +571,14 @@ function inputTypeFrom(
   return undefined;
 }
 
+/**
+ * The `BrowserActionTargetState` of a resolved target, read from its
+ * retained node without re-running a locator: live state from the host
+ * world; `ref`, the name and its secrecy from the model; `bounds` and
+ * `inViewport` in top-level coordinates through the frame's transform at
+ * the model's capture. Undefined when the node left its document or
+ * cannot be read.
+ */
 export async function describeActionTarget(
   deps: ActionTargetDeps,
   model: BrowserPageModel,
@@ -543,6 +591,8 @@ export async function describeActionTarget(
       sameDocument(candidate.identity, identity) &&
       candidate.identity.backendNodeId === identity.backendNodeId,
   );
+  // A target that was secret before the action stays secret: a page can
+  // drop the marker that made it so.
   const secret = options.secret === true || isActionTargetSecret(model, target);
   const objectId = await hostWorldObject(deps, identity, target.objectGroup);
   if (!objectId) return undefined;
@@ -582,6 +632,8 @@ export async function describeActionTarget(
     width: transform.scaleX * local.width,
     height: transform.scaleY * local.height,
   };
+  // The preload's rule in the element's own viewport, then, inside a
+  // frame, the frame's visible part of the top-level viewport.
   const inFrameViewport =
     local.width > 0 &&
     local.height > 0 &&
@@ -677,6 +729,14 @@ export async function describeActionTarget(
   };
 }
 
+/**
+ * Fills a resolved `input` or `textarea` (D8). A CDP failure, such as a
+ * dialog the page opened from an `input` listener, propagates to the
+ * caller's dispatch handling. Once `signal` aborts, it rejects instead of
+ * writing: the check runs immediately before the setter is sent, because
+ * resolving the host world can take long enough for the action to be
+ * cancelled meanwhile.
+ */
 export async function fillActionTarget(
   deps: ActionTargetDeps,
   target: ResolvedActionTarget,

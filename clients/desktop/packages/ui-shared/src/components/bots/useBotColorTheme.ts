@@ -2,6 +2,7 @@ import { useLayoutEffect, useState, type RefObject } from 'react';
 import { SIDEBAR_ITEM_GROUP_COLORS } from '@canopy/protocol/sidebar';
 import type { BotColorTheme } from '../../lib/bot-colors';
 
+/** Resolve semantic colors from the owning document, including named themes. */
 export function useBotColorTheme(
   ref: RefObject<HTMLElement | null>,
 ): BotColorTheme | null {
@@ -52,6 +53,7 @@ export function useBotColorTheme(
     };
     measure();
     const observer = new view.MutationObserver(measure);
+    // Theme providers can scope tokens to a subtree, not only <html>.
     let ancestor: HTMLElement | null = element;
     while (ancestor) {
       observer.observe(ancestor, {

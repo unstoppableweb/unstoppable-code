@@ -1,22 +1,7 @@
-import { inferDaemonLegacyExecutionHarness } from './chat-host-ports';
-import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
-import { isValidId } from '@canopy/core-runtime/node/identifiers';
-import type { SessionExportUploadMetadata } from '@canopy/protocol/session-exports';
-import type { DaemonSessionTransfers } from './chat-transfer-sessions';
-import { packSession } from './chat-transfer-history';
-import {
-  archiveHash,
-  openTransfer,
-  transferRefusal,
-} from './chat-transfer-archive';
 import {
   CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_TRANSFER_QUERY_DEFINITIONS,
   CoreChatTransferListResultSchema,
-  CoreChatTransferExportResultSchema,
-  CoreChatTransferImportResultSchema,
-  CoreChatTransferImportInspectResultSchema,
-  CoreChatTransferImportDiscardResultSchema,
   type CanopyErrorKind,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -34,23 +19,37 @@ import type {
   CloudAccountResponse,
 } from '@canopy/core-runtime/node/cloud-account/daemon';
 
+/*
+ * CAN-9908 / CAN-9199 L2 T1: `core.chat.transfer.list` and `.delete` on the
+ * daemon. Cloud only: one request to the paired server's session exports with
+ * the daemon's own account (CAN-6997 custody), pinned to the account the
+ * desktop names; a guest is refused before any request. Nothing is read from
+ * or written to local storage. Every other transfer operation stays in main.
+ */
+
 const LIST = 'core.chat.transfer.list';
 const DELETE = 'core.chat.transfer.delete';
+// The paired private server API, not the brand's desktop namespace.
 const SESSION_EXPORTS_PATH = '/api/v1/canopy/session-exports';
+// Exact 404 error text returned by DELETE /api/v1/canopy/session-exports/[id].
 const SESSION_EXPORT_NOT_FOUND_ERROR = 'Session export not found';
+// The server capability main checked before a delete (canopy-server-client).
 const SESSION_EXPORTS_CAPABILITY = 'session-exports-v1';
+// Delete keys kept in memory; the oldest settled ones are dropped first.
 const MAX_DELETE_KEYS = 512;
+// Main's Cloud GET: 15 seconds an attempt, two retries on a network failure
+// or timeout or 502/503/504, Retry-After honoured up to 5 seconds. Its
+// DELETE: 15 seconds, never retried.
 const READ_TIMEOUT_MS = 15_000;
 const READ_RETRY_MS = [400, 1500];
 const MAX_RETRY_AFTER_MS = 5000;
 
 const clip = (value: unknown, max: number): unknown =>
   typeof value === 'string' ? value.slice(0, max) : value;
-const TITLE_MAX = 4096;
-const NAME_MAX = 1024;
 const isRow = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** Caps a Cloud record's texts; the protocol schema refuses any other shape. */
 function summary(record: unknown): unknown {
   if (!isRow(record)) return record;
   const repos: unknown = record['repos'];
@@ -86,6 +85,7 @@ const MESSAGES: Partial<Record<CanopyErrorKind, string>> = {
   capability_unavailable: 'This cloud does not support chat session transfer.',
 };
 
+/** `keyed`: a delete, retried only with its own key. */
 function failure(
   kind: CanopyErrorKind,
   delayMs?: number,
@@ -105,44 +105,6 @@ function failure(
   });
 }
 
-export function bundleError(
-  error: unknown,
-  keyed: boolean,
-): CanopyOperationError {
-  if (!(error instanceof CanopyOperationError))
-    return transferRefusal(
-      'The session could not be transferred. Check the project and try again.',
-    );
-  const { kind, retry, code, message } = error.payload;
-  if (
-    code === 'core.chat.scopeReadOnly' ||
-    code === 'core.chat.transfer.failed'
-  )
-    return error;
-  const nested = code !== undefined;
-  const retryable =
-    retry.kind === 'same_idempotency_key' || retry.kind === 'same_request';
-  if (!nested && !retryable) return error;
-  if (!nested && !keyed) return failure(kind);
-  return new CanopyOperationError({
-    kind,
-    ...(nested && { code: 'core.chat.transfer.failed' }),
-    message: nested
-      ? 'The session could not be transferred. Check the project and try again.'
-      : message,
-    details: {
-      ...(nested && { cause: code }),
-      ...(retryable && keyed && { retryWith: 'new_idempotency_key' }),
-    },
-    retry:
-      retry.kind === 'after_refresh'
-        ? retry
-        : retryable && !keyed
-          ? { kind: 'same_request' }
-          : { kind: 'never' },
-  });
-}
-
 const REFUSALS: Partial<
   Record<CloudAccountRequestRefusal['reason'], CanopyErrorKind>
 > = {
@@ -159,6 +121,10 @@ const REFUSALS: Partial<
   invalid_response: 'internal',
 };
 
+/**
+ * No reply, a timeout, or 502/503/504: main's Cloud GET retries them, and a
+ * delete may have landed.
+ */
 const RETRYABLE = new WeakSet<CanopyOperationError>();
 const retryable = (error: CanopyOperationError): CanopyOperationError => {
   RETRYABLE.add(error);
@@ -168,6 +134,10 @@ const retryable = (error: CanopyOperationError): CanopyOperationError => {
 type Access = () => Promise<CloudAccountAccessRead>;
 type Pinned = { accountId: string; credentialGeneration: number };
 
+/**
+ * Custody now, pinned to the account the caller names: a guest, another
+ * account or a moved generation refuses before anything is sent.
+ */
 async function pin(
   requests: CloudAccountRequestPort,
   access: Access,
@@ -177,6 +147,8 @@ async function pin(
   const expectedAccountId = context.metadata.expectedCloudAccountId;
   if (!expectedAccountId)
     throw failure('failed_precondition', undefined, keyed);
+  // A guest cannot transfer chat sessions, as in main's session transfer:
+  // refused whatever account it names.
   const read = await access().catch(() => null);
   if (read?.kind !== 'ok') throw failure('unavailable', undefined, keyed);
   if (read.guest || !read.hasCredential || read.sessionExpired)
@@ -196,11 +168,13 @@ async function pin(
   };
 }
 
+/** One fenced request for the account the caller names. */
 async function send(
   requests: CloudAccountRequestPort,
   access: Access,
   context: CanopyHandlerContext,
   input: Pick<CloudAccountRequest, 'path' | 'method' | 'idempotencyKey'>,
+  /** A delete's custody, pinned when its capability was checked. */
   pinned?: Pinned,
 ): Promise<CloudAccountResponse> {
   const keyed = input.idempotencyKey !== undefined;
@@ -208,6 +182,8 @@ async function send(
   const reply = await requests.request({
     ...input,
     audience: { operation: keyed ? DELETE : LIST, key: context.requestId },
+    // A delete runs to its answer, bounded by the timeout: a caller who
+    // leaves never turns an unsent DELETE into a doubtful one.
     ...(!keyed && { signal: context.signal }),
     expectedAccountId: start.accountId,
     expectedCredentialGeneration: start.credentialGeneration,
@@ -216,10 +192,13 @@ async function send(
     ...(keyed && { keepRefusalStatusOnBodyError: true }),
   });
   if (reply.kind === 'refused') {
+    // No reply: a write may have reached Cloud (a timeout too).
     if (reply.reason === 'unreachable')
       throw retryable(failure('unavailable', undefined, keyed));
     throw failure(REFUSALS[reply.reason] ?? 'unavailable', undefined, keyed);
   }
+  // A read for custody that moved meanwhile is not this account's answer; a
+  // write's reply is, since it was sent with the pinned credential.
   const now = await requests.current();
   if (
     !keyed &&
@@ -238,6 +217,7 @@ async function send(
   return reply;
 }
 
+/** A GET with main's bounded retry; a caller that leaves stops it. */
 async function read(
   ...args: Parameters<typeof send>
 ): Promise<CloudAccountResponse> {
@@ -257,6 +237,7 @@ async function read(
         after.kind !== 'never' && after.delayMs !== undefined
           ? Math.min(after.delayMs, MAX_RETRY_AFTER_MS)
           : wait;
+      // A caller that leaves mid-wait gets the attempt's own failure.
       await delay(ms, undefined, { signal }).catch(() => {
         throw error;
       });
@@ -273,6 +254,12 @@ const reused = (): CanopyOperationError =>
     retry: { kind: 'never' },
   });
 
+/**
+ * Only the session-exports endpoint's own 404, exactly
+ * `{"error":"Session export not found"}` with no other field, settles an
+ * in-doubt delete; a gateway/proxy 404 (other text, extra fields, HTML or an
+ * unreadable body) leaves the first attempt's outcome unknown.
+ */
 function isSessionExportNotFoundBody(body: unknown): boolean {
   if (!isRow(body)) return false;
   const keys = Reflect.ownKeys(body);
@@ -283,6 +270,13 @@ function isSessionExportNotFoundBody(body: unknown): boolean {
   );
 }
 
+/**
+ * Typed outcome of a custody-fenced capability re-probe:
+ * - `confirmed`: an explicit capability list from Cloud was persisted.
+ * - `unauthenticated` / `forbidden`: conclusive Cloud auth refusal (no retry).
+ * - `stale`: custody moved before or during the probe (failed_precondition).
+ * - `unavailable`: offline, storage error, or inconclusive discovery (retry).
+ */
 export type ChatTransferCapabilityRefreshResult =
   | { readonly kind: 'confirmed' }
   | { readonly kind: 'unauthenticated' }
@@ -290,38 +284,63 @@ export type ChatTransferCapabilityRefreshResult =
   | { readonly kind: 'stale' }
   | { readonly kind: 'unavailable' };
 
+/** What custody holds for this account, read without a request. */
 export interface ChatTransferCapabilities {
+  /** The stored account, generation and capabilities; null if unreadable. */
   read(): Promise<{
     readonly accountId: string | null;
     readonly credentialGeneration: number;
     readonly capabilities: readonly string[] | null;
   } | null>;
+  /**
+   * One live re-probe fenced to the pinned account and credential generation.
+   * Refuses `stale` without probing when current custody differs.
+   */
   refresh(pinned: {
     readonly accountId: string;
     readonly credentialGeneration: number;
   }): Promise<ChatTransferCapabilityRefreshResult>;
 }
 
+/**
+ * One key's delete, kept in one bounded record so its binding, doubt and
+ * outcome are dropped together. In memory only: Cloud keeps no idempotency
+ * record, so a daemon restart forgets a key's doubt (a retry then answers a
+ * definite 404 as not_found) and its replay (a retry sends the DELETE again,
+ * which Cloud answers 404, as not_found).
+ */
 interface DeleteRecord {
+  /** The named account and transfer the key was first used for. */
   readonly binding: string;
+  /** A DELETE was issued under the key: any answer keeps its binding. */
   issued: boolean;
+  /** A DELETE under the key may have reached Cloud: a 404 settles it. */
   sent: boolean;
+  /** The delete completed: replayed. */
   done: boolean;
+  /** The running attempt, joined by a concurrent call. */
   pending: Promise<{ deleted: true }> | undefined;
+  /** Calls under the key still running. */
   calls: number;
 }
 
 export function createDaemonChatTransferModule(options: {
-  readonly sessions?: DaemonSessionTransfers;
   readonly requests: CloudAccountRequestPort;
+  /** Custody's nonsecret read: the guest refusal. */
   readonly access: Access;
+  /** The session-exports capability gate a delete passes before sending. */
   readonly capabilities: ChatTransferCapabilities;
 }): RuntimeModule {
   const { requests, access, capabilities } = options;
+  // Each key, reserved for the account and transfer it was first used for:
+  // a call for anything else conflicts. `sent`: a DELETE under it may have
+  // reached Cloud, so a 404 on a retry is that attempt's delete (Cloud keeps
+  // no idempotency record); a definite refusal or a 429 never was.
   const records = new Map<string, DeleteRecord>();
   const trim = (): void => {
     for (const [old, entry] of records) {
       if (records.size <= MAX_DELETE_KEYS) return;
+      // A running call keeps its key, or a concurrent call could rebind it.
       if (entry.calls === 0) records.delete(old);
     }
   };
@@ -331,6 +350,16 @@ export function createDaemonChatTransferModule(options: {
     trim();
   };
 
+  /*
+   * CAN-9908: main's delete checked session-exports-v1 first, discovering it
+   * live when its cached list lacked it. Here: the list custody holds for
+   * this account and generation, else one custody-fenced re-probe; only a
+   * probe that confirmed an explicit list without it answers
+   * capability_unavailable. Conclusive auth refusals answer unauthenticated /
+   * permission_denied (no retry), moved custody answers failed_precondition,
+   * and an offline or inconclusive probe answers unavailable (same-key retry).
+   * Nothing is sent otherwise.
+   */
   async function assertSessionExports(pinned: Pinned): Promise<void> {
     const held = async (): Promise<
       'supported' | 'missing' | 'stale' | 'unavailable'
@@ -353,9 +382,9 @@ export function createDaemonChatTransferModule(options: {
     if (before === 'unavailable') throw failure('unavailable', undefined, true);
     const refreshed = await capabilities
       .refresh(pinned)
-      .catch((): ChatTransferCapabilityRefreshResult => ({
-        kind: 'unavailable',
-      }));
+      .catch(
+        (): ChatTransferCapabilityRefreshResult => ({ kind: 'unavailable' }),
+      );
     if (refreshed.kind === 'unauthenticated')
       throw failure('unauthenticated', undefined, true);
     if (refreshed.kind === 'forbidden')
@@ -394,6 +423,7 @@ export function createDaemonChatTransferModule(options: {
       },
       pinned,
     ).catch((error: unknown) => {
+      // No reply, 502/503/504 or a thrown port: it may have landed.
       if (!(error instanceof CanopyOperationError) || RETRYABLE.has(error))
         record.sent = true;
       throw error;
@@ -401,9 +431,13 @@ export function createDaemonChatTransferModule(options: {
     const { status } = reply;
     if (status === 404) {
       if (!record.sent) throw failure('not_found', undefined, true);
+      // Only Cloud's own session-export not-found settles a doubt; a proxy
+      // or gateway 404, or one whose body never arrived, leaves it unknown.
       if (isSessionExportNotFoundBody(reply.body)) return { deleted: true };
       throw failure('unavailable', undefined, true);
     }
+    // A server error may have deleted it; any other status is a definite
+    // refusal and never makes a later 404 a delete.
     if (status >= 500) {
       record.sent = true;
       throw failure('unavailable', undefined, true);
@@ -413,116 +447,14 @@ export function createDaemonChatTransferModule(options: {
       throw failure('internal', undefined, true);
     return { deleted: true };
   }
-  let staged:
-    | { account: string; transferId: string; bytes: Buffer }
-    | undefined;
-  const keyed = new KeyedOutcomes<unknown>({ reusedError: reused });
-  let tail = Promise.resolve();
-  function serialized<T>(run: () => Promise<T>): Promise<T> {
-    const outcome = tail.then(run);
-    tail = outcome.then(
-      () => undefined,
-      () => undefined,
-    );
-    return outcome;
-  }
-  async function runBundle<T>(
-    context: CanopyHandlerContext,
-    operation: string,
-    params: object & { _meta?: object },
-    result: { parse(value: unknown): T },
-    run: (owner: Pinned) => Promise<T>,
-  ): Promise<T> {
-    const { _meta, ...input } = params;
-    const key =
-      _meta &&
-      'idempotencyKey' in _meta &&
-      typeof _meta.idempotencyKey === 'string'
-        ? _meta.idempotencyKey
-        : undefined;
-    const owner = await pin(requests, access, context, key !== undefined);
-    const start = (): Promise<T> =>
-      serialized(async () => {
-        context.signal.throwIfAborted();
-        await confirm(owner, context);
-        try {
-          return result.parse(await run(owner));
-        } catch (error) {
-          throw bundleError(error, key !== undefined);
-        }
-      });
-    if (!key) return start();
-    return result.parse(
-      await keyed.run(
-        { ...context, metadata: { ...context.metadata, idempotencyKey: key } },
-        { operation, account: owner.accountId, input },
-        start,
-      ),
-    );
-  }
-  async function confirm(
-    owner: Pinned,
-    context: CanopyHandlerContext,
-  ): Promise<void> {
-    const now = await pin(
-      requests,
-      access,
-      context,
-      context.metadata.idempotencyKey !== undefined,
-    );
-    if (
-      now.accountId !== owner.accountId ||
-      now.credentialGeneration !== owner.credentialGeneration
-    )
-      throw failure('failed_precondition');
-  }
-  function sessions(): DaemonSessionTransfers {
-    if (!options.sessions) throw failure('capability_unavailable');
-    return options.sessions;
-  }
-  async function requestArchive(
-    context: CanopyHandlerContext,
-    owner: Pinned,
-    input: Pick<
-      CloudAccountRequest,
-      'method' | 'path' | 'sessionArchive' | 'idempotencyKey'
-    >,
-  ): Promise<unknown> {
-    const write = input.method === 'POST';
-    const response = await requests.request({
-      ...input,
-      audience: {
-        operation: write
-          ? 'core.chat.transfer.export'
-          : 'core.chat.transfer.import.inspect',
-        key: context.requestId,
-      },
-      expectedAccountId: owner.accountId,
-      expectedCredentialGeneration: owner.credentialGeneration,
-      requireValidated401: true,
-      timeoutMs: 120_000,
-      ...(!write && { signal: context.signal }),
-    });
-    if (response.kind === 'refused')
-      throw failure(
-        REFUSALS[response.reason] ?? 'unavailable',
-        undefined,
-        write,
-      );
-    await confirm(owner, context);
-    if (response.status === 404) throw failure('not_found');
-    if (response.status === 403) throw failure('permission_denied');
-    if (response.status === 401) throw failure('unauthenticated');
-    if (response.status < 200 || response.status >= 300)
-      throw failure('unavailable', undefined, write);
-    return response.body;
-  }
   return defineRuntimeModule({
     name: 'core.chat.transfer',
     plane: 'core',
     definitions: {
       queries: CORE_CHAT_TRANSFER_QUERY_DEFINITIONS,
-      instructions: CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS,
+      instructions: {
+        [DELETE]: CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS[DELETE],
+      },
       streams: {},
     },
     handlers: {
@@ -537,11 +469,13 @@ export function createDaemonChatTransferModule(options: {
               ? `${SESSION_EXPORTS_PATH}?${search}`
               : SESSION_EXPORTS_PATH,
           });
+          // A server without session exports has no such route.
           if (reply.status === 404) throw failure('capability_unavailable');
           if (reply.status !== 200) throw failure('unavailable');
           const body = reply.body;
           if (!isRow(body)) throw failure('internal');
           const rows: unknown = body['data'];
+          // The protocol schema bounds ids, counts and sizes.
           const parsed = CoreChatTransferListResultSchema.safeParse({
             transfers: Array.isArray(rows) ? rows.map(summary) : rows,
             nextCursor: body['nextCursor'] || null,
@@ -551,172 +485,13 @@ export function createDaemonChatTransferModule(options: {
         },
       },
       instructions: {
-        'core.chat.transfer.export': (params, context) =>
-          runBundle(
-            context,
-            'export',
-            params,
-            CoreChatTransferExportResultSchema,
-            async (owner) => {
-              await assertSessionExports(owner);
-              const { bundle, warnings } = await sessions().capture(
-                params,
-                context,
-              );
-              const { manifest } = bundle;
-              const bytes = await packSession(
-                bundle,
-                warnings,
-                inferDaemonLegacyExecutionHarness,
-              );
-              const title = manifest.tab.title.slice(0, TITLE_MAX);
-              const metadata: SessionExportUploadMetadata = {
-                title,
-                workspaceName: manifest.source.workspaceName.slice(0, NAME_MAX),
-                workspaceType: manifest.workspaceType,
-                manifestVersion: 1,
-                appVersion: manifest.appVersion,
-                sourceChatId: manifest.source.chatId,
-                repos: manifest.repos.map(
-                  ({ name, branchName, remoteUrl }) => ({
-                    name: name.slice(0, NAME_MAX),
-                    branchName: branchName.slice(0, NAME_MAX),
-                    ...(remoteUrl && {
-                      remoteUrl: remoteUrl.slice(0, TITLE_MAX),
-                    }),
-                  }),
-                ),
-                ...(manifest.claudeSession && {
-                  claudeSessionId: manifest.claudeSession.sessionId,
-                }),
-                ...(manifest.codexThread && {
-                  codexThreadId: manifest.codexThread.threadId,
-                }),
-                contentHash: archiveHash(bytes),
-              };
-              const body = await requestArchive(context, owner, {
-                path: SESSION_EXPORTS_PATH,
-                method: 'POST',
-                idempotencyKey: params._meta.idempotencyKey,
-                sessionArchive: { metadata: JSON.stringify(metadata), bytes },
-              });
-              if (
-                !isRow(body) ||
-                !isValidId(body.id) ||
-                body.sizeBytes !== bytes.length
-              )
-                throw failure('internal');
-              return {
-                transferId: body.id,
-                title,
-                sizeBytes: bytes.length,
-                warnings,
-              };
-            },
-          ),
-        'core.chat.transfer.import.inspect': (params, context) =>
-          runBundle(
-            context,
-            'inspect',
-            params,
-            CoreChatTransferImportInspectResultSchema,
-            async (owner) => {
-              await assertSessionExports(owner);
-              const { transferId, workspaceId } = params;
-              if (!isValidId(transferId)) throw failure('invalid_argument');
-              const path = SESSION_EXPORTS_PATH + '/' + transferId;
-              const detail = await requestArchive(context, owner, {
-                method: 'GET',
-                path,
-              });
-              if (
-                !isRow(detail) ||
-                detail.id !== transferId ||
-                typeof detail.contentHash !== 'string' ||
-                typeof detail.sizeBytes !== 'number' ||
-                detail.sizeBytes <= 0 ||
-                detail.sizeBytes > 32 * 1024 * 1024
-              )
-                throw transferRefusal('Invalid session export metadata.');
-              const bytes = await requestArchive(context, owner, {
-                method: 'GET',
-                path: path + '/bundle',
-                sessionArchive: 'download',
-              });
-              if (
-                !Buffer.isBuffer(bytes) ||
-                bytes.length !== detail.sizeBytes ||
-                archiveHash(bytes) !== detail.contentHash
-              )
-                throw transferRefusal(
-                  'The session archive failed its integrity check.',
-                );
-              const bundle = await openTransfer(
-                bytes,
-                inferDaemonLegacyExecutionHarness,
-              );
-              const inspected = CoreChatTransferImportInspectResultSchema.parse(
-                await sessions().inspect(
-                  bundle,
-                  workspaceId,
-                  transferId,
-                  context,
-                ),
-              );
-              await confirm(owner, context);
-              staged = { account: owner.accountId, transferId, bytes };
-              return inspected;
-            },
-          ),
-        'core.chat.transfer.import': (params, context) =>
-          runBundle(
-            context,
-            'import',
-            params,
-            CoreChatTransferImportResultSchema,
-            async (owner) => {
-              const held = staged;
-              if (
-                !held ||
-                held.transferId !== params.transferId ||
-                held.account !== owner.accountId
-              )
-                throw transferRefusal(
-                  'Choose this session again before importing it.',
-                );
-              const bundle = await openTransfer(
-                held.bytes,
-                inferDaemonLegacyExecutionHarness,
-              );
-              const imported = await sessions().install(
-                bundle,
-                params,
-                context,
-                () => confirm(owner, context),
-              );
-              if (!imported.stagingRetained) staged = undefined;
-              return imported;
-            },
-          ),
-        'core.chat.transfer.import.discard': (params, context) =>
-          runBundle(
-            context,
-            'discard',
-            params,
-            CoreChatTransferImportDiscardResultSchema,
-            (owner) => {
-              if (
-                staged?.account === owner.accountId &&
-                staged.transferId === params.transferId
-              )
-                staged = undefined;
-              return Promise.resolve({ discarded: true as const });
-            },
-          ),
         [DELETE]: async ({ transferId, _meta }, context) => {
           const id = `${context.caller.principalId}\0${_meta.idempotencyKey}`;
           const named = context.metadata.expectedCloudAccountId;
           if (!named) throw failure('failed_precondition', undefined, true);
+          // The key is reserved for the named account and transfer before
+          // any await, so a concurrent or later call under it for anything
+          // else conflicts; pin() refuses any other custody.
           const binding = `${named}\0${transferId}`;
           const held = records.get(id);
           if (held && held.binding !== binding) throw reused();
@@ -731,8 +506,11 @@ export function createDaemonChatTransferModule(options: {
           record.calls += 1;
           keep(id, record);
           try {
+            // Custody is pinned before a replay too: another account, or a
+            // guest, never reads a delete it did not make.
             const pinned = await pin(requests, access, context, true);
             if (record.done) return { deleted: true as const };
+            // A concurrent call under the key joins the running delete.
             record.pending ??= attempt(
               record,
               pinned,
@@ -749,6 +527,8 @@ export function createDaemonChatTransferModule(options: {
               });
             return await record.pending;
           } catch (error) {
+            // Refused before any DELETE went out, with no other call under
+            // the key: it is free again (an unsent key binds nothing).
             if (
               record.calls === 1 &&
               !record.issued &&

@@ -1,5 +1,7 @@
+/** That computer turned the read away for now; it may be asked again (CAN-9639). */
 export const PAIRED_IMAGE_BUSY = Object.freeze({ busy: true as const });
 
+/** A paired chat's saved image as a data URL, null, or busy (CAN-9186). */
 export type PairedImageSource = (
   chat: {
     readonly projectId: string;

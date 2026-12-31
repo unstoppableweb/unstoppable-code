@@ -14,29 +14,30 @@ import type {
 
 export interface TerminalWindowApiDeps {
   readonly invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
+  /** Loads the connection module on first use, then opens a connection. */
   readonly open: (
     options: TerminalWindowConnectionOptions,
   ) => Promise<TerminalWindowConnection | null>;
   readonly clientInstanceId: string;
   readonly foreground: () => boolean;
+  /** Registers a check for when the page becomes visible again. */
   readonly onVisible: (listener: () => void) => void;
 }
 
+/**
+ * Never sent, so the same request may go another way (CAN-8070): unlike an
+ * unknown outcome, which is `unavailable` with retry `never`.
+ */
 const NOT_CONNECTED: CanopyErrorPayload = {
   kind: 'unavailable',
   message: "This window isn't connected to the background service.",
   retry: { kind: 'same_request' },
 };
 
-const INPUT_QUEUED: CanopyErrorPayload = {
-  kind: 'unavailable',
-  message: "This terminal's earlier input is still being sent.",
-  retry: { kind: 'same_request' },
-};
-
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null;
 
+// Main is trusted; these only tell its answer from its `null`.
 const isConnectResponse = (
   value: unknown,
 ): value is TerminalWindowConnectResponse =>
@@ -52,14 +53,22 @@ const isRouteResponse = (
   typeof value.terminalId === 'string' &&
   Array.isArray(value.rights);
 
+/**
+ * `window.api.terminalWindow` (CAN-8069): the window's own daemon connection
+ * for the terminals main grants it. It connects only to the endpoint and
+ * runtime main's verified connection reached, with a ticket main issues for
+ * each connection. The renderer's terminal router calls it (CAN-8070).
+ */
 export function createTerminalWindowApi(
   deps: TerminalWindowApiDeps,
 ): TerminalWindowApi {
   let opening: Promise<TerminalWindowConnection | null> | null = null;
   let current: TerminalWindowConnection | null = null;
+  /** Bumped by `close`, so a connection still opening is closed on arrival. */
   let generation = 0;
   const closedListeners = new Set<() => void>();
 
+  /** Asked for a terminal first; a reconnect says so, and main gates it. */
   const admit = async (
     request: TerminalWindowConnectRequest | TerminalWindowReconnectRequest,
   ): ReturnType<TerminalWindowConnectionOptions['admit']> => {
@@ -77,6 +86,7 @@ export function createTerminalWindowApi(
     };
   };
 
+  /** Asks main first, so a window it keeps on the relay never loads the client. */
   const openAdmitted = async (
     request: TerminalWindowConnectRequest,
   ): Promise<TerminalWindowConnection | null> => {
@@ -96,6 +106,7 @@ export function createTerminalWindowApi(
   const live = (): TerminalWindowConnection | null =>
     current && !current.signal.aborted ? current : null;
 
+  // Registered on the first connection, so preload load touches no DOM.
   let watchingVisibility = false;
 
   const adopt = (opened: TerminalWindowConnection): void => {
@@ -116,6 +127,8 @@ export function createTerminalWindowApi(
 
   return {
     connect: async (request) => {
+      // Main may refuse another terminal's ask; each waiter then asks for its
+      // own, one opening at a time.
       while (opening) await opening;
       if (live()) return true;
       const started = generation;
@@ -145,18 +158,9 @@ export function createTerminalWindowApi(
     attach: (params) =>
       live()?.attach(params) ??
       Promise.resolve({ ok: false, error: NOT_CONNECTED }),
-    write: async (params, afterRelay) => {
-      if (afterRelay) {
-        const settled = await deps
-          .invoke(IPC_CHANNELS.terminalWindowRoute, {
-            terminalId: params.terminalId,
-            inputSettled: true,
-          })
-          .catch(() => false);
-        if (settled !== true) return { ok: false, error: INPUT_QUEUED };
-      }
-      return live()?.write(params) ?? { ok: false, error: NOT_CONNECTED };
-    },
+    write: (params) =>
+      live()?.write(params) ??
+      Promise.resolve({ ok: false, error: NOT_CONNECTED }),
     resize: (params) =>
       live()?.resize(params) ??
       Promise.resolve({ ok: false, error: NOT_CONNECTED }),

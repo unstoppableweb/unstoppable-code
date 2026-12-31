@@ -39,15 +39,25 @@ import {
 import { OperationLedgerError } from './errors';
 import type { OperationLedger } from './ledger';
 
+/** The ledger's row in `storage-ownership.yaml`. */
 export const OPERATION_LEDGER_NAMESPACE = 'operation_ledger';
+/** The rollback migration a backup record names: {@link restoreOperationLedgerBackup}. */
 export const OPERATION_LEDGER_ROLLBACK_MIGRATION =
   'restoreOperationLedgerBackup';
 
 export interface OperationLedgerBackupOptions {
+  /** The data root that `backupPath` is relative to. */
   dataRoot: string;
+  /** Data-root-relative, slash-separated path of the copy to create. */
   backupPath: string;
+  /** Trusted host proof that the path is outside every checkout. */
   isOutsideCheckouts: (dataRootRelativePath: string) => boolean;
+  /** The host's folder flush: its secure-files port's `syncDirectory`. */
   syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
+  /**
+   * Flush the copy through a read-write handle. Windows needs it:
+   * `FlushFileBuffers` refuses a read-only handle (CAN-9905).
+   */
   flushRequiresWriteHandle?: boolean;
   clock?: () => number;
 }
@@ -69,6 +79,11 @@ function isInside(root: string, path: string): boolean {
   return path === root || path.startsWith(`${root}${sep}`);
 }
 
+/**
+ * The host path of a data-root-relative backup path. Its nearest existing
+ * ancestor must resolve inside the data root, so a symlinked directory
+ * cannot carry the copy elsewhere.
+ */
 function resolveInside(dataRoot: string, relative: string): string {
   const leaves = (): OperationLedgerError =>
     new OperationLedgerError(
@@ -84,6 +99,7 @@ function resolveInside(dataRoot: string, relative: string): string {
   return target;
 }
 
+/** Whether anything, a dangling symlink included, occupies the path. */
 function occupied(path: string): boolean {
   try {
     lstatSync(path);
@@ -93,6 +109,7 @@ function occupied(path: string): boolean {
   }
 }
 
+/** The facts a copy must hold to stand in for its source. */
 interface LedgerFacts {
   ledgerId: string;
   schemaVersion: number;
@@ -151,6 +168,10 @@ function verifyCopy(path: string, expected: LedgerFacts): void {
   }
 }
 
+/**
+ * Restore-test a copy without touching it: copy it aside, open the copy as
+ * the ledger's writer would, and compare it with the source facts.
+ */
 function restoreTest(path: string, expected: LedgerFacts): void {
   const scratch = `${path}.restore-test-${randomUUID()}`;
   try {
@@ -175,6 +196,13 @@ function restoreTest(path: string, expected: LedgerFacts): void {
   }
 }
 
+/**
+ * Take a verified online backup of the open ledger and return its
+ * `namespace_backup` record (`storage-backup-restore.schema.yaml`). The copy
+ * is written by the ledger's own connection (`VACUUM INTO`), checked for
+ * integrity and against the source, digested, and restore-tested before the
+ * record is issued. Runs on the writer's connection, so no write interleaves.
+ */
 export async function backupOperationLedger(
   ledger: OperationLedger,
   options: OperationLedgerBackupOptions,
@@ -187,6 +215,8 @@ export async function backupOperationLedger(
   if (pathError !== undefined)
     throw new OperationLedgerError('BACKUP_UNVERIFIED', pathError);
   const target = resolveInside(options.dataRoot, options.backupPath);
+  // A backup never replaces a file: not an earlier copy, and never the live
+  // ledger or its write-ahead log.
   if (occupied(target))
     throw new OperationLedgerError(
       'BACKUP_UNVERIFIED',
@@ -219,6 +249,8 @@ export async function backupOperationLedger(
   );
 }
 
+/** Tables a restore replaces, children before the rows they reference. */
+/** Every ledger table, so a restore rewinds all of them. */
 export const RESTORED_TABLES = [
   'initiated_work_heads',
   'delegations',
@@ -230,6 +262,10 @@ export const RESTORED_TABLES = [
   'sqlite_sequence',
 ] as const;
 
+/**
+ * Whether a schema-3 `operations` table lacks a column this build adds on
+ * open, so the file must be migrated before it is compared or copied by name.
+ */
 function lacksCurrentColumns(
   columns: readonly Record<string, SQLOutputValue>[],
 ): boolean {
@@ -263,6 +299,13 @@ function migrateStagedCopy(db: DatabaseSync, staging: string): void {
     openOperationLedgerDatabase(staging, 0).close();
 }
 
+/**
+ * The rollback migration a backup record names. Verifies a private staged
+ * copy against the record, then replaces the ledger's contents with it in
+ * one transaction on the ledger's own exclusive connection, so no other
+ * writer can open the ledger at any point of the restore. The database file
+ * itself is never replaced, so its write-ahead log stays consistent.
+ */
 export function restoreOperationLedgerBackup(
   record: NamespaceBackupRecord,
   options: {
@@ -290,6 +333,8 @@ export function restoreOperationLedgerBackup(
       'BACKUP_UNVERIFIED',
       'The backup path leaves the data root.',
     );
+  // Refuses while another writer holds the live ledger, and holds the lock
+  // from here until the restore commits.
   const db = openOperationLedgerDatabase(options.databasePath, 0);
   const staging = join(
     dirname(options.databasePath),
@@ -324,6 +369,8 @@ export function restoreOperationLedgerBackup(
         db.exec('PRAGMA defer_foreign_keys = ON');
         for (const table of RESTORED_TABLES)
           db.exec(`DELETE FROM main.${table}`);
+        // By name: a column this build added after the copy was written,
+        // such as attempt_token, would otherwise shift every value after it.
         for (const table of [...RESTORED_TABLES].reverse()) {
           const columns = db
             .prepare(`PRAGMA main.table_info(${table})`)
@@ -334,6 +381,8 @@ export function restoreOperationLedgerBackup(
             `INSERT INTO main.${table} (${columns}) SELECT ${columns} FROM backup.${table} ORDER BY rowid`,
           );
         }
+        // The restored event log rewinds, so the ledger takes a new cursor
+        // identity: every cursor issued before the restore needs a snapshot.
         db.prepare(
           `UPDATE main.operation_meta SET value = ? WHERE key = 'ledger_id'`,
         ).run(randomUUID());

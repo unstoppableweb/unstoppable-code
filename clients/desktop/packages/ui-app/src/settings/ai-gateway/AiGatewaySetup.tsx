@@ -65,19 +65,47 @@ import {
 
 export interface AiGatewaySetupProps {
   readonly adapter: AiGatewayEditorAdapter;
+  /** The stored gateway being set up again, or `null` for a first setup. */
   readonly current: AiGatewayEditorConfig | null;
   readonly onSaved: (config: AiGatewayEditorConfig) => void;
+  /** First run turns the gateway on when it saves. */
   readonly enableOnSave: boolean;
+  /**
+   * `dialog` stacks the URL and key and fits the model list to first run's
+   * narrow dialog.
+   */
   readonly layout?: 'page' | 'dialog';
+  /**
+   * Start at this preset's key step instead of the chooser, as a shortcut
+   * picked outside the setup. Ignored when reconnecting a stored gateway.
+   */
   readonly initialPresetId?: AiGatewayPresetId;
+  /**
+   * For a host whose own forward action sits beside the setup (first run's
+   * Next): receives what Save would run while a connected gateway has models
+   * Save accepts, and `null` otherwise. It resolves `true` once saved; a
+   * failure shows here and resolves `false`.
+   */
   readonly onPendingSaveChange?: (
     save: (() => Promise<boolean>) | null,
   ) => void;
+  /**
+   * The names of the owner's other gateways (CAN-10012). Names are unique
+   * per owner, so a preset already added prefills the next free one
+   * ("LiteLLM 2") and says why.
+   */
   readonly otherGatewayNames?: readonly string[];
+  /** Presets the owner already has, marked Added in the chooser. */
   readonly addedPresetIds?: ReadonlySet<AiGatewayPresetId>;
+  /**
+   * The server knows every gateway kind (it keeps gateway lists), so a
+   * preset with a kind sends it at any URL: a LiteLLM keeps its name and
+   * icon. Otherwise only a preset away from its default URL sends one.
+   */
   readonly sendsPresetKind?: boolean;
 }
 
+/** `name`, or the first of "name 2", "name 3"… no other gateway uses. */
 export function uniqueGatewayName(
   name: string,
   taken: readonly string[],
@@ -90,12 +118,14 @@ export function uniqueGatewayName(
   }
 }
 
+/** Shown once the gateway holds as many enabled models as it can. */
 export const AI_GATEWAY_SETUP_CAP_HINT = 'Turn one off to add another.';
 
 type SetupStep =
   | { readonly kind: 'choose' }
   | {
       readonly kind: 'connect';
+      /** A preset's key step, or `null` for the custom URL form. */
       readonly preset: AiGatewayPreset | null;
     }
   | {
@@ -104,9 +134,15 @@ type SetupStep =
       readonly keySuffix: string | null;
       readonly suggestions: readonly ModelGatewayModel[];
       readonly openWeightIds: ReadonlySet<string>;
+      /** The step's preset, or the one a custom URL turned out to be. */
       readonly preset: AiGatewayPreset | null;
     };
 
+/**
+ * The kind to send with a URL: only for a preset away from its default URL,
+ * which the URL alone can't identify. At the default the URL decides, so a
+ * server that predates kinds, which refuses the field, still connects it.
+ */
 function presetKindField(
   preset: AiGatewayPreset | null,
   baseUrl: string,
@@ -119,12 +155,19 @@ function presetKindField(
     : {};
 }
 
+/** The preset a stored gateway belongs to, by its saved kind or its URL. */
 function storedPreset(
   current: AiGatewayEditorConfig | null,
 ): AiGatewayPreset | null {
   return resolveAiGatewayPreset(current?.baseUrl, current?.gatewayKind);
 }
 
+/**
+ * The URL a connect step starts from. Reconnecting a stored gateway keeps
+ * its own URL (a regional Requesty host stays in its region, a self-hosted
+ * Bob at its endpoint); a hosted preset otherwise uses its URL, and the URL
+ * forms start empty.
+ */
 function seededBaseUrl(
   preset: AiGatewayPreset | null,
   current: AiGatewayEditorConfig | null,
@@ -155,6 +198,13 @@ function initialStep(
   return { kind: 'connect', preset: initialPreset(current, initialPresetId) };
 }
 
+/**
+ * Choose a gateway, connect, then pick models, then Save. Connect is an
+ * explicit action, never a probe on each keystroke. On a host that keeps
+ * keys a successful Connect stores the key; elsewhere the key goes with that
+ * one request. Saving is a separate step, so a failed save keeps the draft
+ * for another try.
+ */
 export function AiGatewaySetup({
   adapter,
   current,
@@ -186,20 +236,30 @@ export function AiGatewaySetup({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
   const [name, setName] = useState(current?.displayName ?? '');
+  // The preset name another gateway already uses, when Name was prefilled
+  // with the next free one.
   const [takenName, setTakenName] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [manualModels, setManualModels] = useState<ModelGatewayModel[]>([]);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualGatewayId, setManualGatewayId] = useState('');
 
+  // A response belongs to the input it was sent for; editing the URL or key,
+  // changing gateway, or closing, makes any response still in flight stale.
   const attemptRef = useRef(0);
   const connectingRef = useRef(false);
   const savingRef = useRef(false);
+  // Set by the first keystroke in Name: a prefill never overwrites it.
   const nameTouchedRef = useRef(false);
+  // The key that connected, kept until Save: the server takes a cloud chats
+  // key only for a stored gateway.
   const cloudKeyRef = useRef('');
   useEffect(
     () => (): void => {
       attemptRef.current += 1;
+      // A desktop Settings page keeps this mounted while it is hidden: the
+      // connect whose answer is now stale ends here, as when the input is
+      // edited, or the form would come back still connecting.
       connectingRef.current = false;
       setConnecting(false);
     },
@@ -267,6 +327,8 @@ export function AiGatewaySetup({
       );
       return;
     }
+    // The key has done its job: stored on a host that keeps keys, and
+    // elsewhere held only until Save keeps it for cloud chats.
     setApiKey('');
     cloudKeyRef.current = keepsKeys ? '' : typedKey;
     const resolved = preset ?? matchAiGatewayPreset(result.baseUrl);
@@ -290,6 +352,8 @@ export function AiGatewaySetup({
         }),
       ),
     );
+    // A stored name that is just its preset's name is a prefill too, so it
+    // follows a switch to another gateway.
     const storedNameIsPrefill =
       !current?.displayName ||
       current.displayName === storedPreset(current)?.name;
@@ -314,6 +378,8 @@ export function AiGatewaySetup({
     });
   };
 
+  // The browser indexes the catalog once per array, so keep the array stable
+  // across renders that don't change it, such as typing a Name.
   const storedModels = current?.models;
   const connectedSuggestions =
     step.kind === 'connected' ? step.suggestions : null;
@@ -326,6 +392,8 @@ export function AiGatewaySetup({
     [storedModels, connectedSuggestions, manualModels],
   );
 
+  // The latest Save, set on each connected render, so the host's action
+  // always saves the draft on screen.
   const saveRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false));
   const chosenCount =
     step.kind === 'connected'
@@ -362,7 +430,9 @@ export function AiGatewaySetup({
   if (step.kind === 'connect') {
     const { preset } = step;
     const hosted = preset !== null && preset.baseUrl !== null;
+    // A hosted preset that also runs self-hosted shows its URL prefilled.
     const defaultUrl = preset?.kind ? preset.baseUrl : null;
+    // Back sits beside Connect, the wizard's usual footer, on both forms.
     const connectFooter = (
       <div className="flex items-center justify-between gap-3">
         <p className="min-w-0 text-xs fg-secondary" role="status">
@@ -510,6 +580,10 @@ export function AiGatewaySetup({
         {hosted && !defaultUrl ? null : urlField}
         {keyField}
         <div className="flex text-xs">
+          {/* A plain external anchor, not `SettingsLink`: desktop first run
+              mounts this with a standalone host whose link needs the hosted
+              settings provider. Desktop opens new-window https links in the
+              browser. */}
           <TextLink
             href={preset.keyUrl}
             target="_blank"
@@ -539,9 +613,11 @@ export function AiGatewaySetup({
 
   const chosen = models.filter((model) => selected.has(model.id));
   const atCapacity = chosen.length >= MODEL_GATEWAY_MAX_MODELS;
+  // A safety net only: the browser stops turning models on at the limit.
   const overLimit = chosen.length > MODEL_GATEWAY_MAX_MODELS;
   const host = gatewayHostname(step.baseUrl);
   const { preset } = step;
+  // A preset at another URL names its host too, to tell two of them apart.
   const customHost = isCustomPresetUrl(preset, step.baseUrl) ? host : null;
 
   const save = async (): Promise<boolean> => {
@@ -555,12 +631,16 @@ export function AiGatewaySetup({
         {
           baseUrl: step.baseUrl,
           ...presetKindField(preset, step.baseUrl, sendsPresetKind),
+          // A cleared name on a preset falls back to the preset's name; a
+          // custom URL falls back to its hostname wherever it shows.
           displayName: name.trim() || preset?.name || null,
           models: chosen,
           ...(enableOnSave ? { enabled: true } : {}),
         },
         current?.revision ?? ABSENT_GATEWAY_REVISION,
       );
+      // Before `onSaved`, so Cloud chats reads the key as saved when it mounts.
+      // Cloud chats use only the default gateway, so another one keeps none.
       if (cloudKeyRef.current && saved.baseUrl && saved.isDefault !== false)
         await keepKeyForCloudChats(
           client,
@@ -628,6 +708,7 @@ export function AiGatewaySetup({
               .join(' · ')}
           </span>
         </p>
+        {/* Connected to the wrong gateway: pick another without a reload. */}
         <Button
           type="button"
           variant="ghost"
@@ -744,12 +825,17 @@ export function AiGatewaySetup({
   );
 }
 
+/**
+ * Suggested settings for each discovered model the gateway doesn't have yet,
+ * with IDs that stay unique among themselves as well as the stored models.
+ */
 export function suggestModels(
   discovered: readonly DiscoveredGatewayModel[],
   existing: readonly ModelGatewayModel[],
   ownerId: string,
   baseUrl?: string | null,
   kind?: AiGatewayKind | null,
+  /** The owner's other gateways' model IDs, which must stay unique. */
   reservedIds?: readonly string[],
 ): ModelGatewayModel[] {
   return suggestNewGatewayModels(discovered, existing, ownerId, {

@@ -10,6 +10,7 @@ import type { DisplayBlock } from './types';
 
 const NO_DELEGATION_IDS: ReadonlySet<string> = new Set();
 
+/** An agent block's tool calls and nested agents, newest last. */
 export function agentSteps(
   subBlocks: readonly DisplayBlock[],
 ): BackgroundTrayAgentStep[] {
@@ -36,6 +37,14 @@ export function agentSteps(
     .slice(-AGENT_STEP_LIMIT);
 }
 
+/**
+ * The chat's live background subagents (`selectActiveAgentBlocks`) as the
+ * background drawer lists them. A Claude background agent carries its
+ * background task, matched by tool use id: the drawer lists it once, as the
+ * agent, and stops it through that task. Delegates stop through the host,
+ * when its scope stops them (`delegationStop`); Codex native children have
+ * no Stop (turn-state D10).
+ */
 export function backgroundTrayAgents(
   blocks: readonly DisplayBlock[],
   processes: readonly BackgroundProcess[],

@@ -9,8 +9,6 @@ import {
   CORE_CATALOG_PLUGIN_MUTATION_INSTRUCTION_DEFINITIONS,
   PLUGIN_MUTATION_HOLD_MS,
   PLUGIN_MUTATION_TICKET_LOST,
-  type CodexPluginCommand,
-  type CodexPluginOutcome,
   PLUGIN_MUTATION_WAIT_MS,
   type PluginMutationRequest,
 } from '@canopy/protocol/canopy-core';
@@ -29,6 +27,7 @@ interface Admission {
   held: boolean;
 }
 
+/** One FIFO per daemon root. A shared client lease may have many independent tickets. */
 export class PluginMutationQueue {
   private readonly waiting = new Set<Waiter>();
   private owner?: Ticket;
@@ -44,19 +43,6 @@ export class PluginMutationQueue {
     this.codex = host;
   }
 
-  async runCodex(
-    leaseId: string,
-    ticket: string,
-    command: CodexPluginCommand,
-    signal: AbortSignal,
-  ): Promise<CodexPluginOutcome> {
-    const writer = this.codex;
-    const owner = this.current(leaseId, ticket);
-    if (!writer || !owner || signal.aborted)
-      throw new CanopyOperationError(PLUGIN_MUTATION_TICKET_LOST);
-    return writer.run(owner, command, signal);
-  }
-
   current(leaseId: string, ticket: string): Ticket | undefined {
     const owner = this.owner;
     return owner &&
@@ -67,6 +53,8 @@ export class PluginMutationQueue {
       : undefined;
   }
 
+  // Lease loss revokes unsent writes immediately. A sent write can outlive
+  // its caller, so even a new lease must wait for the provider to finish.
   drainBeforeHandoff(settled: Promise<void>): void {
     this.draining = settled;
     void settled.then(() => {
@@ -89,6 +77,7 @@ export class PluginMutationQueue {
     this.owner = undefined;
     if (this.draining) return;
     for (const waiter of this.waiting) {
+      // The event loop may have been suspended past the timeout.
       if (Date.now() >= waiter.deadline) {
         waiter.timeout();
         continue;
@@ -99,6 +88,7 @@ export class PluginMutationQueue {
   }
 
   leaseEnded(leaseId: string): void {
+    // Drop this lease's waiters before releasing its owner.
     for (const waiter of this.waiting) {
       if (waiter.leaseId === leaseId) waiter.cancel();
     }
@@ -130,6 +120,7 @@ export class PluginMutationQueue {
       if (action === 'release') pending?.cancel();
       return { held: false };
     }
+    // Leave room on the shared connection for release, renew and nested writes.
     if (pending)
       throw new CanopyOperationError({
         kind: 'conflict',

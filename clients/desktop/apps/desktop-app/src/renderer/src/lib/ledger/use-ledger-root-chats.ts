@@ -7,6 +7,11 @@ import { useChatStore, type ChatTab } from '@/stores/chatStore';
 
 const EMPTY_TABS: readonly ChatTab[] = [];
 
+/**
+ * The root chat picker's choices from a task's tabs, in tab order: each chat
+ * is the root of its own agents' work, working while its tab streams. File
+ * tabs are not chats.
+ */
 export function ledgerRootChatsFromTabs(
   tabs: readonly Pick<
     ChatTab,
@@ -22,6 +27,10 @@ export function ledgerRootChatsFromTabs(
     }));
 }
 
+/**
+ * The task's open chats for the Feed panel's root chat picker; undefined
+ * until its chats have loaded, so a partial list never reads as a closed chat.
+ */
 export function useLedgerRootChats(
   projectId: string,
   worktreeId: string,

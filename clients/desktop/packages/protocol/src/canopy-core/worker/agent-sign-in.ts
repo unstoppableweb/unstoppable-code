@@ -9,6 +9,13 @@ import {
 } from '../errors';
 import { WORKER_AGENT_GRANTS } from './agent-helpers';
 
+/*
+ * `worker.agent.signIn.run` (CAN-5070): one provider sign-in attempt on a
+ * worker, as the child dispatch of a `core.signIn.run` operation. The run
+ * spans the window in which the provider's own binary may write its
+ * credentials. Params carry ids only; the launch is staged by the owning
+ * core's host. Results name the declared credential effects, never a value.
+ */
 export const WORKER_AGENT_SIGN_IN_PROVIDERS = [
   'claude',
   'codex',
@@ -58,6 +65,7 @@ export interface ProviderCredentialEffect {
   readonly provider: WorkerAgentSignInProvider;
   readonly os: SignInOperatingSystem;
   readonly store: 'os-keychain' | 'file' | 'file-or-os-keyring' | 'database';
+  /** A location template; never a resolved user path. */
   readonly location: string;
   readonly writer: 'provider-binary' | 'codex-app-server';
   readonly evidence: 'source' | 'provider-documentation';
@@ -247,6 +255,7 @@ export const PROVIDER_SIGN_IN_CREDENTIAL_EFFECTS: readonly ProviderCredentialEff
     },
   ]);
 
+/** The declared effects of one provider's sign-in on one OS, in table order. */
 export function providerCredentialEffects(
   provider: WorkerAgentSignInProvider,
   os: SignInOperatingSystem,

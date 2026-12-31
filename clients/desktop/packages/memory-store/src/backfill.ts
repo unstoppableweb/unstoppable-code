@@ -7,7 +7,7 @@ import {
 } from '@canopy/protocol/memory-sync';
 import {
   inspectImportState,
-  replaceImportState,
+  writeImportState,
 } from '@canopy/memory-store/import/ledger';
 import {
   assertMemoryPathContained,
@@ -32,6 +32,20 @@ import {
   withMemoryNoteId,
 } from '@canopy/memory-store/note-identity';
 
+/*
+ * Gives a scope written before notes had identities its version 2 shape:
+ * every inbox note (pending or archived) gets an `id` whose time part is its
+ * `created`, pending notes whose names a replica could not carry are renamed,
+ * and staged imports get a `noteId` in the import ledger. Callers hold the
+ * scope lock. Each step is atomic and skips work already done, so running it
+ * again, or after a crash part way, finishes the same job without minting a
+ * second ID for any note or leaving a note under two names: notes to rename
+ * go first, so a move a crash cut short is finished before its destination
+ * is looked at as a note of its own. A note folder that is a link, or under
+ * one, is not part of the scope: it is skipped, never followed, and nothing
+ * is read or written through it.
+ */
+
 const NOTE_FOLDERS = [
   { path: 'inbox', key: 'inbox', renames: true },
   {
@@ -43,6 +57,7 @@ const NOTE_FOLDERS = [
 const MAX_RENAME_ATTEMPTS = 100;
 
 export interface MemoryScopeBackfillResult {
+  /** False when a note or the import ledger has to be tried again. */
   complete: boolean;
   notesIdentified: number;
   notesRenamed: number;
@@ -66,8 +81,21 @@ async function listNoteFiles(
   }
 }
 
-type TakenName = 'source-moved' | 'replace-with-source' | 'another-note';
+type TakenName =
+  /** The note itself, or the bytes of its own earlier move: drop the source. */
+  | 'source-moved'
+  /** A copy of the note cut short or older than the source: replace it. */
+  | 'replace-with-source'
+  | 'another-note';
 
+/**
+ * What a destination name that is taken holds, against the note `noteId`
+ * being moved there from `source`. Its own earlier move left the same file
+ * or the same bytes when only the source's removal was cut short, and a
+ * leading part of the bytes when a copy was. A file under the note's ID with
+ * other bytes is a copy that diverged after such a crash: the more recently
+ * modified one is kept.
+ */
 async function classifyTakenName(
   scopeDir: string,
   source: string,
@@ -104,6 +132,12 @@ async function classifyTakenName(
     : 'source-moved';
 }
 
+/**
+ * Moves a note to `name` (or `name` with `-2`, `-3`… when a different note
+ * holds it). A destination already holding this note, as a crash part way
+ * through an earlier move leaves it, is repaired and the old name dropped,
+ * so the note ends up in exactly one file.
+ */
 async function renameNote(
   scopeDir: string,
   directory: string,
@@ -175,6 +209,7 @@ async function renameNote(
   throw new Error(`No free name for memory note ${from}`);
 }
 
+/** Whether a pending note's name is one a replica could not carry. */
 function needsRename(name: string, renames: boolean): boolean {
   return renames && !isMemoryNoteFileKey(`inbox/${name}`, 'inbox');
 }
@@ -187,6 +222,7 @@ interface NoteOutcome {
 
 const UNCHANGED: NoteOutcome = { identified: false, renamed: false };
 
+/** The note's text, or null when it is not a file or not UTF-8 throughout. */
 async function readNote(
   scopeDir: string,
   path: string,
@@ -197,6 +233,7 @@ async function readNote(
   const bytes = await readMemoryFileBytes(path, scopeDir);
   if (bytes === null) return null;
   const content = bytes.toString('utf8');
+  // Rewriting text that did not decode would replace the bytes it lost.
   return Buffer.from(content, 'utf8').equals(bytes) ? { content, info } : null;
 }
 
@@ -213,6 +250,8 @@ async function backfillNote(
   const { content, info } = note;
   const times = { atime: info.atime, mtime: info.mtime };
   let noteId = memoryNoteId(content);
+  // An ID's time part is the note's `created`: it names the note the same
+  // way however its modification time changes before a retry.
   const createdMs =
     memoryNoteCreatedMs(content) ??
     (noteId === null ? null : memoryUlidTime(noteId)) ??
@@ -250,6 +289,7 @@ async function backfillNote(
 
 async function backfillImportLedger(scopeDir: string): Promise<number> {
   const inspection = await inspectImportState(scopeDir);
+  // An invalid ledger is left for its own recovery paths to handle.
   if (inspection.kind !== 'present') return 0;
   const { state } = inspection;
   let identified = 0;
@@ -261,7 +301,7 @@ async function backfillImportLedger(scopeDir: string): Promise<number> {
     };
     identified += 1;
   }
-  if (identified > 0) await replaceImportState(scopeDir, inspection.raw, state);
+  if (identified > 0) await writeImportState(scopeDir, state);
   return identified;
 }
 
@@ -305,6 +345,7 @@ function warnLinkSkipped(error: MemoryPathNotContainedError): void {
   );
 }
 
+/** Whether a note folder is in the scope; a linked one is skipped. */
 async function folderIsContained(
   scopeDir: string,
   directory: string,
@@ -327,9 +368,13 @@ function warnBackfillFailure(subject: string, error: unknown): void {
   );
 }
 
+/**
+ * A note or ledger that cannot be read or written now is skipped with a
+ * warning rather than blocking every write to the scope; the result says
+ * the backfill is incomplete, so the next write tries it again.
+ */
 export async function backfillMemoryScope(
   scopeDir: string,
-  phase: 'full' | 'inbox-only' = 'full',
 ): Promise<MemoryScopeBackfillResult> {
   const result: MemoryScopeBackfillResult = {
     complete: true,
@@ -347,7 +392,6 @@ export async function backfillMemoryScope(
       warnBackfillFailure(folder.path, error);
     }
   }
-  if (phase === 'inbox-only') return { ...result, complete: false };
   try {
     result.importsIdentified = await backfillImportLedger(scopeDir);
   } catch (error) {
@@ -360,9 +404,15 @@ export async function backfillMemoryScope(
 
 interface DuplicateMemoryNoteId {
   id: string;
+  /** Scope-relative keys of the files, or staged imports, carrying it. */
   fileKeys: string[];
 }
 
+/**
+ * Note IDs more than one file in the scope carries, where each note should
+ * be in exactly one: pending and archived inbox notes, and staged imports
+ * through their ledger entries. Linked folders and files are not followed.
+ */
 export async function findDuplicateMemoryNoteIds(
   scopeDir: string,
 ): Promise<DuplicateMemoryNoteId[]> {
@@ -403,5 +453,7 @@ async function warnDuplicateNoteIds(scopeDir: string): Promise<void> {
       `${duplicates.length} memory note IDs are each in more than one file`,
       { code: 'LOCAL_MEMORY_NOTE_ID_DUPLICATED' },
     );
-  } catch {}
+  } catch {
+    // A diagnostic only: the backfill itself is done.
+  }
 }

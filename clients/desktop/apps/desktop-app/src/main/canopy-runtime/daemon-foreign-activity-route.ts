@@ -17,6 +17,12 @@ import {
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/*
+ * CAN-9912 L6: Electron main's daemon route for `core.workspace.foreignActivity.*`.
+ * core-daemon is the sole reader and writer of `<dataRoot>/foreign-activity-ledger.json`
+ * and answers `foreign-activity:get` on macOS, Linux and Windows with no in-process fallback.
+ */
+
 export const DAEMON_FOREIGN_ACTIVITY_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -156,8 +162,12 @@ export function syncForeignActivityInDaemon(
 }
 
 export interface ForeignActivityEventsSessionInfo {
+  /** True on every stream open after the first successful stream open. */
   readonly isReconnect: boolean;
+  /** Stable per-daemon-process identifier (`runtimeId\0daemonEpoch`), or null when unavailable. */
   readonly daemonInstanceId: string | null;
+  /** Monotonic count of opened stream sessions for this subscription (starts at 1). */
+  readonly sessionNumber: number;
 }
 
 export interface ForeignActivityEventsSubscriptionOptions {
@@ -166,6 +176,12 @@ export interface ForeignActivityEventsSubscriptionOptions {
   readonly reconnectMaxBackoffMs?: number;
 }
 
+/**
+ * Subscribe to `core.workspace.foreignActivity.events` on core-daemon.
+ * Re-opens the stream when a daemon session ends until unsubscribed, and
+ * notifies `onSessionOpen` on every opened daemon session so callers can
+ * re-initialize daemon-resident state after a restart.
+ */
 export function subscribeForeignActivityEventsInDaemon(
   onProjection: (projection: CoreWorkspaceForeignActivityProjection) => void,
   options?: ForeignActivityEventsSubscriptionOptions,
@@ -174,14 +190,14 @@ export function subscribeForeignActivityEventsInDaemon(
   const initialBackoffMs = options?.reconnectInitialBackoffMs ?? 250;
   const maxBackoffMs = options?.reconnectMaxBackoffMs ?? 5_000;
   let stopped = false;
-  let opened = false;
+  let sessionNumber = 0;
   let wakeSleep: (() => void) | null = null;
 
   const stopLeaseActive = onElectronDaemonLeaseActive((): void => {
     wakeSleep?.();
   });
 
-  const sleep = (ms: number, wakeOnLease = true): Promise<void> =>
+  const sleep = (ms: number): Promise<void> =>
     new Promise<void>((resolve) => {
       if (stopped || controller.signal.aborted || owner.signal.aborted) {
         resolve();
@@ -194,7 +210,7 @@ export function subscribeForeignActivityEventsInDaemon(
         if (wakeSleep === done) wakeSleep = null;
         resolve();
       };
-      if (wakeOnLease) wakeSleep = done;
+      wakeSleep = done;
       const timer = setTimeout(done, ms);
       timer.unref?.();
       controller.signal.addEventListener('abort', done, { once: true });
@@ -210,7 +226,6 @@ export function subscribeForeignActivityEventsInDaemon(
           continue;
         }
         const signal = AbortSignal.any([owner.signal, controller.signal]);
-        let opening: AbortSignal | undefined;
         try {
           const client = await connectClient(
             'electron-main:foreign-activity-events',
@@ -220,19 +235,19 @@ export function subscribeForeignActivityEventsInDaemon(
           if (!client.manifest.has('operations', EVENTS_OP)) {
             break;
           }
-          opening = client.signal;
           const stream = await client.openStream(EVENTS_OP, {}, { signal });
-          opening = undefined;
           backoffMs = initialBackoffMs;
-          const isReconnect = opened;
-          opened = true;
+          sessionNumber += 1;
           const daemonInstanceId = daemonInstanceKey(client);
           try {
             options?.onSessionOpen?.({
-              isReconnect,
+              isReconnect: sessionNumber > 1,
               daemonInstanceId,
+              sessionNumber,
             });
-          } catch {}
+          } catch {
+            // A faulty session callback cannot break the stream loop.
+          }
           const closeOnAbort = (): void => {
             stream.close();
           };
@@ -248,9 +263,11 @@ export function subscribeForeignActivityEventsInDaemon(
             signal.removeEventListener('abort', closeOnAbort);
             stream.close();
           }
-        } catch {}
+        } catch {
+          // Transient disconnect or startup race: retry with bounded backoff.
+        }
         if (stopped || controller.signal.aborted || owner.signal.aborted) break;
-        await sleep(backoffMs, opening === undefined || opening.aborted);
+        await sleep(backoffMs);
         backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
       }
     } finally {

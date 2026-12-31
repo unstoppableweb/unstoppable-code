@@ -72,7 +72,6 @@ import {
 import {
   COWORK_HOME_WORKTREE_ID,
   DEFAULT_COWORK_WORKSPACE_ID,
-  STANDALONE_CHAT_PROJECT_ID,
   type ChatProjectData,
   type CoworkSidebarItem,
   type SidebarItem,
@@ -102,6 +101,7 @@ import {
   readWorkspaceIndexEntry,
   type SidebarItemsSnapshot,
 } from './sidebar-items';
+import { getSidebarItemsPreserveWorkspaceIds } from './sidebar-items-preservation';
 import {
   getWorkspaceManifestRepository,
   readWorkspaceConfigDetailed,
@@ -127,12 +127,28 @@ import {
 } from '@canopy/desktop-shared/node/lib/detached-work';
 
 const DEFAULT_COWORK_WORKSPACE_CREATED_AT = '2025-01-01T00:00:00.000Z';
+/**
+ * The default cowork workspace is the sidebar's top-level Chats section, so
+ * its stored name must match the label that section renders — the New task
+ * composer, the chat switcher, and App Advisor all show this name, and a
+ * disagreement reads as two different places (CAN-2363 follow-up).
+ *
+ * Taken from the shared label constant rather than spelled out, so the unit
+ * name stays defined in one place. The previous value, `'Personal'`, also
+ * collided with the personal/organization context split (CAN-2952).
+ */
 export { DEFAULT_COWORK_WORKSPACE_NAME } from './cowork-workspace-records';
 
 function isCoworkSidebarItem(item: SidebarItem): item is CoworkSidebarItem {
   return item.type === 'cowork';
 }
 
+/**
+ * Maps a persisted cowork workspace (index entry + `workspace.json` cowork
+ * settings block) to the `ChatProjectData` shape the chat-project CRUD IPC
+ * contract still exposes to the renderer. `name`/`color` come from the
+ * sidebar index entry; the rest comes from the `cowork` settings block.
+ */
 function toChatProjectData(item: CoworkSidebarItem): ChatProjectData {
   const settings = item.cowork;
   return {
@@ -216,6 +232,7 @@ export interface StageOrgCoworkWorkspaceInput {
   blueprint?: OrgCoworkBlueprintSeed;
 }
 
+/** Persist an organization Cowork workspace without making it visible. */
 export function stageOrgCoworkWorkspace(
   input: StageOrgCoworkWorkspaceInput,
 ): Promise<void> {
@@ -266,6 +283,7 @@ export function stageOrgCoworkWorkspace(
   });
 }
 
+/** Publish a staged organization Cowork workspace to the sidebar index. */
 export function publishOrgCoworkWorkspace(input: {
   id: string;
   name: string;
@@ -288,6 +306,7 @@ export function publishOrgCoworkWorkspace(input: {
   });
 }
 
+/** Remove unpublished metadata for a failed organization Cowork setup. */
 export function discardStagedOrgCoworkWorkspace(
   id: string,
   projectId: string,
@@ -301,10 +320,19 @@ export function discardStagedOrgCoworkWorkspace(
   });
 }
 
-async function ensureDefaultCoworkWorkspace(): Promise<CoworkSidebarItem> {
+export async function ensureDefaultCoworkWorkspace(
+  _items: SidebarItem[],
+  _preserveWorkspaceIds: string[],
+  target: { id: string; owner?: WorkspaceOwnerBinding } = {
+    id: DEFAULT_COWORK_WORKSPACE_ID,
+  },
+  options: { publishToIndex?: boolean } = {},
+): Promise<CoworkSidebarItem> {
   const outcome = await provisionCoworkWorkspaceRecord({
     source: 'default_cowork_provision',
-    workspaceId: DEFAULT_COWORK_WORKSPACE_ID,
+    workspaceId: target.id,
+    owner: target.owner,
+    publishToIndex: options.publishToIndex,
   });
   if (outcome.notify)
     sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, {
@@ -313,8 +341,18 @@ async function ensureDefaultCoworkWorkspace(): Promise<CoworkSidebarItem> {
   return outcome.item;
 }
 
+/** A creation token is a UUID, compared as the exact string (CAN-9912). */
 const creationTokenSchema = CoreWorkspaceCreateParamsSchema.shape.creationToken;
 
+/**
+ * Main's post-commit effects for the daemon's committed create, on this
+ * attempt's own project only. A held key's replay answers the original
+ * receipt even when that project was deleted and another created under the
+ * same id since, so the manifest must still carry this attempt's creation
+ * token: a missing or different token is another creation, and `null`
+ * leaves it untouched. An id absent from an authoritative index is gone,
+ * also `null`. Any read that can't decide throws: may have been saved.
+ */
 export async function completeDaemonCoworkCreate(
   workspaceId: string,
   creationToken: string,
@@ -325,13 +363,18 @@ export async function completeDaemonCoworkCreate(
     { kind: 'manifest', workspaceId },
     { kind: 'worktrees', workspaceId },
   ]);
+  // One read, with no removal cleanup persisted: the daemon's own id,
+  // never resolved as a legacy alias, committed before main writes under it.
   const snapshot = await readAllSidebarItemsSnapshot({
     persistRemovalCleanup: false,
   });
   if (signal?.aborted) throw new Error('App is closing');
+  // No project list at all: the project is gone too.
   if (snapshot.indexAuthority === 'absent') return null;
   if (snapshot.indexAuthority !== 'ok')
     throw new Error("The project list couldn't be read.");
+  // The index itself, not the projection, which omits an indexed project
+  // whose manifest couldn't be read.
   if (!snapshot.indexedWorkspaceIds.includes(workspaceId)) return null;
   const manifest = await getWorkspaceManifestRepository().read(workspaceId);
   if (signal?.aborted) throw new Error('App is closing');
@@ -360,6 +403,12 @@ export async function completeDaemonCoworkCreate(
   return created;
 }
 
+/**
+ * Lists projectable Cowork workspaces as `ChatProjectData`, provisioning the
+ * Personal Chats default only when the index proves it is absent. The default
+ * sorts first when projected; the rest sort by name. A session snapshot can supply its
+ * discovery evidence; provisioning still runs outside that snapshot's view.
+ */
 export async function listCoworkWorkspacesAsChatProjects(
   sidebarSnapshot?: SidebarItemsSnapshot,
   options: { provisionDefaults?: boolean } = {},
@@ -369,6 +418,9 @@ export async function listCoworkWorkspacesAsChatProjects(
     indexAuthority,
     indexedWorkspaceIds,
   } = sidebarSnapshot ?? (await readAllSidebarItemsSnapshot());
+  // Read only after the index read settled the startup handoff: while it
+  // failed, every W5 write is refused for the process's life, so provisioning
+  // would only leave a scaffold behind and fail the list (CAN-7316).
   const provisionDefaults =
     options.provisionDefaults !== false &&
     desktopW5WriteRefusal() === undefined;
@@ -385,6 +437,12 @@ export async function listCoworkWorkspacesAsChatProjects(
   const { items } = sidebarItems;
   const coworkItems = items.filter(isCoworkSidebarItem);
 
+  // Only a complete index read proves the default project is missing; a
+  // degraded one would reset its settings or drop other projects (CAN-3329).
+  // The next listing retries. While the startup handoff is degraded the
+  // listing is read-only instead: existing projects, or none on a fresh or
+  // trapped root, until the restart the background-service notice offers
+  // (CAN-7061, CAN-7316).
   const indexProvesDefaultMissing =
     indexAuthority === 'ok' || indexAuthority === 'absent';
   if (
@@ -393,12 +451,25 @@ export async function listCoworkWorkspacesAsChatProjects(
     !indexedWorkspaceIds.includes(DEFAULT_COWORK_WORKSPACE_ID) &&
     !coworkItems.some((item) => item.id === DEFAULT_COWORK_WORKSPACE_ID)
   ) {
-    coworkItems.push(await ensureDefaultCoworkWorkspace());
+    coworkItems.push(
+      await ensureDefaultCoworkWorkspace(
+        items,
+        getSidebarItemsPreserveWorkspaceIds(sidebarItems),
+      ),
+    );
   }
 
   return sortChatProjects(coworkItems.map(toChatProjectData));
 }
 
+/**
+ * Creates a new managed cowork workspace: allocates a fresh id (slugified
+ * from `name`, de-duplicated against every existing sidebar item id), scaffolds
+ * its managed `home/` directory (CLAUDE.md + platform-safe AGENTS.md link, via
+ * {@link ensureCoworkHomeScaffold}), and appends it to the workspace index.
+ * `createdAt` defaults to the current time but can be supplied explicitly
+ * (tests pass a fixed value for determinism).
+ */
 export function createCoworkWorkspace(
   ...args: Parameters<typeof createAdmittedCoworkWorkspace>
 ): Promise<ChatProjectData> {
@@ -410,6 +481,8 @@ export function createCoworkWorkspace(
 async function createAdmittedCoworkWorkspace(
   name: string,
   createdAt: string = new Date().toISOString(),
+  installedFromTemplateExternalId?: string,
+  owner?: WorkspaceOwnerBinding,
   signal?: AbortSignal,
 ): Promise<ChatProjectData> {
   if (signal?.aborted) throw new Error('App is closing');
@@ -423,6 +496,8 @@ async function createAdmittedCoworkWorkspace(
       source: 'managed_create',
       name: trimmedName,
       createdAt,
+      installedFromTemplateExternalId,
+      owner,
     },
     signal,
   );
@@ -433,6 +508,10 @@ async function createAdmittedCoworkWorkspace(
   return toChatProjectData(newItem);
 }
 
+/**
+ * CAN-9908: the fields a template or Blueprint seeds into a project, as
+ * core-daemon's `core.workspace.cowork.templateInstall.apply` takes them.
+ */
 function templateInstallSeed(
   template: SharedWorkspaceTemplateDocument,
 ): CoreCoworkTemplateInstallSeed {
@@ -447,6 +526,10 @@ function templateInstallSeed(
   };
 }
 
+/**
+ * Plugin selections as the wire's JSON object, dropping undefined fields,
+ * checked against the operation's own bounds.
+ */
 function selectionsWire(
   selections: ChatTabPluginSelections,
 ): Record<string, CanopyJsonValue> {
@@ -456,6 +539,13 @@ function selectionsWire(
   );
 }
 
+/**
+ * CAN-9908: the empty project an install created whose seed has not
+ * committed yet, by `template:<externalId>` / `blueprint:<externalId>`. A
+ * retry after a failed seed reseeds that project instead of creating
+ * another; it is forgotten once a seed commits. Installs run one at a time
+ * (the chat project operation queue).
+ */
 const unseededInstallProjects = new Map<string, string>();
 
 interface InstallOrigin {
@@ -480,6 +570,8 @@ async function createOrReuseUnseededProject(
       (item): item is CoworkSidebarItem =>
         isCoworkSidebarItem(item) && item.id === pendingId,
     );
+    // Only while no other install's seed committed into it; a seed of this
+    // one whose answer was lost is reseeded in place.
     const committedOrigin =
       pending?.installedFromTemplateExternalId !== undefined
         ? {
@@ -501,12 +593,15 @@ async function createOrReuseUnseededProject(
       return toChatProjectData(pending);
     unseededInstallProjects.delete(key);
   }
+  // Refused with the seed's typed error before anything is created when
+  // core-daemon can't seed the project.
   await requireCoworkTemplateInstallDaemon();
   const project = await create(name);
   unseededInstallProjects.set(key, project.id);
   return project;
 }
 
+/** The project a seed returns, with what the template seeded into it. */
 function seededProject(
   project: ChatProjectData,
   template: SharedWorkspaceTemplateDocument,
@@ -524,10 +619,20 @@ function seededProject(
   };
 }
 
+/**
+ * Creates the empty Cowork workspace a template or Blueprint seeds: the IPC
+ * handler's `core.workspace.create` route for its caller.
+ */
 export type CreateEmptyCoworkWorkspace = (
   name: string,
 ) => Promise<ChatProjectData>;
 
+/**
+ * Installs a shared template: an empty workspace from `create` (or the
+ * earlier install still completing its packages), then one core-daemon
+ * commit seeds its settings, plugin defaults, template origin and
+ * instructions (CAN-9908). Main writes no W5 record or CLAUDE.md for it.
+ */
 export async function createCoworkWorkspaceFromTemplate(
   template: SharedWorkspaceTemplateDocument,
   defaultPluginSelections: ChatTabPluginSelections,
@@ -581,6 +686,11 @@ export async function createCoworkWorkspaceFromTemplate(
   };
 }
 
+/**
+ * Seeds a new workspace from a curated Blueprint: `create`, then one
+ * core-daemon commit of its settings, plugin defaults, Blueprint origin and
+ * instructions (CAN-9908).
+ */
 export async function createCoworkWorkspaceFromBlueprint(
   template: SharedWorkspaceTemplateDocument,
   defaultPluginSelections: ChatTabPluginSelections,
@@ -624,6 +734,11 @@ export async function findCoworkWorkspaceTemplateInstall(
   return installed ? toChatProjectData(installed) : null;
 }
 
+/**
+ * Completes a template install once its packaged capabilities installed:
+ * the final plugin defaults and the content hash, as one core-daemon commit
+ * (CAN-9908), then the install subscription.
+ */
 export async function completeCoworkWorkspaceTemplateInstall(
   projectId: string,
   sourceTemplate: { externalId: string; contentHash: string },
@@ -645,6 +760,7 @@ function recordTemplateInstallSubscription(
   projectId: string,
   sourceTemplate: { externalId: string; contentHash: string },
 ): void {
+  // Templates are addressed by their share id; the server ignores the kind.
   recordSharedItemInstall({
     kind: 'workspace-template',
     remoteId: sourceTemplate.externalId,
@@ -654,6 +770,11 @@ function recordTemplateInstallSubscription(
   });
 }
 
+/**
+ * Every project installed from a template, for the one-time install
+ * subscription backfill. The hash is missing while an install is still
+ * completing its packaged capabilities.
+ */
 export async function listCoworkTemplateInstallsForBackfill(): Promise<
   Array<{ workspaceId: string; externalId: string; contentHash: string | null }>
 > {
@@ -678,13 +799,24 @@ export async function listCoworkTemplateInstallsForBackfill(): Promise<
   return installs;
 }
 
+/**
+ * Attaches a non-git folder as an external cowork workspace: allocates a
+ * fresh id (slugified from the folder's basename, de-duplicated against
+ * every existing sidebar item id) and appends a {@link CoworkSidebarItem}
+ * with `externalPath` pointing at the attached folder. Unlike
+ * {@link createCoworkWorkspace}, this does NOT scaffold a managed `home/`
+ * directory and does NOT seed a `.{brand}/` folder inside the attached
+ * folder — those are created lazily the first time the workspace actually
+ * needs them. `name` defaults to the folder's basename when omitted.
+ */
 export async function createExternalCoworkWorkspace(
   folderPath: string,
   name?: string,
+  owner?: WorkspaceOwnerBinding,
 ): Promise<CoworkSidebarItem> {
   return withStorageAdmission(PROJECT_W5_STORAGE, () =>
     serializeWorkspaceMutation(() =>
-      createExternalCoworkWorkspaceSerialized(folderPath, name),
+      createExternalCoworkWorkspaceSerialized(folderPath, name, owner),
     ),
   );
 }
@@ -692,12 +824,14 @@ export async function createExternalCoworkWorkspace(
 async function createExternalCoworkWorkspaceSerialized(
   folderPath: string,
   name?: string,
+  owner?: WorkspaceOwnerBinding,
 ): Promise<CoworkSidebarItem> {
   const newItem = await recordNewCoworkWorkspace({
     source: 'external_import',
     name: name?.trim() || basename(folderPath),
     createdAt: new Date().toISOString(),
     externalPath: folderPath,
+    owner,
   });
   const workspaceId = newItem.id;
   await afterW5Commit(() => activateWorkEntryWorkspace(workspaceId));
@@ -705,10 +839,19 @@ async function createExternalCoworkWorkspaceSerialized(
   return newItem;
 }
 
+/**
+ * Updates a cowork workspace's `name`/`color` (sidebar index entry) and its
+ * `cowork` settings block (description/model/presets/search/retention). Also
+ * sets `defaultPluginSelections` to the selected preset's when its plugins
+ * change, mirroring the legacy chat-project mirrored-selection behavior.
+ */
 export async function updateCoworkWorkspace(
   req: UpdateChatProjectRequest,
   commit?: W5CommitOptions,
 ): Promise<void> {
+  // The workspace queue first, then the archive lock: the order the IPC
+  // handlers take them in (the queue is re-entrant), so a direct caller
+  // cannot deadlock against an IPC update.
   await serializeWorkspaceMutation(() =>
     withArchivedWorkspaceOperationLock(req.projectId, async () => {
       await commitW5BoundaryStep(
@@ -727,6 +870,10 @@ export async function updateCoworkWorkspace(
   );
 }
 
+/**
+ * `projectId` is the resolved Cowork workspace; `expectedRevision` is its
+ * revision (`workspace:{id}`).
+ */
 export interface CoworkSettingsUpdateRequest
   extends UpdateChatProjectRequest, W5BoundaryOptions {}
 
@@ -742,6 +889,7 @@ const isCoworkRecordRefusal = (error: unknown): boolean =>
 const runCoworkSettingsCommand =
   createW5SingleDecisionOperation<'chat_project_update'>(isCoworkRecordRefusal);
 
+/** The runner for one call: a wire call's receipts name its principal. */
 function coworkSettingsRunner(
   wire: W5WireDecisionCall<never> | undefined,
 ): typeof runCoworkSettingsCommand {
@@ -753,6 +901,7 @@ function coworkSettingsRunner(
     : runCoworkSettingsCommand;
 }
 
+/** A refused decision: nothing landed, so no refresh is owed. */
 function isRefusedCoworkSettingsDecision(error: unknown): boolean {
   return (
     error instanceof CoworkWorkspaceRecordRefusedError ||
@@ -762,6 +911,11 @@ function isRefusedCoworkSettingsDecision(error: unknown): boolean {
   );
 }
 
+/**
+ * Holds the workspace mutation queue and archive lock around a daemon-routed
+ * Cowork settings save, so main's deletions and archive operations cannot race
+ * the daemon's manifest write (CAN-9912).
+ */
 export function withCoworkSettingsHold<T>(
   workspaceId: string,
   work: () => Promise<T>,
@@ -771,6 +925,10 @@ export function withCoworkSettingsHold<T>(
   );
 }
 
+/**
+ * Refuses a read-only or reserved workspace's Cowork settings save before
+ * either decision path, with nothing sent or written (CAN-9913).
+ */
 export function refuseUnwritableCoworkScope(projectId: string): void {
   if (!isWritableScope(projectId))
     throw new CoworkWorkspaceRecordRefusedError(
@@ -784,6 +942,10 @@ export function refuseUnwritableCoworkScope(projectId: string): void {
     );
 }
 
+/**
+ * Validates a Cowork settings save before contacting the daemon, matching
+ * `updateCoworkWorkspaceSettings`'s pre-reservation admission (CAN-9912).
+ */
 export function admitCoworkSettingsDaemonSave(
   request: CoworkSettingsUpdateRequest,
 ): CoworkSettingsPatch {
@@ -795,6 +957,20 @@ export function admitCoworkSettingsDaemonSave(
   return admitCoworkSettingsChange(request);
 }
 
+/**
+ * Runs main's pre-decision host effects before a daemon-decided
+ * `core.workspace.cowork.update` (CAN-9912): normalizes legacy chats when
+ * preset-derived plugin defaults change. A daemon advertising revision 4
+ * (`resolvesAccountMcpRefsFor`, CAN-10590) resolves legacy account MCP refs
+ * in incoming presets itself; for an older one main canonicalizes them here,
+ * only for `startedAs`, the account the save arrived under (compatibility
+ * debt until CAN-10573). With a daemon older than revision 3
+ * (`stampsWorkEntryBaseline` false) it also stamps every Work Entry's recency
+ * when Auto Delete turns on (compatibility debt until CAN-8315). The config
+ * is read only for a save that may need either (CAN-10387). A resend reruns
+ * it for an older daemon than its first attempt's, so it must stay safe to
+ * repeat. Caller holds {@link withCoworkSettingsHold}.
+ */
 export async function prepareCoworkSettingsDaemonSave(
   workspaceId: string,
   settings: CoworkSettingsPatch,
@@ -833,6 +1009,8 @@ export async function prepareCoworkSettingsDaemonSave(
     ...settings,
     ...(presets !== undefined ? { presets } : {}),
   };
+  // Without these fields the stored and next values match, so neither the
+  // default preset nor Auto Delete can change.
   const mayChangeDefaults =
     prepared.presets !== undefined || prepared.defaultPresetId !== undefined;
   const mayTurnOnAutoDelete =
@@ -893,6 +1071,9 @@ export async function prepareCoworkSettingsDaemonSave(
     }
   }
 
+  // The daemon compares the stored preset with the one its list resolves,
+  // which main can't predict: a selected preset holding a legacy ref always
+  // normalizes the chats (CAN-10590). Otherwise refs map to themselves.
   if (
     daemonResolvesRefs &&
     hasLegacyAccountMcpRefs(
@@ -940,6 +1121,7 @@ async function reconcileCoworkSettings(
 ): Promise<void> {
   await reconcileManifestPluginDefaults(workspaceId, replayed);
   try {
+    // A refresh must not turn a replay into a new cleanup decision.
     await readAllSidebarItems({ persistRemovalCleanup: false });
   } catch (error) {
     logMainProcessWarn('[cowork-settings] sidebar refresh failed', {
@@ -950,6 +1132,21 @@ async function reconcileCoworkSettings(
   scheduleDesktopStructureChanged('structural.cowork-workspace');
 }
 
+/**
+ * The keyed `core.workspace.cowork.update` (CAN-4719, A28′(a)): Cowork
+ * settings and their preset-derived plugin defaults, with an optional
+ * workspace revision and retry key, through `updateCoworkWorkspace`'s
+ * commit path. Name, color, Always show, explicit plugin defaults and an
+ * enclosing commit scope are refused before reservation. Callers of
+ * `updateCoworkWorkspace` stay unkeyed: it never reads retry fields. The
+ * renderer's `chat-project:update` projects the registered operation for a
+ * save's Cowork settings, unkeyed, and `wire` is its wire call (W7b-1c).
+ *
+ * Chat normalization and the Auto Delete Work Entry touch run before the
+ * decision, so a refused attempt can leave fresher Work Entry recency.
+ * A failed touch is a typed `activity-unavailable` refusal (CAN-4743). A
+ * stale-file refusal reruns both within the decision-only bound (CAN-5535).
+ */
 export async function updateCoworkWorkspaceSettings(
   request: CoworkSettingsUpdateRequest,
   wire?: W5WireDecisionCall<CoworkSettingsUpdateOutcome>,
@@ -967,6 +1164,7 @@ export async function updateCoworkWorkspaceSettings(
   let result: CoworkSettingsUpdateOutcome;
   try {
     result = await runW5DecisionOnlyUnit('core.workspace.cowork.update', () => {
+      // A later attempt can replay a same-key decision made in between.
       executed = false;
       return coworkSettingsRunner(wire)(
         {
@@ -978,6 +1176,8 @@ export async function updateCoworkWorkspaceSettings(
         },
         () => Promise.resolve(),
         (saved) => coworkSettingsUpdateOutcomeSchema.parse(saved),
+        // `updateCoworkWorkspace` takes these locks again (re-entrant); the early
+        // revision check under them refuses before the host steps run.
         (_admitted, options) => {
           executed = true;
           return serializeWorkspaceMutation(() =>
@@ -1001,14 +1201,19 @@ export async function updateCoworkWorkspaceSettings(
       );
     });
   } catch (error) {
+    // Any other failure may follow a landed decision (a lost response) whose
+    // post-commit refreshes were dropped with its scope.
     if (executed && !isRefusedCoworkSettingsDecision(error))
       await reconcileCoworkSettings(workspaceId, false);
     throw error;
   }
+  // A replay runs no writer, and its decision may have landed without that
+  // refresh, possibly after a read cached the old layer.
   if (!executed) await reconcileCoworkSettings(workspaceId, true);
   return result;
 }
 
+/** Records the identity of the share a publish created or republished. */
 export async function setCoworkWorkspaceTemplateShareMetadata(
   projectId: string,
   metadata: { externalId: string; pinnedContentHash: string },
@@ -1020,6 +1225,7 @@ export async function setCoworkWorkspaceTemplateShareMetadata(
   });
 }
 
+/** Clears the share identity together with its publication key. */
 export async function clearCoworkWorkspaceTemplateShare(
   projectId: string,
   source: CoworkTemplateShareRecordSource,
@@ -1031,6 +1237,7 @@ export async function clearCoworkWorkspaceTemplateShare(
   });
 }
 
+/** Records the durable retry key a first publish sends. */
 export async function setCoworkWorkspaceTemplatePublicationKey(
   projectId: string,
   publicationKey: string,
@@ -1042,6 +1249,16 @@ export async function setCoworkWorkspaceTemplatePublicationKey(
   });
 }
 
+/**
+ * Defense-in-depth guard for {@link deleteCoworkWorkspace}. `getWorkspaceDir`
+ * always resolves to `<dataDir>/workspaces/{id}`, which can never
+ * legitimately coincide with or contain a user's external `externalPath` (a
+ * path the user picked outside Canopy's data directory) — but if a
+ * misconfigured data directory ever made that true, deleting the metadata
+ * tree here must not also destroy the user's folder. Throws instead of
+ * silently proceeding so the bug surfaces immediately rather than as data
+ * loss.
+ */
 function assertWorkspaceMetadataDirDisjointFromExternalFolder(
   workspaceMetadataDir: string,
   externalPath: string,
@@ -1065,10 +1282,45 @@ function assertWorkspaceMetadataDirDisjointFromExternalFolder(
   }
 }
 
+/**
+ * Deletes or detaches a cowork workspace, depending on whether it is
+ * managed or external:
+ *
+ * - **Managed** (no `externalPath`): purges persisted worktree-scoped data
+ *   (chat tabs, archives, attachments, browser state, observability, etc. —
+ *   everything `cleanupPersistedWorktreeData` already handles for the
+ *   `(workspaceId, 'home')` pair), removes the entire `workspaces/{id}/`
+ *   tree — which holds both the Canopy metadata and the managed `home/`
+ *   folder the user was working in — and removes the workspace from the
+ *   sidebar index.
+ * - **External** (`externalPath` set): this is a detach, not a delete. The
+ *   same `cleanupPersistedWorktreeData` purge and `workspaces/{id}/` removal
+ *   run, but that tree only ever holds Canopy-side metadata for an external
+ *   workspace (no `home/` folder is ever scaffolded there — see
+ *   {@link createExternalCoworkWorkspace}). The attached folder itself, and
+ *   its lazily-created `.{brand}/` managed subfolder, live entirely outside
+ *   `workspaces/{id}/` at the user's own `externalPath` and are never touched.
+ *   {@link assertWorkspaceMetadataDirDisjointFromExternalFolder} guards that
+ *   invariant defensively before any removal happens.
+ *
+ * Rejects deleting {@link DEFAULT_COWORK_WORKSPACE_ID}: this is the one
+ * cowork workspace `listCoworkWorkspacesAsChatProjects` guarantees always
+ * exists, mirroring the old "Default project cannot be deleted" rule (minus
+ * the old move-into-default chat disposition, which no longer has a
+ * privileged merge target — see the cowork-workspace-unification design doc).
+ */
 export async function deleteCoworkWorkspace(
   workspaceId: string,
   options: {
+    /**
+     * Removes the index entry. The caller, `deleteWorkspace`, owns this
+     * commit and the project's watcher fence, cancellation and commit.
+     */
     commitIndexRemoval: () => Promise<void>;
+    /**
+     * After `commitIndexRemoval` rejects: whether the W5 removal provably
+     * rolled back. A rejected or uncertain commit keeps the fences (CAN-9912).
+     */
     indexRemovalRolledBack: () => boolean;
   },
 ): Promise<void> {
@@ -1092,6 +1344,8 @@ export async function deleteCoworkWorkspace(
   if (!existing && indexEntry?.type !== 'cowork') {
     throw new Error('Chat project not found');
   }
+  // `deleteWorkspace` refuses this before any effect; this covers a
+  // configuration that became unreadable since (CAN-4975).
   if (config.authority === 'unreadable') {
     throw new Error(
       'Refusing to delete cowork project: its configuration could not be read, so its external folder is unknown.',
@@ -1099,6 +1353,7 @@ export async function deleteCoworkWorkspace(
   }
 
   const workspaceMetadataDir = getWorkspaceDir(workspaceId);
+  // The independent sidebar read may have lost this path to an unreadable config.
   if (config.config.externalPath !== undefined) {
     assertWorkspaceMetadataDirDisjointFromExternalFolder(
       workspaceMetadataDir,
@@ -1106,6 +1361,8 @@ export async function deleteCoworkWorkspace(
     );
   }
 
+  // Defer browser lifecycle/session initialization until deletion actually
+  // runs; importing this heavy Electron-main boundary during CRUD setup is unnecessary.
   const {
     prepareWorkspaceBrowserRetirement,
     commitTaskBrowserRetirement,
@@ -1116,14 +1373,12 @@ export async function deleteCoworkWorkspace(
   let ownerCommitted = false;
   let commitAttempted = false;
   try {
+    // Stop each entry before deleting the parent; native profile cleanup waits for the index commit.
     const entryIds = await listWorkEntryIds(workspaceId);
-    if (workspaceId === STANDALONE_CHAT_PROJECT_ID) entryIds.length = 0;
-    else entryIds.push(COWORK_HOME_WORKTREE_ID);
-    for (const worktreeId of entryIds) {
+    for (const worktreeId of [...entryIds, COWORK_HOME_WORKTREE_ID]) {
       await cleanupPersistedWorktreeData(workspaceId, worktreeId, {
         deferLocalWatcherCancellationCommit: true,
         deferTerminalRecordRetirement: true,
-        failWhileChatsStay: true,
       });
     }
     await destructiveStep('cowork-summaries-removal', () =>
@@ -1164,6 +1419,8 @@ export async function deleteCoworkWorkspace(
         for (const entry of browserRetirements)
           await abortTaskBrowserRetirement(entry.operationId);
       } finally {
+        // CAN-9912: an index removal that may have committed keeps both
+        // Work Entry fences; W5 recovery decides, not this rollback.
         if (!commitAttempted || options.indexRemovalRolledBack())
           await activateWorkEntryWorkspace(workspaceId);
       }

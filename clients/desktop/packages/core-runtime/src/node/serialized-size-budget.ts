@@ -1,5 +1,25 @@
+/**
+ * Decide whether a value's JSON serialization would exceed `maxBytes`
+ * without producing that serialization. `JSON.stringify` expands shared
+ * references (a YAML alias parsed by js-yaml is one object referenced many
+ * times) in full, so a small document can serialize to an exponential
+ * amount of text; this walk stops the moment the running estimate passes
+ * the budget, so its cost is bounded by the budget, never by the value.
+ *
+ * The estimate matches `JSON.stringify` exactly for strings (escaping
+ * included), numbers, booleans, null, arrays and plain objects, and treats
+ * nesting deeper than {@link MAX_SERIALIZED_DEPTH} or a cycle as exceeding
+ * the budget.
+ */
 const MAX_SERIALIZED_DEPTH = 64;
 
+/**
+ * Exact byte length of `JSON.stringify(value)` for a string: the quotes,
+ * two-byte escapes for `"`, `\\` and the short control escapes, six-byte
+ * `\uXXXX` escapes for other control characters and lone surrogates, and
+ * UTF-8 for everything else. Stops counting once `budget` is passed, so a
+ * huge string costs at most the budget to reject.
+ */
 function escapedJsonByteLength(value: string, budget: number): number {
   let bytes = 2;
   for (let index = 0; index < value.length && bytes <= budget; index += 1) {
@@ -37,6 +57,11 @@ function escapedJsonByteLength(value: string, budget: number): number {
 }
 
 export interface SerializedSizeMeasurement {
+  /**
+   * Bytes counted before the walk stopped: the exact serialized size when
+   * `exceeded` is false, otherwise the work the walk spent (about
+   * `maxBytes`). Callers keeping a scan-wide budget charge this either way.
+   */
   bytes: number;
   exceeded: boolean;
 }
@@ -63,6 +88,8 @@ export function measureSerializedBytes(
       return bytes > maxBytes;
     }
     if (typeof node !== 'object') {
+      // undefined, functions and symbols serialize to nothing (or null in
+      // arrays); either way they cannot push a value past the budget.
       bytes += 4;
       return bytes > maxBytes;
     }
@@ -77,6 +104,7 @@ export function measureSerializedBytes(
         }
         return false;
       }
+      // Undefined properties are omitted by JSON.stringify entirely.
       const entries = Object.entries(node).filter(
         ([, item]) => item !== undefined,
       );

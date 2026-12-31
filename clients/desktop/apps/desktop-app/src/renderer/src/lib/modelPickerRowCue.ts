@@ -21,19 +21,36 @@ import {
 } from '@/lib/modelPickerRowGate';
 import type { ProviderModelAvailability } from '@/hooks/useProviderAvailability';
 
+/**
+ * CAN-5213 — the desktop adapter for the shared picker row cue.
+ *
+ * Translates a row's gate and the provider and credit reads into the
+ * portable facts `resolveModelPickerRowCue` decides on. It reads the
+ * gate; it never changes it, so selection and recovery stay exactly where
+ * `resolveModelRowGate` puts them.
+ */
 export interface DesktopModelRowCueInput {
+  /** The model the row runs, after any harness mapping. */
   readonly model: ChatModel;
   readonly provider: AgentProviderType;
   readonly agent: boolean;
   readonly gate: VisibleModelRowGate;
+  /** `resolveModelLibraryLock(isGuest, libraryAccess)` for the work owner. */
   readonly viewerLock: LockedModelLibraryAccess | undefined;
+  /** Undefined on config surfaces, which get no live cues. */
   readonly availability: ProviderModelAvailability | undefined;
   readonly billingValue: BillingFramework | undefined;
+  /** The row is the credits route of a native model (harness credits rows). */
   readonly requireCredits: boolean;
 }
 
 export type DesktopModelRowCue =
   | ModelPickerRowCue
+  /**
+   * A model the library does not admit, on a credits route the viewer cannot
+   * fund yet. The gate asks for a billing source; the row names the library
+   * step instead, because credits alone would never unlock it.
+   */
   | {
       readonly kind: 'library-lock';
       readonly access: LockedModelLibraryAccess;
@@ -58,8 +75,11 @@ export function resolveDesktopModelRowCue(
   } = input;
   if (agent || availability === undefined || viewerLock === undefined)
     return undefined;
+  // Organization gateway traffic is billed under the organization's contract.
   if (isOrgGatewayRoute(model)) return undefined;
   const creditsOnly = isGatewayOnlyModel(model) || requireCredits;
+  // Only routes these reads describe: local and account-managed harnesses
+  // carry no credits or library facts.
   if (!creditsOnly && provider !== 'claude' && provider !== 'codex')
     return undefined;
 
@@ -97,6 +117,7 @@ export function resolveDesktopModelRowCue(
               creditsSufficient === 'yes' &&
               admitted)),
       );
+  // The modal's Connect action, offered whenever the gate asks for a billing source.
   const providerSignInLabel =
     gate.kind === 'recoverable' && gate.recovery.kind === 'needs-billing-source'
       ? getProviderLabel(gate.recovery.provider)

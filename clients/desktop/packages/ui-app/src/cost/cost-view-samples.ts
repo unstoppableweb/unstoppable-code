@@ -1,3 +1,8 @@
+/**
+ * Plain cost views of the real shapes, drawn by `CostViewFrame` as measured
+ * skeletons during a view's first read. Short names and small figures only:
+ * the skeleton shows their shape, never their text.
+ */
 import {
   createEmptyCostTotals,
   EMPTY_COST_TOKEN_TOTALS,
@@ -63,6 +68,7 @@ const SAMPLE_RUN: CostPipelineRunRow = {
   agentStepCount: 2,
 };
 
+/** An entry with two chats and one workflow run. */
 export const COST_SCOPE_VIEW_SAMPLE: CostScopeView = {
   scope: SAMPLE_SCOPE,
   updatedAt: SAMPLE_AT,
@@ -77,6 +83,7 @@ export const COST_SCOPE_VIEW_SAMPLE: CostScopeView = {
   hasCodexEstimate: false,
 };
 
+/** One chat's breakdown: chat turns only, two models. */
 export const SESSION_BREAKDOWN_VIEW_SAMPLE: SessionBreakdownView = {
   chat: sampleChat('sample-chat-1', 'Fix the login test', 1.2),
   updatedAt: SAMPLE_AT,
@@ -106,6 +113,7 @@ export const SESSION_BREAKDOWN_VIEW_SAMPLE: SessionBreakdownView = {
   },
 };
 
+/** A workflow run with two agent steps. */
 export const PIPELINE_RUN_COST_VIEW_SAMPLE: PipelineRunCostView = {
   run: SAMPLE_RUN,
   updatedAt: SAMPLE_AT,

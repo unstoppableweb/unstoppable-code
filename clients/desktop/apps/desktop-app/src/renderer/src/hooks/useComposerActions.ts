@@ -7,6 +7,7 @@ import {
 } from '@/lib/composerShortcutRequests';
 import type { ComposerAction } from '@/lib/composerCommands';
 
+/** Each action is addressed to one composer, including split panels. */
 export function useComposerActions(
   target: ComposerShortcutScope | null,
   actions: Partial<Record<ComposerAction, () => void>>,

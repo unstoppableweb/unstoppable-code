@@ -1,4 +1,15 @@
 import { ControlButton } from '@canopy/ui-shared/components';
+/**
+ * FilePathBreadcrumb — the interactive path shown in a file panel's header.
+ *
+ * Replaces the raw path text with clickable segments: the root (repo) name,
+ * each parent folder, and the file name (rendered less muted than its
+ * parents). Clicking a segment opens a dropdown listing that segment's
+ * parent directory, with the segment's own folder pre-expanded — a compact
+ * inline tree for hopping to sibling files. Folder rows expand in place;
+ * file rows open through `chatStore.openFileTab`, which activates an
+ * existing tab for the file or opens a new file tab.
+ */
 import {
   useCallback,
   useEffect,
@@ -31,15 +42,24 @@ import {
 export interface FilePathBreadcrumbProps {
   projectId: string;
   worktreeId: string;
+  /** The resolved file-tree root the open file lives under. */
   root: FileTreeRoot;
+  /** Path of the open file relative to `root`, '/'-separated. */
   relativePath: string;
+  /**
+   * Override for what selecting a file in a segment menu does. Defaults to
+   * `chatStore.openFileTab` (activate existing tab or open a new one).
+   */
   onOpenFile?: (file: { absolutePath: string; filename: string }) => void;
 }
 
 interface SegmentMenuState {
+  /** Index into the rendered segment list, for anchor identity. */
   segmentIndex: number;
   anchorEl: HTMLElement;
+  /** Directory (relative to root) the menu lists; '' = the root itself. */
   baseDir: string;
+  /** Folder (relative to root) to pre-expand inside the menu, if any. */
   expandTarget: string | null;
 }
 
@@ -144,8 +164,7 @@ function BreadcrumbDirectory({
                 data-entry-kind="directory"
                 data-relative-path={child.relativePath}
                 aria-expanded={expanded}
-                presentation="diff-file"
-                appearance={{ width: 'fill' }}
+                presentation="breadcrumb-folder"
                 style={{ paddingLeft: `${8 + depth * 14}px` }}
               >
                 {expanded ? (
@@ -187,8 +206,8 @@ function BreadcrumbDirectory({
             data-testid="file-breadcrumb-entry"
             data-entry-kind="file"
             data-relative-path={child.relativePath}
-            presentation="diff-file"
-            appearance={{ width: 'fill', selected: highlighted }}
+            presentation="breadcrumb-file"
+            appearance={highlighted}
             style={{ paddingLeft: `${8 + depth * 14 + 16}px` }}
           >
             <FileTypeIcon
@@ -211,6 +230,8 @@ export function FilePathBreadcrumb({
   relativePath,
   onOpenFile,
 }: FilePathBreadcrumbProps): JSX.Element {
+  // The viewer's resolved root can outlive its initial read. Subscribe to
+  // refreshed display metadata without reopening the file or changing paths.
   const refreshedRoot = useFileListStore((state) =>
     state.rootsCache[
       getWorktreeCacheKey(projectId, worktreeId)
@@ -272,8 +293,12 @@ export function FilePathBreadcrumb({
     }
   };
 
+  // Stable RefObject identity (Menu keys effects on it); the live
+  // anchor element is refreshed on every render.
   const anchorRef = useRef<HTMLElement | null>(null);
   anchorRef.current = menu?.anchorEl ?? null;
+  // A press on another segment switches the menu instead of closing it, so
+  // the whole breadcrumb is one outside-press boundary.
   const breadcrumbRef = useRef<HTMLDivElement | null>(null);
   const fileName = parts[parts.length - 1] ?? relativePath;
   const folderParts = parts.slice(0, -1);
@@ -288,6 +313,7 @@ export function FilePathBreadcrumb({
         className="flex min-w-12 shrink-999 items-center gap-0.5 overflow-hidden"
         data-testid="file-breadcrumb-folders"
         onFocusCapture={(event): void => {
+          // Keep a keyboard-focused folder visible in the clipped path strip.
           event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
         }}
       >
@@ -304,6 +330,7 @@ export function FilePathBreadcrumb({
         >
           <span className="min-w-0 truncate">
             {isCoworkWorkspaceFileTreeRoot(root) ? (
+              // The Cowork root carries the user's project title.
               <span className={REPLAY_MASK_CLASS}>{rootName}</span>
             ) : (
               rootName
@@ -354,11 +381,14 @@ export function FilePathBreadcrumb({
           )
         }
       >
+        {/* The name can be cut off, so the text keeps a native title with the
+            full name. */}
         <span className="min-w-0 truncate" title={fileName}>
           {fileName}
         </span>
       </Button>
       <Menu
+        // Each segment's menu is its own: switching segments places it anew.
         key={menu?.segmentIndex ?? 'closed'}
         open={menu !== null}
         onOpenChange={(open): void => {
@@ -367,6 +397,8 @@ export function FilePathBreadcrumb({
         anchorRef={anchorRef}
         outsidePressBoundaryRef={breadcrumbRef}
         placement="bottom-left"
+        // A folder tree of plain buttons, not menu rows: the menu keeps its
+        // placement and dismissal and leaves focus and keys to the rows.
         interaction="manual"
         heightLimit={320}
         className="w-72 overflow-y-auto"

@@ -9,6 +9,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { isCoworkChatTarget } from './cowork';
 
+/** Shared rule for whether a selection belongs to the scoping context (CAN-2954). */
 export function selectionBelongsToContext(
   previous: WorktreeSelection,
   projects: readonly SidebarItem[],
@@ -27,6 +28,19 @@ export function shouldRestorePreviousWorktreeAfterCoworkPageUnmount(
   return !currentSelection || isCoworkChatTarget(currentSelection.projectId);
 }
 
+/**
+ * Decides whether the Cowork page's mount effect may re-assert the retained
+ * `activeWorkEntryId` into the global chat selection.
+ *
+ * Arriving from a code workspace leaves `chatStore` pointed at that worktree,
+ * so the retained entry has to be re-asserted for the page to show a chat at
+ * all. A sidebar click on a different Work Entry is the opposite case: it
+ * sets the global selection to its destination synchronously but commits
+ * `activeWorkEntryId` only once tab hydration resolves, and the page remounts
+ * inside that window — so an unconditional re-assert would clobber the
+ * in-flight destination with the previously active entry (REG-2842). Treat any
+ * cowork selection already in place as the authoritative destination.
+ */
 export function shouldReassertRetainedCoworkEntryOnPageMount(
   currentSelection: WorktreeSelection | null,
 ): boolean {
@@ -76,6 +90,9 @@ export function getCoworkActivityStatus(input: {
     (entry) => entry.lastMessageAt !== undefined,
   );
   const hasLegacyArchiveActivity = (input.legacyArchivedChats?.length ?? 0) > 0;
+  // Archive hydration exists only to decide whether the zero-state CTA is
+  // truthful. Any known live or legacy activity already answers that question,
+  // so do not make the page wait for (or request) every Work Entry archive.
   const archiveActivityLoaded =
     hasLiveActivity ||
     hasLegacyArchiveActivity ||

@@ -25,6 +25,7 @@ import {
   type TerminalHostTerminal,
 } from './protocol';
 
+/** The execution host channel, as the terminal host uses it. */
 export interface TerminalHostChannel {
   postMessage(message: TerminalHostMessage): void;
   congested?(): boolean;
@@ -37,23 +38,38 @@ export interface TerminalHostServerOptions {
   readonly pty: TerminalPtyPort;
   readonly processes: TerminalProcessPort;
   readonly platform: PlatformOperatingSystem;
+  /** A variable of the host process environment (`LANG`). */
   readonly variable: (name: string) => string | undefined;
   readonly log: TerminalLogPort;
   readonly engine?: TerminalEngineOptions;
+  /** How long `stop` waits for killed terminals to exit. */
   readonly stopTimeoutMs?: number;
+  /** Optional pre-spawn check fenced by the create request's cancel signal. */
   readonly beforeCreate?: (
     launch: TerminalHostLaunch,
     signal: AbortSignal,
   ) => Promise<void> | void;
+  /**
+   * Optional POSIX spawn-time process-group proof: captures `(pid, startTime)`
+   * members while the PTY leader is anchored so the supervisor can adopt them.
+   */
   readonly proveProcessGroup?: (
     pid: number,
   ) => Promise<ReadonlyArray<readonly [number, string]>>;
 }
 
+/**
+ * A terminal host's live terminals, at most the attachments a worker can
+ * keep open for them with room left for other clients.
+ */
 export const TERMINAL_HOST_MAX_LIVE_TERMINALS = 48;
 
 const STOP_TIMEOUT_MS = 3_000;
 
+/**
+ * Output reports (CAN-7051): a persisted terminal's bytes leave at most this
+ * often, or sooner once this many are held; offsets at most once a second.
+ */
 const OUTPUT_REPORT_INTERVAL_MS = 50;
 const OUTPUT_REPORT_MAX_BYTES = 256 * 1024;
 const OFFSET_REPORT_INTERVAL_MS = 1_000;
@@ -94,6 +110,12 @@ function scopeKey(projectId: string, worktreeId: string): string {
   return `${projectId}\u0000${worktreeId}`;
 }
 
+/**
+ * Serves one terminal host process: the terminal engine over the host's PTY
+ * library, behind the worker's private request channel. The host keeps no
+ * terminal state of its own: its client resolves every directory, shell and
+ * environment, and persists sessions and output.
+ */
 export function serveTerminalHost(options: TerminalHostServerOptions): {
   readonly engine: TerminalEngine;
 } {
@@ -105,11 +127,15 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
   let nextLifetime = 0;
   const sizes = new Map<string, { cols: number; rows: number }>();
   const offsets = new Map<string, number>();
+  // Persistence can flush before the engine publishes its output offset.
   const appendedOffsets = new Map<string, number>();
   const attachments = new Map<string, string>();
+  // Opening lifetimes whose create/restore reply is awaiting spawn-time proof.
   const openingIds = new Set<string>();
+  // Terminals whose bytes belong in the worktree record (CAN-7051).
   const persisted = new Set<string>();
   const firstOutput = new Set<string>();
+  // Claude terminals' recent live output, read for their interrupt line (Q-D).
   const interruptTails = new Map<string, string>();
   const pendingOutput = new Map<
     string,
@@ -167,9 +193,10 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
           ),
         );
       },
+      // Reported, not kept: the worker's record authority writes it.
       appendTerminalOutput: (_projectId, _worktreeId, terminalId, chunk) => {
         if (!persisted.has(terminalId) || chunk.length === 0) return;
-        for (let start = 0; start < chunk.length;) {
+        for (let start = 0; start < chunk.length; ) {
           const pending = pendingOutput.get(terminalId) ?? {
             chunks: [],
             bytes: 0,
@@ -179,6 +206,7 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
             chunk.length,
             start + OUTPUT_REPORT_MAX_BYTES - pending.bytes,
           );
+          // A pressure trim may start at any report: keep UTF-8 boundaries.
           while (
             end > start &&
             end < chunk.length &&
@@ -214,6 +242,7 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
   const heldExits = new Map<string, number>();
   let heldBytes = 0;
   let heldOutputs = 0;
+  // Held frames other than reports. Only reports may be trimmed or coalesced.
   let heldOrdered = 0;
   let drainCallbackArmed = false;
   let draining = false;
@@ -251,6 +280,9 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
   }
 
   function post(message: TerminalHostMessage, ordered = false): void {
+    // While an exit or reply waits, later frames queue behind it: traffic
+    // that bypassed the lane could keep the channel congested indefinitely.
+    // Attachment credit and request replies bound what queues meanwhile.
     if (
       !ordered &&
       heldOrdered === 0 &&
@@ -259,6 +291,8 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
       !(message.kind === 'item' && message.item.exit) &&
       !(message.kind === 'end' && message.outcome === 'completed')
     ) {
+      // Attachment traffic may keep the writer nonempty below high water.
+      // Inspect capacity even while the full-idle callback remains armed.
       drainReports();
       channel.postMessage(message);
       return;
@@ -285,7 +319,10 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
       );
       if (index >= 0) held.splice(index, 1);
     }
+    // Cap only what remains held after using the channel's current capacity.
     drainReports();
+    // Retain the newest bounded output under pressure, never block a shell.
+    // Exit frames stay behind the retained bytes of their exact lifetime.
     while (
       heldBytes > MAX_HELD_REPORT_BYTES ||
       heldOutputs > MAX_HELD_OUTPUT_REPORTS
@@ -379,6 +416,7 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
       interruptTails.set(terminalId, next);
       return;
     }
+    // Once per match: a later repaint of the line is a new match.
     interruptTails.set(terminalId, '');
     post({
       kind: 'report',
@@ -392,6 +430,7 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
 
   engine.setEventSink((event) => {
     if (event.type === 'output') {
+      // Live PTY output only: a restore's replay never reaches this sink.
       offsets.set(event.payload.terminalId, event.payload.seq);
       noteOutput(event.payload.terminalId);
       watchInterrupt(event.payload.terminalId, event.payload.data);
@@ -417,6 +456,7 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
       const { terminalId } = event.payload;
       const lifetimeId = lifetimes.get(terminalId);
       const outputOffset = offsets.get(terminalId) ?? 0;
+      // Every byte is reported before the exit that follows it.
       flushOutput(terminalId);
       persisted.delete(terminalId);
       firstOutput.delete(terminalId);
@@ -425,6 +465,7 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
       sizes.delete(terminalId);
       offsets.delete(terminalId);
       appendedOffsets.delete(terminalId);
+      // Queued frames and replies already carry their own lifetime.
       lifetimes.delete(terminalId);
       post({
         kind: 'event',
@@ -494,6 +535,9 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
     openingIds.add(terminalId);
     try {
       const members = await options.proveProcessGroup(initial.pid);
+      // Refresh running/processName if still in the same lifetime, while
+      // preserving the pre-proof outputOffset so callers attaching from this
+      // reply never skip live bytes emitted while proof awaited.
       const fresh =
         engine.get(terminalId) !== null &&
         lifetimes.get(terminalId) === initial.lifetimeId
@@ -502,6 +546,7 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
       if (members.length > 0) return { ...fresh, processGroupMembers: members };
       return fresh;
     } catch {
+      // Proof is best-effort at spawn; supervisor falls back safely.
       return initial;
     } finally {
       openingIds.delete(terminalId);
@@ -590,6 +635,7 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
           exitCode: null,
           signal: null,
         });
+        // Before the restore, so its marker is reported with the output.
         if (recreate.persist === true) persisted.add(terminalId);
         try {
           engine.restore({
@@ -773,6 +819,8 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
           rememberBounded(completedCreates, id);
         }
       }
+      // No terminal reply may overtake its retained final reports. Live
+      // replies and unrelated terminals need no barrier under congestion.
       const ordered =
         request.op === 'stop' ||
         ('terminalId' in request && heldExits.has(request.terminalId));

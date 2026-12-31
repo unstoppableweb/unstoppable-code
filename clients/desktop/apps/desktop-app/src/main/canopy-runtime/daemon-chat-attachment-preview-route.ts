@@ -1,4 +1,3 @@
-import { basename, join } from 'node:path';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { AgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
@@ -6,23 +5,14 @@ import {
   acquireAttachmentPreviewRead,
   sniffAttachmentPreviewMediaType as sniffPreviewMediaType,
 } from '@canopy/core-runtime/node/chat/attachment-preview';
-import { WORKFLOW_ATTACHMENT_NAME } from '@canopy/core-runtime/node/workflow/attachment-blobs';
 import {
   CORE_CHAT_ATTACHMENT_PREVIEW_MAX_BYTES,
   type CanopyQueryHandler,
 } from '@canopy/protocol/canopy-core';
-import {
-  getWorkflowAssistantAttachmentsDir,
-  getWorktreeAttachmentsDir,
-} from '../lib/paths';
-import {
-  selectedWorkflowSelectionRevisionNow,
-  WorkflowChatScopeAccessError,
-} from '../pipeline-editor/workflow-scope-access';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 import { openDaemonChatSession } from './daemon-chat-session';
 import { remoteBridgeOfCaller } from './desktop-ipc-caller';
-import { isDaemonRoutableWindowCaller } from './daemon-routable-caller';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import {
   onDaemonSession,
   readChatOnDaemon,
@@ -31,6 +21,14 @@ import {
   type DaemonChatRead,
 } from './daemon-chat-route';
 
+/*
+ * CAN-9199 (Ruling 16:09 Dec 13, P2): `core.chat.attachmentPreview.read`
+ * where the agent host route says. Under `daemon` the daemon reads the
+ * record, folder and bytes (`core.chat.attachmentPreview.bytes`) and main
+ * screens them; sealed workflow scopes stay with main's owner-checked store.
+ */
+
+/** Screens a picture for stored secrets, as `file:read-content` does. */
 export type ChatAttachmentPreviewScreen = (
   bytes: Uint8Array,
   paths: readonly string[],
@@ -38,13 +36,11 @@ export type ChatAttachmentPreviewScreen = (
 
 export interface ChatAttachmentPreviewRoute {
   readonly route?: () => AgentHostRoute;
+  /** The daemon's unscreened read; tests inject one. */
   readonly daemon?: DaemonChatRead<'core.chat.attachmentPreview.bytes'>;
-  readonly tellAccount?: () => Promise<unknown>;
 }
 
-const ACCOUNT_WAIT_MS = 2_000;
-const ACCOUNT_RETELL_MS = 60_000;
-
+/** Electron main's own session for attachment previews: reads only. */
 const previewSession = (): Promise<ElectronDaemonClient> =>
   openDaemonChatSession('electron-main:chat-attachment-preview', [
     'core.chat.read',
@@ -68,63 +64,15 @@ function previewRefusal(
   });
 }
 
-interface AccountTelling {
-  readonly startedAt: number;
-  readonly waited: Promise<void>;
-}
-
-function shortWait(tell: () => Promise<unknown>): () => Promise<void> {
-  let latest: AccountTelling | undefined;
-  return () => {
-    const startedAt = performance.now();
-    if (latest && startedAt - latest.startedAt < ACCOUNT_RETELL_MS)
-      return latest.waited;
-    const telling: AccountTelling = {
-      startedAt,
-      waited: new Promise((resolve) => {
-        const limit = setTimeout(resolve, ACCOUNT_WAIT_MS);
-        void tell()
-          .catch(() => undefined)
-          .then(() => {
-            clearTimeout(limit);
-            if (latest === telling) latest = undefined;
-            resolve();
-          });
-      }),
-    };
-    latest = telling;
-    return telling.waited;
-  };
-}
-
-const asksAgain = (error: unknown): boolean =>
-  error instanceof CanopyOperationError &&
-  error.payload.kind === 'unavailable' &&
-  error.payload.retry.kind === 'same_request';
-
-function listedAttachmentPath(
-  scope: { readonly workspaceId: string; readonly worktreeId: string },
-  listed: string,
-): string {
-  return /[/\\]/.test(listed)
-    ? listed
-    : join(
-        getWorktreeAttachmentsDir(scope.workspaceId, scope.worktreeId),
-        listed,
-      );
-}
-
-function isWorkflowAttachmentPath(
-  scope: { readonly worktreeId: string },
-  path: string,
-): boolean {
-  const name = basename(path);
-  return (
-    WORKFLOW_ATTACHMENT_NAME.test(name) &&
-    path === join(getWorkflowAssistantAttachmentsDir(), scope.worktreeId, name)
-  );
-}
-
+/**
+ * `core.chat.attachmentPreview.read` where the agent host route says
+ * (CAN-9199, P2). Under `daemon` the daemon reads the record, the folder and
+ * the bytes (`core.chat.attachmentPreview.bytes`, proven peer only) and main
+ * screens them for stored secrets before it answers: a picture holding one
+ * is refused, one that cannot be screened is unavailable. Only a Remote
+ * Control bridge caller is served, as in process; its pairing checks stay in
+ * the IPC projection. The daemon refuses workflow, Bot and Cowork scopes.
+ */
 export function routeChatAttachmentPreviewQuery(
   inProcess: CanopyQueryHandler<
     'core.chat.attachmentPreview.read',
@@ -133,7 +81,12 @@ export function routeChatAttachmentPreviewQuery(
   guard: ChatScopeGuard,
   screen: ChatAttachmentPreviewScreen,
   options: ChatAttachmentPreviewRoute = {},
-  workflowScope?: (scope: {
+  /**
+   * Scopes whose attachments stay in Electron main's own store (sealed
+   * Workflow Assistant chats): their owner-checked in-process read answers
+   * main's local windows and relay surfaces, under either route.
+   */
+  mainOwnedScope?: (scope: {
     readonly workspaceId: string;
     readonly worktreeId: string;
   }) => boolean,
@@ -145,26 +98,19 @@ export function routeChatAttachmentPreviewQuery(
   const read =
     options.daemon ??
     onDaemonSession('core.chat.attachmentPreview.bytes', previewSession);
-  const accountTold = shortWait(
-    options.tellAccount ?? ((): Promise<void> => Promise.resolve()),
-  );
-  return async (request, context) => {
-    if (route() !== 'daemon') return inProcess(request, context);
-    const workflow = workflowScope?.(request.scope) === true;
-    if (
-      workflow
-        ? !isDaemonRoutableWindowCaller(context.caller) ||
-          !isWorkflowAttachmentPath(request.scope, request.path)
-        : remoteBridgeOfCaller(context.caller)?.bridgeId == null
-    )
+  return async (params, context) => {
+    if (route() !== 'daemon') return inProcess(params, context);
+    if (mainOwnedScope?.(params.scope)) {
+      // Never Remote Control, a remote device or a paired window.
+      if (!isDaemonRoutableCaller(context.caller))
+        throw previewRefusal('failed_precondition');
+      return inProcess(params, context);
+    }
+    if (remoteBridgeOfCaller(context.caller)?.bridgeId == null)
       throw previewRefusal('failed_precondition');
-    const revision = workflow ? selectedWorkflowSelectionRevisionNow() : null;
-    const params = {
-      ...request,
-      path: workflow
-        ? request.path
-        : listedAttachmentPath(request.scope, request.path),
-    };
+    // The same four slots as the in-process read (and so the workflow
+    // branch above): one limit across every preview this process serves,
+    // held through the daemon read and the screen.
     const release = acquireAttachmentPreviewRead();
     if (release === undefined)
       throw new CanopyOperationError({
@@ -176,10 +122,12 @@ export function routeChatAttachmentPreviewQuery(
       const result = await readChatOnDaemon(
         guard,
         'core.chat.attachmentPreview.bytes',
-        workflow ? { ...params, path: basename(params.path) } : params,
+        params,
         context,
         read,
       );
+      // The answer is built from the bytes main checked, not the reply's
+      // own type and length.
       const bytes = Buffer.from(result.data, 'base64');
       const mediaType = sniffPreviewMediaType(bytes);
       if (
@@ -192,21 +140,11 @@ export function routeChatAttachmentPreviewQuery(
       if (screened === 'hidden') throw previewRefusal('failed_precondition');
       if (screened === 'unavailable') throw previewRefusal('unavailable');
       if (context.signal.aborted) throw previewRefusal('cancelled');
-      if (workflow && selectedWorkflowSelectionRevisionNow() !== revision)
-        throw previewRefusal('failed_precondition');
       return {
         mediaType,
         data: bytes.toString('base64'),
         byteLength: bytes.byteLength,
       };
-    } catch (error) {
-      if (workflow && asksAgain(error)) {
-        release();
-        await accountTold();
-      }
-      throw error instanceof WorkflowChatScopeAccessError
-        ? previewRefusal('failed_precondition')
-        : error;
     } finally {
       release();
     }

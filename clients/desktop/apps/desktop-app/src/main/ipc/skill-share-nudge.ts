@@ -78,7 +78,9 @@ export function registerSkillShareNudgeHandlers(
       if (sender.isDestroyed()) continue;
       try {
         sendToWebContents(sender, SKILL_SHARE_NUDGE_CHANNELS.changed, origin);
-      } catch {}
+      } catch {
+        /* A closing window must not fail an already durable resolution. */
+      }
     }
   });
   registerIpcHandler<[unknown], IPCResult<PendingSkillShareNudge | null>>(
@@ -87,6 +89,7 @@ export function registerSkillShareNudgeHandlers(
       resolveCaller(event);
       const origin = validateSkillShareNudgeOrigin(value);
       remember(event.sender);
+      // Served by core-daemon (CAN-9911); an outage shows no nudge.
       return {
         success: true,
         data: await skillShareNudgeState.getPending(origin, event.sender.id),
@@ -105,6 +108,7 @@ export function registerSkillShareNudgeHandlers(
           data: await skillShareNudgeState.resolve(request, event.sender.id),
         };
       } catch {
+        // No registry identities or skill content in diagnostics/errors.
         // eslint-disable-next-line no-console
         console.error('Failed to persist local share suggestion resolution');
         return {

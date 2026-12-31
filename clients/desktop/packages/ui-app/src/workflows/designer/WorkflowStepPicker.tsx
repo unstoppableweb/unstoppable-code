@@ -21,13 +21,19 @@ interface PickerRow {
 
 export interface WorkflowStepPickerProps {
   readonly anchorRef: RefObject<HTMLElement | null>;
+  /** The button that opened the picker. Escape puts focus back on it. */
   readonly returnFocusRef: RefObject<HTMLElement | null>;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onChoose: (choice: WorkflowStepChoice) => void;
+  /** Offers "Split into paths": the "+" ends a job that can end in paths. */
   readonly offerSplit?: boolean;
 }
 
+/**
+ * The searchable step picker behind the designer's "+" buttons: the step
+ * catalog by purpose, with Run script and a custom action.
+ */
 export function WorkflowStepPicker({
   anchorRef,
   returnFocusRef,

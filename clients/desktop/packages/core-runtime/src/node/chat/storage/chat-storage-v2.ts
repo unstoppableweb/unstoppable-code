@@ -1,4 +1,3 @@
-import { withoutStagedText } from './chat-turn-launch-attempts';
 import {
   portableAncillaryPath,
   portableEvidencePaths,
@@ -7,8 +6,20 @@ import {
 } from './portable-chat-capture';
 import { enumerateDelegationRegistryAnswerReferences } from './chat-delta-journal/delegation-registry-store';
 import { createHash, randomUUID } from 'node:crypto';
-import type { BigIntStats } from 'node:fs';
-import { lstat as lstatUnchecked, realpath } from 'node:fs/promises';
+import { createReadStream, type BigIntStats } from 'node:fs';
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  unlink,
+} from 'node:fs/promises';
 import {
   basename,
   dirname,
@@ -29,12 +40,8 @@ import type {
 } from '@canopy/agent-transcript/types';
 import { isInputLedger } from '@canopy/agent-transcript/chat-state/chat-input-delivery';
 import { PersistedToolOutputReferenceSchema } from '@canopy/protocol/canopy-core';
-import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import type { StorageOwnershipRow } from '../../../storage';
 import type { ChatStorageWriterPrincipal } from '../../agent/hosting';
-import { createdFolderAsRequested } from '../../created-folder';
-import { warn } from '../host/diagnostics/port';
-import { ChatScopePathEscapeError } from '../host/workspace/chat-scope-paths';
 import { admitChatStorageWriter } from './chat-delta-journal/writer-lock';
 import {
   artifactRelativePath,
@@ -50,11 +57,7 @@ import {
   DELTA_CHECKPOINT_STAGED_SUFFIX,
   DELTA_CHECKPOINT_WORK_DIRECTORY,
   DELTA_JOURNAL_FILE_NAME,
-  DELTA_JOURNAL_FORMAT,
   DELTA_JOURNAL_V2_FILE_NAME,
-  DELTA_JOURNAL_V2_FORMAT,
-  FRAME_DIGEST_OFFSET,
-  FRAME_HEADER_BYTES,
   type DeltaJournalStorageManifest,
   type Format4CheckpointedManifest,
   type Format4StorageManifest,
@@ -80,13 +83,6 @@ import {
   summarizeDeltaJournal,
 } from './chat-delta-journal/reader';
 import {
-  assertJournalCovers,
-  readCheckpointState,
-  readDeltaJournal,
-  recordsAfter,
-  replayIndexMetadataCooperative,
-} from './chat-delta-journal/replay';
-import {
   LIVE_INDEX_SEGMENTS_DIRECTORY,
   readLiveIndexFromDisk,
 } from './chat-delta-journal/live-index-segments';
@@ -106,27 +102,9 @@ import {
 } from '../chat-storage-activity';
 import { fsyncDirectory } from './directory-sync';
 import {
-  confinedFsAt,
-  confinedFsFor,
-  copyFile,
-  createReadStream,
-  isConfinementError,
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rename,
-  rethrowConfinementError,
-  rm,
-  stat,
-  type ConfinedFs,
-} from './confined-fs';
-import {
   chatIndexRecord,
   chatManifestRecord,
   chatScopeSealing,
-  decodeChatScopeRecordText,
   readChatScopeRecordText,
   writeChatScopeRecordValues,
   type ChatScopeRecord,
@@ -147,6 +125,7 @@ import {
 
 export * from './chat-storage-indexes';
 
+/** Identifies one file version; any replacement or rewrite changes it. */
 function fileIdentity(info: BigIntStats): string {
   return [
     info.dev,
@@ -182,25 +161,6 @@ function summarizeIndexes(indexes: {
   };
 }
 
-export interface CommittedChatIndexMetadata {
-  readonly live: ChatLiveIndex;
-  readonly archive: ChatArchiveIndex;
-  readonly recovery: ChatRecoveryIndex;
-  readonly transcriptsBehind: ReadonlySet<string>;
-  readonly identity?: CommittedChatIndexIdentity;
-}
-
-export interface CommittedChatIndexIdentity {
-  readonly manifest: Buffer;
-  readonly indexFiles: readonly string[];
-  readonly journalFile: string;
-  readonly journalBytes: number;
-  readonly lastFrameOffset: number;
-  readonly lastDigest: string;
-}
-
-const METADATA_READ_ATTEMPTS = 4;
-
 export interface ChatMigrationEntry {
   metadata: Omit<PersistedChatTab, 'messages'>;
   archive?: Omit<ArchivedChatEntry, 'tab'>;
@@ -212,11 +172,17 @@ export interface ChatMigrationSource {
   index: Omit<ChatLiveIndex, 'version' | 'tabs' | 'revision'>;
   recovery: Omit<ChatRecoveryIndex, 'version'>;
   evidence?: readonly string[];
+  /**
+   * Files kept as evidence when they can be copied. One that can't be copied
+   * stays where it is, and legacy cleanup refuses to remove it.
+   */
   optionalEvidence?: readonly string[];
+  /** The legacy family files this source was built from. */
   consumedSources?: readonly string[];
-  hasOldFiles?: boolean;
   assertUnchanged?: () => Promise<void>;
+  /** Check a caller's lease immediately before selecting the new manifest. */
   beforePublish?: () => void;
+  /** The caller holds a settled scope lease until migration finishes. */
   chats: AsyncIterable<ChatMigrationEntry>;
 }
 
@@ -233,6 +199,12 @@ export interface ChatStorageV2Descriptor {
   legacyPaths?: readonly string[];
 }
 
+/**
+ * Whether any chat in `indexes` still has an unsettled turn, an admitting or
+ * dispatching queued send, or an in-flight input-delivery row. Settled parked
+ * queued sends (`status: 'queued'` with no active turn / admitting /
+ * dispatching / in-flight delivery) are permitted for read-only archive capture.
+ */
 export function hasUnsettledArchiveRuntime(indexes: {
   live: ChatLiveIndex;
   archive: ChatArchiveIndex;
@@ -273,6 +245,15 @@ type ArchivedInputDeliveryRow = NonNullable<
   PersistedChatTab['inputDelivery']
 >['rows'][number];
 
+/**
+ * Projects one kept delivery receipt from its recorded attempt evidence. The
+ * row's current `text`/`payload` may hold a later edit saved without
+ * resubmitting, and `draft` may hold an editor draft; neither was ever
+ * submitted, so both are replaced by the evidence attempt's record and the
+ * editor fields are dropped. An attempt without a payload snapshot (a forked
+ * receipt) keeps only its recorded text in a minimal payload with the row's
+ * ids; a receipt with no recorded attempt text is omitted.
+ */
 function projectArchivedInputDeliveryRow(
   row: ArchivedInputDeliveryRow,
 ): ArchivedInputDeliveryRow | undefined {
@@ -290,6 +271,7 @@ function projectArchivedInputDeliveryRow(
     projected.text = evidence.displayText ?? snapshot.text;
     return projected;
   }
+  // `submittedText` is the host submission and may carry host-only context.
   const attemptedText = evidence.displayText;
   if (attemptedText === undefined) return undefined;
   projected.text = attemptedText;
@@ -303,6 +285,14 @@ function projectArchivedInputDeliveryRow(
   return projected;
 }
 
+/**
+ * Projects a tab's `inputDelivery` ledger for read-only archive capture:
+ * retains committed delivery receipts (`picked-up`, `uncertain`, or `cancelled`
+ * rows that recorded at least one attempt), projected from their recorded
+ * attempt evidence, and omits undispatched queued/draft input payloads, unsent
+ * edits and editor drafts so unsent prompt text and host-owned request
+ * payloads are not retained after the live queue is wiped.
+ */
 export function sanitizeArchivedTabInputDelivery<
   T extends { inputDelivery?: PersistedChatTab['inputDelivery'] },
 >(tab: T): { tab: T; changed: boolean } {
@@ -338,6 +328,10 @@ export function sanitizeArchivedTabInputDelivery<
   };
 }
 
+/**
+ * Strict capture runtime check used outside read-only Work Entry archive
+ * capture: refuses any active turn status or queued message.
+ */
 export function hasUnsettledCaptureRuntime(indexes: {
   live: ChatLiveIndex;
 }): boolean {
@@ -356,8 +350,11 @@ const ACTIVE_STATUSES = new Set([
   'completing',
 ]);
 
+// Instances in main share migration admission; callers also hold the scope
+// lease excluding active turns and ordinary writes across source conversion.
 const migrationTails = new Map<string, Promise<void>>();
 
+/** The legacy family files a version 2 store was migrated from. */
 const LEGACY_SOURCES_FILE = 'legacy-sources.json';
 
 async function writeJson(
@@ -366,25 +363,20 @@ async function writeJson(
   value: unknown,
   beforePublish?: () => void,
 ): Promise<void> {
-  const files = confinedFsFor(dirname(path));
   const temporary = `${path}.${randomUUID()}.tmp`;
-  await files.mkdir(dirname(path), { recursive: true });
+  await mkdir(dirname(path), { recursive: true });
   let renamed = false;
   try {
-    await writeChatScopeRecordValues(
-      record,
-      temporary,
-      [value],
-      { pretty: false },
-      files,
-    );
+    await writeChatScopeRecordValues(record, temporary, [value], {
+      pretty: false,
+    });
     beforePublish?.();
-    await files.rename(temporary, path);
+    await rename(temporary, path);
     renamed = true;
     recordChatStorageAtomicReplacement(path);
     await fsyncDirectory(dirname(path));
   } finally {
-    if (!renamed) await files.rm(temporary, { force: true });
+    if (!renamed) await rm(temporary, { force: true });
   }
 }
 
@@ -405,10 +397,12 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-const FOLDER_NAMES =
-  /^(?:(?:(?:live|archive|recovery)-index\.json(?:\.checkpoint)?|metadata-journal\.jsonl|delta-journal(?:-v2)?\.log|delta-checkpoint\.json|legacy-sources\.json)(?:\.[0-9a-f-]{36}\.tmp)?|\.?delta-journal-(?:tail|echo)-quarantine-[0-9a-f-]+\.(?:bin|json|tmp)|live-index-segments|delta-checkpoint-work|pending-transcripts|recovery-evidence|revert-artifacts|transcripts|visual-staging|\.DS_Store|\._[^/]*|Icon\r|\.localized|Thumbs\.db|desktop\.ini)$/;
-const LIKE_FOLDER_NAMES = /index|journal|delta-|\.(?:json|jsonl|log)$/i;
-
+/**
+ * Clears a directory promotion's destination. A file there is refused: a
+ * Windows rename would silently replace it with the staged tree (CAN-5151).
+ * Migration admission and the scope lease exclude this process's writers,
+ * so only another process could create one between the check and rename.
+ */
 async function clearPromotionDestination(path: string): Promise<void> {
   let stats: BigIntStats;
   try {
@@ -424,11 +418,10 @@ async function clearPromotionDestination(path: string): Promise<void> {
 
 async function hashFile(
   path: string,
-  files: Pick<ConfinedFs, 'createReadStream'> = { createReadStream },
 ): Promise<{ byteLength: number; sha256: string }> {
   const hash = createHash('sha256');
   let byteLength = 0;
-  for await (const chunk of files.createReadStream(path)) {
+  for await (const chunk of createReadStream(path)) {
     if (!Buffer.isBuffer(chunk)) throw new Error('File stream returned text');
     hash.update(chunk);
     byteLength += chunk.length;
@@ -436,13 +429,13 @@ async function hashFile(
   return { byteLength, sha256: hash.digest('hex') };
 }
 
+/** Copy one evidence file, verify the copy byte for byte, and sync it. */
 async function copyEvidence(
   path: string,
   target: string,
-  files: ConfinedFs,
 ): Promise<{ byteLength: number; sha256: string }> {
-  const original = await hashFile(path, files);
-  await files.copyFile(path, target);
+  const original = await hashFile(path);
+  await copyFile(path, target);
   const copied = await hashFile(target);
   if (
     original.sha256 !== copied.sha256 ||
@@ -467,7 +460,6 @@ async function* treeFiles(root: string, relative = ''): AsyncGenerator<string> {
     const path = join(relative, entry.name);
     if (entry.isDirectory()) yield* treeFiles(root, path);
     else if (entry.isFile()) yield path;
-    else if (entry.isSymbolicLink()) throw new ChatScopePathEscapeError();
     else
       throw new Error('Chat storage contains an unsupported filesystem entry');
   }
@@ -513,6 +505,7 @@ async function copyTreeVerified(
       copied.byteLength !== original.byteLength
     )
       throw new Error('Chat storage copy failed integrity validation');
+    // Windows requires write access for fsync; r+ preserves the copied bytes.
     const handle = await open(target, 'r+');
     try {
       await handle.sync();
@@ -530,6 +523,11 @@ async function copyTreeVerified(
   return hash.digest('hex');
 }
 
+/**
+ * Visit every committed and open row of each registered child stream of a
+ * format 4 tree, verifying every body reference against its parent chat,
+ * which owns child artifacts.
+ */
 async function verifyChildStreamRows(
   root: string,
   artifacts: ChatTranscriptArtifacts,
@@ -618,6 +616,7 @@ async function reachableToolOutputPaths(
   ): Promise<void> => {
     for await (const reference of artifacts.referenceClosure(chatId, message))
       addReference(reference, chatId);
+    // The closure covers tool output; visuals live on the logical blocks.
     for (const block of (await artifacts.expandBlocks(chatId, message)).blocks)
       for (const ref of storedArtifactRefsOf(block))
         paths.add(artifactRelativePath(chatId, ref));
@@ -641,6 +640,11 @@ async function reachableToolOutputPaths(
   return paths;
 }
 
+/**
+ * Delta-journal files a copy never carries: the journal of a checkpointed
+ * scope holds no records, and checkpoint leftovers are never authoritative.
+ * Quarantined journal tails are evidence and are carried.
+ */
 function isDeltaJournalWorkingFile(relativePath: string): boolean {
   return (
     relativePath === DELTA_JOURNAL_FILE_NAME ||
@@ -652,6 +656,7 @@ function isDeltaJournalWorkingFile(relativePath: string): boolean {
   );
 }
 
+/** Chats whose delegate logs a copy carries: every chat an index lists. */
 function indexedChatIds(indexes: {
   live: ChatLiveIndex;
   archive: ChatArchiveIndex;
@@ -692,13 +697,14 @@ function capturePathPredicate(
       ));
 }
 
+/** Authority selection is manifest-only. V1 presence never overrides v2. */
 export class ChatStorageV2 {
   public readonly directory: string;
   public readonly manifestPath: string;
   private readonly legacyPaths: readonly string[];
   public readonly maxManifestVersion: 3 | 4;
+  /** Whether this scope's records are sealed; see chat-scope-file-codec. */
   public readonly sealing: ChatScopeSealing;
-  private confinedFiles?: ConfinedFs;
   private committedSummary?: {
     identities: readonly string[];
     summary: ChatIndexSummary;
@@ -726,10 +732,6 @@ export class ChatStorageV2 {
     ];
   }
 
-  public get files(): ConfinedFs {
-    return (this.confinedFiles ??= confinedFsAt(this.workspaceRoot));
-  }
-
   public descriptor(): ChatStorageV2Descriptor {
     return {
       workspaceRoot: this.workspaceRoot,
@@ -738,6 +740,9 @@ export class ChatStorageV2 {
     };
   }
 
+  /** Reuse the canonical legacy resolver, including cowork aliases and
+   * sentinel namespaces. Cleanup uses those exact resolved file families.
+   */
   public static fromLegacyPaths(
     paths: {
       tabs: string;
@@ -759,6 +764,11 @@ export class ChatStorageV2 {
     );
   }
 
+  /**
+   * The authority manifest. Version 3 selects the delta-journal format: this
+   * class reads it through checkpoint + journal replay, and only the delta
+   * journal writer, driven by the chat state backend, changes it.
+   */
   private async manifest(): Promise<
     | StorageManifest
     | DeltaJournalStorageManifest
@@ -795,116 +805,55 @@ export class ChatStorageV2 {
     return manifest;
   }
 
+  /** A delta-journal (version 3) scope is migrated: authority is never v1. */
   public async authority(): Promise<'v1' | 'v2'> {
     return (await this.manifest()) ? 'v2' : 'v1';
   }
 
+  /** The manifest-selected on-disk format. */
   public async format(): Promise<'v1' | 'v2' | 'v3' | 'v4'> {
     const manifest = await this.manifest();
     if (!manifest) return 'v1';
     return manifest.version === 4 ? 'v4' : manifest.version === 3 ? 'v3' : 'v2';
   }
 
+  /** The selected journal's file name; undefined when checkpointed. */
   public async journalFile(): Promise<string | undefined> {
     return journalFileFor(await this.manifest());
   }
 
+  /** Every path that writes version 2 files refuses a version 3 scope. */
   private static newerFormat(): ChatStorageNewerFormatError {
     return new ChatStorageNewerFormatError(
       'Chat storage was written by a newer version of the app; this version can read it but not change it',
     );
   }
 
-  public async holds(...names: readonly string[]): Promise<boolean> {
-    const found = names.map((name) => exists(join(this.directory, name)));
-    return (await Promise.all(found)).every(Boolean);
-  }
-
-  private async nameCompleteFolder(
-    source: ChatMigrationSource,
-  ): Promise<boolean> {
-    if (source.hasOldFiles !== false) return false;
-    if (!(await this.holds(...INDEX_FILE_NAMES))) return false;
-    const unknown = (await readdir(this.directory)).filter(
-      (name) => !FOLDER_NAMES.test(name),
-    );
-    if (unknown.some((name) => LIKE_FOLDER_NAMES.test(name)))
-      throw new Error('The chat folder holds an unknown file');
-    const checkpoint = await readCheckpointState(
-      this.directory,
-      this.scopeId,
-      assertChatStorageIndexes,
-    );
-    const journal = (await this.holds(DELTA_JOURNAL_V2_FILE_NAME))
-      ? DELTA_JOURNAL_V2_FORMAT
-      : (await this.holds(DELTA_JOURNAL_FILE_NAME))
-        ? DELTA_JOURNAL_FORMAT
-        : undefined;
-    const root = join(this.directory, 'transcripts');
-    const streams =
-      (await this.holds('transcripts/delegations/stream-catalog.json')) &&
-      (await loadStreamCatalog(root));
-    const format4 = journal ? journal === DELTA_JOURNAL_V2_FORMAT : !!streams;
-    if (!format4 && streams && Object.keys(streams.parents).length)
-      throw new Error('The chat folder holds files of two versions');
-    const liveIndex = join(this.directory, 'live-index.json');
-    const manifest = {
-      version: format4 ? 4 : journal ? 3 : 2,
-      scopeId: this.scopeId,
-      migrationId: randomUUID(),
-      sourceRevision: checkpoint.revision,
-      sourceDigest: (await hashFile(liveIndex)).sha256,
-      cleanupComplete: true,
-      ...(journal && { journal }),
-    };
-    if (journal)
-      assertJournalCovers(
-        await readDeltaJournal(this.directory, this.scopeId, manifest),
-        checkpoint,
-      );
-    else if (checkpoint.marker)
-      throw new Error('The chat folder holds an unfinished checkpoint');
-    else if (!(await this.holds('metadata-journal.jsonl'))) {
-      if (!indexedChatIds(checkpoint.indexes).size) return false;
-      throw new Error('The chat folder has no journal');
-    }
-    if (format4 && !checkpoint.marker)
-      await validateStreamClosure(root, await loadStreamCatalog(root), {
-        readOnly: true,
-      });
-    await source.assertUnchanged?.();
-    await writeJson(
-      chatManifestRecord(this.sealing),
-      this.manifestPath,
-      manifest,
-      source.beforePublish,
-    );
-    warn('[chat] Chat manifest written again', {
-      scope: isWorktreeUuid(this.scopeId) ? this.scopeId : 'named scope',
-      deltaJournal: journal ? 'found' : 'none',
-      indexFilesAt: (await stat(liveIndex)).mtime.toISOString(),
-      unknownFiles: unknown.length,
-    });
-    return true;
-  }
-
   private async prepareStorageRoots(): Promise<void> {
-    const storageRoot = dirname(this.directory);
-    const created = createdFolderAsRequested(
-      storageRoot,
-      await this.files.mkdir(storageRoot, { recursive: true }),
-    );
-    await this.files.mkdir(dirname(this.manifestPath), { recursive: true });
+    const created = await mkdir(dirname(this.directory), { recursive: true });
+    await mkdir(dirname(this.manifestPath), { recursive: true });
+    // Sync their containing directory, not only files inside the namespaces.
+    // Repeat on retry: existence does not prove a prior mkdir was durable.
     await fsyncDirectory(dirname(dirname(this.directory)));
-    if (created !== undefined && created !== storageRoot)
+    // A root this call created, such as the workflow assistant root on its
+    // first scope, also needs its entry made durable in its parent, as does
+    // every directory created above it.
+    if (created !== undefined && created !== dirname(this.directory))
       for (let dir = this.workspaceRoot; ; dir = dirname(dir)) {
         await fsyncDirectory(dirname(dir));
         if (dir === created || dirname(dir) === dir) break;
       }
+    // A retry after a failed sync finds the sealed root already there, so a
+    // sealed scope syncs the root's entry in its parent every time.
     else if (this.sealing.sealed)
       await fsyncDirectory(dirname(this.workspaceRoot));
   }
 
+  /**
+   * The committed indexes. A version 3 scope is read through its last
+   * checkpoint plus the journal records after it, never from the
+   * checkpoint files alone.
+   */
   public async indexes(): Promise<{
     live: ChatLiveIndex;
     archive: ChatArchiveIndex;
@@ -913,6 +862,11 @@ export class ChatStorageV2 {
     const manifest = await this.manifest();
     if (!manifest) throw new Error('Scope has not migrated to v2');
     if (selectJournal(manifest)) {
+      // A reader without the scope lease can meet a checkpoint between its
+      // reads of the marker, the indexes and the journal: an integrity
+      // failure, or live and archive indexes from adjacent checkpoints. Each
+      // file is replaced atomically, so a retry sees a consistent set; a
+      // persistent failure still rejects.
       for (let attempt = 1; ; attempt += 1) {
         try {
           return await readReplayedChatIndexes(
@@ -941,107 +895,10 @@ export class ChatStorageV2 {
     return (await this.readCommittedIndexes()).indexes;
   }
 
-  public async committedIndexMetadata(): Promise<CommittedChatIndexMetadata | null> {
-    for (let attempt = 1; ; attempt += 1) {
-      if ((await this.authority()) === 'v1') return null;
-      if ((await this.journalFile()) === undefined) {
-        return { ...(await this.indexes()), transcriptsBehind: new Set() };
-      }
-      try {
-        const authority = await this.files.readFile(this.manifestPath);
-        const manifest: unknown = JSON.parse(
-          await decodeChatScopeRecordText(
-            chatManifestRecord(this.sealing),
-            authority,
-          ),
-        );
-        assertNoNewerChatStorageManifest(
-          manifest,
-          this.scopeId,
-          this.maxManifestVersion,
-        );
-        const journal = await readDeltaJournal(
-          this.directory,
-          this.scopeId,
-          manifest,
-        );
-        const indexFiles = await this.indexFileIdentities();
-        const checkpoint = await readCheckpointState(
-          this.directory,
-          this.scopeId,
-          assertChatStorageIndexes,
-        );
-        assertJournalCovers(journal, checkpoint);
-        const { indexes, touched } = await replayIndexMetadataCooperative(
-          checkpoint.indexes,
-          recordsAfter(journal, checkpoint.revision),
-          assertChatStorageIndexes,
-        );
-        if (!(await this.files.readFile(this.manifestPath)).equals(authority))
-          throw new ChatDeltaJournalIntegrityError(
-            'Chat journal authority changed during read',
-          );
-        const journalFile = journalFileFor(manifest);
-        return {
-          ...indexes,
-          transcriptsBehind: touched,
-          ...(journalFile && indexFiles && !journal.tornTail
-            ? {
-                identity: {
-                  manifest: authority,
-                  indexFiles,
-                  journalFile,
-                  journalBytes: journal.fileBytes,
-                  lastFrameOffset: journal.lastFrameOffset,
-                  lastDigest: journal.lastDigest,
-                },
-              }
-            : {}),
-        };
-      } catch (error) {
-        if (
-          !(
-            error instanceof ChatDeltaJournalIntegrityError ||
-            error instanceof ChatStorageIndexRevisionMismatchError
-          ) ||
-          attempt >= METADATA_READ_ATTEMPTS
-        )
-          throw error;
-      }
-    }
-  }
-
-  public async committedIndexesUnchanged(
-    known: CommittedChatIndexIdentity,
-  ): Promise<boolean> {
-    try {
-      const manifest = await this.files.readFile(this.manifestPath);
-      if (!manifest.equals(known.manifest)) return false;
-      const indexFiles = await this.indexFileIdentities();
-      if (!sameIdentities(indexFiles, { identities: known.indexFiles }))
-        return false;
-      const journal = await open(join(this.directory, known.journalFile), 'r');
-      try {
-        if ((await journal.stat()).size !== known.journalBytes) return false;
-        const header = Buffer.alloc(FRAME_HEADER_BYTES);
-        const { bytesRead } = await journal.read(
-          header,
-          0,
-          FRAME_HEADER_BYTES,
-          known.lastFrameOffset,
-        );
-        return (
-          bytesRead === FRAME_HEADER_BYTES &&
-          header.toString('hex', FRAME_DIGEST_OFFSET) === known.lastDigest
-        );
-      } finally {
-        await journal.close();
-      }
-    } catch {
-      return false;
-    }
-  }
-
+  /**
+   * Whether a version 3 scope's journal holds no record after its last
+   * checkpoint, so the version 2 files alone are its complete state.
+   */
   private async deltaJournalCheckpointed(): Promise<boolean> {
     if (await exists(join(this.directory, DELTA_CHECKPOINT_MARKER_NAME)))
       return false;
@@ -1053,6 +910,19 @@ export class ChatStorageV2 {
     return summary.recordCount === 0 && !summary.tornTail;
   }
 
+  /**
+   * The committed revision and chat ids a scope transaction checks its
+   * expected revision and transcript effects against. The caller holds the
+   * scope's transaction order.
+   *
+   * The summary stays in memory while the three index files are exactly the
+   * ones this store last read or published: same device, inode, size and
+   * change times. Every other writer — another store instance for the same
+   * scope, a migration or restore that promotes a new directory, a deleted
+   * scope, an external edit — replaces or rewrites a file and changes its
+   * identity, so the files are read and validated again. Only the summary is
+   * kept, never an index object a caller could mutate.
+   */
   public async committedIndexSummary(): Promise<ChatIndexSummary> {
     const manifest = await this.manifest();
     if (!manifest) throw new Error('Scope has not migrated to v2');
@@ -1063,6 +933,10 @@ export class ChatStorageV2 {
     return (await this.readCommittedIndexes()).summary;
   }
 
+  /**
+   * Record indexes a scope transaction has just published and made durable,
+   * so its next commit need not read them back.
+   */
   public async recordPublishedIndexes(indexes: {
     live: ChatLiveIndex;
     archive: ChatArchiveIndex;
@@ -1083,6 +957,7 @@ export class ChatStorageV2 {
         ),
       );
     } catch {
+      // Unknown identity: the caller reads the files and surfaces any error.
       return undefined;
     }
   }
@@ -1127,6 +1002,10 @@ export class ChatStorageV2 {
     const parsed: unknown[] = [];
     for (const name of INDEX_FILE_NAMES) {
       const path = join(directory, name);
+      // Identify the file before reading it. If a writer replaces it in
+      // between, the recorded identity is the older one, so the next check
+      // misses and reads again; it can never vouch for content it did not
+      // read. A failed stat records nothing and leaves the error to the read.
       let identity: string | undefined;
       try {
         identity = fileIdentity(await stat(path, { bigint: true }));
@@ -1161,6 +1040,12 @@ export class ChatStorageV2 {
     return { indexes, identities };
   }
 
+  /**
+   * Source factory is never called once a durable v2 manifest exists.
+   * Migration admits a scope for version 2 writes, so a version 3
+   * (delta-journal) scope fails closed here: only its journal writer may
+   * change it.
+   */
   public async migrate(
     sourceFactory: () => Promise<ChatMigrationSource>,
     checkpoint: (point: ChatMigrationCheckpoint) => Promise<void> = () =>
@@ -1192,6 +1077,12 @@ export class ChatStorageV2 {
     }
   }
 
+  /**
+   * `retainLegacy` keeps the legacy files after version 2 validates, for a
+   * scope that will promote to format 4; `completeLegacyCleanup` removes them
+   * once that copy reads back. Without it they go as soon as version 2
+   * validates, as before.
+   */
   private async migrateLocked(
     sourceFactory: () => Promise<ChatMigrationSource>,
     checkpoint: (point: ChatMigrationCheckpoint) => Promise<void>,
@@ -1204,9 +1095,15 @@ export class ChatStorageV2 {
     const initialPrior = await this.manifest();
     if (initialPrior) {
       if (selectJournal(initialPrior)) throw ChatStorageV2.newerFormat();
+      // Validation is a one-time migration operation. Afterwards each chat
+      // owns its validation, and writes may legitimately advance beyond this
+      // digest. `cleanupComplete` records that validation; a retained legacy
+      // copy stays until the scope's format 4 copy reads back.
       if (initialPrior.cleanupComplete) return;
     }
     await admitChatStorageWriter(this.directory, admission);
+    // Re-read the manifest under the cross-process writer lock: another writer
+    // may have published or completed migration while we waited for admission.
     const prior = await this.manifest();
     if (prior) {
       if (selectJournal(prior)) throw ChatStorageV2.newerFormat();
@@ -1218,7 +1115,6 @@ export class ChatStorageV2 {
       return;
     }
     const source = await sourceFactory();
-    if (await this.nameCompleteFolder(source)) return;
     if (
       Object.values(source.index.runtimeByChatId).some(
         (runtime) =>
@@ -1267,14 +1163,10 @@ export class ChatStorageV2 {
           try {
             recovery.legacyEvidence.push({
               relativePath,
-              ...(await copyEvidence(
-                path,
-                join(staging, relativePath),
-                this.files,
-              )),
+              ...(await copyEvidence(path, join(staging, relativePath))),
             });
           } catch (error) {
-            if (required || isConfinementError(error)) throw error;
+            if (required) throw error;
             await rm(join(staging, relativePath), { force: true });
           }
         }
@@ -1289,7 +1181,7 @@ export class ChatStorageV2 {
             consumed: await Promise.all(
               source.consumedSources.map(async (path) => ({
                 path: relativeTo(this.workspaceRoot, path),
-                ...(await hashFile(path, this.files)),
+                ...(await hashFile(path)),
               })),
             ),
           },
@@ -1302,6 +1194,9 @@ export class ChatStorageV2 {
         ids.add(id);
         await transcript.initialize(id);
         const chatDigest = createHash('sha256');
+        // This directory is not authoritative yet. Stream one complete staged
+        // log and sync it once; per-row live append transactions would perform
+        // thousands of unnecessary fsyncs while converting a large history.
         await transcript.replace(
           id,
           (async function* (): AsyncGenerator<PersistedChatMessage> {
@@ -1311,6 +1206,9 @@ export class ChatStorageV2 {
           })(),
           source.revision,
         );
+        // Digest the bounded stored representation. Externalized outputs are
+        // represented by their verified content-addressed reference, so
+        // validation never needs to reconstruct an arbitrarily large string.
         for await (const message of transcript.iterate(id))
           chatDigest.update(JSON.stringify(message)).update('\n');
         const entry = {
@@ -1322,6 +1220,8 @@ export class ChatStorageV2 {
         else live.tabs.push(entry);
         chatDigests.set(id, chatDigest.digest('hex'));
       }
+      // Include all source metadata in the reconstruction proof, independent of
+      // per-chat descriptors generated by migration.
       const digest = createHash('sha256');
       digest.update(JSON.stringify(this.metadata({ live, archive, recovery })));
       for (const id of Array.from(chatDigests.keys()).sort()) {
@@ -1360,8 +1260,12 @@ export class ChatStorageV2 {
       await this.validate(staging, sourceDigest);
       await checkpoint('validated');
       await source.assertUnchanged?.();
+      // A prior pre-manifest promotion is unselected and can be rebuilt from
+      // the locked source. Never remove a directory selected by a manifest.
       await clearPromotionDestination(this.directory);
       await rename(staging, this.directory);
+      // The promoted directory holds new index files; never trust a summary
+      // of the directory it replaced.
       this.committedSummary = undefined;
       recordChatStorageAtomicReplacement(this.directory);
       await fsyncDirectory(dirname(this.directory));
@@ -1391,6 +1295,10 @@ export class ChatStorageV2 {
     }
   }
 
+  /** Caller holds the source scope lease. Copy complete files, validate their
+   * closure, and publish destination authority last. Never aggregate transcripts
+   * or hydrate large tool outputs during archive/restore.
+   */
   public async copyTo(
     destination: ChatStorageV2,
     updateMetadata?: (indexes: {
@@ -1402,6 +1310,12 @@ export class ChatStorageV2 {
     beforePublish?: () => void,
     check?: () => void,
     options?: {
+      /**
+       * Archival capture under a scope deletion fence: permits settled
+       * parked queued sends (no live turn, no admitting/dispatching rows),
+       * omits them from the saved archive runtime, and leaves the live scope
+       * untouched until wipe publishes.
+       */
       readonly omitSettledQueuedSends?: boolean;
     },
   ): Promise<void> {
@@ -1410,6 +1324,13 @@ export class ChatStorageV2 {
     const next = prior
       .catch(() => undefined)
       .then(async () => {
+        // A capture copies checkpoint files. A version 3 source is copied
+        // only once checkpointed (the repository flushes it under the scope
+        // lease first), without its journal; a journaled destination would
+        // lose its journal. Format-4 sources retain checkpointed format 4.
+        // A sealed record authenticates its scope id, so a byte copy only
+        // opens under the same id, and a copy never crosses between sealed
+        // and plaintext storage.
         if (
           (this.sealing.sealed || destination.sealing.sealed) &&
           (this.sealing.sealed !== destination.sealing.sealed ||
@@ -1484,6 +1405,9 @@ export class ChatStorageV2 {
           }
           await destination.prepareStorageRoots();
           if ((await destination.authority()) === 'v2') {
+            // A self-capture re-validates a published capture. Files the
+            // capture filter skips (an interrupted append's staged rows or an
+            // unreachable artifact) are not chats, so only closure counts.
             if (
               !updateMetadata &&
               !projection &&
@@ -1532,6 +1456,7 @@ export class ChatStorageV2 {
             ).trim()
           )
             throw new Error('Chat capture requires a flushed journal');
+          // Source child rows were verified while collecting reachable paths.
           await this.validateClosure(
             this.directory,
             false,
@@ -1566,6 +1491,8 @@ export class ChatStorageV2 {
                 sourceFormat === 'v4',
                 projection,
               );
+            // A caller-held lease excludes writes; this second digest also detects
+            // unexpected external modifications before authority publication.
             if (sourceTreeDigest !== (await treeDigest(this.directory)))
               throw new Error('Chat capture source changed during copy');
             let omittedQueuedSends = false;
@@ -1621,15 +1548,6 @@ export class ChatStorageV2 {
                   };
                 }
               }
-            }
-            const attempts = indexes.recovery.turnLaunchAttempts;
-            const textless = attempts && withoutStagedText(attempts);
-            if (textless !== attempts) {
-              omittedQueuedSends = true;
-              indexes.recovery = {
-                ...indexes.recovery,
-                turnLaunchAttempts: textless,
-              };
             }
             if (projection || updateMetadata || omittedQueuedSends) {
               if (sourceFormat !== 'v4') updateMetadata?.(indexes);
@@ -1763,6 +1681,7 @@ export class ChatStorageV2 {
     return combined;
   }
 
+  /** `childStreams`: a format 4 tree, whose child rows are verified too. */
   private async validateClosure(
     directory: string,
     childStreams = false,
@@ -1934,6 +1853,12 @@ export class ChatStorageV2 {
     });
   }
 
+  /**
+   * Validated version 2 without a retained copy: the six legacy files go now,
+   * through the same contained removal as after format 4. Anything else the
+   * legacy folders hold for this scope was copied into the recovery evidence
+   * and stays where it is.
+   */
   private async cleanup(manifest: StorageManifest): Promise<void> {
     if (manifest.cleanupComplete) return;
     await this.removeLegacyFiles();
@@ -1943,6 +1868,13 @@ export class ChatStorageV2 {
     });
   }
 
+  /**
+   * Before a scope's authority is removed, remove its legacy files, so a
+   * deleted scope can never reopen from them. The user is deleting this
+   * scope's chats and its evidence goes in the same step, so files migration
+   * neither used nor kept go too. Fails closed on a link or a file outside
+   * the scope: nothing is removed and the error says how to fix it.
+   */
   public async removeLegacyFilesForDeletion(): Promise<void> {
     const { refused } = await this.removeLegacyFiles({
       allOrNothing: true,
@@ -1957,6 +1889,12 @@ export class ChatStorageV2 {
       );
   }
 
+  /**
+   * Remove the scope's legacy files and their backups once its format 4 copy
+   * has been read back; any other format keeps them. Only the six enumerated
+   * paths go, each only while it is a regular file in a folder that resolves
+   * inside the scope's own root. A link or anything else is left in place.
+   */
   public async completeLegacyCleanup(): Promise<{
     format4: boolean;
     removed: number;
@@ -1979,6 +1917,12 @@ export class ChatStorageV2 {
     } catch (error) {
       if (!isMissing(error)) throw error;
     }
+    // A family file goes only when migration built the store from those very
+    // bytes, or kept a verified copy of them as evidence. A store migrated
+    // before that record existed treats every member but the journal's
+    // backup, which migration never reads, as built from. Both records are
+    // read only once a family file is left, and an evidence copy is hashed
+    // only when its recorded hash matches that file's bytes.
     type Recorded = { sha256: string; byteLength: number };
     let consumed:
       | Promise<Array<Recorded & { path: string }> | undefined>
@@ -1996,7 +1940,7 @@ export class ChatStorageV2 {
     ])) {
       let status: Awaited<ReturnType<typeof lstat>>;
       try {
-        status = await lstatUnchecked(path);
+        status = await lstat(path);
       } catch (error) {
         if (isMissing(error)) continue;
         throw error;
@@ -2013,7 +1957,7 @@ export class ChatStorageV2 {
         eligible.push(path);
         continue;
       }
-      const bytes = await hashFile(path, this.files);
+      const bytes = await hashFile(path);
       const same = (copy: { sha256: string; byteLength: number }): boolean =>
         copy.sha256 === bytes.sha256 && copy.byteLength === bytes.byteLength;
       const sources = await (consumed ??= this.legacySources());
@@ -2035,6 +1979,9 @@ export class ChatStorageV2 {
       else refused += 1;
     }
     if (refused > 0 && options.allOrNothing) return { removed: 0, refused };
+    // Every legacy folder inside the scope is synced, not only those this
+    // attempt deleted from, so a retry also makes an earlier attempt's
+    // deletions durable before anything relies on them.
     const folders: string[] = [];
     for (const folder of new Set(
       this.legacyPaths.map((family) => dirname(family)),
@@ -2045,7 +1992,7 @@ export class ChatStorageV2 {
     try {
       for (const path of eligible) {
         try {
-          await this.files.unlink(path);
+          await unlink(path);
         } catch (error) {
           if (isMissing(error)) continue;
           throw error;
@@ -2058,15 +2005,7 @@ export class ChatStorageV2 {
     return { removed, refused };
   }
 
-  public async convertedLiveFileHash(): Promise<string | undefined> {
-    const path = relativeTo(
-      this.workspaceRoot,
-      join(this.workspaceRoot, 'chats', `${this.scopeId}.json`),
-    );
-    return (await this.legacySources())?.find((source) => source.path === path)
-      ?.sha256;
-  }
-
+  /** The consumed-file record migration wrote, or undefined before it existed. */
   private async legacySources(): Promise<
     Array<{ path: string; sha256: string; byteLength: number }> | undefined
   > {
@@ -2099,6 +2038,7 @@ export class ChatStorageV2 {
     );
   }
 
+  /** The recovery-evidence copies the store's indexes record, unverified. */
   private async evidenceEntries(): Promise<
     Array<{ relativePath: string; sha256: string; byteLength: number }>
   > {
@@ -2124,8 +2064,8 @@ export class ChatStorageV2 {
     };
     try {
       add((await this.indexes()).recovery.legacyEvidence);
-    } catch (error) {
-      rethrowConfinementError(error);
+    } catch {
+      // The on-disk index below still names the migration's copies.
     }
     try {
       const recovery: unknown = JSON.parse(
@@ -2135,12 +2075,13 @@ export class ChatStorageV2 {
         ),
       );
       if (isRecord(recovery)) add(recovery.legacyEvidence);
-    } catch (error) {
-      rethrowConfinementError(error);
+    } catch {
+      // No on-disk index: only the store's own indexes count.
     }
     return [...entries.values()];
   }
 
+  /** Whether any of these recorded copies still holds its recorded bytes. */
   private async evidenceVerified(
     candidates: ReadonlyArray<{
       relativePath: string;
@@ -2156,13 +2097,14 @@ export class ChatStorageV2 {
           copy.byteLength === entry.byteLength
         )
           return true;
-      } catch (error) {
-        rethrowConfinementError(error);
+      } catch {
+        // A missing or unreadable copy is no copy.
       }
     }
     return false;
   }
 
+  /** The folder is inside the scope root, with no link anywhere between. */
   private async folderInsideRoot(
     folder: string,
     root: string,

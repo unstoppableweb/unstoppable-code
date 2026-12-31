@@ -3,8 +3,4 @@ export {
   type CoreOllamaModule,
   type CoreOllamaModuleHost,
 } from './module';
-export type {
-  OllamaPreferences,
-  OllamaProcessControl,
-  OllamaServiceBrand,
-} from './host';
+export type { OllamaPreferences, OllamaServiceBrand } from './host';

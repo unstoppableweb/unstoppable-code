@@ -16,6 +16,7 @@ import { Disclosure } from '../primitives/Disclosure';
 
 const PASSIVE_SOURCE_LABEL = 'Reported by the account proxy';
 
+/** A time of day for today, otherwise with its date. */
 function when(at: string | number, nowMs: number): string | null {
   const date = new Date(at);
   if (!Number.isFinite(date.getTime())) return null;
@@ -54,6 +55,7 @@ function windowCard(window: RemoteControlProviderUsageWindow): UsageLimitCard {
   };
 }
 
+/** How fresh an account's limits are, or undefined when nothing was read. */
 function freshnessText(
   account: RemoteControlProviderUsageAccount,
   nowMs: number,
@@ -66,6 +68,10 @@ function freshnessText(
   return undefined;
 }
 
+/**
+ * The failed read, whether older limits stay shown, and when asking again
+ * is allowed. Nothing retries on its own, so the copy does not promise it.
+ */
 function errorText(
   account: RemoteControlProviderUsageAccount,
   nowMs: number,
@@ -83,6 +89,10 @@ function errorText(
   return text;
 }
 
+/**
+ * One line about an account's usage for compact surfaces: the failed read
+ * first, otherwise how fresh the limits are.
+ */
 export function providerAccountUsageStatusText(
   account: RemoteControlProviderUsageAccount,
   nowMs: number,
@@ -92,6 +102,10 @@ export function providerAccountUsageStatusText(
 
 const SEVEN_DAY_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * The window a folded account shows: its first 7-day window, which leads the
+ * provider's scoped 7-day windows (`7-day Opus`), or its first window.
+ */
 export function providerAccountUsageLeadWindowId(
   account: RemoteControlProviderUsageAccount,
 ): string | undefined {
@@ -101,6 +115,7 @@ export function providerAccountUsageLeadWindowId(
   );
 }
 
+/** An account's windows as the composer popover's limit rows. */
 export function providerAccountUsageSummaryLimits(
   account: RemoteControlProviderUsageAccount,
 ): UsageIndicatorAccountSummaryProps['limits'] {
@@ -135,6 +150,7 @@ export function providerAccountUsageSummaryLimits(
   });
 }
 
+/** How fresh an account's limits are, with the full time on hover. */
 function AccountUsageFreshness({
   account,
   nowMs,
@@ -155,6 +171,7 @@ function AccountUsageFreshness({
   );
 }
 
+/** The last failed read, outside any disclosure so it stays visible. */
 function AccountUsageError({
   account,
   nowMs,
@@ -171,6 +188,7 @@ function AccountUsageError({
   );
 }
 
+/** An account's windows as rows. */
 function accountWindowRows(
   account: RemoteControlProviderUsageAccount,
   nowMs: number,
@@ -180,6 +198,7 @@ function accountWindowRows(
   ));
 }
 
+/** No windows and no failed read: usage is unknown, never 0%. */
 function usageUnavailable(
   account: RemoteControlProviderUsageAccount,
   nowMs: number,
@@ -187,6 +206,11 @@ function usageUnavailable(
   return account.windows.length === 0 && !errorText(account, nowMs);
 }
 
+/**
+ * An account's limit windows, how fresh they are, and the last failed read,
+ * for use inside another surface's row (Settings). Cached windows stay
+ * beside the error; no windows reads as unavailable, never as 0%.
+ */
 export function ProviderAccountUsageDetails({
   account,
   nowMs,
@@ -194,6 +218,7 @@ export function ProviderAccountUsageDetails({
 }: {
   account: RemoteControlProviderUsageAccount;
   nowMs: number;
+  /** Settings keeps quota details behind a closed disclosure. */
   collapsible?: boolean;
 }): JSX.Element {
   const usage = (
@@ -222,6 +247,12 @@ export function ProviderAccountUsageDetails({
   );
 }
 
+/**
+ * One multi-account proxy account with its usage: a row per limit window,
+ * then the account (blocked from session replay) with a host-supplied state
+ * or action, then how fresh the limits are and any failed read. Shared by
+ * every host's usage surface.
+ */
 export function ProviderAccountUsage({
   account,
   providerLabel,

@@ -14,6 +14,13 @@ import {
 } from './tryItContinuation';
 import type { DesktopTryItContinuation } from './tryItContinuation';
 
+/**
+ * Resolves a Try it capability after sign-in (CAN-4396, CAN-5218). The
+ * starter prompt is already an unsent draft in the chat's composer, so a
+ * continuation only replaces the unresolved capability with its account
+ * connection. It never sends, and never rewrites the draft: the user's
+ * explicit Send starts the turn.
+ */
 export interface DesktopTryItRunnerPorts {
   accountKey: () => Promise<string | null>;
   selections: () => ChatTabPluginSelections | null;
@@ -32,6 +39,7 @@ const running = new Map<
 
 const selectionWrites = new Map<string, Promise<unknown>>();
 
+/** Serialize authorization and composer picker intents for one captured chat. */
 export function queueDesktopTryItSelectionUpdate<Result>(
   target: { projectId: string; worktreeId: string; chatId: string },
   write: () => Promise<Result>,
@@ -51,6 +59,7 @@ export function queueDesktopTryItSelectionUpdate<Result>(
   return result;
 }
 
+/** All composer actions and account/mount recovery enter this one guarded routine. */
 export function runDesktopTryItContinuation(
   chatId: string,
   accountKey: string,
@@ -59,6 +68,8 @@ export function runDesktopTryItContinuation(
   const key = `${chatId}/${accountKey}`;
   const active = running.get(key);
   if (active && !active.signal.aborted) return active.promise;
+  // An account notification invalidates this session even if the account has
+  // switched back by the time an outstanding account/receipt read resolves.
   const controller = new AbortController();
   const invalidate = (): void => controller.abort();
   window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, invalidate);
@@ -92,6 +103,8 @@ async function run(
       record.destinationAccountKey !== accountKey)
   )
     return;
+  // Replacement-chat auto-resume is out of scope: only the chat this record
+  // was launched in is ever continued or settled here.
   if ((record.destinationChatId ?? record.sourceChatId) !== chatId) return;
   const intent = record.host.authIntentAtMs;
   if (
@@ -121,6 +134,8 @@ async function run(
   const current = async (): Promise<boolean> => {
     if (signal.aborted || (await ports.accountKey()) !== accountKey)
       return false;
+    // Read mutable state AFTER awaiting the account; a newer run may have
+    // replaced/completed/cancelled the record during that IPC round trip.
     const saved = readTryItContinuation(chatId);
     return (
       !signal.aborted &&
@@ -132,6 +147,7 @@ async function run(
       ports.selections() !== null
     );
   };
+  // Settle only for the account this run bound, never one observed later.
   const settle = (): void => {
     updateTryItContinuation(chatId, requestId, (saved) => ({
       ...withoutTryItFailure(saved),
@@ -152,6 +168,8 @@ async function run(
       );
       return;
     }
+    // The host applies this resolution to its latest selections at the write
+    // boundary, including edits made while an earlier write was pending.
     await ports.updateSelections(
       (selections): ChatTabPluginSelections => ({
         ...selections,

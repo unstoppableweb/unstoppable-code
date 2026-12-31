@@ -8,28 +8,45 @@ import { redactMemoryContent } from '@canopy/memory-consolidation/redaction';
 import { memoryNoteIdAt } from '../note-identity';
 import type { ImportStateStagedEntry } from './ledger';
 
+/*
+ * CAN-9905: where an external memory import stages a source, shared by the
+ * importer (core-daemon) and the rebuild's restage (Electron main). Each
+ * process supplies the project policy and the scope folders it resolves.
+ */
+
+/** A project's local memory policy, as the importer needs it. */
 export type LocalMemoryImportPolicy =
   | { kind: 'scoped'; workspaceId: string; privateMemory: boolean }
   | { kind: 'unscoped' | 'blocked' | 'bot' };
 
+/** A memory scope an import stages into. */
 export type LocalMemoryImportScope =
   | { scope: 'user' }
   | { scope: 'workspace'; workspaceId: string };
 
+/** What the process running an import or a restage resolves for it. */
 export interface LocalMemoryImportPorts {
+  /** The project's local memory policy now. */
   policy(location: {
     projectId: string;
     worktreeId: string;
   }): Promise<LocalMemoryImportPolicy>;
+  /** The folder the scope's memory lives in. */
   scopeDir(scope: LocalMemoryImportScope): string;
 }
 
+/** Where Claude Code and Codex keep their memory, for the importer's reads. */
 export interface LocalMemoryImportHomes {
   readonly claudeProjectsDir: string;
   readonly codexHome: string;
   readonly platform?: NodeJS.Platform | null;
 }
 
+/**
+ * What decides where an import run stages a source: the project it imports
+ * from (if any), whether it imports into user memory, and the scope it is
+ * limited to. Every import option type is one.
+ */
 export interface ImportRoutingOptions {
   workspaceId?: string;
   worktreeId?: string;
@@ -101,6 +118,13 @@ export async function resolveTargetScopeDir(
     : null;
 }
 
+/**
+ * The memory folder an import run stages a routed source into, applying the
+ * current local memory policy of the project it imports from: none when that
+ * project blocks memory, always the project when its memory is private,
+ * otherwise the routed scope, and only within the run's scope filter. Null
+ * when the run stages it nowhere.
+ */
 export async function importDestination(
   ports: LocalMemoryImportPorts,
   options: ImportRoutingOptions,
@@ -120,6 +144,7 @@ export async function importDestination(
   return resolveTargetScopeDir(ports, options, scope);
 }
 
+/** Whether a staged import's prompt entry can ever fit the input budget. */
 export function stagedImportFitsBudget(options: {
   sourceTool: MemoryImportSourceTool;
   sourcePath: string;
@@ -141,6 +166,7 @@ export function stagedImportFitsBudget(options: {
   });
 }
 
+/** The ledger entry for a source just staged as `stagedAs`, with a new note ID. */
 export function stagedImportEntry(options: {
   sourceTool: MemoryImportSourceTool;
   fileHash: string;

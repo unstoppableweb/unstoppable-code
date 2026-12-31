@@ -31,11 +31,19 @@ interface DaemonTerminalProfilesOptions {
   readonly environment: Readonly<Record<string, string | undefined>>;
   readonly userEnvironment?: Pick<UserEnvironmentPort, 'snapshot'> &
     Partial<Pick<UserEnvironmentPort, 'ready'>>;
+  /**
+   * Resolves the Windows Git executable from `preferences.json` or host
+   * probing before probing Git Bash, mirroring Electron main's
+   * `detectGitExecutable()` step without mutating `process.env`.
+   */
   readonly selectGitExecutable?: (
     signal: AbortSignal,
   ) => Promise<string | null>;
+  /** Test seam for Linux account shell lookup (`getent passwd`). */
   readonly accountShell?: () => Promise<string | undefined>;
+  /** Test seam for PATH executable resolution. */
   readonly findOnPath?: (name: string) => string | null;
+  /** Test seam for Windows Git Bash resolution. */
   readonly windowsGitBash?: (
     env: Readonly<Record<string, string | undefined>>,
   ) => string | null;
@@ -120,6 +128,13 @@ function linuxProbeEnv(
   return sanitized;
 }
 
+/**
+ * Bounded `/usr/bin/getent passwd <real UID>` lookup matching Electron main's
+ * Linux account-shell resolution (1 s, 16 KiB, SIGKILL) without importing
+ * `@canopy/execution-engine`. Resolves `undefined` on any probe failure or
+ * timeout (never falling back to synchronous `os.userInfo()`, which could
+ * block the daemon event loop on the same stalled name-service backend).
+ */
 function resolveDaemonLinuxAccountShell(
   environment: Readonly<Record<string, string | undefined>>,
 ): Promise<string | undefined> {
@@ -166,7 +181,7 @@ function resolveDaemonLinuxAccountShell(
 
 const USER_ENVIRONMENT_READY_DEADLINE_MS = 3_000;
 
-export async function waitForPosixUserEnvironment(
+async function waitForPosixUserEnvironment(
   userEnvironment:
     | (Pick<UserEnvironmentPort, 'snapshot'> &
         Partial<Pick<UserEnvironmentPort, 'ready'>>)
@@ -269,6 +284,11 @@ function toWireProfile(
   };
 }
 
+/**
+ * Worker-plane module serving `worker.terminal.profile.list` on macOS, Linux,
+ * and Windows (`win32: true`, CAN-9905). Kept separate from `terminals.ts` so
+ * shell profile discovery runs without a PTY host or Electron main fallback.
+ */
 export function createDaemonTerminalProfileModule(
   options: DaemonTerminalProfilesOptions,
 ): RuntimeModule {
@@ -303,6 +323,9 @@ export function createDaemonTerminalProfileModule(
   ): string | undefined => {
     const explicit = env.SHELL?.trim();
     if (explicit) return explicit;
+    // Packaged macOS daemon spawns use childEnvironment, which omits SHELL.
+    // Fall back to the daemon's validated UserEnvironment login shell so a
+    // Bash/Fish user does not get misclassified as zsh.
     const resolved = options.userEnvironment?.snapshot().shell?.trim();
     return resolved || undefined;
   };
@@ -335,6 +358,9 @@ export function createDaemonTerminalProfileModule(
     },
   });
 
+  // Non-Windows keeps one TerminalShells instance to retain the 5-minute Linux
+  // account-shell cache across requests. Windows constructs per request so
+  // concurrent git-executable resolutions never share mutable state.
   const posixShells =
     os === 'win32' ? null : new TerminalShells(createHost(environment));
 

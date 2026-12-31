@@ -1,20 +1,14 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { LEDGER_E2E_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/ledger/e2e-operations';
 import { join } from 'node:path';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import { renameWithRetry } from '@canopy/core-platform/rename-with-retry';
 import {
-  createCanopyDispatcher,
   defineRuntimeModule,
-  type CanopyDispatcher,
   type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
-import {
-  LedgerCallerBindingRegistry,
-  type LedgerCallerBinding,
-} from '@canopy/core-runtime/node/ledger/caller-bindings';
+import type { LedgerCallerBinding } from '@canopy/core-runtime/node/ledger/caller-bindings';
 import {
   createCoreLedgerInstructionHandlers,
   createCoreLedgerQueryHandlers,
@@ -28,16 +22,12 @@ import {
   createLedgerHostChannel,
   LedgerPipelineAgentMirror,
 } from '@canopy/core-runtime/node/ledger/host-channel';
-import { readLedgerContainerLiveChats } from '@canopy/core-runtime/node/ledger/actor-directory';
+import type { LedgerLiveChat } from '@canopy/core-runtime/node/ledger/actor-directory';
 import {
   createLedgerService,
   setLedgerPendingTitleScheduler,
   type LedgerCoreService,
 } from '@canopy/core-runtime/node/ledger/service';
-import {
-  createLedgerSourceResolver,
-  type LedgerSourceStores,
-} from '@canopy/core-runtime/node/ledger/source-resolver';
 import {
   notifyLedgerEntryChanged,
   onLedgerEntryChanged,
@@ -65,10 +55,10 @@ import {
   LEDGER_HOST_STREAM_DEFINITIONS,
   LEDGER_INSTRUCTION_DEFINITIONS,
   LEDGER_QUERY_DEFINITIONS,
-  LEDGER_SCHEMA_REVISIONS,
   LEDGER_STORE_GRANT,
   type LedgerHostChange,
   type LedgerHostPort,
+  type LedgerSourceAvailability,
   LEDGER_STORE_QUERY_DEFINITIONS,
   type LedgerJournal,
   type LedgerEntry,
@@ -77,13 +67,28 @@ import {
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { createDaemonLedgerFeed } from './ledger-feed';
 import { withLedgerHostLease, type LedgerHostAsk } from './ledger-lifecycle';
-import type { DaemonLedgerDelegates } from './ledger-delegates';
-import type { DaemonLedgerLocalReads } from './ledger-local-reads';
 
+/*
+ * CAN-9905 LG-2a (boss Ruling 12:23 UK Dec 14): the Agent Ledger store on
+ * core-daemon, its only writer, on macOS, Linux and Windows. The daemon holds
+ * `<dataRoot>/ledger/ledger.sqlite` (EXCLUSIVE lock, opened on first use) and
+ * the intent journals beside it. Since LG-3b2 the whole Ledger engine runs
+ * here over its own typed client; the transitional store call and journal
+ * operations are gone. Main keeps `core.ledger.store.exists`, the database
+ * probe, on `core.ledger.store`, which only the launching desktop's proven
+ * peer holds.
+ */
+
+/** E2E builds only; production bundles fold it to false and drop what it guards. */
 declare const __CANOPY_E2E__: boolean | undefined;
 
+/** The grants Electron main's ledger store connection holds. */
 export const CORE_LEDGER_STORE_CALLER_GRANTS = [LEDGER_STORE_GRANT] as const;
 
+/**
+ * CAN-9905 LG-3a: the grants of Electron main's Ledger connection, which
+ * forwards the `core.ledger.*` calls and answers the host channel.
+ */
 export const CORE_LEDGER_CALLER_GRANTS = [
   LEDGER_HOST_GRANT,
   LEDGER_GRANTS.read,
@@ -97,7 +102,9 @@ export interface DaemonLedgerHostOptions {
 
 export interface DaemonLedgerHost {
   databaseMayExist(): Promise<boolean>;
+  /** One storage contract call: its raw result, or the store's typed error. */
   callStore(method: string, args: unknown): Promise<unknown>;
+  /** The daemon's own typed client over the same custody. */
   store(): LedgerStorageClient;
   journal(name: LedgerJournal): LedgerLifecycleIntentFile;
   close(): Promise<void>;
@@ -135,6 +142,7 @@ export function createDaemonLedgerHost({
   };
 }
 
+/** The runtime module serving main's database probe. */
 export function createDaemonLedgerStoreModule(
   host: DaemonLedgerHost,
 ): RuntimeModule {
@@ -159,49 +167,27 @@ export function createDaemonLedgerStoreModule(
 }
 
 export interface DaemonLedgerServiceOptions {
-  readonly delegates?: () => DaemonLedgerDelegates | undefined;
+  /** The daemon's flag evaluator (`canopy-ledger-enabled`). */
   readonly isFlagEnabled: (key: string) => boolean;
+  /**
+   * The daemon's provisioned account (R4): its server ID, null when signed
+   * out; throws when the account cannot be read.
+   */
   readonly readAccountId: () => Promise<string | null>;
+  /** The daemon's cloud custody, for the Feed's mirror reads (LG-4). */
   readonly requests?: () => CloudAccountRequestPort | undefined;
-  readonly readWorkNames?: DaemonLedgerLocalReads['workNames'];
-  readonly sourceStores?: LedgerSourceStores;
-}
-
-function pipelineDispatcher(
-  service: LedgerCoreService,
-): CanopyDispatcher<
-  typeof LEDGER_QUERY_DEFINITIONS,
-  typeof LEDGER_INSTRUCTION_DEFINITIONS
-> {
-  return createCanopyDispatcher({
-    profile: 'core',
-    definitions: {
-      queries: LEDGER_QUERY_DEFINITIONS,
-      instructions: LEDGER_INSTRUCTION_DEFINITIONS,
-      streams: {},
-    },
-    handlers: {
-      queries: createCoreLedgerQueryHandlers(service),
-      instructions: createCoreLedgerInstructionHandlers(service),
-      streams: {},
-    },
-  });
 }
 
 export interface DaemonLedgerService {
-  readonly pipeline: {
-    readonly registry: LedgerCallerBindingRegistry;
-    readonly scopes: LedgerCoreService['scopes'];
-    readonly dispatcher: ReturnType<typeof pipelineDispatcher>;
-    readonly enabled: () => boolean;
-    readonly local: <T>(run: () => T) => T;
-  };
   readonly module: RuntimeModule;
+  /** Main's answer to one read-back over the host channel (LG-3b1). */
   readonly ask: LedgerHostAsk;
+  /** Reports a change to main on `core.ledger.changes` (LG-3b2). */
   readonly emit: (change: LedgerHostChange) => void;
   close(): void;
 }
 
+/** A forwarded call's caller, as main resolved it for that call. */
 interface ForwardedCaller {
   readonly binding: LedgerCallerBinding;
   readonly interfaceKind: (typeof CANOPY_INTERFACE_KINDS)[number];
@@ -218,6 +204,7 @@ function parseForwardedCaller(
     return typeof value?.authorityId === 'string' &&
       CANOPY_INTERFACE_KINDS.includes(value.interfaceKind as never) &&
       typeof binding?.role === 'string' &&
+      // CAN-9905 sumpub: only the daemon binds a Summary publisher.
       binding.role !== 'summary_publisher' &&
       typeof binding.containerCreatedAt === 'string' &&
       typeof binding.container === 'object' &&
@@ -229,40 +216,47 @@ function parseForwardedCaller(
   }
 }
 
+/**
+ * The daemon's Agent Ledger service (CAN-9905 LG-3a, Ruling 16:18 UK Dec 14):
+ * the nine `core.ledger.*` operations over the daemon's own store, and the
+ * host channel through which it reads what only Electron main holds.
+ *
+ * Main forwards each call with the caller binding it resolved for that call
+ * (`_meta.ledgerCallerBinding`, Q4). Only a caller holding
+ * `core.ledger.host` (main's own connection) may forward one; any other
+ * call has no binding, which the service refuses as forbidden.
+ */
 export function createDaemonLedgerService(
   host: DaemonLedgerHost,
   options: DaemonLedgerServiceOptions,
 ): DaemonLedgerService {
   const channel = createLedgerHostChannel();
-  const registry = new LedgerCallerBindingRegistry();
-  let closed = false;
-  const detached = new AsyncLocalStorage<boolean>();
   const agents = new LedgerPipelineAgentMirror();
   const bindings = new Map<string, LedgerCallerBinding>();
   const changeSinks = new Set<(change: LedgerHostChange) => void>();
   const emit = (change: LedgerHostChange): void =>
     changeSinks.forEach((sink) => sink(change));
   const ask = <T>(port: LedgerHostPort, args: unknown): Promise<T> =>
-    detached.getStore()
-      ? Promise.reject(new Error('No desktop owner answers this step.'))
-      : (channel.request(port, args) as Promise<T>);
-  const sources =
-    options.sourceStores && createLedgerSourceResolver(options.sourceStores);
+    channel.request(port, args) as Promise<T>;
+  // Source reads of one search page share main's per-page cache.
+  const pageKeys = new WeakMap<object, string>();
+  const pageKey = (page: object): string => {
+    let key = pageKeys.get(page);
+    if (key === undefined) pageKeys.set(page, (key = randomUUID()));
+    return key;
+  };
 
-  registerLedgerDelegateLineageSource((container, owner) => {
-    const owned = options.delegates?.();
-    return owned
-      ? owned.lineage(container, owner)
-      : ask<readonly string[]>('delegateLineage', { container, owner });
-  });
-  registerLedgerNewDelegateSource(
-    (container, owner) =>
-      options.delegates?.()?.takingOver(container, owner) ??
-      ask<readonly LedgerLiveDelegate[]>('newDelegates', { container, owner }),
+  registerLedgerDelegateLineageSource((container, owner) =>
+    ask<readonly string[]>('delegateLineage', { container, owner }),
+  );
+  registerLedgerNewDelegateSource((container, owner) =>
+    ask<readonly LedgerLiveDelegate[]>('newDelegates', { container, owner }),
   );
   setLedgerPendingTitleScheduler((record): void =>
     emit({ kind: 'pendingTitle', ...record }),
   );
+  // LG-3b1 gap fix 2: an owner commit runs only while main holds the
+  // execution's own admission fence, leased across the boundary.
   const pipelineAgents: LedgerPipelineAgentSource = {
     list: (container, createdAt) => agents.list(container, createdAt),
     find: (agentSessionId) => agents.find(agentSessionId),
@@ -293,25 +287,28 @@ export function createDaemonLedgerService(
     store: () => host.store(),
     isEnabled: () =>
       options.isFlagEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
-    getAccountId: () =>
-      detached.getStore()
-        ? options.readAccountId()
-        : options.readAccountId().catch((): null => null),
+    getAccountId: () => options.readAccountId().catch((): null => null),
     getGlobalAccountId: options.readAccountId,
-    liveChats: readLedgerContainerLiveChats,
+    liveChats: (container) =>
+      ask<readonly LedgerLiveChat[]>('liveChats', { container }),
     liveDelegates: (container) =>
-      (
-        options.delegates?.()?.live(container) ??
-        ask<readonly LedgerLiveDelegate[]>('liveDelegates', { container })
-      ).catch((): readonly LedgerLiveDelegate[] => []),
+      ask<readonly LedgerLiveDelegate[]>('liveDelegates', { container }).catch(
+        (): readonly LedgerLiveDelegate[] => [],
+      ),
     pipelineAgents,
-    callerBindings: {
-      resolve: (key) => bindings.get(key) ?? registry.resolve(key),
-    },
-    ...(sources && {
-      resolveSourceAvailability: sources.availability,
-      resolveSource: sources.source,
-    }),
+    callerBindings: { resolve: (key) => bindings.get(key) },
+    // Only the origin crosses, never the entry: the source is read in main.
+    resolveSourceAvailability: ({ scope, subject, stored, page }) =>
+      ask<LedgerSourceAvailability>('sourceAvailability', {
+        scope: { container: scope.container, ledgerId: scope.ledgerId },
+        kind: subject.kind,
+        origin:
+          subject.kind === 'entry' ? subject.entry.origin : subject.origin,
+        stored,
+        page: pageKey(page),
+      }).catch((): LedgerSourceAvailability => stored),
+    // LG-3b2: sync runs on this daemon; before it is configured, the
+    // store's facts stand.
     syncStatus: {
       hold: async (scope) => desktopLedgerSyncStatus.hold(scope),
       audienceChangePending: async (scope) =>
@@ -319,13 +316,20 @@ export function createDaemonLedgerService(
     },
     onEntryChanged: notifyLedgerEntryChanged,
   });
+  // LG-3b1: every committed change, the service's and the session-end
+  // sweep's, reaches main's views and sync.
   const stopEntryChanges = onLedgerEntryChanged((change): void =>
     emit({ kind: 'entry', ...change }),
   );
+  // LG-3b2: how entries sync reaches main's views; a merged guest's scopes
+  // moved, so every cached scope is looked up again.
   const stopSyncChanges = onLedgerSyncChanged((change): void => {
     if (change.kind === 'accounts_rebound') service.scopes.forgetAll();
     emit({ kind: 'sync', change });
   });
+  // The lifecycle on this daemon purges and rebinds scopes in process, and
+  // evicts the service's caches. Main's scope lookups are operations here
+  // (LG-3b2), so main caches none.
   registerLedgerLifecycleCaches({
     forgetContainer: (container): void =>
       service.scopes.forgetContainer(container),
@@ -339,9 +343,9 @@ export function createDaemonLedgerService(
     isEnabled: () =>
       options.isFlagEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
     requests: options.requests ?? ((): undefined => undefined),
-    ...(options.readWorkNames && { readWorkNames: options.readWorkNames }),
   });
 
+  /** Runs one forwarded call as the caller main bound for it. */
   const asForwarded =
     <P, R>(run: (params: P, context: CanopyHandlerContext) => R) =>
     (params: P, context: CanopyHandlerContext): R => {
@@ -380,7 +384,6 @@ export function createDaemonLedgerService(
   const module = defineRuntimeModule({
     name: 'core.ledger',
     plane: 'core',
-    schemaRevisions: LEDGER_SCHEMA_REVISIONS,
     definitions: {
       queries: {
         ...LEDGER_QUERY_DEFINITIONS,
@@ -401,6 +404,7 @@ export function createDaemonLedgerService(
       queries: {
         ...wrap(createCoreLedgerQueryHandlers(service)),
         ...feed.handlers,
+        // LG-3b2: main's bookkeeping, on main's own connection only.
         'core.ledger.scope.get': async ({ lookup }) => {
           if (lookup.kind === 'global') {
             const accountId = await service.scopes.readGlobalAccountId();
@@ -466,6 +470,9 @@ export function createDaemonLedgerService(
       },
       instructions: {
         ...wrap(createCoreLedgerInstructionHandlers(service)),
+        // CAN-9905 sumpub (Ruling 21:35 Q2 UK Dec 14): the daemon binds the
+        // Summary helper for this one publication; main names no role,
+        // actor or binding.
         'core.ledger.summary.publishSnapshot': async (
           { container, containerCreatedAt, author, summary, _meta },
           context,
@@ -514,6 +521,7 @@ export function createDaemonLedgerService(
         'core.ledger.pendingTitle.attempt': async ({ entryId }) => ({
           record: await store().recordPendingTitleAttempt({ entryId }),
         }),
+        // The resolved title reaches sync here and main's views as a change.
         'core.ledger.pendingTitle.resolve': async ({ entryId, title }) => {
           const { resolved, entry } = await store().resolvePendingTitle({
             entryId,
@@ -563,20 +571,9 @@ export function createDaemonLedgerService(
 
   return {
     module,
-    pipeline: {
-      registry,
-      scopes: service.scopes,
-      dispatcher: pipelineDispatcher(service),
-      enabled: () =>
-        !closed &&
-        options.isFlagEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
-      local: (run) => detached.run(true, run),
-    },
     ask: (port, args) => channel.request(port, args),
     emit,
     close(): void {
-      closed = true;
-      registry.revokeWhere(() => true);
       stopEntryChanges();
       stopSyncChanges();
       feed.close();
@@ -596,6 +593,10 @@ interface E2eHandBackParams {
   readonly reason: LedgerLeftOpenReason;
 }
 
+/**
+ * E2E builds only: hands an entry back to the recipient actor the seeding
+ * read registered, through the store's session-end path, and reports it.
+ */
 function e2eHandBack(
   store: () => LedgerStorageClient,
 ): (params: E2eHandBackParams) => Promise<{ entry: LedgerEntry }> {

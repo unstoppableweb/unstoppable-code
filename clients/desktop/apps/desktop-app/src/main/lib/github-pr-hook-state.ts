@@ -1,3 +1,6 @@
+// Electron main hosts the core-runtime PR state module (CAN-4176 PR 5): it binds
+// the module's host names to the main-process implementations and re-exports
+// the module, so every importer keeps this path.
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { bindPrStateHost } from '@canopy/core-runtime/node/github/pr-state/host';
 import type * as Mirrors from '@canopy/protocol/github-pr-state';

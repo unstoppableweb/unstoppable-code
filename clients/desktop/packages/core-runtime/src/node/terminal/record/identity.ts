@@ -1,3 +1,4 @@
+/** Assignment must retain opaque keys even after structuredClone restores Object.prototype. */
 export function setOwn<T>(
   dictionary: Record<string, T>,
   key: string,
@@ -11,6 +12,7 @@ export function setOwn<T>(
   });
 }
 
+/** Both watermarks and seals identify a producer's run, not its public run name. */
 export function producerRunKey(producer: {
   id: string;
   runId: string;

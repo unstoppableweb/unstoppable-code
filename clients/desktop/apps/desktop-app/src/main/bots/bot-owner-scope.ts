@@ -1,3 +1,9 @@
+/**
+ * CAN-10681: Electron main's side of a custom Bot's owner scope (CAN-10680
+ * rules A, C, E and G). `resolveBotScope` (protocol) decides; this file only
+ * gathers its evidence, saves a decisive inference once, and answers the
+ * context a Bot's own turns read their mode in.
+ */
 import {
   BOT_GRANTS,
   type BotOwnerScope,
@@ -6,16 +12,16 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   botPinsInScope,
-  isBotScopeConfirmed,
   isBotScopeSettled,
   resolveBotScope,
   type BotScopeResolution,
 } from '@canopy/protocol/bots/bot-scope';
 import {
-  lowerEffectiveBotMode,
+  isBotModeAbove,
+  type BotMode,
   type EffectiveBotMode,
 } from '@canopy/protocol/bots/bot-mode';
-import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
+import type { BotId } from '@canopy/protocol/chat-targets';
 import {
   PERSONAL_WORKSPACE_CONTEXT,
   isSameWorkspaceContext,
@@ -28,10 +34,13 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 
 export interface BotOwnerScopeDeps {
   readonly readBot: (botId: string) => Promise<BotRecord>;
+  /** A saved project's owner; `null` when it can't be told. */
   readonly projectOwner: (
     projectId: string,
   ) => Promise<WorkspaceContext | null>;
+  /** The person's organizations now; `null` when unknown or none. */
   readonly memberships: () => Promise<readonly string[] | null>;
+  /** The selected context; Personal without organization projects. */
   readonly selectedContext: () => Promise<WorkspaceContext>;
   readonly persist: (bot: BotRecord, scope: BotOwnerScope) => Promise<void>;
 }
@@ -92,6 +101,10 @@ const DEFAULT_DEPS: BotOwnerScopeDeps = {
   },
 };
 
+/**
+ * CAN-10694: the registry's pin scope source in main (store writes and
+ * scoped pin reads), the same owners and memberships this file reads.
+ */
 export const botPinScopeSource: Pick<
   BotOwnerScopeDeps,
   'projectOwner' | 'memberships'
@@ -100,18 +113,7 @@ export const botPinScopeSource: Pick<
   memberships: DEFAULT_DEPS.memberships,
 };
 
-async function isAccountConfirmed(): Promise<boolean> {
-  if (!organizationProjectsAvailable()) return true;
-  const { getWorkspaceContextService } =
-    await import('../lib/workspace-context-service');
-  const service = getWorkspaceContextService();
-  const { messageOwner, identityGeneration } = service.adoptedIdentity();
-  return (
-    messageOwner !== undefined &&
-    identityGeneration === service.identityGeneration()
-  );
-}
-
+/** Saves already tried this process, by Bot, revision and memberships. */
 const attempted = new Set<string>();
 const ATTEMPTED_LIMIT = 512;
 
@@ -131,24 +133,18 @@ async function ownersOf(
   return (projectId) => owners.get(projectId) ?? null;
 }
 
-interface BotOwnerScopeRead {
-  readonly resolution: BotScopeResolution;
-  readonly owner: (projectId: string) => WorkspaceContext | null;
-  readonly memberships: readonly string[] | null;
-}
-
+/**
+ * The Bot's scope now. A decisive inference is saved once per (Bot, revision,
+ * memberships), never awaited: a failed or conflicting save is only logged
+ * and the next read infers again from the same evidence. Nothing is saved
+ * while a pinned project's owner is unknown.
+ */
 export async function resolveBotOwnerScope(
   bot: BotRecord,
   deps: BotOwnerScopeDeps = DEFAULT_DEPS,
 ): Promise<BotScopeResolution> {
-  return (await readBotOwnerScope(bot, deps)).resolution;
-}
-
-async function readBotOwnerScope(
-  bot: BotRecord,
-  deps: BotOwnerScopeDeps,
-): Promise<BotOwnerScopeRead> {
   const memberships = await deps.memberships();
+  // A settled scope decides alone: no project reads on the hot path.
   const owner =
     bot.kind === 'default' || isBotScopeSettled(bot.ownerScope)
       ? (): null => null
@@ -156,7 +152,10 @@ async function readBotOwnerScope(
           bot.pins.map((pin) => pin.projectId),
           deps,
         );
+  // CAN-10687 wires the audience, work and plugin evidence.
   const resolution = resolveBotScope(bot, owner, { memberships });
+  // An owner unknown now can change the answer, and a stored scope is final:
+  // later pin saves drop what is outside it. This read may still use it.
   const complete = bot.pins.every((pin) => owner(pin.projectId) !== null);
   const save =
     resolution.status === 'decided' && complete ? resolution.save : null;
@@ -170,9 +169,15 @@ async function readBotOwnerScope(
       });
     }
   }
-  return { resolution, owner, memberships };
+  return resolution;
 }
 
+/**
+ * Rule G, the ONE place: the context a Bot's own turn reads its mode, Always
+ * allow and approval key in. The Bot's scope once decided, when Personal or
+ * an organization the person belongs to now; otherwise, and with no acting
+ * Bot, the selected context as before.
+ */
 export async function readBotModeContext(
   botId: BotId | null,
   deps: BotOwnerScopeDeps = DEFAULT_DEPS,
@@ -195,108 +200,53 @@ export async function readBotModeContext(
   }
 }
 
-export interface BotModeLimitRead {
-  readonly known: boolean;
-  readonly owner: WorkspaceContext | null;
-}
-
-const LIMIT_UNKNOWN: BotModeLimitRead = { known: false, owner: null };
-const NO_OWNER_LIMIT: BotModeLimitRead = { known: true, owner: null };
-
-interface BotModeLimitDeps extends BotOwnerScopeDeps {
-  readonly accountConfirmed: () => Promise<boolean>;
-}
-
-export async function readBotModeLimit(
-  botId: BotId,
-  deps: BotModeLimitDeps = {
-    ...DEFAULT_DEPS,
-    accountConfirmed: isAccountConfirmed,
-  },
-): Promise<BotModeLimitRead> {
-  if (!(await deps.accountConfirmed())) return LIMIT_UNKNOWN;
-  if (botId === APP_ADVISOR_BOT_ID) return NO_OWNER_LIMIT;
-  const bot = await deps.readBot(botId);
-  const { resolution, owner, memberships } = await readBotOwnerScope(bot, deps);
-  if (!isBotScopeConfirmed(bot, resolution, owner, memberships))
-    return LIMIT_UNKNOWN;
-  return resolution.status === 'decided' &&
-    resolution.scope.kind === 'organization'
-    ? { known: true, owner: resolution.scope }
-    : NO_OWNER_LIMIT;
-}
-
-export async function isBotModeLimitKnown(
-  botId: BotId,
-  deps?: BotModeLimitDeps,
-): Promise<boolean> {
-  return (await readBotModeLimit(botId, deps)).known;
-}
-
+/**
+ * `botId`'s mode in `context`, never above its mode in the context selected
+ * now: reading a Bot in its own scope never lifts the cap of an organization
+ * the window is on (no cap lift is a security rule).
+ */
 export async function readBotModeNoLift(
   botId: BotId,
   context: WorkspaceContext,
-  options: {
-    readonly strictOrgPolicy?: boolean;
-    readonly strictPolicy?: boolean;
-  } = {},
+  options: { readonly strictOrgPolicy?: boolean } = {},
   deps: Pick<BotOwnerScopeDeps, 'selectedContext'> & {
     readonly readMode?: (
       botId: BotId,
       context: WorkspaceContext,
-      isLimitKnown: () => Promise<boolean>,
     ) => Promise<EffectiveBotMode>;
-    readonly readLimit?: (botId: BotId) => Promise<BotModeLimitRead>;
   } = DEFAULT_DEPS,
 ): Promise<EffectiveBotMode> {
   const readMode =
     deps.readMode ??
-    (async (
-      bot: BotId,
-      read: WorkspaceContext,
-      isLimitKnown: () => Promise<boolean>,
-    ): Promise<EffectiveBotMode> => {
-      const modes = await import('./bot-mode');
-      return modes.getEffectiveBotMode(
+    (async (bot: BotId, read: WorkspaceContext): Promise<EffectiveBotMode> =>
+      (await import('./bot-mode')).getEffectiveBotMode(
         bot,
         read,
-        {
-          ...(options.strictPolicy
-            ? modes.STRICT_BOT_MODE_READERS
-            : modes.DEFAULT_BOT_MODE_READERS),
-          isLimitKnown,
-        },
+        undefined,
         options,
-      );
-    });
-  const readLimit = deps.readLimit ?? readBotModeLimit;
-  const limits: BotModeLimitRead[] = [];
-  let limit: Promise<BotModeLimitRead> | undefined;
-  const isLimitKnown = async (): Promise<boolean> => {
-    limit ??= readLimit(botId);
-    const read = await limit;
-    limits.push(read);
-    return read.known;
-  };
+      ));
   const selected = await deps.selectedContext();
-  const contexts = [context];
-  let lowest = await readMode(botId, context, isLimitKnown);
-  const lowerTo = async (other: WorkspaceContext): Promise<void> => {
-    if (contexts.some((read) => isSameWorkspaceContext(read, other))) return;
-    contexts.push(other);
-    lowest = lowerEffectiveBotMode(
-      lowest,
-      await readMode(botId, other, isLimitKnown),
-    );
+  const own = await readMode(botId, context);
+  if (isSameWorkspaceContext(selected, context)) return own;
+  const inSelected = await readMode(botId, selected);
+  // The lower mode, carrying either read's organization hold, so an Always
+  // allow lifts nothing the selected organization caps (R9).
+  const lower = isBotModeAbove(inSelected.mode, own.mode) ? own : inSelected;
+  const orgMaxModes = [own.orgMaxMode, inSelected.orgMaxMode].filter(
+    (mode) => mode !== null,
+  );
+  return {
+    ...lower,
+    cappedByOrg: own.cappedByOrg || inSelected.cappedByOrg,
+    orgMaxMode: orgMaxModes.reduce<BotMode | null>(
+      (lowest, mode) =>
+        lowest === null || isBotModeAbove(lowest, mode) ? mode : lowest,
+      null,
+    ),
   };
-  await lowerTo(selected);
-  const [checked] = limits;
-  if (checked === undefined) return lowest;
-  if (checked.owner !== null) await lowerTo(checked.owner);
-  await lowerTo(await deps.selectedContext());
-  return lowest;
 }
 
+/** The mode `botId`'s own turn runs in now (identity block, typed steer). */
 export async function readBotTurnMode(
   botId: BotId,
   options: { readonly strictOrgPolicy?: boolean } = {},
@@ -304,6 +254,13 @@ export async function readBotTurnMode(
   return readBotModeNoLift(botId, await readBotModeContext(botId), options);
 }
 
+/**
+ * Rule C/D on save: of `projectIds`, a pin the Bot already has stays and a
+ * new pin is kept only in the scope the Bot has with those pins (so an
+ * organization pin still decides a Bot saved before scopes). The registry
+ * then keeps only the pins in the Bot's scope (CAN-10694), so a stored pin
+ * outside it, which no reader counts, goes with this save.
+ */
 export async function keepPinsInBotScope(
   bot: Pick<BotRecord, 'kind' | 'ownerScope'> & {
     readonly pins?: readonly { readonly projectId: string }[];
@@ -323,20 +280,27 @@ export async function keepPinsInBotScope(
   return projectIds.filter((id) => stored.has(id) || inScope.has(id));
 }
 
+/** Whether `scope` may be saved: Personal, or an organization the person is in now. */
 export async function isOwnerScopeAdmissible(
   scope: BotOwnerScope,
+  deps: BotOwnerScopeDeps = DEFAULT_DEPS,
 ): Promise<boolean> {
   return (
     scope.kind === 'personal' ||
-    (await DEFAULT_DEPS.memberships())?.includes(scope.organizationId) === true
+    (await deps.memberships())?.includes(scope.organizationId) === true
   );
 }
 
+/** Stamps by principal and idempotency key, so a keyed retry replays the same params. */
 const stamped = new Map<
   string,
   { readonly ownerScope: BotOwnerScope; readonly pins?: string[] }
 >();
 
+/**
+ * Rule A: a new Bot's scope, the context selected when it is created, and
+ * its pins in that scope (rule D), remembered per `retryKey`.
+ */
 export async function scopeNewBot(
   pins: readonly string[] | undefined,
   retryKey: string | undefined,
@@ -371,17 +335,27 @@ export async function scopeNewBot(
   return scoped;
 }
 
+/** A move's write, by principal and idempotency key (rule H/J retries). */
 const moves = new Map<
   string,
   { readonly ownerScope: BotOwnerScope; readonly unpin?: string[] }
 >();
 
+/**
+ * CAN-10684 rules H and J: the ONE patch for the person's move (Move to…,
+ * or confirming where a Bot belongs): `ownerScope` at `target`, basis
+ * `moved`, and `unpin`, the Bot's pins whose project's owner is known and
+ * outside `target` (a pin whose owner can't be told stays). Organization
+ * IDs are lower-cased here, once. Remembered per `retryKey`, so a retry
+ * after a lost reply sends the same params and replays the landed write.
+ */
 export async function scopeBotMove(
   bot: Pick<BotRecord, 'botId' | 'pins'>,
   target: WorkspaceContext,
   retryKey: string | undefined,
   deps: BotOwnerScopeDeps = DEFAULT_DEPS,
 ): Promise<{ readonly ownerScope: BotOwnerScope; readonly unpin?: string[] }> {
+  // The same key for another Bot or scope is a new request, never a replay.
   const memoKey =
     retryKey === undefined
       ? undefined

@@ -21,6 +21,7 @@ import { ErrorBanner } from '@/components/shared/StatusBlocks';
 import type { TabSpec } from './tab-specs';
 import { formatCurrencyUsd, formatNumber } from './format';
 
+/** Plain rows the loading skeleton measures in the table's own columns. */
 const SAMPLE_BREAKDOWN_ROWS: ReadonlyArray<UsageBreakdownRow> = [
   { key: 'sample-1', label: 'Checkout service', count: 128 },
   { key: 'sample-2', label: 'Docs site', count: 64 },
@@ -40,6 +41,7 @@ export function MetricsBreakdownPanel({
     spec.defaultTableGrouping,
   );
 
+  // Reset to tab defaults when the tab changes.
   useEffect(() => {
     setMetric(spec.defaultTableMetric);
     setGroupBy(spec.defaultTableGrouping);

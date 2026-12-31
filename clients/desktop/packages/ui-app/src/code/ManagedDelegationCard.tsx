@@ -30,12 +30,17 @@ type ChildPageInputs = Pick<
   | 'unavailableLabel'
 >;
 
+/** Host-composed managed delegation card shared by desktop and the Portal. */
 export interface ManagedDelegationCardProps extends HostSlots, ChildPageInputs {
   readonly delegation: AgentDelegationCardData;
   readonly runGeneration: number;
   readonly children?: ReactNode;
 }
 
+/**
+ * Shares the managed card composition while leaving transport, actions and
+ * transcript rendering in each host.
+ */
 export function ManagedDelegationCard(
   props: ManagedDelegationCardProps,
 ): JSX.Element {

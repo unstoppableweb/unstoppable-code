@@ -27,6 +27,7 @@ const operations = new Set<{
   done: Promise<unknown>;
   mutation: boolean;
   operationId?: string;
+  /** The daemon's id for a connect this operation runs (CAN-9909). */
   setupId?: string;
 }>();
 let shuttingDown = false;
@@ -48,6 +49,14 @@ function assertOwner(event: IpcMainInvokeEvent): void {
   assertOwnerContents(event.sender);
 }
 
+/**
+ * Connect and disconnect revoke every live OpenCode runtime, which ends an
+ * OpenCode sign-in running on one. A remote bridge may not do that to a
+ * sign-in another window started or is starting (CAN-6718); this
+ * computer's own window still may, as it may replace any sign-in. Remote
+ * ownership is captured at admission so bridge teardown while awaiting the
+ * daemon never relaxes the final guard.
+ */
 function assertSignInsUntouched(
   sender: OpenCodeOwner,
   isRemote: boolean,
@@ -82,6 +91,7 @@ async function ownedBy<T>(
   setupId?: string,
 ): Promise<T> {
   assertOwnerContents(owner);
+  // A Stop before this call started is never replayed to a listener.
   callerSignal?.throwIfAborted();
   if (Array.from(operations).some((operation) => operation.mutation))
     throw new Error('OpenCode setup is already running.');
@@ -171,6 +181,7 @@ export async function shutdownOpenCodeConnections(): Promise<void> {
 async function readStatus(): Promise<OpenCodeConnectionStatus> {
   const before = peekOpenCodeRuntimeAvailability();
   const { opencodeConnectionStatus } = await import('../opencode/connection');
+  // Settings reads the daemon's status (CAN-9909: core.opencode.connection.status.get).
   const status = await opencodeConnectionStatus({ fromDaemon: true });
   if (before !== peekOpenCodeRuntimeAvailability()) publish();
   return status;
@@ -190,6 +201,7 @@ async function connect(
 ): Promise<OpenCodeConnectionStatus> {
   const { connectOpenCode } = await import('../opencode/connection');
   try {
+    // Connect discovers the catalog and publishes it after durable enablement.
     return await connectOpenCode(signal, progress, options);
   } finally {
     publish();
@@ -202,6 +214,11 @@ async function disconnect(options: OpenCodeRevokeOptions = {}): Promise<void> {
   publish();
 }
 
+/**
+ * Runs a bridge's OpenCode setup with other windows' OpenCode sign-in starts
+ * held until it settles, so none starts between its checks and its revoke
+ * (CAN-6718). This computer's own window holds nothing.
+ */
 async function heldForBridge<T>(
   sender: OpenCodeOwner,
   isRemote: boolean,
@@ -216,6 +233,12 @@ async function heldForBridge<T>(
   }
 }
 
+/**
+ * The revoke check for a call: a remote bridge's setup checks again right
+ * before it revokes, since a sign-in can start while it waits. Remote
+ * ownership is captured at admission so bridge teardown never bypasses it.
+ * This computer's own window keeps none.
+ */
 function revokeOptionsFor(
   sender: OpenCodeOwner,
   isRemote: boolean,
@@ -235,6 +258,8 @@ async function cancelOwned(
       (operationId === undefined || operation.operationId === operationId),
   );
   for (const operation of pending) operation.controller.abort();
+  // The daemon runs the setup: cancel each of this owner's connects there
+  // too, by the id it runs under, never another window's (CAN-9909).
   await Promise.allSettled([
     ...pending.flatMap((operation) =>
       operation.setupId === undefined
@@ -249,6 +274,10 @@ async function cancelOwned(
   ]);
 }
 
+/**
+ * The Settings OpenCode operations, owned by the given window as its own IPC
+ * calls are (CAN-6008). An abort of `signal` cancels this call's operation.
+ */
 export async function runOpenCodeConnectionForWindow(
   window: BrowserWindow,
   operation: 'status' | 'models' | 'connect' | 'cancel' | 'disconnect',

@@ -13,12 +13,18 @@ import {
 import { ProviderUsageRefresh } from './provider-usage-refresh';
 import { CanopyOperationError } from '../../../runtime/errors';
 
+/**
+ * Most desktop app runs whose snapshots one daemon keeps. Only the launching
+ * desktop's proven peer publishes, so more than one is a handover; the
+ * least recently used publisher is forgotten first.
+ */
 export const PROVIDER_USAGE_MAX_PUBLISHERS = 4;
 
 interface HeldSnapshot {
   readonly refresh: ProviderUsageRefresh;
   readonly revision: number;
   readonly state: WorkerAgentProviderUsageSnapshotState;
+  /** The state as published, to accept an identical republish. */
   readonly fingerprint: string;
 }
 
@@ -31,6 +37,13 @@ function unavailable(message: string): CanopyOperationError {
   });
 }
 
+/**
+ * The daemon's provider usage snapshot owner (CAN-9909): the newest revision
+ * each desktop run published, answered only to a load from that same run at
+ * or above the revision it names. The same publisher owns a bounded set of
+ * credential-free refreshes. The snapshot lives in memory only, so a restarted
+ * daemon answers unavailable until main publishes again.
+ */
 export function createWorkerAgentProviderUsageModule(): RuntimeModule {
   const held = new Map<string, HeldSnapshot>();
 
@@ -54,6 +67,7 @@ export function createWorkerAgentProviderUsageModule(): RuntimeModule {
             'A newer provider usage snapshot is already held for this publisher.',
           retry: { kind: 'never' },
         });
+      // Re-inserted below, so this publisher becomes the most recent.
       held.delete(params.publisherId);
     }
     const refresh = current?.refresh ?? new ProviderUsageRefresh();

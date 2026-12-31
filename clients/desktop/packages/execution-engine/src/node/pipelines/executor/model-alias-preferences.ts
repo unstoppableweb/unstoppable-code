@@ -3,6 +3,12 @@ import type { PipelineModelAliasPreference } from '@canopy/execution-engine/type
 import { loadPipelineModelAliasPreferences } from '../plugin-collection-store';
 import type { ExecutionOptions, NormalizedPipeline } from './types';
 
+/*
+ * A run's model alias preferences as its executor merges them at start:
+ * stored, then draft, filtered to the pipeline's aliases. Also what a daemon
+ * launch carries (CAN-5832), so both hosts record the same map.
+ */
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -96,6 +102,7 @@ export function filterModelAliasPreferencesToPipeline(
   return Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
+/** A run's model alias preferences as it starts: stored, then draft (also CAN-5832's daemon launch). */
 export function resolveExecutionModelAliasPreferences(
   normalizedPipeline: Pick<NormalizedPipeline, 'model_aliases'>,
   options: Pick<

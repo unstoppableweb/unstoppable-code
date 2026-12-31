@@ -2,7 +2,6 @@ export {
   advisorViewUnavailable,
   type AdvisorViewInputs,
   projectAdvisorSettings,
-  readAdvisorAgents,
 } from './settings-view';
 export { expireAppAdvisorArchives } from './archive-retention';
 export {

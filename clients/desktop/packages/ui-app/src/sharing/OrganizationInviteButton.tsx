@@ -3,6 +3,10 @@
 import type { JSX } from 'react';
 import { Button } from '@canopy/ui-shared/components';
 
+/**
+ * The shared organization invite control, with permission resolved by its
+ * host: the primary action, drawn as the 28px compact capsule.
+ */
 export function OrganizationInviteButton({
   onClick,
   testId,

@@ -1,3 +1,10 @@
+/**
+ * Bot triggers (CAN-9823): what starts a Bot from Linear, GitHub, a webhook
+ * or new Gmail mail (CAN-10488). This module is the one shared contract (CAN-10216): the sources
+ * and their event kinds, a Bot's trigger settings with the parser that reads
+ * them as stored, the one way they change, and the event a source produces.
+ * Settings, delivery and every source slice import it. Pure: no I/O.
+ */
 import { z } from 'zod';
 
 export const BOT_TRIGGER_SOURCES = [
@@ -9,6 +16,7 @@ export const BOT_TRIGGER_SOURCES = [
 
 export type BotTriggerSource = (typeof BOT_TRIGGER_SOURCES)[number];
 
+/** The events each source can start a Bot with, in the order shown. */
 export const BOT_TRIGGER_EVENT_KINDS = {
   linear: ['assigned', 'mentioned', 'labelled'],
   github: ['ci_failed', 'pr_merged', 'review_requested'],
@@ -19,6 +27,11 @@ export const BOT_TRIGGER_EVENT_KINDS = {
 export type BotTriggerEventKind<S extends BotTriggerSource = BotTriggerSource> =
   (typeof BOT_TRIGGER_EVENT_KINDS)[S][number];
 
+/**
+ * The stored shape's version: 1 without Gmail, 2 once Gmail is set up
+ * (CAN-10501), so an app without Gmail keeps reading every other Bot's
+ * triggers. A newer one is never read or overwritten.
+ */
 export const BOT_TRIGGER_SETTINGS_VERSION = 2;
 const BOT_TRIGGER_SETTINGS_VERSION_WITHOUT_GMAIL = 1;
 
@@ -28,6 +41,7 @@ const WEBHOOK_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 // eslint-disable-next-line no-control-regex -- control characters are what it rejects
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 
+/** A Linear label as saved: trimmed, 1-80 characters, no control characters. */
 export function isBotTriggerLabel(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -42,8 +56,11 @@ const BOT_GMAIL_FROM_MAX = 20;
 const BOT_GMAIL_SUBJECT_WORDS_MAX = 10;
 const GMAIL_FROM_MAX_LENGTH = 254;
 const GMAIL_SUBJECT_WORD_MAX_LENGTH = 80;
+// `local@domain` or `@domain` in lowercase, from characters that can't change
+// a Gmail search (no quotes, brackets, braces or spaces).
 const GMAIL_FROM_PATTERN = /^[a-z0-9._%+-]*@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 
+/** A Gmail From entry as saved: an address or `@domain`, in lowercase. */
 function isBotGmailFrom(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -52,6 +69,7 @@ function isBotGmailFrom(value: unknown): value is string {
   );
 }
 
+/** One Gmail Subject word as saved: 1-80 characters, no whitespace. */
 function isBotGmailSubjectWord(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -62,10 +80,16 @@ function isBotGmailSubjectWord(value: unknown): value is string {
   );
 }
 
+/** A Gmail label name as saved: a trigger label with no `"` (it is quoted in the search). */
 export function isBotGmailLabel(value: unknown): value is string {
   return isBotTriggerLabel(value) && !value.includes('"');
 }
 
+/**
+ * A Gmail filter field as typed in the Triggers tab (CAN-10507), read with
+ * the same rules as the stored settings, so the tab never saves what the
+ * reader would refuse. `too_many`: over the field's limit.
+ */
 export type BotGmailFilterInput<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: 'invalid' | 'too_many' };
@@ -81,6 +105,7 @@ function readTypedList(
   return { ok: true, value };
 }
 
+/** From: addresses or `@domain`, separated by commas or spaces, in lowercase. */
 export function parseBotGmailFromInput(
   text: string,
 ): BotGmailFilterInput<string[]> {
@@ -91,6 +116,7 @@ export function parseBotGmailFromInput(
   );
 }
 
+/** Subject has: words separated by spaces. */
 export function parseBotGmailSubjectInput(
   text: string,
 ): BotGmailFilterInput<string[]> {
@@ -101,6 +127,7 @@ export function parseBotGmailSubjectInput(
   );
 }
 
+/** Label: one Gmail label name, or none when empty. */
 export function parseBotGmailLabelInput(
   text: string,
 ): BotGmailFilterInput<string | null> {
@@ -121,6 +148,11 @@ export type BotTriggerEvents<S extends BotTriggerSource> = Readonly<
 
 export interface BotLinearTriggerSettings {
   readonly events: BotTriggerEvents<'linear'>;
+  /**
+   * The label that hands an issue to the Bot, saved when Linear was set up
+   * so renaming the Bot keeps it. `null` (never saved, or unreadable) means
+   * the default from the Bot's current name.
+   */
   readonly label: string | null;
 }
 
@@ -130,17 +162,28 @@ export interface BotGitHubTriggerSettings {
 
 export interface BotWebhookTriggerSettings {
   readonly events: BotTriggerEvents<'webhook'>;
+  /** The Bot's webhook, once one exists (CAN-9823 S3); `null` until then. */
   readonly webhookId: string | null;
 }
 
+/**
+ * New Gmail mail (CAN-10501). Every filter that is set must match; none set
+ * means every new email in the Inbox. From narrows what fires and proves
+ * nothing about the sender.
+ */
 export interface BotGmailTriggerSettings {
   readonly events: BotTriggerEvents<'gmail'>;
   readonly from: string[];
   readonly subject: string[];
   readonly label: string | null;
+  /**
+   * When Gmail was set up, stamped by the settings writer's clock: only mail
+   * dated after it starts the Bot, so mail already there never does.
+   */
   readonly since: string;
 }
 
+/** A Bot's triggers. A source is `null` until it is set up. */
 export interface BotTriggerSettings {
   readonly linear: BotLinearTriggerSettings | null;
   readonly github: BotGitHubTriggerSettings | null;
@@ -148,8 +191,14 @@ export interface BotTriggerSettings {
   readonly gmail: BotGmailTriggerSettings | null;
 }
 
+/** Gmail as the Triggers tab shows it: `since` stays with the writer. */
 export type BotGmailTriggerShown = Omit<BotGmailTriggerSettings, 'since'>;
 
+/**
+ * A Bot's triggers as the Triggers tab shows them (CAN-10507). `gmail` is
+ * `undefined` when the computer doesn't say (an older one, over Remote
+ * Control): unknown, never "not set up".
+ */
 export interface BotTriggersShown extends Omit<BotTriggerSettings, 'gmail'> {
   readonly gmail: BotGmailTriggerShown | null | undefined;
 }
@@ -183,6 +232,7 @@ const GmailSubjectSchema = z
   .max(BOT_GMAIL_SUBJECT_WORDS_MAX);
 const GmailLabelSchema = z.string().refine(isBotGmailLabel).nullable();
 
+/** A Bot's triggers on the wire (`core.bots.settings.get` and saves). */
 export const BotTriggerSettingsSchema = z.strictObject({
   linear: z
     .strictObject({
@@ -214,6 +264,7 @@ function eachOnce(events: readonly string[]): boolean {
   return new Set(events).size === events.length;
 }
 
+/** What `setUpWith` turns on: one source's events, each once. */
 const LinearEventListSchema = z
   .array(z.enum(BOT_TRIGGER_EVENT_KINDS.linear))
   .min(1)
@@ -225,6 +276,26 @@ const GitHubEventListSchema = z
   .max(BOT_TRIGGER_EVENT_KINDS.github.length)
   .refine(eachOnce);
 
+/**
+ * One change to a Bot's triggers. Each sets a value rather than flipping
+ * one, so a repeat changes nothing more:
+ * - `setUp`: adds the source with every event on; Linear saves `label`.
+ *   A source already set up stays as it is.
+ * - `setUpWith` (CAN-10493): adds Linear or GitHub with exactly `events`
+ *   on and the rest off, as a Bot's template suggested; Linear saves
+ *   `label`. A source already set up stays as it is. The settings writer
+ *   applies it only while the Bot's stored template still suggests exactly
+ *   those events.
+ * - `remove`: forgets the source.
+ * - `setEvent`: turns one event on or off; nothing for a source not set up.
+ * - `setLinearLabel`: the label that hands issues over; nothing until
+ *   Linear is set up.
+ * - `setWebhookId`: the Bot's webhook URL once the web created it (Create
+ *   URL, Regenerate; CAN-10218). Sets the webhook up, every event on, when
+ *   it isn't yet.
+ * - `setGmailFilter`: Gmail's From, Subject and Label; nothing until Gmail
+ *   is set up. Gmail's `since` is never sent: the writer stamps it.
+ */
 export const BotTriggerChangeSchema = z.union([
   z.strictObject({
     op: z.literal('setUp'),
@@ -293,10 +364,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// Anything but `true` is off: an unreadable event never starts the Bot.
 function on(events: unknown, kind: string): boolean {
   return isRecord(events) && events[kind] === true;
 }
 
+/** `events` as a stored events record: each listed kind `true`. */
 function onlyThese(events: readonly string[]): Record<string, boolean> {
   return Object.fromEntries(events.map((kind) => [kind, true]));
 }
@@ -331,6 +404,10 @@ function readList(
     : null;
 }
 
+/**
+ * Closed: a field that doesn't read makes Gmail not set up, never a wider
+ * filter or an earlier `since`.
+ */
 function readGmail(value: unknown): BotGmailTriggerSettings | null {
   if (!isRecord(value)) return null;
   const from = readList(value.from, BOT_GMAIL_FROM_MAX, isBotGmailFrom);
@@ -365,6 +442,10 @@ const ALL_ON = {
   readonly [S in BotTriggerSource]: BotTriggerEvents<S>;
 };
 
+/**
+ * Whether stored triggers were written by a newer app. They read as nothing
+ * set up, and a triggers save over them is refused so they survive.
+ */
 export function isNewerBotTriggerSettings(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -374,6 +455,12 @@ export function isNewerBotTriggerSettings(value: unknown): boolean {
   );
 }
 
+/**
+ * A Bot's triggers as stored, read: a source that isn't an object is not
+ * set up; an event that isn't `true` is off; an unreadable label or webhook
+ * id is `null`; Gmail with any unreadable field is not set up, and only
+ * version 2 carries it. Any other version reads as nothing set up.
+ */
 export function parseBotTriggerSettings(value: unknown): BotTriggerSettings {
   if (
     !isRecord(value) ||
@@ -409,6 +496,7 @@ export function parseBotTriggerSettings(value: unknown): BotTriggerSettings {
   };
 }
 
+/** The stored form, or `undefined` when no source is set up. */
 export function botTriggerSettingsForStorage(
   settings: BotTriggerSettings,
 ): Record<string, unknown> | undefined {
@@ -431,6 +519,10 @@ export function botTriggerSettingsForStorage(
   };
 }
 
+/**
+ * The one way a Bot's triggers change; see {@link BotTriggerChangeSchema}.
+ * `now` (an ISO time) becomes Gmail's `since` when this sets Gmail up.
+ */
 export function applyBotTriggerChange(
   current: BotTriggerSettings,
   change: BotTriggerChange,
@@ -551,6 +643,10 @@ export function applyBotTriggerChange(
   }
 }
 
+/**
+ * The change that turns one event on or off; `null` when `kind` is not an
+ * event of `source`.
+ */
 export function botTriggerEventChange(
   source: BotTriggerSource,
   kind: string,
@@ -584,6 +680,7 @@ export function botTriggerEventChange(
   }
 }
 
+/** Whether the Bot's stored triggers have this source's event on now. */
 export function isBotTriggerEventOn(
   settings: BotTriggerSettings,
   source: BotTriggerSource,
@@ -598,6 +695,12 @@ export function isBotTriggerEventOn(
   );
 }
 
+/**
+ * Whether the Bot's stored triggers start it on this event now: its event
+ * is on and, for Gmail, the mail is dated after `since`. Delivery checks it
+ * when an event is stored and again when it is sent (CAN-10501), so mail
+ * from before Gmail was (re)set up never runs.
+ */
 export function isBotTriggerEventAdmitted(
   settings: BotTriggerSettings,
   event: {
@@ -613,6 +716,7 @@ export function isBotTriggerEventAdmitted(
   return Date.parse(event.occurredAt) > since;
 }
 
+/** Set up with every event off: nothing starts the Bot, the source stays. */
 export function isBotTriggerSourcePaused(
   settings: BotTriggerSettings,
   source: BotTriggerSource,
@@ -623,6 +727,10 @@ export function isBotTriggerSourcePaused(
   );
 }
 
+/**
+ * The Bot's handle in trigger text: its name in lowercase, with every run
+ * of other characters as one `-` (`Design Review` → `design-review`).
+ */
 export function botTriggerSlug(botName: string): string {
   const slug = botName
     .toLowerCase()
@@ -633,13 +741,23 @@ export function botTriggerSlug(botName: string): string {
   return slug === '' ? 'bot' : slug;
 }
 
+/**
+ * The shape of a default label, {@link defaultBotTriggerLabel}'s output:
+ * `bot:` and a slug (lowercase letters, digits and inner dashes, at most 60).
+ */
 export const DEFAULT_BOT_TRIGGER_LABEL_PATTERN =
   /^bot:[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/;
 
+/** The label Linear setup saves for a Bot: `bot:<slug>`. */
 export function defaultBotTriggerLabel(botName: string): string {
   return `bot:${botTriggerSlug(botName)}`;
 }
 
+/**
+ * One event a source produced for a Bot. Delivery (S2) keys on `dedupeKey`
+ * (the source's own event id) and, catching up, keeps only the latest per
+ * `itemKey` (an issue, a pull request, the webhook).
+ */
 export const BotTriggerEventSchema = z
   .strictObject({
     botId: z.string().min(1).max(512),
@@ -668,6 +786,7 @@ export interface BotTriggerEvent {
   readonly body: string;
 }
 
+/** An event as a source produced it, read; null when it is off the contract. */
 export function parseBotTriggerEvent(value: unknown): BotTriggerEvent | null {
   const parsed = BotTriggerEventSchema.safeParse(value);
   if (!parsed.success) return null;
@@ -678,6 +797,12 @@ export function parseBotTriggerEvent(value: unknown): BotTriggerEvent | null {
   return kind === undefined ? null : { ...event, kind };
 }
 
+/**
+ * CAN-10217: a delivered event's message names itself by its watcher kind,
+ * `bot-trigger:v1:<source>:<live|caught-up>`. The chat queue never steers or
+ * merges a message whose kind starts `bot-trigger:`, so each event is its
+ * own turn and row.
+ */
 const TRIGGER_KIND_PREFIX = 'bot-trigger:';
 
 export function botTriggerWatcherKind(
@@ -687,12 +812,14 @@ export function botTriggerWatcherKind(
   return `${TRIGGER_KIND_PREFIX}v1:${source}:${caughtUp ? 'caught-up' : 'live'}`;
 }
 
+/** Any version's trigger kind, so a later version never steers or merges. */
 export function isBotTriggerWatcherKind(kind: string): boolean {
   return kind.startsWith(TRIGGER_KIND_PREFIX);
 }
 
 const TRIGGER_KIND_V1 = /^bot-trigger:v1:([a-z]+):(live|caught-up)$/;
 
+/** {@link botTriggerWatcherKind} read back; null for any other kind. */
 export function parseBotTriggerWatcherKind(
   kind: string,
 ): { readonly source: BotTriggerSource; readonly caughtUp: boolean } | null {
@@ -703,6 +830,11 @@ export function parseBotTriggerWatcherKind(
     : { source, caughtUp: match[2] === 'caught-up' };
 }
 
+/**
+ * CAN-10502: whether a turn a source starts runs at the Read-only floor with
+ * egress held (no web fetch or search, sub-agents, connectors or started
+ * work). Gmail does: anyone can send email. Each source declares itself.
+ */
 export const BOT_TRIGGER_SOURCE_HOLDS_EGRESS = Object.freeze({
   linear: false,
   github: false,
@@ -710,89 +842,40 @@ export const BOT_TRIGGER_SOURCE_HOLDS_EGRESS = Object.freeze({
   gmail: true,
 } as const satisfies Record<BotTriggerSource, boolean>);
 
+/**
+ * Whether an input with this watcher kind holds its turn's egress: a trigger
+ * kind from a source that holds, or one this version can't read (a later
+ * version, or an unknown source).
+ */
 export function isEgressHeldTriggerKind(kind: unknown): boolean {
   if (typeof kind !== 'string' || !isBotTriggerWatcherKind(kind)) return false;
   const parsed = parseBotTriggerWatcherKind(kind);
   return parsed === null || BOT_TRIGGER_SOURCE_HOLDS_EGRESS[parsed.source];
 }
 
-export function watcherHoldsEgress(fired: unknown): boolean {
-  if (typeof fired !== 'object' || fired === null) return false;
-  const parts: unknown = Reflect.get(fired, 'combinedWatchers');
-  return (
-    isEgressHeldTriggerKind(Reflect.get(fired, 'kind')) ||
-    (Array.isArray(parts) && parts.some(watcherHoldsEgress))
-  );
-}
-
+/** What a delivered event's message shows. */
 export interface BotTriggerMessage {
   readonly title: string;
   readonly url: string | null;
   readonly body: string;
 }
 
+/**
+ * A delivered event's visible text: the title on one line ("Untitled event"
+ * when it has none), the link (or an empty line), a blank line, then the
+ * body.
+ */
 export function botTriggerMessageText(message: BotTriggerMessage): string {
+  // Never empty: a reader that trims the text would otherwise drop the line.
   const title = message.title.replace(/\s+/g, ' ').trim() || 'Untitled event';
   return `${title}\n${message.url ?? ''}\n\n${message.body}`;
 }
 
-export function botTriggerMessageId(eventKey: string): string {
-  return `bot-trigger-${eventKey}`;
-}
-
-const LOST_MESSAGE_ID_PREFIX = 'bot-trigger-lost-';
-
-export function botTriggerLostMessageId(eventKey: string): string {
-  return `${LOST_MESSAGE_ID_PREFIX}${eventKey}`;
-}
-
-export function isBotTriggerLostMessageId(messageId: string): boolean {
-  return messageId.startsWith(LOST_MESSAGE_ID_PREFIX);
-}
-
-export interface LostBotTriggerEvent {
-  readonly source: BotTriggerSource;
-  readonly title: string;
-  readonly occurredAt: string;
-}
-
-const LOST_EVENT_NAMES: Readonly<Record<BotTriggerSource, string>> = {
-  linear: 'Linear event',
-  github: 'GitHub event',
-  webhook: 'webhook call',
-  gmail: 'Gmail message',
-};
-const LOST_EVENT_TITLE_MAX = 120;
-
-function quotedEventTitle(title: string): string {
-  const plain = title
-    .replace(/[\p{Cc}\s]+/gu, ' ')
-    .replace(/[\u201c\u201d]/g, '"')
-    .trim();
-  const characters = [...(plain || 'Untitled event')];
-  const shown =
-    characters.length > LOST_EVENT_TITLE_MAX
-      ? `${characters.slice(0, LOST_EVENT_TITLE_MAX - 1).join('')}\u2026`
-      : characters.join('');
-  return `\u201c${shown}\u201d`;
-}
-
-export function botTriggerLostText(event: LostBotTriggerEvent): string {
-  const when = new Intl.DateTimeFormat('en-US', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-    timeZoneName: 'short',
-  }).format(new Date(event.occurredAt));
-  return [
-    `This Bot didn't run a ${LOST_EVENT_NAMES[event.source]} from ${when}: ${quotedEventTitle(event.title)}`,
-    "The app tried several times but couldn't start it, and won't try again.",
-  ].join('\n');
-}
-
+/**
+ * {@link botTriggerMessageText} read back. Lenient, since only main sets a
+ * trigger's watcher kind and a reader may have trimmed the text: a missing
+ * link or body reads as none.
+ */
 export function parseBotTriggerMessageText(text: string): BotTriggerMessage {
   const [title = '', url = '', ...rest] = text.split('\n');
   return {

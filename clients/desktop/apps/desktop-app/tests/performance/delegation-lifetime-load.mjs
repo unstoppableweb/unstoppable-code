@@ -1,3 +1,6 @@
+// Exploratory only. Run serially with node --import tsx; --counts defaults to 8.
+// The 512,1024,3072 sweep is root-only. No providers or observers start.
+// Each form owns a fresh private directory; stdout is JSON, stderr is progress.
 import { createHash } from 'node:crypto';
 import {
   mkdtemp,
@@ -72,6 +75,8 @@ export function summarizeBytes(sizes) {
 export function createManifest(count) {
   if (!Number.isSafeInteger(count) || count < 1 || count > 3072)
     throw new Error('Manifest count must be between 1 and 3072');
+  // Per 32: 16 small, 8 ordinary, 4 medium, 3 large and 1 very large.
+  // Spread the tail into the eight-record gate too; never real user content.
   const kib = [
     2, 8, 32, 2, 128, 8, 2, 512, 2, 8, 32, 2, 128, 8, 2, 2, 2, 8, 32, 2, 128, 8,
     2, 2, 2, 8, 32, 2, 8, 2, 2, 2,
@@ -387,6 +392,8 @@ async function measureHostReaders(count, options = {}) {
       ),
   );
   const service = await load('../../src/main/agents/delegation/service.ts');
+  // Fresh scope directory plus explicit production configuration invalidation:
+  // first roots read is a cache miss; second read deliberately hits its cache.
   const restore = service.configureManagedDelegationReaders(options);
   try {
     readers.tree = await measuredReader(
@@ -420,6 +427,7 @@ async function measureHostReaders(count, options = {}) {
   return readers;
 }
 
+/** Every retained record's current generation, as a watch captures it. */
 function currentGenerations(records) {
   return records.map((record) => ({
     delegationId: record.state.delegationId,
@@ -427,6 +435,12 @@ function currentGenerations(records) {
   }));
 }
 
+/**
+ * The broker read a delegate watch makes at registration and catch-up
+ * (`watchTargetStates`), here over every retained record at once: the upper
+ * bound for watches covering them. App Advisor's startup reconcile, which
+ * calls it, stays blocked (above).
+ */
 async function measureWatchRead(broker, targets) {
   const { result, metrics } = await measure(() =>
     broker.watchTargetStates(targets),
@@ -466,38 +480,34 @@ async function createStreamBacking(directory) {
   const store = new ChatStorageV2(directory, SCOPE.worktreeId, undefined, {
     maxManifestVersion: 4,
   });
-  await store.migrate(
-    () =>
-      Promise.resolve({
-        revision: 0,
-        index: { activeTabId: 'chat-0', runtimeByChatId: {} },
-        recovery: {
-          receipts: [],
-          mutationIds: [],
-          removedTabIds: [],
-          removedArchiveEntryIds: [],
-          removedMessageIds: [],
-        },
-        chats: (async function* () {
-          for (const tab of retainedTabs().tabs)
-            yield await Promise.resolve({
-              metadata: {
-                id: tab.id,
-                title: tab.title,
-                createdAt: tab.createdAt,
-              },
-              messages: (async function* () {
-                for (const message of tab.messages)
-                  yield await Promise.resolve(message);
-              })(),
-            });
-        })(),
-      }),
-    undefined,
-    { writerPrincipal: 'daemon' },
+  await store.migrate(() =>
+    Promise.resolve({
+      revision: 0,
+      index: { activeTabId: 'chat-0', runtimeByChatId: {} },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        for (const tab of retainedTabs().tabs)
+          yield await Promise.resolve({
+            metadata: {
+              id: tab.id,
+              title: tab.title,
+              createdAt: tab.createdAt,
+            },
+            messages: (async function* () {
+              for (const message of tab.messages)
+                yield await Promise.resolve(message);
+            })(),
+          });
+      })(),
+    }),
   );
   const backend = new ChatStateV2Backend(store, {
-    writerPrincipal: 'daemon',
     deltaJournal: {},
     enableFormat4: true,
   });
@@ -510,7 +520,6 @@ async function createStreamBacking(directory) {
     await backend.disposeArtifactMaintenance();
   }
   const repository = new ChatStateV2Repository({
-    writerPrincipal: 'daemon',
     resolvePaths: () => ({
       tabs: join(directory, `${SCOPE.worktreeId}.json`),
       archives: join(directory, 'archives.json'),
@@ -583,6 +592,8 @@ async function seedStream(
     capacity: 1,
     resolveRoute: () => Promise.resolve({ ok: true, value: route() }),
     authorize: () => Promise.resolve({ ok: true, value: undefined }),
+    // Fixture-only: production cap/default are untouched. Otherwise seed 513
+    // would test admission, not retained-record loading. No environment gate.
     lifetimePolicy: () => ({
       kind: 'available',
       limit: 3072,
@@ -605,6 +616,7 @@ async function seedStream(
     for (const entry of manifest.records) {
       launched = Promise.withResolvers();
       settled = Promise.withResolvers();
+      // Attach rejection handlers before admission, avoiding unhandled promises.
       const launchedResult = launched.promise;
       const settledResult = settled.promise;
       launchedResult.catch(() => undefined);
@@ -684,6 +696,8 @@ async function seedStream(
     const text = page.rows
       .flatMap((row) => row.blocks)
       .find((block) => block.type === 'text');
+    // Large text can be externalized by the canonical writer; resolve through
+    // its real range reader, not by reading/constructing registry files.
     const textRow = page.rows.find((row) =>
       row.blocks.some((block) => block.type === 'text'),
     );
@@ -758,6 +772,9 @@ export async function runStreamSample(root, count, progress = () => undefined) {
       runtime,
       progress,
     );
+    // A clean quit drains the repository, which checkpoints the scope, so a
+    // restart reads no journal left by the previous run. Without this the
+    // first registry read pays the checkpoint of the whole seeding.
     await backing.repository.flushScope(SCOPE);
     fixture.seedAndVerificationWallMs = performance.now() - seedStart;
     const loaded = await measure(() =>

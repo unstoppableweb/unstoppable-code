@@ -1,3 +1,13 @@
+/**
+ * Chat recovery operations (CAN-7435) over desktop IPC: approving a pending
+ * Claude/Codex/Ollama plan exit, retrying a failed worktree chat turn, and
+ * the automatic-retry state behind them.
+ *
+ * Each composes calls a controller can already make (`chat:get-state`,
+ * `chat:get-transcript-page`, `chat:command`, `tracked-plans:update`) in the
+ * order the desktop renderer makes them. The checks here are for correctness
+ * and UX, not authorization: the host enforces every rule a send relies on.
+ */
 import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
 import {
   computeUsageLimitResumePrompt,
@@ -41,6 +51,7 @@ import type {
   WireUpdateTrackedPlanRequest,
 } from './wire';
 
+/** The worktree a chat command addresses. */
 interface CommandScope {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -49,16 +60,29 @@ interface CommandScope {
 export interface ChatRecoveryDeps {
   readonly channels: ChannelClient;
   readonly now: () => string;
+  /** The revisioned `chat:command` envelope, as the shell commands send it. */
   readonly chatCommand: (
     target: CommandScope,
     command: Record<string, unknown>,
   ) => Promise<{ commandId: string; reply: WireChatCommandResult }>;
+  /** The host's own plan writes; absent, the tracked-plans channel. */
   readonly plans?: PlanClient;
+  /**
+   * The host takes the revision guard (`features.planApprovalRevision`);
+   * absent or false, the approval is sent without it, as an older host
+   * would refuse the unknown key (CAN-9483).
+   */
   readonly planApprovalRevisionSupported?: () => boolean;
 }
 
+/**
+ * Transcript pages a Retry check reads back from the newest one to reach the
+ * failed turn's user message. A long failed turn (the `Continue` case) may
+ * span several pages; past the bound Retry is unavailable, never guessed.
+ */
 export const FAILED_TURN_RETRY_MAX_PAGES = 8;
 
+/** Runtime statuses during which a chat is busy, as `chat.closeTab` reads them. */
 const BUSY_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
   'queued',
   'starting',
@@ -69,6 +93,7 @@ const BUSY_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
 
 const TRANSIENT_RETRY_STATE_EVENT_TYPE = 'canopy_transient_retry_state';
 
+/** The tab fields these operations read from `chat:get-state`. */
 interface WireRecoveryTab {
   readonly id: string;
   readonly planMode?: unknown;
@@ -133,6 +158,12 @@ function isChatBusy(state: WireRecoveryState, chatId: string): boolean {
   );
 }
 
+/**
+ * The newest message that started a root user turn. The web names a failed
+ * turn by that message (`lastTurnEnd.userMessageId`, skipping rows it marks
+ * `continuesTurn`), so a steer or a native `tool_result` user row inside the
+ * turn must not stand in for it.
+ */
 function lastRootUserTurnIndex(
   messages: readonly PersistedChatMessage[],
 ): number {
@@ -155,6 +186,11 @@ function chatKey(target: {
   return `${target.projectId}\u0000${target.worktreeId}\u0000${target.chatId}`;
 }
 
+/**
+ * A host id (`[a-z0-9][a-z0-9-]*`) derived from `parts`, so a repeated
+ * attempt (a double click, a reload, a second tab) sends the same message id
+ * and the host answers it with `already_applied`.
+ */
 async function deterministicMessageId(
   prefix: string,
   parts: readonly string[],
@@ -167,6 +203,11 @@ async function deterministicMessageId(
   return `${prefix}-${hex}`;
 }
 
+/**
+ * One promise per chat while it runs; removed when it settles, so a failed
+ * attempt can be tried again. Concurrent calls join the running one, as
+ * desktop's `planApprovalsInFlight` does.
+ */
 function createInFlight<T>(): (
   key: string,
   run: () => Promise<T>,
@@ -206,6 +247,13 @@ export interface ChatRecoveryHandlers {
   ) => Promise<ChatFailedTurnRetryResult>;
 }
 
+/**
+ * The plan engine's refusal of a bound write, in process (the operation's
+ * payload), across IPC (the restored AppError's operation code), or over
+ * Remote Control, whose curated advice drops the code: there a conflict to
+ * retry after a refresh is the refusal, since nothing else on this write
+ * answers it and a refused write wrote nothing.
+ */
 function isPlanRevisionConflict(error: unknown): boolean {
   const code = PLAN_ERROR_CODES.REVISION_CONFLICT;
   const payload = isRecord(error) ? error.payload : undefined;
@@ -235,6 +283,7 @@ export function createChatRecoveryHandlers(
   ): Promise<ChatResolvePlanExitResult> => {
     const scope = { projectId: args.projectId, worktreeId: args.worktreeId };
     const { approval } = args;
+    // 1. A fresh read; no write on any early return.
     const tab = findTab(await readState(scope), args.chatId);
     if (tab === undefined) return { outcome: 'rejected' };
     const pending = isRecord(tab.pendingPlanExit)
@@ -243,6 +292,7 @@ export function createChatRecoveryHandlers(
     const source = pending?.source;
     if (!isRemoteControlPlanReviewSource(source))
       return { outcome: 'rejected' };
+    // OpenCode keeps its atomic `planReviewApproval` send.
     if (source === 'opencode') return { outcome: 'rejected' };
     if (tab.trackedPlanSource !== source) return { outcome: 'rejected' };
     if (
@@ -259,6 +309,9 @@ export function createChatRecoveryHandlers(
       source,
     });
 
+    // 2. The chat decision. The host answers a stale or racing request, or a
+    // proposal whose chat is still running, with `conflict`: exactly one
+    // caller gets `applied`.
     const decided = await chatCommand(scope, {
       type: 'chat.patch_tab_settings',
       tabId: args.chatId,
@@ -271,6 +324,7 @@ export function createChatRecoveryHandlers(
         hasOutstandingProposal: false,
       },
       expectedPendingPlanExitRequestId: approval.requestId,
+      // The host refuses the close if the chat links another revision now.
       ...(deps.planApprovalRevisionSupported?.() === true
         ? {
             expectedTrackedPlanRevision: {
@@ -280,10 +334,15 @@ export function createChatRecoveryHandlers(
           }
         : {}),
     });
-    if (decided.reply.outcome === 'rejected') return { outcome: 'rejected' };
     if (decided.reply.outcome !== 'applied') return { outcome: 'conflict' };
 
+    // From here a failure is terminal, as on desktop: the review is no longer
+    // pending, and the user starts the work by sending a message.
     try {
+      // 3. The tracked plan's review. Main links an implementation only to an
+      // approved revision, so nothing is sent unless this applied. It binds
+      // the revision, source and pending review that were read, checked under
+      // the plan's lock (CAN-8678); step 2 already bound the request.
       const review: WireUpdateTrackedPlanRequest = {
         projectId: args.projectId,
         worktreeId: args.worktreeId,
@@ -307,6 +366,9 @@ export function createChatRecoveryHandlers(
               review,
             );
       } catch (error) {
+        // The bound write was refused: the plan moved on since it was read,
+        // so nothing was approved and the latest plan is the one to check.
+        // Any other failure may have applied, so it stays not started.
         if (isPlanRevisionConflict(error)) return { outcome: 'conflict' };
         throw error;
       }
@@ -320,6 +382,7 @@ export function createChatRecoveryHandlers(
         return { outcome: 'approved_not_started' };
       }
 
+      // 4. The implementation turn, linked to the approved revision.
       const userMessageId = await deterministicMessageId(
         'plan-implementation',
         [args.chatId, approval.requestId],
@@ -346,6 +409,7 @@ export function createChatRecoveryHandlers(
     }
   };
 
+  /** Every Retry check, against fresh host reads. */
   const planRetry = async (
     args: ChatFailedTurnRetryArgs,
   ): Promise<RetryPlan> => {
@@ -357,6 +421,7 @@ export function createChatRecoveryHandlers(
     if (isChatBusy(state, args.chatId)) {
       return { available: false, reason: 'busy' };
     }
+    // Newest page first, then back until the turn's user message.
     let messages: PersistedChatMessage[] = [];
     let position: { before: number; transcriptRevision: number } | undefined;
     for (let pages = 0; pages < FAILED_TURN_RETRY_MAX_PAGES; pages += 1) {
@@ -371,6 +436,9 @@ export function createChatRecoveryHandlers(
         },
       );
       messages = [...page.messages, ...messages];
+      // The notice must be the last persisted message. One that isn't
+      // persisted yet reports `not_current`; the caller asks again on the
+      // next state change.
       if (
         pages === 0 &&
         !isCurrentFailureNotice(messages, args.noticeText, undefined)
@@ -402,10 +470,13 @@ export function createChatRecoveryHandlers(
   const retryFailedTurnNow = async (
     args: ChatFailedTurnRetryArgs,
   ): Promise<ChatFailedTurnRetryResult> => {
+    // Never trusts an earlier check: every rule runs again here.
     const plan = await planRetry(args);
     if (!plan.available) {
       throw new Error("This turn can't be retried right now.");
     }
+    // One id per failure notice: a second failure of the retried turn writes
+    // a new notice row, and so gets a new id.
     const userMessageId = await deterministicMessageId(
       FAILED_TURN_RETRY_PREFIX,
       plan.noticeMessageId === undefined
@@ -470,6 +541,7 @@ interface TransientRetryState {
   readonly nextRetryAt: number | null;
 }
 
+/** `canopy_transient_retry_state` from a chat event, or `null` when malformed. */
 function decodeTransientRetryState(data: unknown): TransientRetryState | null {
   if (!isRecord(data) || data.type !== TRANSIENT_RETRY_STATE_EVENT_TYPE) {
     return null;
@@ -487,6 +559,11 @@ function decodeTransientRetryState(data: unknown): TransientRetryState | null {
   return { active, exhausted, attempt, maxAttempts, nextRetryAt };
 }
 
+/**
+ * `chat.transientRetry`: the host's automatic-retry state for worktree chats,
+ * from the same `chat:event` source as `chat.message`. A malformed payload is
+ * dropped, never thrown.
+ */
 export function subscribeTransientRetry(
   subscribeChatEvents: (listener: (event: ChatEvent) => void) => Unsubscribe,
   now: () => string,
@@ -528,6 +605,10 @@ function isEventId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
 }
 
+/**
+ * `canopy_gateway_turn_failed` from a chat event, or `null` when malformed or
+ * contradictory, so no caller ever renders a delivery claim it can't back.
+ */
 export function decodeGatewayTurnFailure(
   data: unknown,
 ): GatewayTurnFailure | null {

@@ -6,16 +6,15 @@ import {
 } from '@canopy/execution-engine/node/pipelines/executor/child-pipeline-resolver';
 import { getStoredPipelineBySource } from '@canopy/execution-engine/pipelines/store-read';
 import type { ChatTabPluginSelections } from '../types';
-import type { McpServerRef } from '@canopy/protocol/mcp-servers';
 import type { ShareablePluginRef } from '@canopy/execution-engine/plugin-refs';
 import type {
   PipelinePreferenceLocator,
   ResolvedPipelinePluginCollectionSnapshot,
 } from '@canopy/execution-engine/types/pipeline';
 
+/** References, not owner claims. Only a host with inventory access can resolve these. */
 export interface BackgroundCapabilities {
   selections?: ChatTabPluginSelections;
-  selectionPicks?: readonly McpServerRef[];
   plugins?: readonly ShareablePluginRef[];
   model?: string;
   pipeline?: Pick<
@@ -23,7 +22,9 @@ export interface BackgroundCapabilities {
     'plugin_collections' | 'model_aliases' | 'dependencies'
   >;
   location?: PipelineContextLocation;
+  /** A local automation installed from a team/org share; resolved via its receipt. */
   installedAutomation?: { id: string };
+  /** Replay resolves the share's current owner before authorizing saved context. */
   sharedPipeline?: { remoteId: string };
 }
 
@@ -44,6 +45,7 @@ export type PipelineContextLocation = Omit<
   pipelinePreferenceLocator?: PipelinePreferenceLocator;
   pluginCollectionPreferences?: Record<string, unknown>;
   modelAliasPreferences?: Record<string, unknown>;
+  /** Replay preferences are the saved execution values, not current editor defaults. */
   preferencesResolved?: boolean;
   resolvedPluginCollections?: Record<
     string,
@@ -89,6 +91,7 @@ function isBundledAction(uses: unknown, bundledActionsDir?: string): boolean {
   }
 }
 
+/** Bundled action manifests are system-owned; other references remain unknown. */
 export function pipelineContextResources(
   pipeline: Pick<
     Pipeline,
@@ -165,6 +168,7 @@ export function pipelineContextResources(
   return resources;
 }
 
+/** Only caller-authored definitions, never stored/shared inventory or references. */
 export function localPipelineContextResources(
   pipeline: Pick<
     Pipeline,
@@ -179,6 +183,7 @@ export function localPipelineContextResources(
   );
 }
 
+/** Resolve and authorize each child using the same host policy and trusted binding. */
 export async function authorizePipelineContextResources(
   resources: readonly PipelineContextResource[],
   decide: (
@@ -254,6 +259,7 @@ export async function authorizePipelineContextResources(
   return { allow: true };
 }
 
+/** The CLI has no flag service: calling this helper requires explicit --context. */
 export async function decideCliExecutionContext(
   value: string,
   pipeline: Pick<
@@ -294,10 +300,18 @@ export {
   type BackgroundExecutionDeniedMessageOptions,
 } from '@canopy/execution-engine/lib/automation-context-copy';
 
+/** A verification that could not complete; the activity stays enabled. */
 export function backgroundExecutionUnavailableMessage(): string {
   return "Couldn't verify access to this activity's resources. It'll try again on the next run.";
 }
 
+/**
+ * CAN-10131: whether saving a schedule that stays off, and isn't being run
+ * now, goes ahead despite `decision`, the check's first refusal. Only a
+ * missing dependency does: a schedule saved off never runs, and turning it on
+ * or running it checks again in full. Any other first refusal (access,
+ * provenance, context, catalog) still blocks the save.
+ */
 export function savingOffIgnoresRefusal(
   decision: ResourceContextDecision,
 ): boolean {

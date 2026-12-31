@@ -62,32 +62,49 @@ export function isAdvisorCatalogAction(
 
 export type MarketplaceProvider = 'claude' | 'codex';
 
+/** How a marketplace refresh through the core ended, read from its source. */
 export type RefreshWait =
   | { state: 'succeeded' }
   | { state: 'failed'; errorCode: string | null }
   | { state: 'timed_out' };
 
+/** The main owners App Advisor's catalog actions use (CAN-6002). */
 export interface AdvisorCatalogActionHost {
   listAgents(): Promise<AgentModelDefinition[]>;
   getAgent(id: string): Promise<AgentModelDefinition | null>;
+  /** The window's agent save, with its validation and change notice. */
   saveAgent(request: SaveAgentModelRequest): Promise<AgentModelDefinition>;
+  /** The window's agent delete: the store refuses what it refuses for the window. */
   deleteAgent(id: string): Promise<boolean>;
   listCollections(): Promise<CollectionIndexEntry[]>;
   getCollection(id: string): Promise<CollectionConfig | null>;
   saveCollection(
     collection: Partial<CollectionConfig> & { name: string },
   ): Promise<CollectionConfig>;
+  /** The window's collection delete. */
   deleteCollection(id: string): Promise<void>;
+  /** The window's marketplace projection. */
   loadMarketplaces(): Promise<MarketplaceInfo[]>;
+  /** Whether the row is built in or curated, which keep their direct paths. */
   isManagedMarketplace(id: string): boolean;
+  /** The marketplace sources core.catalog.source.* serves, disabled ones included. */
   coreSourceIds(): Promise<ReadonlySet<string>>;
+  /** core.catalog.source.refresh for one source; answers its operation id. */
   refreshThroughCore(sourceId: string): Promise<string>;
+  /** Waits, within its bound, for the source's refresh by that operation to end. */
   awaitRefresh(operationId: string): Promise<RefreshWait>;
+  /**
+   * Asks a person in this chat to confirm removing the marketplace. Only a
+   * person's answer confirms: no one to ask, a dismissal or an agent's answer
+   * never does.
+   */
   confirmMarketplaceRemoval(marketplace: {
     id: string;
     name: string;
   }): Promise<'confirmed' | 'declined' | 'no_person'>;
+  /** The direct update the window and the Portal use for a built-in or curated row. */
   refreshDirect(sourceId: string): Promise<MarketplaceInfo>;
+  /** core.catalog.source.delete. */
   removeThroughCore(
     sourceId: string,
     providers: readonly MarketplaceProvider[],
@@ -102,13 +119,18 @@ export interface AdvisorCatalogActionHost {
     }>
   >;
   listSkillSuggestions(): Promise<SkillSuggestion[]>;
+  /** The work owner the window's sidebar scopes to. */
   activeOwner(): WorkOwner | undefined;
+  /** The global plugin defaults and their core.catalog.selection revision. */
   readGlobalSelections(): Promise<{
     selections: ChatTabPluginSelections;
     revision: number;
   }>;
+  /** Each catalog entry's availability, unavailable entries included. */
   catalogAvailability(): Promise<ReadonlyMap<string, string>>;
+  /** The entry ids of plugins installed for at least one provider. */
   installedPluginEntryIds(): Promise<ReadonlySet<string>>;
+  /** core.catalog.selection.update of the global defaults, checked against the revision. */
   replaceGlobalSelections(
     entryIds: readonly string[],
     expectedRevision: number,
@@ -279,6 +301,8 @@ async function run(
     }
     case 'plugins.refresh_marketplace': {
       const id = action.marketplaceId;
+      // A source the core does not serve (built-in, curated, or a native
+      // Codex marketplace) keeps the window's direct refresh.
       if (
         host.isManagedMarketplace(id) ||
         !(await host.coreSourceIds()).has(id)
@@ -311,6 +335,7 @@ async function run(
         action.providers && action.providers.length > 0
           ? action.providers
           : undefined;
+      // Built-in and curated rows stay refused, before any question or write.
       if (host.isManagedMarketplace(id))
         return {
           ok: false,
@@ -332,6 +357,8 @@ async function run(
               'This marketplace is not one the plugin catalog can remove. Remove it from the Plugins page.',
           },
         };
+      // Removing a source takes its installed plugins away: only a person's
+      // confirmation lets it go ahead (CAN-6002).
       const confirmed = await host.confirmMarketplaceRemoval({
         id,
         name: row.name,
@@ -390,6 +417,8 @@ async function run(
     }
     case 'skill_suggestions.list': {
       const all = await host.listSkillSuggestions();
+      // Partitions are never mixed: only the active owner's non-private
+      // suggestions, and a count of the rest.
       const owner = host.activeOwner() ?? { kind: 'personal' };
       const visible = all.filter(
         (suggestion) =>
@@ -430,6 +459,8 @@ async function run(
     case 'preferences.set_global_plugin_selections': {
       const normalized = normalizePluginSelections(action.selections);
       const entryIds = selectionEntryIds(normalized);
+      // A reference normalization would drop is refused, never silently
+      // turned into a smaller set that replaces the defaults.
       const kept = new Set(entryIds);
       const malformed = selectionEntryIds(action.selections).filter(
         (id) => !kept.has(id),
@@ -442,6 +473,8 @@ async function run(
             message: `Not a valid reference: ${malformed.join(', ')}.`,
           },
         };
+      // core.catalog.selection.update writes entry ids only, so a change to
+      // MCP sign-in preferences is refused rather than dropped.
       const before = await host.readGlobalSelections();
       if (
         action.selections.mcpHttpAuthPreferences !== undefined &&
@@ -456,6 +489,8 @@ async function run(
               'MCP login preferences cannot be changed here. Leave them out, or change them in Settings.',
           },
         };
+      // Only what is installed and usable now: no install, fetch or sign-in
+      // is started, and one unknown item refuses the whole set.
       const [availability, installedPlugins] = await Promise.all([
         host.catalogAvailability(),
         host.installedPluginEntryIds(),
@@ -463,19 +498,17 @@ async function run(
       const plugins = new Set(
         selectionEntryIds({ pluginRefs: normalized.pluginRefs }),
       );
-      const alreadySaved = new Set(selectionEntryIds(before.selections));
       const refused = entryIds.filter(
         (id) =>
-          !alreadySaved.has(id) &&
-          (availability.get(id) !== 'available' ||
-            (plugins.has(id) && !installedPlugins.has(id))),
+          availability.get(id) !== 'available' ||
+          (plugins.has(id) && !installedPlugins.has(id)),
       );
       if (refused.length > 0)
         return {
           ok: false,
           error: {
             code: 'invalid_target',
-            message: `Only installed, available items can be added to the global defaults. Not available: ${refused.join(', ')}.`,
+            message: `Only installed, available items can be global defaults. Not available: ${refused.join(', ')}.`,
           },
         };
       const outcome = await host.replaceGlobalSelections(
@@ -512,6 +545,13 @@ function toAdvisorJsonRecord(value: object): Record<string, AppAdvisorJson> {
     : {};
 }
 
+/**
+ * App Advisor's catalog actions in Electron main (CAN-6002): agents and
+ * collections on the stores the window's IPC handlers use, refusing what
+ * they refuse; marketplace writes through core.catalog.source.*, with built-in
+ * and curated rows on their direct paths; marketplace reads from the window's
+ * own projection.
+ */
 export async function dispatchAdvisorCatalogAction(
   action: AdvisorCatalogAction,
   host: AdvisorCatalogActionHost,

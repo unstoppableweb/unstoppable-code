@@ -56,6 +56,7 @@ export interface GitHubJobResolution {
 }
 
 export class GitHubWorkflowRunResolutionError extends Error {
+  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare readonly cause: unknown;
 
   constructor(
@@ -235,6 +236,7 @@ function parseUrlReference(
   return failure('invalid_reference', INVALID_REFERENCE_MESSAGE);
 }
 
+/** Parse one scalar/URL reference without making any GitHub request. */
 export function parseGitHubWorkflowRunReference(
   reference: GitHubWorkflowRunReference,
 ): ParseGitHubWorkflowRunReferenceResult {
@@ -426,6 +428,7 @@ export function prepareGitHubWorkflowRunTargets(options: {
   return { ok: true, references };
 }
 
+/** Resolve a prepared job reference to its containing workflow run. */
 export async function resolveGitHubWorkflowRunReference(
   reference: PreparedGitHubWorkflowRunReference,
   resolveJob: (input: {
@@ -479,6 +482,7 @@ export async function resolveGitHubWorkflowRunReference(
   };
 }
 
+/** Pure-validate every item, then resolve job references in original item order. */
 export async function normalizeGitHubWorkflowRunTargets(options: {
   items: readonly GitHubWorkflowRunInput[];
   repository?: unknown;

@@ -32,12 +32,19 @@ export {
   type SharedRunCommentWrite,
 } from './actions';
 
+/** The chat whose shared run the comments are on: always the calling chat. */
 export interface SharedRunCommentChat {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
+/**
+ * The backend the `shared_run.comment.*` actions run on: the
+ * `core.publication.comment.*` operations, as the signed-in person. A write
+ * passes the calling chat's approval check first; one it doesn't pass throws
+ * an `AgentPortError` and sends nothing.
+ */
 export interface AgentSharedRunCommentsPort<H> {
   list(
     chat: SharedRunCommentChat,
@@ -51,6 +58,11 @@ export interface AgentSharedRunCommentsPort<H> {
   ): Promise<PublicationCommentMutationResult>;
 }
 
+/**
+ * `shared_run.comment.*`: the comment threads on the calling chat's shared
+ * run. The core keys each write by this tool call's key, so a retried call
+ * answers the first call's result without posting again.
+ */
 export function createSharedRunCommentsActionFamily<H>(options: {
   port: AgentSharedRunCommentsPort<H>;
 }): AgentActionFamily<H> {
@@ -78,6 +90,7 @@ export function createSharedRunCommentsActionFamily<H>(options: {
                 writeKey(action, call),
                 call,
               );
+        // A list may name one thread; a write's result keeps the one it wrote.
         const bounded =
           action.type === 'shared_run.comment.list'
             ? action.threadId === undefined
@@ -89,6 +102,9 @@ export function createSharedRunCommentsActionFamily<H>(options: {
                   ? createdThread(result.comments, action.body)
                   : action.threadId,
               );
+        // Comments, their anchors (the message id is the hosted service's
+        // opaque id) and previews, and their authors' names and avatars are
+        // what people wrote, from the hosted service.
         return agentActionResult(call, action.type, bounded, [
           'body',
           'anchorText',
@@ -103,6 +119,7 @@ export function createSharedRunCommentsActionFamily<H>(options: {
   });
 }
 
+/** The most characters of comment threads one result carries. */
 export const SHARED_RUN_COMMENT_RESULT_BUDGET = 100_000;
 
 type CommentResult =
@@ -120,6 +137,7 @@ const stub = (
   commentCount: thread.comments.length,
 });
 
+/** The thread with only its newest comments that fit `budget` characters. */
 function newestComments(
   thread: CommentThread,
   budget: number,
@@ -127,6 +145,7 @@ function newestComments(
   let left = budget - size({ ...thread, comments: [] });
   const comments: CommentThread['comments'] = [];
   for (const comment of [...thread.comments].reverse()) {
+    // A kept comment after the first also costs the comma before it.
     const cost = size(comment) + (comments.length > 0 ? 1 : 0);
     if (cost > left) break;
     left -= cost;
@@ -138,6 +157,11 @@ function newestComments(
   };
 }
 
+// shortcut: two creates with the same body pick the newer thread, since the core's result carries no created thread id; return it from the core if that matters.
+/**
+ * The thread a create made: the newest one its body starts. A replay re-reads
+ * the run, so newer threads may have come since.
+ */
 function createdThread(
   state: SharedRunCommentState | null,
   body: string,
@@ -147,6 +171,16 @@ function createdThread(
     .find((thread) => thread.comments[0]?.body === body)?.id;
 }
 
+/**
+ * The result within the budget: a run may hold 1,000 threads of 500
+ * comments, far more than one tool result should. A write's own thread
+ * always comes back with at least its newest comment, trimmed to its newest
+ * comments when it alone is too big (`omittedCommentCount`); the other
+ * threads fill the rest newest first and keep their order. Each one left out
+ * stays in `omittedThreads` as its id, status and comment count, so a list
+ * by `threadId` can read it, oldest first dropped from that list when even
+ * the summaries don't fit (`omittedThreadCount`).
+ */
 function withinBudget(result: CommentResult, keep?: string): AgentJson {
   const state: SharedRunCommentState | null = result.comments;
   if (!state) return { ...result };
@@ -156,6 +190,7 @@ function withinBudget(result: CommentResult, keep?: string): AgentJson {
   const unlisted = new Set<string>();
   let omittedCommentCount = 0;
   const written = state.commentThreads.find((thread) => thread.id === keep);
+  // Room for the written thread's newest comment comes before the summaries.
   const floor = written
     ? size({ ...written, comments: written.comments.slice(-1) }) -
       size(stub(written))
@@ -163,6 +198,7 @@ function withinBudget(result: CommentResult, keep?: string): AgentJson {
   for (const thread of state.commentThreads) {
     if (room >= floor) break;
     if (thread === written) continue;
+    // Each summary dropped also frees the comma before or after it.
     room += size(stub(thread)) + 1;
     unlisted.add(thread.id);
   }
@@ -197,6 +233,11 @@ function withinBudget(result: CommentResult, keep?: string): AgentJson {
   };
 }
 
+/**
+ * Only the named thread (none when the run has no such thread), keeping its
+ * newest comments that fit; `omittedCommentCount` says how many older ones
+ * did not.
+ */
 function oneThread(result: CommentResult, threadId: string): AgentJson {
   const state: SharedRunCommentState | null = result.comments;
   if (!state) return { ...result };
@@ -210,10 +251,19 @@ function oneThread(result: CommentResult, threadId: string): AgentJson {
   };
 }
 
+/**
+ * The tool call's replay key plus the write's fingerprint, as
+ * `pull_request.review.publish` keys a publication: a tool-use id that
+ * repeats across connections must never make a different comment replay an
+ * earlier one instead of posting.
+ */
 function writeKey<H>(
   action: SharedRunCommentWrite,
   call: AgentActionCall<H>,
 ): string {
+  // The provider's own tool-use id names one call in every turn, so a retry
+  // after the turn ends keeps its key. A transport stand-in can repeat on a
+  // later turn of the same route, so the turn keeps those writes apart.
   const keyed = call.toolUseIdStable ? { ...call, turnKey: 'any-turn' } : call;
   return `${agentActionIdempotencyKey(action.type, keyed, action)}:${agentActionFingerprint(action)}`;
 }

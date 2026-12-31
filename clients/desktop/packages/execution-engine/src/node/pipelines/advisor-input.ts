@@ -7,24 +7,44 @@ import type {
   PipelineAdvisorReport,
 } from '@canopy/execution-engine/types/pipeline';
 
+/**
+ * Workflow Advisor input bounds (CAN-10327). The advisor gets one bounded,
+ * redacted digest of the run instead of reading the execution directory with
+ * tools: a run's state file alone can exceed a small model's context window.
+ *
+ * Token counts here are estimates at 2.5 UTF-8 bytes per token. That
+ * overcounts English and JSON and roughly matches CJK, where each character
+ * takes three bytes and about one token, so a digest that fits the estimate
+ * fits the model.
+ */
 const BYTES_PER_TOKEN = 2.5;
+/** Characters the digest is first built to; a multibyte-heavy run is refit. */
 const CHARS_PER_TOKEN = 2.5;
+/** Most digest tokens a turn sends, whatever the model's window. */
 export const PIPELINE_ADVISOR_MAX_DIGEST_TOKENS = 24_000;
+/** Fewest digest tokens worth sending; a smaller budget fails the turn. */
 export const PIPELINE_ADVISOR_MIN_DIGEST_TOKENS = 2_000;
+/** Window assumed when the model's window is unknown, such as a custom model. */
 export const PIPELINE_ADVISOR_FALLBACK_CONTEXT_WINDOW = 32_000;
+/** Harness instructions and structured-output plumbing around our prompt. */
 const HARNESS_OVERHEAD_TOKENS = 12_000;
+/** Room left for the reply, thinking included, as a share of the window. */
 const OUTPUT_RESERVE_SHARE = 0.25;
 const MAX_OUTPUT_RESERVE_TOKENS = 32_000;
+/** Margin for estimate error. */
 const SAFETY_SHARE = 0.1;
 
 const MAX_ERROR_CHARS = 600;
 const MAX_SUMMARY_CHARS = 800;
 const MAX_JOB_BLOCK_CHARS = 4_000;
+/** Smallest cut-down job block worth sending. */
 const MIN_PARTIAL_JOB_CHARS = 120;
 const MAX_LOG_TAIL_CHARS = 6_000;
 const MAX_LOG_TAILS = 8;
+/** Extra log read before the cut, so a secret straddling it is still seen whole. */
 const LOG_REDACTION_LOOKBACK_CHARS = 4_000;
 const MAX_DIGEST_FITS = 3;
+/** Share of the digest budget the job list may use before log tails. */
 const JOB_SECTION_SHARE = 0.6;
 
 export function estimatePipelineAdvisorTokens(text: string): number {
@@ -49,6 +69,11 @@ export class PipelineAdvisorContextTooSmallError extends Error {
   }
 }
 
+/**
+ * The digest budget for one turn: the model's window less the instructions,
+ * the reply reserve and a safety margin, capped so a large window does not
+ * buy a larger bill.
+ */
 export function resolvePipelineAdvisorInputBudget(args: {
   readonly contextWindow: number | undefined;
   readonly instructions: string;
@@ -82,12 +107,18 @@ export function resolvePipelineAdvisorInputBudget(args: {
   };
 }
 
+export type PipelineAdvisorLogTailReader = (
+  filePath: string,
+  maxChars: number,
+) => Promise<string | null>;
+
 export interface BuildPipelineAdvisorDigestArgs {
   readonly state: ExecutionState;
   readonly executionDataDir: string;
   readonly digestTokens: number;
   readonly previousReport?: PipelineAdvisorReport;
   readonly now?: Date;
+  readonly readLogTail?: PipelineAdvisorLogTailReader;
 }
 
 export interface PipelineAdvisorDigest {
@@ -114,11 +145,20 @@ const JOB_STATUS_PRIORITY: Readonly<Record<JobResult['status'], number>> = {
   skipped: 6,
 };
 
+/**
+ * A text digest of one run that fits `digestTokens`: run facts, job and step
+ * statuses with timings and errors (failed and active jobs first), then the
+ * tails of failed and running step logs. The whole digest is redacted, and
+ * step outputs, environment and inputs are left out. What does not fit is
+ * counted, not sent.
+ */
 export async function buildPipelineAdvisorDigest(
   args: BuildPipelineAdvisorDigestArgs,
 ): Promise<PipelineAdvisorDigest> {
   let budgetChars = Math.floor(args.digestTokens * CHARS_PER_TOKEN);
   let digest = await assembleDigest(args, budgetChars);
+  // Multibyte text (CJK, emoji) costs more tokens per character: shrink the
+  // character budget until the byte estimate fits.
   for (
     let fit = 1;
     fit < MAX_DIGEST_FITS && digest.estimatedTokens > args.digestTokens;
@@ -130,6 +170,7 @@ export async function buildPipelineAdvisorDigest(
     digest = await assembleDigest(args, budgetChars);
   }
   if (digest.estimatedTokens > args.digestTokens) {
+    // Keep the omission note: clip the body to what the note leaves.
     const body = digest.text.slice(0, digest.text.length - digest.note.length);
     const text = `${clipToTokens(
       body,
@@ -148,6 +189,7 @@ async function assembleDigest(
   args: BuildPipelineAdvisorDigestArgs,
   budgetChars: number,
 ): Promise<PipelineAdvisorDigest & { readonly note: string }> {
+  const readLogTail = args.readLogTail ?? readPipelineLogTail;
   const now = args.now ?? new Date();
   const { state } = args;
 
@@ -157,10 +199,13 @@ async function assembleDigest(
   );
   const parts: string[] = [header];
   let used = header.length;
+  // Reserve room for the closing omission note.
   const noteReserve = 300;
 
   const jobIds = orderedJobIds(state);
   const logSteps = logCandidates(state, jobIds);
+  // With no failed or running steps there are no log tails, so the job list
+  // may use the whole budget.
   const jobBudget = Math.max(
     0,
     Math.floor(
@@ -172,6 +217,9 @@ async function assembleDigest(
   let includedJobCount = 0;
   parts.push('\n## Jobs\n');
   used += '\n## Jobs\n'.length;
+  // Jobs go in priority order until the budget runs out: a block that does
+  // not fit is cut to the room left, and every job after it is counted, so a
+  // lower-priority job never takes the place of a failed one.
   for (const jobId of jobIds) {
     const room = jobBudget - jobChars;
     if (room < MIN_PARTIAL_JOB_CHARS) break;
@@ -211,12 +259,12 @@ async function assembleDigest(
       candidate.step.log_file,
     );
     const tail = logPath
-      ? await readPipelineLogTail(
-          logPath,
-          room + LOG_REDACTION_LOOKBACK_CHARS,
-        ).catch(() => null)
+      ? await readLogTail(logPath, room + LOG_REDACTION_LOOKBACK_CHARS).catch(
+          () => null,
+        )
       : null;
     if (!tail || !tail.trim()) continue;
+    // Redact before cutting, so the cut can't split a secret past its pattern.
     const redacted = clipStart(redactLogTail(stripAnsi(tail)), room);
     const block = `${includedLogCount === 0 ? logHeading : ''}${headingLine}${redacted}\n`;
     parts.push(block);
@@ -228,6 +276,8 @@ async function assembleDigest(
     (sum, count) => sum + count,
     0,
   );
+  // Counts and statuses only, so the note needs no redaction; it is added
+  // after the cut so the cut can't remove it.
   const note =
     omittedJobCount > 0 || omittedLogCount > 0
       ? clip(
@@ -241,6 +291,8 @@ async function assembleDigest(
         )
       : '';
 
+  // Names, ids and codes come from user YAML and runtime state, so the
+  // whole digest is redacted, not only errors and logs.
   const text = `${clip(redactSecrets(parts.join('')), budgetChars - note.length)}${note}`;
   return {
     text,
@@ -337,6 +389,7 @@ function buildJobBlock(state: ExecutionState, jobId: string): string {
   const usesByStep = new Map(
     (definition?.steps ?? []).map((item) => [item.id, item.uses]),
   );
+  // Steps needing attention lead, so a block cut to fit keeps the failure.
   const stepIds = Array.from(
     new Set([...usesByStep.keys(), ...Object.keys(job?.steps ?? {})]),
   ).sort(
@@ -411,6 +464,10 @@ function logCandidates(
   );
 }
 
+/**
+ * The step's recorded log, only when it lies inside the run's data directory
+ * both as named and after symlinks resolve.
+ */
 async function resolveLogPath(
   executionDataDir: string,
   logFile: string | undefined,
@@ -431,10 +488,12 @@ async function resolveLogPath(
     : undefined;
 }
 
+/** Reads at most the last `maxChars` bytes of a log file. */
 export async function readPipelineLogTail(
   filePath: string,
   maxChars: number,
 ): Promise<string | null> {
+  // Check before opening: opening a FIFO or device for reading can block.
   const info = await stat(filePath).catch(() => null);
   if (!info?.isFile()) return null;
   const handle = await open(filePath, 'r').catch(() => null);
@@ -459,7 +518,11 @@ export async function readPipelineLogTail(
     }
     const text = buffer.subarray(0, filled).toString('utf8');
     if (length < size) {
+      // Drop the first, likely partial, line when the read started mid-file,
+      // unless it is the whole window (one long line); then drop only the
+      // character the byte cut may have split.
       const newline = text.indexOf('\n');
+      // Keep the window when dropping the first line would leave little.
       return newline !== -1 && newline < text.length / 2
         ? text.slice(newline + 1)
         : text.replace(/^\uFFFD+/, '');
@@ -487,6 +550,10 @@ function oneLine(value: string | undefined): string {
   return (value ?? '').replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * Redacts a log tail, including a private key the read cut through: its END
+ * marker with no BEGIN, or a BEGIN with no END at the end of the file.
+ */
 function redactLogTail(value: string): string {
   let text = redactSecrets(value);
   const end = /-----END [A-Z ]*PRIVATE KEY-----/.exec(text);

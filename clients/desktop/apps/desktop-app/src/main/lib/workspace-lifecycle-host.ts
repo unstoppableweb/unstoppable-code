@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   CoreWorktreeCommandResultSchema,
   type CanopyWorkspaceScope,
@@ -78,6 +77,19 @@ import {
   type WorktreeCreationWorkspaceKind,
 } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 
+/*
+ * The desktop host behind the registered lifecycle commands: the creates
+ * (W7b-3, CAN-5551) and archive, workspace delete and archive restore
+ * (W7b-2a, CAN-5550), plus worktree Delete (W7b-2b, CAN-5575).
+ * An IPC projection's call runs the host request its
+ * projection carries, unchanged (`workspace-lifecycle-dispatch.ts`). Any
+ * other admitted caller is a wire call: it is addressed before any effect
+ * (and, keyed, before any reservation, RR5), its keyed receipts name its
+ * principal (A13), the host derives the owner (always personal: B7), the
+ * kind, the paths and the lifecycle, and it runs the same typed Electron
+ * boundaries. Nothing runs on the daemon.
+ */
+
 const WIRE_SOURCE = 'desktop_canopy_client';
 
 const INVALID: CoreLifecycleRefusalShape = {
@@ -134,11 +146,7 @@ const ARCHIVE_REFUSALS: Readonly<
   'not-found': NOT_FOUND,
   busy: INVALID_STATE_REFRESH,
   'source-unavailable': INVALID_STATE_REFRESH,
-  'checkout-shared': INVALID_STATE,
   'restore-finish-pending': { kind: 'unavailable', retry: 'same-key' },
-  'chats-not-saved': INVALID_STATE_REFRESH,
-  'payload-not-saved': INVALID_STATE_REFRESH,
-  'archive-restored': INVALID_STATE,
 };
 
 const DELETION_REFUSALS: Readonly<
@@ -151,11 +159,10 @@ const DELETION_REFUSALS: Readonly<
   'git-cleanup-pending': INVALID_STATE_REFRESH,
   'archive-recovery-unverified': INVALID_STATE,
   'source-unavailable': INVALID_STATE_REFRESH,
-  'checkout-shared': INVALID_STATE,
   'archive-in-progress': INVALID_STATE_REFRESH,
-  'repositories-unconfirmed': INVALID_STATE_REFRESH,
 };
 
+/** A boundary's own refusal, typed for the wire; others pass. */
 function wireRefusal(error: unknown): unknown {
   if (error instanceof WorkspaceCreationRefusedError)
     return new CoreLifecycleRefusedError(
@@ -164,6 +171,7 @@ function wireRefusal(error: unknown): unknown {
       WORKSPACE_REFUSALS[error.reason],
       error,
     );
+  // The shared table (CAN-10304), so the daemon's create answers alike.
   if (error instanceof WorktreeCreationRefusedError)
     return worktreeCreationWireRefusal(error);
   if (error instanceof WorktreeArchiveRefusedError)
@@ -180,6 +188,7 @@ function wireRefusal(error: unknown): unknown {
       DELETION_REFUSALS[error.reason],
       error,
     );
+  // Live delegates, close-blocking work and a running split hold it.
   if (error instanceof LiveDelegationsError || error instanceof SplitLockError)
     return refusal('busy', error.message, INVALID_STATE_REFRESH, error);
   return error;
@@ -193,6 +202,11 @@ async function asWireCall<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * The worktree's workspace kind, from the index, before the create: the kind
+ * is part of the create's fingerprint, so this runs ahead of the receipt
+ * lookup. Unknown, duplicated and Cowork workspaces are refused with no key.
+ */
 async function worktreeWorkspaceKind(
   workspaceId: string,
 ): Promise<WorktreeCreationWorkspaceKind> {
@@ -226,6 +240,11 @@ async function worktreeWorkspaceKind(
   return row.type;
 }
 
+/**
+ * An organization's shared multi-repo project admits no new work until its
+ * setup is ready; the boundary's own check throws untyped errors, so the wire
+ * runs it first (the boundary repeats it, also before the receipt lookup).
+ */
 async function admitSharedProject(workspaceId: string): Promise<void> {
   try {
     await assertSharedMultiRepoWorkReady(workspaceId);
@@ -239,7 +258,13 @@ async function admitSharedProject(workspaceId: string): Promise<void> {
   }
 }
 
-export function announceWorkspaceChange(workspaceId: string): void {
+/**
+ * Main's own canonical writes wake no file watcher and no IPC answer reaches
+ * the renderer, so a wire lifecycle change asks every window to reload projects.
+ * Best-effort: the change has committed, so a failed send never changes its
+ * answer.
+ */
+function announceWorkspaceChange(workspaceId: string): void {
   try {
     sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, { workspaceId });
   } catch (error) {
@@ -247,26 +272,7 @@ export function announceWorkspaceChange(workspaceId: string): void {
   }
 }
 
-interface UnannouncedCreate {
-  pending: boolean;
-  readonly checkoutStartCommits: Map<string, string>;
-}
-const unannounced = new AsyncLocalStorage<UnannouncedCreate>();
-
-export function withUnannouncedWorktreeCreate<T>(
-  run: () => Promise<T>,
-  checkoutStartCommits = new Map<string, string>(),
-): Promise<T> {
-  return unannounced.run({ pending: true, checkoutStartCommits }, run);
-}
-
-function takeUnannouncedCreate(): UnannouncedCreate | undefined {
-  const slot = unannounced.getStore();
-  if (!slot?.pending) return undefined;
-  slot.pending = false;
-  return slot;
-}
-
+/** Indexed code workspaces, once each, or a refusal the read would make. */
 async function indexedWorkspaceIds(): Promise<string[]> {
   const { entries, authority } = await getWorkspaceIndexRepository().read();
   if (authority === 'unreadable')
@@ -284,6 +290,7 @@ async function indexedWorkspaceIds(): Promise<string[]> {
   ];
 }
 
+/** RR5: the workspace is in the index exactly once. */
 async function admitWorkspace(workspaceId: string): Promise<void> {
   const { entries, authority } = await getWorkspaceIndexRepository().read();
   if (authority === 'unreadable')
@@ -313,6 +320,11 @@ const UNVERIFIED: W5RevisionEligibility = {
   reason: 'evidence-unavailable',
 };
 
+/**
+ * The worktree as `core.worktree.get` reads it for this scope, with its
+ * revision's eligibility: the same resolution, ambiguity refusal and
+ * withheld revisions (A4). Undefined when the read finds no such row.
+ */
 async function readWorktree(
   worktreeId: string,
   scope: CanopyWorkspaceScope | undefined,
@@ -358,6 +370,7 @@ async function readWorktree(
   }
 }
 
+/** A revision the read withholds for a reason other than having none. */
 function isWithheld(eligibility: W5RevisionEligibility): boolean {
   return (
     eligibility.status !== 'eligible' && eligibility.reason !== 'no-revision'
@@ -379,6 +392,10 @@ function revisionUnverified(
   );
 }
 
+/**
+ * DP-1: a worktree whose read has no revision is archived with `0`; any
+ * other withheld revision is refused, without naming the stored one.
+ */
 function admitRevision(
   eligibility: W5RevisionEligibility,
   message = "This worktree's revision can't be verified yet, so it wasn't archived.",
@@ -386,6 +403,10 @@ function admitRevision(
   if (isWithheld(eligibility)) throw revisionUnverified(eligibility, message);
 }
 
+/**
+ * The eligibility the matching read reports for a workspace's or its list's
+ * revision: `core.workspace.get`, or `core.worktree.list` scoped to it.
+ */
 async function readRevisionEligibility(
   resource:
     | { kind: 'workspace'; workspaceId: string }
@@ -436,6 +457,12 @@ function isRevisionConflict(error: unknown): boolean {
   );
 }
 
+/**
+ * DP-1's refusal for a keyed command's revision: a conflict against a
+ * revision the read withholds is one no refresh resolves, so it is refused
+ * `revision-unverified` instead. A conflict is a pre-effect refusal, so the
+ * key is already released.
+ */
 async function withVerifiableRevision<T>(
   resource: Parameters<typeof readRevisionEligibility>[0],
   message: string,
@@ -460,6 +487,7 @@ function resultUnavailable(): CoreLifecycleRefusedError {
   );
 }
 
+/** The command result of an archived worktree. */
 function archivedResult(
   worktree: Omit<CoreWorktree, 'state'>,
 ): CoreWorktreeCommandResult {
@@ -473,6 +501,7 @@ function archivedResult(
   return result.data;
 }
 
+/** The read projection of a retained container's worktree. */
 function retainedWorktree(
   manifest: ArchivedContainerManifest,
   worktree: WorktreeData,
@@ -487,6 +516,11 @@ function retainedWorktree(
   };
 }
 
+/**
+ * The workspaces a repeat may name, admitted as `core.worktree.get` admits
+ * its scope (A4): a scope the read refuses as not found names none, so its
+ * refusal is never turned into a repeat.
+ */
 async function repeatWorkspaceIds(
   worktreeId: string,
   scope: CanopyWorkspaceScope | undefined,
@@ -508,6 +542,7 @@ async function repeatWorkspaceIds(
   return owned;
 }
 
+/** The newest retained container of this incarnation of the worktree. */
 async function findRetainedWorktree(
   workspaceId: string,
   worktreeId: string,
@@ -519,6 +554,7 @@ async function findRetainedWorktree(
   } catch {
     return undefined;
   }
+  // Newest first: the latest archive of this incarnation.
   const manifest = manifests.find(
     (entry) =>
       entry.kind === 'worktree' &&
@@ -565,6 +601,10 @@ async function wasRemoved(
   );
 }
 
+/**
+ * A workspace whose journal or retained container a repeat would act on or
+ * answer from. A removal alone is only ever refused, so it names none.
+ */
 interface RepeatTarget {
   readonly workspaceId: string;
   readonly unfinished: boolean;
@@ -591,6 +631,12 @@ async function findRepeatTarget(
     : undefined;
 }
 
+/**
+ * An archive can publish its container and remove the row before a later
+ * cleanup step fails. The boundary owns that journal: it finishes the cleanup
+ * or refuses `recovery-required`, as an in-process retry does. Another
+ * incarnation's journal is left to its own repeat.
+ */
 async function resumeUnfinishedArchive(
   workspaceId: string,
   worktreeId: string,
@@ -616,6 +662,14 @@ async function resumeUnfinishedArchive(
   removeCachedWorktreeDiffStats(workspaceId, worktreeId);
 }
 
+/**
+ * B5 as amended by A6(a) (DP-2): a repeat answers the retained container's
+ * worktree once its archive's cleanup has finished. A worktree removed
+ * without retention has no name or branch left to project and is refused;
+ * one never archived is not found. RR5: the one target across journals and
+ * retained containers is resolved, and an ambiguous one refused, before any
+ * cleanup resumes.
+ */
 async function repeatArchive(
   worktreeId: string,
   workspaceIds: readonly string[],
@@ -660,6 +714,7 @@ async function repeatArchive(
     if (await wasRemoved(workspaceId, worktreeId, expectedCreatedAt))
       throw refusal(
         'removed-without-retention',
+        // Also after its archive was restored or discarded: none is kept.
         'This worktree was removed and no archive of it is kept.',
         NOT_FOUND,
       );
@@ -671,11 +726,13 @@ async function repeatArchive(
   });
 }
 
+/** Unscoped deletes include retained and removed incarnations in addressing. */
 async function resolveDeletedWorktreeWorkspace(
   worktreeId: string,
   scope: CanopyWorkspaceScope | undefined,
   expectedCreatedAt: string | undefined,
 ): Promise<string> {
+  // The read and repeat search run only for a new key, after receipt lookup.
   if (scope?.workspaceId !== undefined) return scope.workspaceId;
   const read = await readWorktree(worktreeId, scope);
   if (read) return read.projection.workspaceId;
@@ -698,6 +755,7 @@ async function resolveDeletedWorktreeWorkspace(
   return workspaceId;
 }
 
+/** New-key admission only: repeats never resume an unkeyed archive here. */
 async function admitWorktreeDelete(
   workspaceId: string,
   input: Parameters<CoreWorkspaceLifecycleHost['deleteWorktree']>[0],
@@ -721,8 +779,11 @@ async function admitWorktreeDelete(
       read.eligibility,
       "This worktree's revision can't be verified yet, so it wasn't deleted.",
     );
+    // Pin the incarnation across reservation and lifecycle admission, even
+    // when the wire caller supplied only its logical ID.
     return read.projection.createdAt;
   }
+  // Reuse the read's scope admission for missing rows too (A4).
   if (
     !(await repeatWorkspaceIds(input.worktreeId, input.scope)).includes(
       workspaceId,
@@ -765,6 +826,7 @@ async function admitArchive(
       ...INVALID_STATE,
       code: 'expired',
     });
+  // A work entry restores into the Cowork registry, which no wire read serves.
   if (manifest.kind !== 'worktree')
     throw refusal(
       'work-entry-archive',
@@ -822,7 +884,6 @@ export const desktopWorkspaceLifecycleHost: CoreWorkspaceLifecycleHost = {
   async createWorktree(request, call): Promise<CoreWorktreeCreated> {
     const projection = takeWorkspaceLifecycleProjection('core.worktree.create');
     if (projection) return answerWorkspaceLifecycleProjection(projection);
-    const quiet = takeUnannouncedCreate();
     if (request.kind === 'unserved') throw request.refusal;
     const { workspaceId } = request;
     try {
@@ -856,10 +917,12 @@ export const desktopWorkspaceLifecycleHost: CoreWorkspaceLifecycleHost = {
         onKeyedReplay: () => {
           replayed = true;
         },
+        // Git setup finishes before the answer; no setup script runs on the
+        // wire (as no teardown does, D-4(a)), and a root that needs repair
+        // is answered, never repaired.
         deferGitSetup: false,
         surfaceNeedsRepairInResponse: true,
         startPostCreateSetup: false,
-        ...(quiet && { checkoutStartCommits: quiet.checkoutStartCommits }),
       });
       if (!replayed)
         recordWorktreeCrudTelemetry({
@@ -867,7 +930,7 @@ export const desktopWorkspaceLifecycleHost: CoreWorkspaceLifecycleHost = {
           workspaceId,
           source: 'desktop_canopy_client',
         });
-      if (!quiet) announceWorkspaceChange(workspaceId);
+      announceWorkspaceChange(workspaceId);
       return outcome.status === 'created'
         ? {
             workspaceId,
@@ -900,6 +963,7 @@ export const desktopWorkspaceLifecycleHost: CoreWorkspaceLifecycleHost = {
       );
     const { projection } = read;
     const { workspaceId } = projection;
+    // The caller's incarnation was archived; a newer one is left alone.
     if (
       input.expectedCreatedAt !== undefined &&
       projection.createdAt !== input.expectedCreatedAt
@@ -918,6 +982,7 @@ export const desktopWorkspaceLifecycleHost: CoreWorkspaceLifecycleHost = {
       );
     admitRevision(read.eligibility);
     const result = archivedResult(projection);
+    // D-4(a): no teardown; an archive keeps a locked container (A5).
     await asWireCall(() =>
       archiveWorktree({
         workspaceId,
@@ -968,6 +1033,7 @@ export const desktopWorkspaceLifecycleHost: CoreWorkspaceLifecycleHost = {
               expectedCreatedAt,
             }),
             retainAsArchivedContainer: true,
+            deleteWithoutRetentionIfMissing: true,
           };
         },
       }),

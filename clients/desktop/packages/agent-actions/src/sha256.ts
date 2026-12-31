@@ -16,6 +16,11 @@ function rotr(value: number, bits: number): number {
   return (value >>> bits) | (value << (32 - bits));
 }
 
+/**
+ * SHA-256 of a string's UTF-8 bytes, as lowercase hex. Synchronous and
+ * dependency-free, so idempotency keys derive the same way in every host
+ * runtime (Electron main, Node, browsers) without async Web Crypto.
+ */
 export function sha256Hex(text: string): string {
   const bytes = new TextEncoder().encode(text);
   const bitLength = bytes.length * 8;

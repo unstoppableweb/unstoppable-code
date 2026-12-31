@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
@@ -13,6 +12,8 @@ import {
 
 const SENTINEL = '.pipeline-package-digest';
 const STAGING_PREFIX = '.staging-';
+// Far longer than any install takes, so an install still downloading in
+// another call keeps its staging directory.
 const STALE_STAGING_MS = 24 * 60 * 60 * 1000;
 
 async function exists(target: string): Promise<boolean> {
@@ -24,6 +25,7 @@ async function exists(target: string): Promise<boolean> {
   }
 }
 
+/** Removes staging directories that an install interrupted by an exit left. */
 async function sweepStaleStaging(packageRoot: string): Promise<void> {
   let names: string[];
   try {
@@ -39,54 +41,19 @@ async function sweepStaleStaging(packageRoot: string): Promise<void> {
       const stats = await fs.lstat(staging);
       if (stats.isDirectory() && stats.mtimeMs < cutoff)
         await fs.rm(staging, { recursive: true, force: true });
-    } catch {}
+    } catch {
+      // Best effort: the next install sweeps again.
+    }
   }
 }
 
 async function fsyncFile(filePath: string): Promise<void> {
+  // Windows requires write access for fsync; r+ preserves the written bytes.
   const handle = await fs.open(filePath, 'r+');
   try {
     await handle.sync();
   } finally {
     await handle.close();
-  }
-}
-
-class PackageDirectoryReader {
-  private readonly folders = new Set<string>();
-
-  constructor(private readonly root: string) {}
-
-  async read(...segments: readonly string[]): Promise<Buffer> {
-    let folder = this.root;
-    await this.requireFolder(folder);
-    for (const segment of segments.slice(0, -1)) {
-      folder = path.join(folder, segment);
-      await this.requireFolder(folder);
-    }
-    const file = path.join(this.root, ...segments);
-    if (!(await fs.lstat(file)).isFile())
-      throw new PipelinePackageInvalidError(
-        'Workflow package entry is not a regular file',
-      );
-    const handle = await fs.open(
-      file,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-    );
-    try {
-      return await handle.readFile();
-    } finally {
-      await handle.close();
-    }
-  }
-
-  private async requireFolder(folder: string): Promise<void> {
-    if (this.folders.has(folder)) return;
-    if (!(await fs.lstat(folder)).isDirectory())
-      throw new PipelinePackageInvalidError(
-        'Workflow package folder is not a real folder',
-      );
-    this.folders.add(folder);
   }
 }
 
@@ -96,19 +63,23 @@ async function validDestination(
 ): Promise<boolean> {
   try {
     return (
-      (await new PackageDirectoryReader(destination).read(SENTINEL)).toString(
-        'utf8',
-      ) === digest
+      (await fs.readFile(path.join(destination, SENTINEL), 'utf8')) === digest
     );
   } catch {
     return false;
   }
 }
 
+/**
+ * Package directories in use by an install that has not recorded them yet,
+ * and the queue each directory's publication and removal run through. Both
+ * are per process: Electron's single-instance lock keeps other writers out.
+ */
 const packageLeases = new Map<string, Set<symbol>>();
 const packageQueues = new Map<string, Promise<void>>();
 
 function packageDestination(packagesRoot: string, digest: string): string {
+  // CAN-9911: the one cache layout its readers resolve too.
   return path.resolve(packagesRoot, ...pipelinePackageCacheSegments(digest));
 }
 
@@ -135,6 +106,12 @@ export interface PipelinePackageLease {
   release(): void;
 }
 
+/**
+ * Keeps a package directory from being removed by another install's
+ * rollback until this install has recorded it (or given up). Take it before
+ * installing or verifying the package; release it once the install record is
+ * written or the install is rolled back.
+ */
 export function leasePipelinePackage(
   packagesRoot: string,
   digest: string,
@@ -153,6 +130,14 @@ export function leasePipelinePackage(
   };
 }
 
+/**
+ * A rollback's removal of the package directory it created at
+ * `destination` (as `onCreated` reported it). The directory stays when an
+ * install record names it (`isRecorded`) or another install holds a lease on
+ * it; the check and the removal run in the directory's queue, so no install
+ * verifies the directory while it is being removed. `lease` is the caller's
+ * own, which does not count. True when removed.
+ */
 export async function removePipelinePackageUnlessRetained(input: {
   destination: string;
   lease?: PipelinePackageLease;
@@ -163,6 +148,7 @@ export async function removePipelinePackageUnlessRetained(input: {
   const leased = (): boolean => (packageLeases.get(destination)?.size ?? 0) > 0;
   return withPackageQueue(destination, async () => {
     if (leased() || (await input.isRecorded())) return false;
+    // A lease taken while the record lookup ran also keeps it.
     if (leased()) return false;
     await fs.rm(destination, { recursive: true, force: true });
     return true;
@@ -277,6 +263,11 @@ async function installPackageDirectory(
   }
 }
 
+/**
+ * The verified manifest of a cached package directory, or null. It runs in
+ * the directory's queue, so it never verifies a directory a rollback is
+ * removing or an install is still publishing.
+ */
 export async function verifyCachedPipelinePackage(
   packagePath: string,
   digest: string,
@@ -292,9 +283,8 @@ async function verifyPackageDirectory(
 ): Promise<PipelinePackageManifestV1 | null> {
   if (!(await validDestination(packagePath, digest))) return null;
   try {
-    const files = new PackageDirectoryReader(packagePath);
     const manifest: unknown = JSON.parse(
-      (await files.read('manifest.json')).toString('utf8'),
+      await fs.readFile(path.join(packagePath, 'manifest.json'), 'utf8'),
     );
     assertValidPipelinePackage(manifest, digest);
     const verifiedHashes = new Set<string>();
@@ -302,7 +292,9 @@ async function verifyPackageDirectory(
       for (const tree of resource.trees) {
         for (const entry of tree.entries) {
           if (!verifiedHashes.has(entry.sha256)) {
-            const blob = await files.read('blobs', entry.sha256);
+            const blob = await fs.readFile(
+              path.join(packagePath, 'blobs', entry.sha256),
+            );
             if (
               blob.byteLength !== entry.size ||
               createHash('sha256').update(blob).digest('hex') !== entry.sha256
@@ -311,12 +303,15 @@ async function verifyPackageDirectory(
             }
             verifiedHashes.add(entry.sha256);
           }
-          const materialized = await files.read(
-            'materialized',
-            resource.id,
-            tree.provider,
-            tree.rootName,
-            ...entry.path.split('/'),
+          const materialized = await fs.readFile(
+            path.join(
+              packagePath,
+              'materialized',
+              resource.id,
+              tree.provider,
+              tree.rootName,
+              ...entry.path.split('/'),
+            ),
           );
           if (
             materialized.byteLength !== entry.size ||
@@ -331,75 +326,5 @@ async function verifyPackageDirectory(
     return manifest;
   } catch {
     return null;
-  }
-}
-
-export async function copyVerifiedPipelinePackage(input: {
-  source: string;
-  destination: string;
-  digest: string;
-  manifest: PipelinePackageManifestV1;
-}): Promise<void> {
-  const { source, destination, digest, manifest } = input;
-  assertValidPipelinePackage(manifest, digest);
-  await fs.mkdir(path.dirname(destination), { recursive: true });
-  await fs.mkdir(destination);
-  try {
-    await withPackageQueue(path.resolve(source), async () => {
-      const files = new PackageDirectoryReader(source);
-      const blobs = new Map<string, Buffer>();
-      await fs.mkdir(path.join(destination, 'blobs'));
-      for (const resource of manifest.resources) {
-        for (const tree of resource.trees) {
-          const treeRoot = path.join(
-            destination,
-            'materialized',
-            resource.id,
-            tree.provider,
-            tree.rootName,
-          );
-          for (const entry of tree.entries) {
-            let bytes = blobs.get(entry.sha256);
-            if (bytes === undefined) {
-              bytes = await files.read('blobs', entry.sha256);
-              if (
-                createHash('sha256').update(bytes).digest('hex') !==
-                entry.sha256
-              )
-                throw new PipelinePackageInvalidError(
-                  'Workflow package file failed verification',
-                );
-              blobs.set(entry.sha256, bytes);
-              await fs.writeFile(
-                path.join(destination, 'blobs', entry.sha256),
-                bytes,
-                { flag: 'wx', mode: 0o600 },
-              );
-            }
-            if (bytes.byteLength !== entry.size)
-              throw new PipelinePackageInvalidError(
-                'Workflow package file failed verification',
-              );
-            const target = path.join(treeRoot, ...entry.path.split('/'));
-            await fs.mkdir(path.dirname(target), { recursive: true });
-            const mode = entry.mode === 'execute' ? 0o700 : 0o600;
-            await fs.writeFile(target, bytes, { flag: 'wx', mode });
-            await fs.chmod(target, mode);
-          }
-        }
-      }
-    });
-    await fs.writeFile(
-      path.join(destination, 'manifest.json'),
-      JSON.stringify(manifest),
-      { encoding: 'utf8', flag: 'wx' },
-    );
-    await fs.writeFile(path.join(destination, SENTINEL), digest, {
-      encoding: 'utf8',
-      flag: 'wx',
-    });
-  } catch (error) {
-    await fs.rm(destination, { recursive: true, force: true });
-    throw error;
   }
 }

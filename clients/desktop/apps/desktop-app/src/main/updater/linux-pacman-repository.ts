@@ -15,6 +15,7 @@ export interface PacmanRepositoryQuery {
   keyringFiles: { key: string; trusted: string; revoked: string };
   signal: AbortSignal;
   fetchImpl?: typeof fetch;
+  now?: () => Date;
 }
 
 export type PacmanRepositoryFailure =
@@ -51,7 +52,10 @@ export type PacmanRepositoryResult =
   | { kind: 'unusable'; reason: PacmanRepositoryFailure; detail?: string };
 
 type Unusable = Extract<PacmanRepositoryResult, { kind: 'unusable' }>;
-const unusable = (reason: PacmanRepositoryFailure, detail?: string): Unusable =>
+const unusable = (
+  reason: PacmanRepositoryFailure,
+  detail?: string,
+): Unusable =>
   detail === undefined
     ? { kind: 'unusable', reason }
     : { kind: 'unusable', reason, detail };
@@ -181,11 +185,11 @@ function parseDatabase(
   tar: Uint8Array,
   query: PacmanRepositoryQuery,
 ): PacmanRepositoryResult {
-  const descs = readPacmanDbTar(tar);
-  if (!descs) return unusable('database-malformed');
+  const archive = readPacmanDbTar(tar);
+  if (!archive) return unusable('database-malformed');
   let selected: { version: string; pkgver: string; pkgrel: string } | null =
     null;
-  for (const [dir, text] of descs) {
+  for (const [dir, text] of archive.descs) {
     const fields = parsePacmanDescStrict(text);
     if (!fields) return unusable('database-malformed');
     const filename = fields.get('%FILENAME%');
@@ -232,6 +236,7 @@ async function waitForRetry(signal: AbortSignal): Promise<boolean> {
   });
 }
 
+/** Read the documented HTTPS origin afresh on every invocation. Never write pacman state. */
 export async function readPacmanRepository(
   query: PacmanRepositoryQuery,
 ): Promise<PacmanRepositoryResult> {
@@ -259,7 +264,7 @@ export async function readPacmanRepository(
         pair.db,
         pair.sig,
         query.keyringFiles,
-        new Date(),
+        query.now ? query.now() : new Date(),
       );
       if (query.signal.aborted) return unusable('aborted');
       if (verified.kind === 'unusable') {

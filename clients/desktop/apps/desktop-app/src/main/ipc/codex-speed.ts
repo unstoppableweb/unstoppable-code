@@ -16,7 +16,6 @@ import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-sp
 import { isCodexSpeedReadRouteRequest } from '@canopy/desktop-shared/lib/codex-speed-route';
 import { readCodexSpeedRouteFacts } from '@canopy/core-runtime/node/agent/providers/codex';
 import { registerAccountProxyCodexSpeedCatalog } from '../account-proxy/codex-speed-catalog';
-import { withMainHostedChatReads } from '../lib/chat-tabs-reader';
 import { validateId } from '../lib/validation';
 import {
   readSelectorCatalog,
@@ -123,13 +122,16 @@ function pageFor(sender: WebContents): CodexSpeedPage {
 }
 
 export function registerCodexSpeedHandlers(): void {
+  // Admission and selectors read the proxy route's own Codex catalog.
   registerAccountProxyCodexSpeedCatalog();
+  // Re-registration (hot reload, tests) must never broadcast twice.
   const previousBroadcast = disposeCatalogBroadcast;
   disposeCatalogBroadcast = null;
   previousBroadcast?.();
   disposeCatalogBroadcast = subscribeCodexSpeedCatalog((catalog): void => {
     sendToAllWindows(IPC_CHANNELS.codexSpeedChanged, catalog);
   });
+  // Account-only Codex models follow the same catalog (CAN-4716).
   registerCodexAccountModelRegistrySync();
 
   registerIpcHandler<[request: unknown], CodexSpeedRouteFacts>(
@@ -153,18 +155,14 @@ export function registerCodexSpeedHandlers(): void {
           ? {}
           : { modelSelection: request.modelSelection }),
       };
-      const read = (): Promise<CodexSpeedRouteFacts> =>
-        readCodexSpeedRouteFacts(parsed, (facts) =>
-          codexSpeedRoute.readRoute({
-            ...facts,
-            daemonChat:
-              context.kind === 'chat' &&
-              resolveChatMessagingRoute()() === 'daemon',
-          }),
-        );
-      return context.kind === 'chat'
-        ? withMainHostedChatReads(context, read)
-        : read();
+      return readCodexSpeedRouteFacts(parsed, (facts) =>
+        codexSpeedRoute.readRoute({
+          ...facts,
+          daemonChat:
+            context.kind === 'chat' &&
+            resolveChatMessagingRoute()() === 'daemon',
+        }),
+      );
     },
   );
 

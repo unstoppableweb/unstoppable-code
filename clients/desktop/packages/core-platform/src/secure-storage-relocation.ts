@@ -37,6 +37,11 @@ async function verifyTree(path: string): Promise<void> {
   }
 }
 
+/**
+ * Caller holds its startup exclusion and proves the daemon is not accepting.
+ * Internal migration supplies its transaction's cold proof through the same port.
+ * A single rename preserves ciphertext, inode permissions and every SQLite member.
+ */
 export async function relocateSecureStorage(options: {
   readonly historical: string;
   readonly dataRoot: string;
@@ -61,9 +66,11 @@ export async function relocateSecureStorage(options: {
     );
   await options.assertCold();
   await verifyTree(source);
+  // The cold probe and tree walk yield: do not adopt paths exchanged meanwhile.
   assertUnchangedDirectory(source, sourcePresent);
   assertUnchangedDirectory(root, rootPresent);
   assertUnchangedDirectory(destination, destinationPresent);
+  // Reject aliased parents even on a fresh installation, before mkdir.
   directory(dirname(root));
   try {
     if (!rootPresent) await mkdir(root, { mode: 0o700 });

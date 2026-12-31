@@ -17,6 +17,8 @@ const CONTEXT_FILE_NAME = 'feature-flags-context.json';
 const pendingKeysByPath = new Map<string, Promise<string>>();
 const keysCreatedThisLaunch = new Set<string>();
 
+// Retains the existing feature-flags context file shape for LaunchDarkly
+// back-compat even though this module only owns the anonymous install id.
 export interface StoredFeatureFlagContext {
   version: 1;
   anonymousKey: string;
@@ -53,6 +55,15 @@ async function writeStoredContext(
   await rename(tempPath, filePath);
 }
 
+/**
+ * Returns a stable, anonymous, per-install identifier persisted to
+ * `userData/feature-flags-context.json`. It is a random v4 UUID with no PII,
+ * used as the LaunchDarkly anonymous key. Deleting the file rotates it.
+ *
+ * Kept free of the heavier `account-targeting` transitive chain (brand,
+ * GitHub client, Canopy Cloud, Claude/Codex auth) so early-startup callers
+ * (feature flags) can reuse the key cheaply.
+ */
 async function resolveStableAnonymousKey(filePath: string): Promise<string> {
   try {
     const parsed: unknown = JSON.parse(await readFile(filePath, 'utf8'));
@@ -63,7 +74,9 @@ async function resolveStableAnonymousKey(filePath: string): Promise<string> {
     ) {
       return parsed.anonymousKey;
     }
-  } catch {}
+  } catch {
+    // Missing or invalid files are repaired below.
+  }
 
   const anonymousKey = randomUUID();
   await writeStoredContext(filePath, {
@@ -95,6 +108,9 @@ export async function getStableAnonymousKey(): Promise<string> {
   return pendingKey;
 }
 
+/** Independent product-analytics identity; never shared with LaunchDarkly.
+ * Main is the sole writer, including concurrent requests from app windows.
+ * Deleting posthog-context.json rotates it on the next app launch. */
 export async function getStablePostHogAnonymousKey(): Promise<string> {
   const filePath = posthogContextFilePath();
   let pendingKey = pendingKeysByPath.get(filePath);
@@ -112,6 +128,13 @@ function posthogContextFilePath(): string {
   return path.join(electronApp.getPath('userData'), 'posthog-context.json');
 }
 
+/**
+ * Classifies this launch for `desktop:app_start`. Only the launch that creates
+ * the PostHog identity is new to analytics. It is a reinstall when the Canopy
+ * data directory, which packaged builds keep outside `userData` and an
+ * uninstall leaves in place, already holds install data no plain boot can
+ * fabricate. The data directory is read only on that one launch.
+ */
 export async function getPostHogInstallLaunch(): Promise<PostHogInstallLaunch> {
   await getStablePostHogAnonymousKey();
   const isNewIdentity = keysCreatedThisLaunch.has(posthogContextFilePath());
@@ -140,6 +163,7 @@ export type PostHogShippingKind = 'commit' | 'pull_request' | 'merge';
 
 const contextWrites = new Map<string, Promise<unknown>>();
 
+/** Read without creating or repairing an identity, including before SDK startup. */
 export async function readPostHogIdentityKey(): Promise<string | undefined> {
   try {
     const filePath = posthogContextFilePath();
@@ -182,6 +206,7 @@ export interface PostHogInviteAcceptance {
   install_age_days?: number;
 }
 
+/** Same sole writer as provider/shipping claims; never initializes metadata. */
 export async function recordPostHogInviteAcceptance(
   expectedKey: string,
   now: number = Date.now(),
@@ -231,6 +256,7 @@ async function updatePostHogContext<T>(
   const write = previous
     .catch(() => undefined)
     .then(async (): Promise<T> => {
+      // Settle initialization if started, but never create or repair identity here.
       const cachedKey = await pendingKeysByPath.get(filePath);
       const parsed: unknown = JSON.parse(await readFile(filePath, 'utf8'));
       if (
@@ -243,6 +269,7 @@ async function updatePostHogContext<T>(
           'PostHog identity changed before milestone metadata could be saved.',
         );
       }
+      // The identity is validated here; each updater validates its own metadata.
       return update(filePath, {
         ...parsed,
         version: 1,
@@ -261,6 +288,7 @@ function isShippingMilestone(value: unknown): value is ShippingMilestone {
   return value === null || value === true || value === 'unknown';
 }
 
+/** Claim only an existing, valid identity; failed reads/writes leave history unknown. */
 export async function recordPostHogShippingMilestone(
   kind: PostHogShippingKind,
 ): Promise<boolean> {
@@ -298,6 +326,7 @@ export async function recordPostHogShippingMilestone(
   });
 }
 
+/** Same single writer and atomic file as the anonymous analytics identity. */
 export async function recordPostHogProviderConnection(
   provider: ConnectionProvider,
   atStartup: boolean,

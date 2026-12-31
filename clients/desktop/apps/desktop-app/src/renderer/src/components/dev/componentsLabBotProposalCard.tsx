@@ -13,6 +13,7 @@ import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
 const noop = (): void => undefined;
 
+/** A fixed clock, so every state on the sheet is the same on each visit. */
 const NOW_MS = Date.UTC(2026, 10, 10, 18);
 const LATER = new Date(NOW_MS + 60 * 60 * 1000).toISOString();
 const EARLIER = new Date(NOW_MS - 60 * 60 * 1000).toISOString();
@@ -45,6 +46,7 @@ const updateSource: BotProposalCardSource = {
   refusal: null,
 };
 
+// CAN-8925: the markdown Sergii's screenshot showed raw over five lines.
 const instructionsSource: BotProposalCardSource = {
   kind: 'instructions',
   state: 'open',
@@ -60,6 +62,7 @@ const instructionsSource: BotProposalCardSource = {
   refusal: null,
 };
 
+/** CAN-9953: a change applied without asking that can be taken back. */
 const appliedSource: BotProposalCardSource = {
   kind: 'update',
   state: 'accepted',
@@ -75,6 +78,7 @@ const appliedSource: BotProposalCardSource = {
   undo: 'available',
 };
 
+/** CAN-9969: the fields were saved and the pins were refused. */
 const halfAppliedSource: BotProposalCardSource = {
   ...updateSource,
   showInSidebar: undefined,
@@ -105,6 +109,7 @@ const LONG_NAME =
 const LONG_TEXT =
   'Reads the pull request, the linked ticket and the test notes, then lists what is checked, what is not, and what a person still has to confirm by hand before the change goes out.';
 
+/** One card, built through the real model builder and shown in a cell. */
 function Cell({
   label,
   source,
@@ -129,6 +134,7 @@ function Cell({
   );
 }
 
+/** CAN-9969: the card's buttons, answered as main answers them. */
 function HalfAppliedCell({
   label,
   undoError = null,
@@ -162,6 +168,7 @@ function HalfAppliedCell({
   );
 }
 
+/** CAN-9953: the same line for a routine change applied without asking. */
 function RoutineCell({
   label,
   change,
@@ -192,6 +199,7 @@ function RoutineCell({
   );
 }
 
+/** The Bot proposal card in each state its model can reach. */
 export function BotProposalCardSpecimen(): JSX.Element {
   const create = createSource;
   const update = updateSource;

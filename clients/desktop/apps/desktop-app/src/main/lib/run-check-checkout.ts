@@ -1,3 +1,10 @@
+/**
+ * CAN-10170 RC3 (Bot modes): the checkout a `RunCheck` call names, read from
+ * the workspace records in backend composition so the App Advisor tool does
+ * not read them directly. The target rule (R3, R6): a worktree registered in
+ * a Code project, and the git dir Canopy recorded for that repository. A Bot
+ * home, a Cowork project or an unknown worktree resolves to `null`.
+ */
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/desktop-shared/types';
@@ -12,6 +19,7 @@ import { resolveWorktreeRepoPath } from './worktree-repo-path';
 const realpathOrNull = (path: string): Promise<string | null> =>
   realpath(path).catch(() => null);
 
+/** The checkout and recorded git dir a call names, or null (R3). */
 export async function resolveRunCheckCheckout(input: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -39,6 +47,7 @@ export async function resolveRunCheckCheckout(input: {
       worktreeId: input.worktreeId,
       ...(repoId !== undefined ? { repoId } : {}),
     }),
+    // An unresolvable recorded dir never matches git's answer: untrusted.
     gitCommonDir: (await realpathOrNull(gitDir)) ?? gitDir,
   };
 }

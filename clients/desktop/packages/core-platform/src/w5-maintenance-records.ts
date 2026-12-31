@@ -1,9 +1,14 @@
 import type { PlatformProcessInspection } from '@canopy/core-runtime';
 
+// TRANSITIONAL (CAN-3797 W11): remove when the W5 rows move to `daemon` and the
+// legacy writers are deleted (CAN-3795 / CAN-3802).
+
+/** A process that may write W5 through a legacy host. */
 export type W5HostKind = 'electron' | 'cli' | 'create-worktree' | 'lazy-writer';
 
 export interface W5HostMemberRecord {
   readonly pid: number;
+  /** `Date.now() − process.uptime()·1000` at registration. */
   readonly startEstimateMs: number;
   readonly hostKind: string;
 }
@@ -16,6 +21,14 @@ export interface W5MaintenanceRecord {
 
 export type W5ProcessLiveness = 'live' | 'departed' | 'unknown';
 
+/**
+ * Window, relative to `ps`'s whole-second start, in which a member's own
+ * start estimate names the same process. Measured offsets were +163..+1121 ms
+ * (Node, Electron main at whenReady, ELECTRON_RUN_AS_NODE; macOS, n=33). The
+ * estimate cannot precede the truncated `ps` second, so the 1 s lower margin
+ * only absorbs clock slew. Wider fails closed (a reused PID reads as live);
+ * narrower would prune a live host.
+ */
 export const W5_START_MATCH_WINDOW_MS = { before: 1_000, after: 3_000 };
 
 export const W5_RECORD_MAX_BYTES = 4096;
@@ -57,6 +70,7 @@ export function encodeMaintenanceRecord(record: W5MaintenanceRecord): string {
   return JSON.stringify({ version: 1, ...record });
 }
 
+/** `null` for anything this version cannot read; callers treat it as live. */
 export function decodeMemberRecord(text: string): W5HostMemberRecord | null {
   const raw = parseObject(text);
   if (!raw) return null;
@@ -98,6 +112,10 @@ export function decodeMaintenanceRecord(
   return { pid, startIdentity, token };
 }
 
+/**
+ * Only macOS identities carry a wall-clock start; Linux start ticks are
+ * boot-relative, so a running Linux PID stays unknown and is never pruned.
+ */
 export function memberLiveness(
   record: W5HostMemberRecord,
   inspection: PlatformProcessInspection,

@@ -1,3 +1,10 @@
+/**
+ * What the chat automation migration (CAN-5479) would do with a stored
+ * automations file, read only: each automation either converts, already runs
+ * a workflow, isn't a chat automation, or stays native for a named reason.
+ * The shapes carry field names and flags only, never values, so they can be
+ * shared to characterize real stores without personal data.
+ */
 import type { ScheduledActivity } from '../types';
 import {
   convertibleChatAutomation,
@@ -10,11 +17,14 @@ export type ChatAutomationConversionVerdict =
   | 'not_chat'
   | `stays_native:${ChatAutomationConversionRefusal}`;
 
+/** An automation's shape: which fields it sets, never what they hold. */
 export interface ChatAutomationShape {
   actionType: string;
   enabled: boolean;
   scheduleKind: string;
+  /** Names of the action's set fields, sorted. */
   actionFields: string[];
+  /** Activity-level facts that decide conversion. */
   flags: string[];
   verdict: ChatAutomationConversionVerdict;
 }
@@ -27,6 +37,7 @@ export interface ChatAutomationConversionReportEntry {
 
 export interface ChatAutomationConversionReport {
   entries: ChatAutomationConversionReportEntry[];
+  /** How many automations reached each verdict. */
   totals: Partial<Record<ChatAutomationConversionVerdict, number>>;
 }
 

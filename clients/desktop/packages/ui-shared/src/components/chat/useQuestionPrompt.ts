@@ -10,17 +10,29 @@ import {
   saveQuestionPromptProgress,
 } from './question-prompt-progress';
 
+/**
+ * How the composer asks one question:
+ * - `choice`: numbered answers that act on click (single choice). A long
+ *   list scrolls within the box; there is no dropdown.
+ * - `multi`: numbered answers that toggle, sent with the composer's send.
+ * - `text`: no answers; the composer's own input is the answer.
+ * - `field`: a field above the text row (number, date, or a private value),
+ *   sent with the composer's send.
+ */
 export type QuestionStepKind = 'choice' | 'multi' | 'text' | 'field';
 
 export function questionStepKind(
   question: RemoteControlAskUserQuestion,
 ): QuestionStepKind {
   const { control } = question;
+  // A private value without answers asks in the masked field, whatever its
+  // control (Codex sends one with none), so it never reaches the composer.
   if (question.secret && question.options.length === 0) return 'field';
   const choiceControl =
     control === undefined || control === 'buttons' || control === 'select';
   if (choiceControl && question.multiSelect === true) return 'multi';
   if (choiceControl) {
+    // A classic question with no options asks only for its Other text.
     return control === undefined && question.options.length === 0
       ? 'text'
       : 'choice';
@@ -30,11 +42,18 @@ export function questionStepKind(
   return 'field';
 }
 
+/**
+ * Whether typing in the composer answers this question. Direct text questions
+ * take it as the answer; every choice takes it as the person's own answer,
+ * unless the provider cannot accept one (`allowOther: false`). Otherwise the
+ * composer keeps sending chat messages, as it does while a plan waits.
+ */
 export function questionAcceptsText(
   question: RemoteControlAskUserQuestion,
 ): boolean {
   const kind = questionStepKind(question);
   if (kind === 'text') return true;
+  // A private value's typed answer would show in the composer and its draft.
   if (kind === 'field' || question.secret) return false;
   return question.allowOther !== false;
 }
@@ -53,6 +72,11 @@ function answerFor(
   };
 }
 
+/**
+ * The composer's placeholder while a question shows: the answer for a text
+ * question, an own answer beside choices, or a chat message when typing
+ * cannot answer it.
+ */
 export function questionPromptPlaceholder(
   question: RemoteControlAskUserQuestion,
 ): string {
@@ -73,22 +97,49 @@ export interface QuestionPromptState {
   readonly stepCount: number;
   readonly question: RemoteControlAskUserQuestion;
   readonly kind: QuestionStepKind;
+  /** Typing in the composer answers the current question. */
   readonly acceptsText: boolean;
+  /** Options chosen on the current step. */
   readonly selected: readonly string[];
+  /** The current step's field value (`field` kind). */
   readonly fieldValue: string;
   readonly validationError: string | null;
+  /**
+   * Pick a single-choice answer: it records and moves on at once, with any
+   * typed own answer as its freeform.
+   */
   readonly pick: (option: string, text?: string) => void;
+  /** Toggle a multiple-choice answer. */
   readonly toggle: (option: string) => void;
   readonly setFieldValue: (value: string) => void;
+  /**
+   * Whether the composer's send should answer this step (with `text` as the
+   * typed value) rather than send a chat message.
+   */
   readonly sendAnswers: (text: string) => boolean;
+  /** Whether that answer is complete enough to send. */
   readonly canSend: (text: string) => boolean;
+  /**
+   * Whether nothing is answered yet: no typed text, no pick, no field value.
+   * The composer offers Skip in send's place until something is.
+   */
   readonly skips: (text: string) => boolean;
+  /** Answer the current step with the typed text, then move on or submit. */
   readonly send: (text: string) => void;
   readonly back: () => void;
+  /** Advance to the next question step without recording or submitting an answer. */
   readonly next: () => void;
+  /** Forget this request's kept progress, for a skip. */
   readonly discard: () => void;
 }
 
+/**
+ * Step-by-step state for a pending question request asked in the composer.
+ * One question shows at a time; the last step submits every answer through
+ * `onSubmit`. Progress is kept per request (see `question-prompt-progress`),
+ * so a remount or a return to an earlier request picks up where it was left;
+ * it is forgotten on submit or `discard`.
+ */
 export function useQuestionPrompt({
   requestId,
   questions,
@@ -120,6 +171,8 @@ export function useQuestionPrompt({
     setValidationError(null);
   }, [requestId]);
 
+  // Saved from each handler with the state it sets, never from an effect, so
+  // a submit or a request change cannot write stale answers back.
   const keep = useCallback(
     (
       nextStep: number,
@@ -242,9 +295,12 @@ export function useQuestionPrompt({
     [keep, kind, question.control, safeStep, selections, texts],
   );
 
+  /** The typed text a send would record for this step. */
   const typedValue = useCallback(
     (text: string): string => {
       if (kind === 'field' && question.control !== 'select') return fieldValue;
+      // The composer clears after each answer, so a step reached with Back
+      // keeps its earlier typed answer unless something new is typed.
       return text.trim().length === 0 ? fieldValue : text;
     },
     [fieldValue, kind, question.control],
@@ -254,6 +310,8 @@ export function useQuestionPrompt({
     (text: string): boolean => {
       const typed = text.trim().length > 0;
       if (acceptsText) return kind !== 'choice' || typed;
+      // A step that takes no typed text: send answers it while the composer
+      // is empty; typed text goes out as a chat message instead.
       return kind !== 'choice' && !typed;
     },
     [acceptsText, kind],
@@ -266,6 +324,7 @@ export function useQuestionPrompt({
         kind === 'choice'
           ? answerFor(question, [], text)
           : stepAnswer(safeStep, typedValue(text));
+      // The shared validator owns required, allowed options, and formats.
       return stepError(safeStep, answer) === null;
     },
     [kind, question, safeStep, sendAnswers, stepAnswer, stepError, typedValue],

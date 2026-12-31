@@ -29,6 +29,7 @@ function sample(
   };
 }
 
+/** Two short turns: a one-line request and a reply of a few lines. */
 const SAMPLE_TURNS: readonly (readonly RemoteControlChatMessage[])[] = [
   [
     sample('sample-user-1', 'user', 'Add a retry to the upload step.'),
@@ -44,6 +45,18 @@ const SAMPLE_TURNS: readonly (readonly RemoteControlChatMessage[])[] = [
   ],
 ];
 
+/**
+ * A chat transcript that has not arrived yet: the real message rows,
+ * rendered from plain samples inside the measured `Skeleton`, in the
+ * transcript's own reading column, so the bars sit where the messages will.
+ * Held back for the shared loading delay so a fast load never flashes it;
+ * `slowNote` says what is still coming once the load runs long.
+ *
+ * It is a `ChatPanel` `emptyState`, which sits in the empty transcript's
+ * centered slot. That slot pads `p-6`; the transcript it stands in for pads
+ * `p-3`, so `-mx-3` steps the skeleton back out to the transcript's inset,
+ * and it reads left to right, as the messages will. Change both together.
+ */
 export function ChatTranscriptSkeleton({
   slowNote,
 }: {

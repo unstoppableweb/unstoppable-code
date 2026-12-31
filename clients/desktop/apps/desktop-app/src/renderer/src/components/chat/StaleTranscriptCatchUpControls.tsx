@@ -20,6 +20,7 @@ import {
   usePairedComputerConnectionStore,
 } from '@/stores/chat/paired-computer/connection-store';
 
+/** The existing paging treatment, owned by catch-up only while rows are stale. */
 export function StaleTranscriptCatchUpControls({
   target,
   children,
@@ -30,6 +31,7 @@ export function StaleTranscriptCatchUpControls({
   const projectId = target?.projectId;
   const worktreeId = target?.worktreeId;
   const chatId = target?.chatId;
+  // One lookup per store update on this hot path; a primitive keeps it stable.
   const staleRows = useChatStore((state) => {
     if (!projectId || !worktreeId) return 'fresh';
     const tab = state.worktreeChats[
@@ -40,6 +42,8 @@ export function StaleTranscriptCatchUpControls({
   });
   const stale = staleRows !== 'fresh';
   const cached = staleRows === 'cached';
+  // A session its computer ended reads nothing until the person reopens it;
+  // the chat's ended notice says so, so no load is promised here (CAN-8711).
   const ended = usePairedComputerConnectionStore(
     () => projectId !== undefined && pairedSessionOverForProject(projectId),
   );

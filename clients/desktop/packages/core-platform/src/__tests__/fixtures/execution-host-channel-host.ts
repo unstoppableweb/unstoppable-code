@@ -3,6 +3,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { resourceLimits } from 'node:worker_threads';
 import { connectExecutionHostChannel } from '../../execution-host/channel';
 
+// A host for the port suite, bundled and launched under plain Node. Each
+// request exercises one host behavior over the real channel.
+
 const channel = connectExecutionHostChannel();
 if (!channel) throw new Error('Launched without an execution host channel.');
 
@@ -16,7 +19,12 @@ const field = (value: unknown, key: string): unknown =>
 const retained: unknown[] = [];
 
 function exhaust(memory: unknown): void {
+  // Synchronous on purpose: the budget must hold while the event loop of the
+  // thread running the entry is blocked.
   for (;;) {
+    // Small objects stay in the old generation the sampled heap limit
+    // watches; large arrays would go to large-object space and grow the
+    // resident set first.
     if (memory === 'heap')
       for (let index = 0; index < 4096; index += 1)
         retained.push({ index, value: `${index}` });
@@ -58,6 +66,9 @@ channel.on('message', ({ data }) => {
     channel.postMessage({ type: 'done' });
     channel.exit(0);
   } else if (type === 'grandchild') {
+    // win32 children of a Node child die with its libuv job unless detached;
+    // detached they still stay in the owned job. On POSIX detached would
+    // leave the owned process group.
     const child = spawn(
       process.execPath,
       ['-e', 'setInterval(() => undefined, 1 << 30)'],
@@ -66,6 +77,8 @@ channel.on('message', ({ data }) => {
     child.unref();
     channel.postMessage({ type: 'grandchild', pid: child.pid });
   } else if (type === 'orphan') {
+    // A host that unwinds on its own once its launcher is gone, writing more
+    // than a pipe holds on the way out (CAN-6481).
     const code = Number(field(data, 'code'));
     channel.onDisconnect(() => {
       const payload = 'x'.repeat(64 * 1024);

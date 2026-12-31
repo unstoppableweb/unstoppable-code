@@ -18,7 +18,9 @@ export function TranscriptEventRow({
   readonly children?: ReactNode;
   readonly dataTestId?: string;
   readonly forceOpen?: boolean;
+  /** A word at the row's end in the tertiary ink, such as Queued. */
   readonly status?: ReactNode;
+  /** Controls after the status; they show on hover, focus or touch. */
   readonly actions?: ReactNode;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
@@ -36,6 +38,8 @@ export function TranscriptEventRow({
       isOpen={expanded}
       onToggle={forceOpen ? undefined : (): void => setOpen((value) => !value)}
       extent={hasEnd ? 'remaining' : 'fill'}
+      // The toggle's hit area covers the whole row; the actions stay
+      // clickable by being positioned after it.
       stretched={hasEnd && expandable}
       dataTestId={dataTestId}
     />
@@ -47,6 +51,10 @@ export function TranscriptEventRow({
         {hasEnd ? (
           <div className="group/event relative flex min-w-0 items-center gap-2">
             {row}
+            {/* With a pointer, the actions take the status's place on hover
+                or focus, so the status rests on the row's end. On touch both
+                stay visible side by side: the status must still say what
+                happened (Cancelled, Delivery uncertain) beside the action. */}
             <span className="relative grid shrink-0 items-center justify-items-end pointer-coarse:flex pointer-coarse:gap-1">
               {status != null ? (
                 <span
@@ -67,12 +75,15 @@ export function TranscriptEventRow({
         )}
       </div>
       {expanded && expandable ? (
+        // The plain step body, starting on the row's words: its 8px inset,
+        // the 16px icon and the 8px gap.
         <div className="min-w-0 pb-1 pl-8 text-s fg-secondary">{children}</div>
       ) : null}
     </div>
   );
 }
 
+/** Quiet transcript context that does not require an action. */
 export function TranscriptEventMarker({
   icon,
   children,

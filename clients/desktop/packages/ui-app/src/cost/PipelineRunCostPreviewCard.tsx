@@ -29,10 +29,12 @@ export interface PipelineRunCostPreviewCardProps {
   readonly client: CostClient;
   readonly scope: CostScopeRef;
   readonly executionId: string;
+  /** Opens the job list's Cost entry. */
   readonly onOpen: () => void;
   readonly store?: PipelineRunCostStore;
 }
 
+/** A compact, single-action summary preview of a pipeline run's cost. */
 export function PipelineRunCostPreviewCard(
   props: PipelineRunCostPreviewCardProps,
 ): JSX.Element | null {
@@ -82,8 +84,7 @@ function PipelineCostPreviewWithStore(
     <ControlButton
       onClick={props.onOpen}
       aria-label={`Cost, ${amount} observed. Open cost`}
-      presentation="capability-trigger"
-      appearance={{ layout: 'stack' }}
+      presentation="cost-preview-open"
       data-testid="pipeline-run-cost-preview"
     >
       <span className="flex w-full items-center gap-2">
@@ -91,7 +92,7 @@ function PipelineCostPreviewWithStore(
         <ChevronRightMediumIcon
           size={16}
           aria-hidden="true"
-          className="ml-auto fg-tertiary "
+          className="ml-auto fg-tertiary transition-colors group-hover:fg-primary"
         />
       </span>
       <span className="flex min-w-0 items-baseline gap-1.5">

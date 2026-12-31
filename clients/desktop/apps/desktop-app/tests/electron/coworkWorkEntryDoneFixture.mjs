@@ -1,4 +1,11 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+/**
+ * Shared seed + navigation helpers for the Cowork Work Entry "Done" specs
+ * (`cowork-work-entry-done.spec.mjs` and its capture sibling).
+ *
+ * Lives outside `*.spec.mjs` on purpose: importing a spec file would re-register
+ * its `test()` calls under the importing file, so both specs would run twice.
+ */
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect } from '@playwright/test';
 
@@ -12,6 +19,11 @@ function writeJson(filePath, value) {
   writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
 }
 
+/**
+ * Seeds a Cowork workspace holding one renamed (ticket-linked) Work Entry with
+ * a single chat, which is the exact shape the Impact delivery track scores.
+ * Returns the workspace directory so callers can read `work-entries.json` back.
+ */
 export function seedDeliveryCoworkWorkspace(userDataDir) {
   writeJson(path.join(userDataDir, 'preferences.json'), {
     version: 1,
@@ -76,9 +88,22 @@ export async function expandCoworkWorkspace(window, workspaceId) {
   }
 }
 
+/**
+ * Opens the entry row's "…" menu. The action rail is `pointer-events-none`
+ * until the row is hovered, so hover first — otherwise the title `<p>` wins
+ * the hit test and the click retries until it times out.
+ */
 export async function openWorkEntryMenu(window, entryId) {
   await window.getByTestId(`sidebar-work-entry-${entryId}`).hover();
   await window
     .getByTestId(`sidebar-work-entry-${entryId}-menu`)
     .click({ force: true });
+}
+
+/** Persisted status for the seeded entry (`undefined` when active/unset). */
+export function readEntryStatus(workspaceDir, entryId = ENTRY_ID) {
+  const file = JSON.parse(
+    readFileSync(path.join(workspaceDir, 'work-entries.json'), 'utf8'),
+  );
+  return file.entries.find((entry) => entry.id === entryId)?.status;
 }

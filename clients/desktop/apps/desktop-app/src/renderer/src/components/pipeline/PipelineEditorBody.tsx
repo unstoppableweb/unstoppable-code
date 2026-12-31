@@ -70,6 +70,7 @@ import {
 import type { Pipeline } from '@canopy/execution-engine/types/pipeline';
 import { PipelineIcon, PlayIcon } from '@canopy/ui-shared/icons/AppIcons';
 
+/** Where a step object sits in the workflow, or null when it's gone. */
 function findStepByObject(
   pipeline: Pipeline,
   step: object,
@@ -94,7 +95,6 @@ import { JobList } from './steps/JobList';
 import { JobDetailPanel } from './steps/JobDetailPanel';
 import {
   StepDetailPanel,
-  StepSendAsControl,
   type StepDetailSection,
   type StepSendAsField,
 } from './steps/StepDetailPanel';
@@ -103,6 +103,7 @@ import { DesignerModelChoice } from './DesignerModelChoice';
 import { DesignerStepSettings } from './DesignerStepSettings';
 import { DesignerStepSetup } from './DesignerStepSetup';
 
+/** Why a router the Designer doesn't draw as paths stays read-only. */
 const ROUTER_LOCK =
   'Other jobs follow this step’s routes, so change it in YAML.';
 import { PipelineFlowDiagram } from '@/components/pipeline/flow/PipelineFlowDiagram';
@@ -123,6 +124,11 @@ import {
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 const DEFAULT_DETAIL_WIDTH = 320;
+/**
+ * The Designer's details panel opens wider, as the design has it (CAN-7836),
+ * when the stack keeps room for a whole card beside it; otherwise it opens
+ * at List and Map's width, never narrower than before.
+ */
 const DEFAULT_DESIGNER_DETAIL_WIDTH = 384;
 const MIN_DESIGNER_CANVAS_WIDTH = 352;
 const MIN_DETAIL_WIDTH = 240;
@@ -143,6 +149,10 @@ function clampSettingsWidth(w: number): number {
   );
 }
 
+/**
+ * Placement for the notices above the editor: the full width of the content
+ * below them (CAN-4319), stacked with a small gap.
+ */
 const EDITOR_NOTICE_PLACEMENT = 'shrink-0';
 
 function workflowReconciliationCopy(
@@ -160,6 +170,7 @@ function workflowReconciliationCopy(
   }
 }
 
+/** One notice per validation severity, listing every issue at `path: message`. */
 function ValidationIssuesNotice({
   intent,
   issues,
@@ -176,6 +187,7 @@ function ValidationIssuesNotice({
       }`}
       className={EDITOR_NOTICE_PLACEMENT}
     >
+      {/* A real list stays a list, 8px under the title. */}
       <NoticeList>
         {issues.map((issue, i) => (
           <NoticeListItem key={`${issue.type}-${i}`}>
@@ -240,13 +252,35 @@ export function PipelineReconciliationNotices({
 export interface PipelineEditorNoticesProps {
   readonly showReconciliation?: boolean;
   readonly session: PipelineEditorSession;
+  /** Editor region whose separation from the notices this group owns. */
   readonly children: ReactNode;
+  /**
+   * Offer Duplicate on the read-only notice. A host whose header carries
+   * Duplicate turns this off. Defaults to `true`.
+   */
   readonly showDuplicateAction?: boolean;
+  /**
+   * How many workflows use this pipeline (CAN-5782): from two, a notice says
+   * an edit reaches all of them.
+   */
   readonly sharedUserCount?: number;
+  /**
+   * Offer Duplicate on that notice (CAN-4224 phase 07). The host sets it
+   * only where main would accept the copy: never for an installed workflow,
+   * nor before it can tell.
+   */
   readonly offerSharedDuplicate?: boolean;
+  /**
+   * Unsaved edits anywhere on the page, the pipeline's or its schedules'.
+   * Defaults to the pipeline's own.
+   */
   readonly pageDirty?: boolean;
 }
 
+/**
+ * The notices above the editor toolbar: save and load errors, the read-only
+ * explanation, a failed Duplicate and validation.
+ */
 export function PipelineEditorNotices({
   session,
   children,
@@ -341,6 +375,8 @@ export function PipelineEditorNotices({
           ? {
               action: (
                 <NoticeButton
+                  // A copy is of the saved workflow: save or discard
+                  // first, so it holds what the page shows.
                   disabled={session.duplicating || pageDirty}
                   aria-busy={session.duplicating}
                   data-testid="pipeline-editor-shared-duplicate"
@@ -358,6 +394,7 @@ export function PipelineEditorNotices({
           : {})}
         className={EDITOR_NOTICE_PLACEMENT}
       />
+      {/* RawYamlView owns validation in raw mode. */}
       {!session.isRawMode && session.validationErrors.length > 0 && (
         <ValidationIssuesNotice
           intent="destructive"
@@ -382,27 +419,58 @@ export interface PipelineEditorBodyProps {
   readonly returnToEntryContext?: EntryDetailReturnContext;
   readonly returnToPipeline?: PipelineReturnTarget;
   readonly returnToMarketplace?: PipelineReturnTarget['returnToMarketplace'];
+  /**
+   * Values the steps' `inputs.*` stand for, such as a workflow page's first
+   * schedule's (CAN-5782): a create step's sidebar group reads its project.
+   */
   readonly inputValues?: Readonly<Record<string, string>>;
+  /** What schedules the pipeline, for the Designer's trigger card. */
   readonly designerTrigger?: DesignerTriggerHost;
+  /** A send step's "Send as" (CAN-7186), on a workflow page. */
   readonly stepSendAs?: (
     jobId: string,
     stepIndex: number,
   ) => StepSendAsField | undefined;
+  /** What Settings' trigger list needs beyond the document (CAN-5782). */
   readonly triggerFacts?: PipelineSettingsTriggerFacts;
 }
 
+/**
+ * What schedules a pipeline, and how to edit and add them, for the
+ * Designer's trigger card (CAN-4224 phase 04). The host knows whether they
+ * live on a workflow page or in automations.
+ */
 export interface DesignerTriggerHost {
   readonly schedules: readonly WorkflowTriggerSchedule[];
+  /**
+   * Adding edits the page's own schedules, saved with it, so it never
+   * leaves the editor; otherwise adding opens the automation editor.
+   */
   readonly addsInPlace: boolean;
   readonly onEditSchedule: (key: string) => void;
   readonly onAddSchedule?: (kind: 'schedule' | 'once') => void;
+  /**
+   * Opens a new schedule after the person's next save, or cancels that
+   * (null). The host holds it, so it outlives a draft's first save, which
+   * remounts the editor.
+   */
   readonly onQueueScheduleAfterSave?: (
     kind: 'schedule' | 'once' | null,
   ) => void;
+  /** The host saved the definition and still owns the queued navigation. */
   readonly isQueuedScheduleAwaitingNavigation?: () => boolean;
   readonly addBlockedReason?: string;
+  /** Worktree hooks start the pipeline, which needs Run to stay on. */
   readonly startedByHooks: boolean;
+  /**
+   * The schedules and hooks above are loaded. Until they are, the card
+   * can't tell that nothing needs Run.
+   */
   readonly startersKnown: boolean;
+  /**
+   * The page schedule edited in the trigger's panel (CAN-7836 phase 07):
+   * its Setup over the page's draft, saved with the page.
+   */
   readonly editingSchedule?: {
     readonly key: string;
     readonly setup: ReactNode;
@@ -411,6 +479,11 @@ export interface DesignerTriggerHost {
   };
 }
 
+/**
+ * The editor below its toolbar: loading and not-found states, the read-only
+ * Flow/Details view, or the Flow/List/Raw editor with its detail panel and
+ * the settings drawer. It fills the remaining height of a flex column.
+ */
 export function PipelineEditorBody({
   session,
   onPaneWidthChange,
@@ -430,6 +503,9 @@ export function PipelineEditorBody({
     editor.setActivePanel('steps');
   }, [editor]);
   const trigger = useDesignerTrigger(editor, designerTrigger, openTrigger);
+  // Each view keeps its own width: the Designer's panel opens at 384 px,
+  // List and Map keep 320 px, and a resize applies to the view it was made in.
+  // A width is null until the person resizes the panel in that view.
   const [detailPanelWidths, setDetailPanelWidths] = useState<{
     readonly designer: number | null;
     readonly other: number | null;
@@ -437,6 +513,8 @@ export function PipelineEditorBody({
   const widthView = editor.mainView === 'designer' ? 'designer' : 'other';
   const [isResizing, setIsResizing] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  // The container mounts only once the draft has loaded, so its width is
+  // observed from the element itself, not from the first render.
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const attachContainer = useCallback(
     (element: HTMLDivElement | null): void => {
@@ -463,6 +541,7 @@ export function PipelineEditorBody({
   const detailPanelWidth =
     detailPanelWidths[widthView] ??
     (widthView === 'designer' ? designerDefaultWidth : DEFAULT_DETAIL_WIDTH);
+  // Measure only the primary column: the settings drawer is not view space.
   const [primaryColumn, attachPrimaryColumn] = useState<HTMLDivElement | null>(
     null,
   );
@@ -486,20 +565,35 @@ export function PipelineEditorBody({
   const [focusRequest, setFocusRequest] = useState<DesignerFocusRequest | null>(
     null,
   );
+  // A request is for the view that mounts or updates in the commit that
+  // issues it: child effects run first and act on it, then this clears it,
+  // so a rail or view mounted later never replays it.
   useEffect((): void => {
     if (focusRequest !== null) setFocusRequest(null);
   }, [focusRequest]);
   const jobReturnFocus = useRef<DesignerFocusRequest | null>(null);
+  // The List and the drill-in rail are separate outline instances; groups
+  // collapsed in one stay collapsed in the other and after a round trip.
   const [outlineCollapsed, setOutlineCollapsed] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const latestWidthRef = useRef(DEFAULT_DETAIL_WIDTH);
+  // The Designer panel's open tab (CAN-7836). The host keeps it, so an edit
+  // that remounts the panel keeps the tab, and moving between cards keeps
+  // it too. It starts on Setup each time the panel opens.
   const [designerTab, setDesignerTab] = useState<WorkflowDetailsTab>('setup');
+  // A Setup draft left on another card (CAN-7836) holds a save and leaving
+  // the editor while its step is still in the workflow. A save it holds
+  // opens that card on Setup, where the draft shows.
   const parkedEditorRef = useRef(editor);
   parkedEditorRef.current = editor;
+  // The trigger's Setup drafts (Asks for rows) are kept under this, for as
+  // long as the editor is open: the trigger is never removed.
   const [triggerDraftKey] = useState(() => ({}));
   const openTriggerRef = useRef(trigger.card?.onSelect);
   openTriggerRef.current = trigger.card?.onSelect;
+  // The trigger's Asks for, as the workflow has it now: none without a
+  // workflow or trigger, as the step drafts above are dropped then too.
   const asksForModel: TriggerAsksForModel = trigger.asksFor?.model ?? {
     kind: 'held',
     reason: '',
@@ -508,14 +602,20 @@ export function PipelineEditorBody({
   asksForModelRef.current = asksForModel;
   useEffect(() => {
     const pipeline = editor.pipeline;
+    // A step that's gone takes its drafts with it, so undo brings it back
+    // without the edit that was left behind.
     for (const key of parkedPendingWorkflowFieldKeys())
       if (
         key !== triggerDraftKey &&
         (pipeline === null || findStepByObject(pipeline, key) === null)
       )
         discardSetupDrafts(key);
+    // The trigger stays, but an Asks for draft typed over a list that has
+    // changed since (undo) goes, with the save it held.
     dropStaleTriggerAsksForDrafts(triggerDraftKey, asksForModelRef.current);
   }, [editor.pipeline, triggerDraftKey]);
+  // Closing the editor releases them all: after the open card's Setup has
+  // parked its own draft, which happens in the same unmount.
   useEffect(
     () => (): void =>
       queueMicrotask(() => releaseParkedWorkflowFields(() => false)),
@@ -529,6 +629,7 @@ export function PipelineEditorBody({
         const pipeline = current.pipeline;
         if (pipeline === null) return;
         for (const key of parkedPendingWorkflowFieldKeys()) {
+          // The trigger's own draft opens the trigger's panel.
           if (key === triggerDraftKey) {
             window.setTimeout(() => {
               current.setMainView('designer');
@@ -540,8 +641,11 @@ export function PipelineEditorBody({
           }
           const at = findStepByObject(pipeline, key);
           if (at === null) continue;
+          // After the open panel's own reveal, so its tab choice can't
+          // override this one.
           window.setTimeout(() => {
             current.setMainView('designer');
+            // Workflow settings hide the steps' panel: back to steps.
             current.setActivePanel('steps');
             current.setSelection({ type: 'step', ...at });
             setDesignerTab('setup');
@@ -562,12 +666,14 @@ export function PipelineEditorBody({
   );
   const [isResizingSettings, setIsResizingSettings] = useState(false);
 
+  // Resize logic: track mouse movement while dragging
   const updateWidthFromPointer = useCallback(
     (clientX: number): void => {
       const container =
         widthView === 'designer' ? primaryColumn : containerRef.current;
       if (!container) return;
       const rect = container.getBoundingClientRect();
+      // Panel is on the right side, so width = right edge - mouse X
       const newWidth = Math.min(
         clampWidth(rect.right - clientX),
         widthView === 'designer'
@@ -681,6 +787,9 @@ export function PipelineEditorBody({
     [editor],
   );
 
+  // The editable flow (CAN-4319) adds a step to the selected job, and the
+  // first job of an empty workflow, then selects what it added so its panel
+  // opens for editing.
   const handleAddFlowStep = useCallback(
     (jobId: string): void => {
       const job = editor.pipeline?.jobs[jobId];
@@ -692,6 +801,7 @@ export function PipelineEditorBody({
     [editor],
   );
 
+  // The designer reads only a projection of the draft (CAN-4224).
   const showingDesignerView = session.readDefinition
     ? session.readDetailView === 'designer'
     : editor.mainView === 'designer';
@@ -702,10 +812,15 @@ export function PipelineEditorBody({
         : null,
     [editor.pipeline, showingDesignerView],
   );
+  // A Run another workflow card names its workflow as the step's picker
+  // does, by its rules: this computer's saved and bundled workflows, listed
+  // only while the workflow has such a step, and none where the picker
+  // works by reference alone (a packaged workflow, or owners deciding).
   const runsWorkflows = useMemo(
     () => editor.pipeline !== null && pipelineRunsWorkflow(editor.pipeline),
     [editor.pipeline],
   );
+  // As the step's Setup is told (`packaged` on `DesignerStepSetup`).
   const packagedWorkflow =
     triggerFacts?.packageInstalled === true ||
     editor.pipelineInfo?.distributionMode === 'package';
@@ -723,6 +838,9 @@ export function PipelineEditorBody({
       }),
     [runnableWorkflows, packagedWorkflow, ownersDecide],
   );
+  // Each card's detail and warning lines (CAN-7836 phase 08): the draft's
+  // validation, as it is now, so they follow each edit. A read-only workflow
+  // shows no warnings.
   const designerLines = useMemo(
     () =>
       editor.pipeline && editor.mainView === 'designer'
@@ -741,6 +859,7 @@ export function PipelineEditorBody({
       workflowLabel,
     ],
   );
+  // The saved workflow's read view shows the lines, without warnings.
   const readDesignerLines = useMemo(
     () =>
       editor.pipeline && session.readDetailView === 'designer'
@@ -748,6 +867,8 @@ export function PipelineEditorBody({
         : undefined,
     [editor.pipeline, session.readDetailView, workflowLabel],
   );
+  // In the Designer, only cards it shows as editable open the details panel:
+  // a job it shows read-only (a matrix, say) stays out of reach (CAN-4224).
   const designerEditableKeys = useMemo(
     () => (designerStack ? workflowStackEditableKeys(designerStack) : null),
     [designerStack],
@@ -758,12 +879,21 @@ export function PipelineEditorBody({
       : editor.selection.type === 'job'
         ? `job:${editor.selection.jobId}`
         : null;
+  // A router's routes decide which jobs run. The Designer edits a router
+  // only as a split it draws as paths, through the split's own panel; any
+  // other router stays read-only. Matching on `uses` alone over-locks
+  // rather than predicts.
   const selectedStep =
     editor.selection.type === 'step'
       ? editor.pipeline?.jobs[editor.selection.jobId]?.steps[
           editor.selection.stepIndex
         ]
       : undefined;
+  // Decided from `uses` as it was when the card was selected in this view,
+  // not as it is typed: a reference typed into Uses passes through partial
+  // spellings such as `builtin/` that the fail-closed check would lock.
+  // A Designer edit, undo or redo can put a different step at the selected
+  // position, so each one decides the lock and mounts the panel again.
   const editRevision = `${String(designerEdits.revision)}.${String(editor.historyRevision)}`;
   const lockSelectionKey = `${editor.mainView}:${selectionKey ?? ''}:${editRevision}`;
   const [usesAtSelection, setUsesAtSelection] = useState<{
@@ -780,6 +910,9 @@ export function PipelineEditorBody({
     editor.mainView === 'designer' &&
     typeof lockUses === 'string' &&
     mayRunBuiltinAction(lockUses, 'router');
+  // A split the Designer draws as paths opens its own panel: its routes and
+  // its paths' guards change only together, through the split's edits. A
+  // split whose paths the stack shows read-only keeps the router's lock.
   const selectedPaths =
     designerStack !== null && editor.selection.type === 'step'
       ? workflowStackPathsOf(designerStack, editor.selection.jobId)
@@ -794,6 +927,8 @@ export function PipelineEditorBody({
     selectedSplit.routerStepIndex === editor.selection.stepIndex
       ? selectedSplit
       : null;
+  // What the Designer's job panel holds back, worked out once per draft,
+  // and only for a job it shows as editable: no other opens the panel.
   const selectedJobId =
     editor.selection.type === 'job' &&
     designerEditableKeys?.has(`job:${editor.selection.jobId}`) === true
@@ -816,6 +951,7 @@ export function PipelineEditorBody({
   useEffect(() => {
     if (selectionReadOnlyInDesigner) setSelection({ type: 'none' });
   }, [selectionReadOnlyInDesigner, setSelection]);
+  // Selecting a card opens its details panel, so it closes Settings.
   const closeTrigger = trigger.close;
   const selectInDesigner = useCallback(
     (selection: Selection): void => {
@@ -856,6 +992,7 @@ export function PipelineEditorBody({
     );
   }
 
+  // The trigger's panel shows in the Designer while no card is selected.
   const triggerInPanel =
     trigger.open &&
     trigger.panel !== undefined &&
@@ -870,16 +1007,17 @@ export function PipelineEditorBody({
     triggerInPanel;
   const showSettingsDrawer = editor.activePanel === 'settings';
 
+  // The panels' bodies, shared by List and Map (each framed in its own
+  // header) and by the Designer's details panel (CAN-7836), which frames
+  // them in its own header and splits a step's fields into its tabs.
   const inDesigner = editor.mainView === 'designer';
-  const selectedStepSendAs =
-    editor.selection.type === 'step'
-      ? stepSendAs?.(editor.selection.jobId, editor.selection.stepIndex)
-      : undefined;
   const stepPanel = (section?: StepDetailSection): JSX.Element | null =>
     editor.selection.type === 'step' && !splitInPanel && editor.pipeline ? (
       <StepDetailPanel
         framed={!inDesigner}
         {...(section ? { section } : {})}
+        // One panel per selected step, so nothing typed for
+        // one step carries to the next.
         key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
         step={
           editor.pipeline.jobs[editor.selection.jobId]?.steps[
@@ -897,7 +1035,14 @@ export function PipelineEditorBody({
         }
         onClose={() => editor.setSelection({ type: 'none' })}
         {...(inputValues ? { inputValues } : {})}
-        sendAs={inDesigner ? undefined : selectedStepSendAs}
+        {...(stepSendAs
+          ? {
+              sendAs: stepSendAs(
+                editor.selection.jobId,
+                editor.selection.stepIndex,
+              ),
+            }
+          : {})}
         readonly={editor.readonly}
         {...(editor.mainView === 'designer'
           ? {
@@ -922,6 +1067,8 @@ export function PipelineEditorBody({
     editor.selection.type === 'job' && editor.pipeline ? (
       <JobDetailPanel
         framed={!inDesigner}
+        // Undo and redo restore the job under the panel: its
+        // fields start again from what they restored.
         key={`${editor.selection.jobId}:${String(editor.historyRevision)}`}
         jobId={editor.selection.jobId}
         job={editor.pipeline.jobs[editor.selection.jobId]}
@@ -969,6 +1116,7 @@ export function PipelineEditorBody({
         readonly={editor.readonly}
         missingInput={routerLacksInput(routerStep)}
         onFieldChange={(key, value) => {
+          // Only that input, and nothing when it reads the same.
           const step = setWorkflowRouterInput(routerStep, key, value);
           if (step === routerStep) return;
           moveSetupDrafts(routerStep, step);
@@ -1055,6 +1203,7 @@ export function PipelineEditorBody({
         />
       );
     if (editor.selection.type === 'step') {
+      // Named as its card names it: by number, task and title.
       const header = designerStack
         ? workflowDesignerStepHeader(
             designerStack,
@@ -1085,31 +1234,30 @@ export function PipelineEditorBody({
         onTabChange: setDesignerTab,
         onClose: closeDesignerPanel,
       };
+      // A split's routes, action and ID change only through its paths, so
+      // it has no Settings tab with a Step ID (CAN-4224 phase 03).
       if (splitInPanel)
         return <WorkflowDetailsPanel {...frame} setup={splitPanel()} />;
       return (
         <WorkflowDetailsPanel
           {...frame}
           setup={
-            <>
-              <StepSendAsControl
-                field={selectedStepSendAs}
-                readonly={editor.readonly || selectedRouterInDesigner}
-              />
-              <DesignerStepSetup
-                key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
-                editor={editor}
-                jobId={editor.selection.jobId}
-                stepIndex={editor.selection.stepIndex}
-                readonly={editor.readonly || selectedRouterInDesigner}
-                fallback={stepPanel('setup')}
-                action={stepPanel('action')}
-                packaged={
-                  triggerFacts?.packageInstalled === true ||
-                  editor.pipelineInfo?.distributionMode === 'package'
-                }
-              />
-            </>
+            <DesignerStepSetup
+              // One per selected step, as the step panel is.
+              key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
+              editor={editor}
+              jobId={editor.selection.jobId}
+              stepIndex={editor.selection.stepIndex}
+              readonly={editor.readonly || selectedRouterInDesigner}
+              fallback={stepPanel('setup')}
+              action={stepPanel('action')}
+              // As the settings panel reads it: the row's package install,
+              // or a schedule's own.
+              packaged={
+                triggerFacts?.packageInstalled === true ||
+                editor.pipelineInfo?.distributionMode === 'package'
+              }
+            />
           }
           settings={
             <>
@@ -1119,6 +1267,10 @@ export function PipelineEditorBody({
                 </Notice>
               ) : null}
               <DesignerStepSettings
+                // One per selected step, so a draft or refusal never follows
+                // to the next: an insert, move or remove can put another step
+                // at the same position, and undo and redo restore it. A Step
+                // ID or condition edit doesn't count, so typing keeps focus.
                 key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
                 editor={editor}
                 designerEdits={designerEdits}
@@ -1150,6 +1302,8 @@ export function PipelineEditorBody({
     return null;
   })();
 
+  // One measured host and one canvas/outline switch serve both editors.
+  // Read-only triggers must not inherit useDesignerTrigger's onSelect.
   const readDesigner = session.readDefinition !== null;
   const shownDesignerLines = readDesigner ? readDesignerLines : designerLines;
   const clearDesignerSelection = closeDesignerPanel;
@@ -1198,6 +1352,7 @@ export function PipelineEditorBody({
         }
       : null;
   const designerView = !designerProps ? null : !session.designerViewSettled ? (
+    // Unsettled only while the saved choice loads.
     <div
       className="min-h-0 flex-1"
       data-testid="workflow-designer-view-pending"
@@ -1242,12 +1397,17 @@ export function PipelineEditorBody({
     event: KeyboardEvent<HTMLElement>,
   ): void => {
     if (event.key !== 'Escape' || event.defaultPrevented) return;
+    // A nested editor or dialog (portaled out of the
+    // panel, but bubbling through React) handles its
+    // own Escape; only Escape from the panel closes it.
     if (
       !(event.target instanceof Node) ||
       !event.currentTarget.contains(event.target)
     )
       return;
     event.preventDefault();
+    // Blur first, so a field that commits on blur keeps
+    // its edit before the panel unmounts.
     if (document.activeElement instanceof HTMLElement)
       document.activeElement.blur();
     closeDesignerPanel();
@@ -1277,7 +1437,11 @@ export function PipelineEditorBody({
   ) : null;
 
   return (
+    // Main content area
     <div ref={attachContainer} className="flex-1 flex overflow-hidden">
+      {/* Primary editor column (jobs/flow/raw + detail panel). Always
+          rendered so settings can open as a right-side drawer without
+          unmounting the main content. */}
       <div
         ref={attachPrimaryColumn}
         className="flex-1 flex overflow-hidden min-w-0"
@@ -1434,6 +1598,8 @@ export function PipelineEditorBody({
                   boundary="left"
                   className="overflow-auto shrink-0"
                   paneWidth={detailPanelWidth}
+                  // In the Designer, Escape closes the panel and the stack
+                  // returns focus to the card (CAN-4224).
                   onKeyDown={
                     editor.mainView === 'designer'
                       ? handleDesignerDetailsKeyDown

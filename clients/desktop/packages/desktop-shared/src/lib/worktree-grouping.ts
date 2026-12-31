@@ -20,6 +20,10 @@ export function resolveTrackedBaseBranchFallback(
   return worktree.trackedBaseBranch ?? null;
 }
 
+/**
+ * Resolves a worktree's direct visual parent from the same sibling set.
+ * A valid retained override takes precedence over a base-branch match.
+ */
 export function resolveWorktreeGroupingParentId(
   worktree: Pick<WorktreeData, 'uuid' | 'branchGroupingParentWorktreeId'>,
   siblingWorktrees: ReadonlyArray<Pick<WorktreeData, 'uuid' | 'branchName'>>,
@@ -43,6 +47,7 @@ export function resolveWorktreeGroupingParentId(
   return parent && parent.uuid !== worktree.uuid ? parent.uuid : null;
 }
 
+/** Complete root-first units; cycles fall back to independent rows. */
 export function sidebarGroupStackUnits(
   worktrees: readonly WorktreeData[],
   groupingEnabled = true,

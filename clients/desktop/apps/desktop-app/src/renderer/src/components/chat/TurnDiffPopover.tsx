@@ -70,6 +70,7 @@ export const TurnDiffPopover = memo(function TurnDiffPopover({
   const isPairedScope =
     isPairedComputerId(projectId) || isPairedComputerId(worktreeId);
 
+  // Only the turn's own trees: without them no other comparison stands in.
   useEffect(() => {
     if (isPairedScope || !treeRef) {
       if (isPairedScope) setLoading(false);
@@ -111,6 +112,15 @@ export const TurnDiffPopover = memo(function TurnDiffPopover({
     };
   }, [file, isPairedScope, projectId, worktreeId, treeRef]);
 
+  // Portaled to the body, out of the transcript's replay block. The header
+  // (file path, counts, actions) is recorded; `DiffContentView` blocks the
+  // diff itself.
+  //
+  // A compact 288px by 176px preview beside the hovered half of the row.
+  // The shared hover surface shrinks into the available gutter and flips
+  // when that side has no room. Header actions and the diff well
+  // sit 4px in, with 8px corners nested in the card's 12px ones; the path
+  // lands on the preview cards' 12px text edge.
   return (
     <HoverCard
       open

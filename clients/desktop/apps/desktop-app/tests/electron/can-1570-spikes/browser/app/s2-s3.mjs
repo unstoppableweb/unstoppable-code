@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -179,6 +180,7 @@ function snapshotSummary(snapshot, expectedValues = []) {
           `Malformed DOMSnapshot: duplicate inputValue node index ${nodeIndex}`,
         );
       }
+      // DOMSnapshot uses string index -1 for an empty value.
       if (
         !Number.isInteger(stringIndex) ||
         stringIndex < -1 ||
@@ -250,6 +252,96 @@ function snapshotSummary(snapshot, expectedValues = []) {
     ),
     checkedNodes,
   };
+}
+
+export function runS2S3SelfTests() {
+  const snapshot = {
+    strings: ['input', 'button', 'live secret-free value', ''],
+    documents: [
+      {
+        nodes: {
+          nodeName: [0, 0, 1],
+          inputValue: { index: [0, 1], value: [2, 3] },
+          inputChecked: { index: [2] },
+        },
+      },
+    ],
+  };
+  const summary = snapshotSummary(snapshot, ['live secret-free value', '']);
+  assert.deepEqual(summary, {
+    documentCount: 1,
+    inputValueCount: 2,
+    inputCheckedCount: 1,
+    inputValues: [
+      { nodeIndex: 0, nodeName: 'input', value: 'live secret-free value' },
+      { nodeIndex: 1, nodeName: 'input', value: '' },
+    ],
+    checkedNodes: [{ nodeIndex: 2, nodeName: 'button', checked: true }],
+  });
+
+  assert.throws(
+    () =>
+      snapshotSummary({
+        strings: ['input', 'value'],
+        documents: [
+          {
+            nodes: {
+              nodeName: [0],
+              inputValue: { index: [0], value: [] },
+              inputChecked: { index: [] },
+            },
+          },
+        ],
+      }),
+    /index\/value lengths differ/,
+    'malformed RareStringData must be an error, not an empty-value finding',
+  );
+  assert.throws(
+    () =>
+      snapshotSummary({
+        strings: ['input'],
+        documents: [
+          {
+            nodes: {
+              nodeName: [0],
+              inputValue: { index: [], value: [] },
+              inputChecked: { index: [2] },
+            },
+          },
+        ],
+      }),
+    /inputChecked\.index\[0\] is out of range/,
+  );
+
+  const backendNodes = collectBackendIds({
+    nodeType: 9,
+    nodeName: '#document',
+    backendNodeId: 1,
+    children: [{ nodeType: 1, nodeName: 'DIV', backendNodeId: 42 }],
+    shadowRoots: [
+      {
+        nodeType: 11,
+        nodeName: '#document-fragment',
+        shadowRootType: 'closed',
+        backendNodeId: 43,
+      },
+    ],
+    contentDocument: {
+      nodeType: 9,
+      nodeName: '#document',
+      documentURL: 'http://localhost/frame',
+      backendNodeId: 44,
+      children: [{ nodeType: 1, nodeName: 'INPUT', backendNodeId: 45 }],
+    },
+  });
+  assert(backendNodes instanceof Map);
+  assert.equal(backendNodes.get(42)?.[0], 'DIV');
+  assert.equal(backendNodes.get(43)?.[0], '#document-fragment');
+  assert.equal(backendNodes.get(45)?.[0], 'INPUT');
+
+  assert.equal(percentile([3, 1, 2, 4], 0.5), 2);
+  assert.equal(percentile([3, 1, 2, 4], 0.95), 4);
+  return { passed: 9 };
 }
 
 function domSnapshotParams() {
@@ -1539,6 +1631,8 @@ async function runS3(ctx) {
           permissionEvidence.electronHandlerError = errorMessage(error);
         }
 
+        // A fresh main-document navigation clears the prior input-chooser
+        // click's transient activation. Never create activation for this test.
         const freshPageUrl = `${ctx.server.mainOrigin}/can1570/s3-main`;
         await view.wc.loadURL(freshPageUrl);
         await waitForDocument(ctx, view, "document.readyState === 'complete'");
@@ -1626,6 +1720,9 @@ async function runS3(ctx) {
         } catch (error) {
           protocolError = errorMessage(error);
         }
+        // The Promise is awaited above; a short bounded settle also records
+        // any delayed protocol or permission callbacks without interacting
+        // with a native dialog.
         await ctx.sleep(100);
         const eventCountsAfter = counts();
         const relevantEventsAfter = eventsFor();

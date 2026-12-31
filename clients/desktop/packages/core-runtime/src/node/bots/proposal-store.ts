@@ -39,11 +39,28 @@ import {
   writeBotFileAtomically,
 } from './registry-store';
 
+/**
+ * Bot proposals (CAN-8128): changes an agent proposed with bots.propose that
+ * the person accepts or declines. One single-owner JSON file beside the Bot
+ * registry, written atomically by this store alone, serialized in process.
+ */
 const PROPOSALS_VERSION = 1;
+/**
+ * Rule V (CAN-9816): a file holding a kind of change older builds don't
+ * know (a wake check) is written under this version, so those builds take
+ * their newer-version path and keep the file intact instead of setting it
+ * aside. Both versions are read; a file without such a change stays at 1.
+ */
 const PROPOSALS_WAKE_CHECK_VERSION = 2;
+/**
+ * Rule V again (CAN-9952): a file holding a new Bot's brief, in a draft or
+ * as a record's delivery state, is written under this version, with or
+ * without a wake check. All three versions are read.
+ */
 const PROPOSALS_BRIEF_VERSION = 3;
+/** Rule V again (CAN-9969): while a record says what part was saved. */
 const PROPOSALS_SAVED_PART_VERSION = 4;
-const PROPOSALS_BROWSER_PROFILE_VERSION = 5;
+/** Closed proposals are kept this long, for idempotent answers. */
 const CLOSED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_CLOSED_PROPOSALS = 200;
 const ALWAYS_ALLOW_FILE = 'bot-always-allow.json';
@@ -65,6 +82,7 @@ export {
   type BotWakeCheckRequest,
 };
 
+/** Narrows an agent's parsed change to the registry's ID types. */
 export function parseBotProposalChange(
   value: unknown,
 ): BotProposalChange | null {
@@ -75,8 +93,6 @@ export function parseBotProposalChange(
 export type BotProposalNotice = NonNullable<
   BotProposalRecord['notices']
 >[number];
-
-export type BotProposalBrowserProfileMark = 'made' | 'gone';
 
 export type BotProposalFailure =
   | 'experiment_off'
@@ -100,40 +116,45 @@ export type BotProposalFailure =
   | 'not_own_routine'
   | 'routine_changed'
   | 'wake_check_secret'
+  /** Rule D: invisible or bidirectional characters in the command. */
   | 'wake_check_invisible'
+  /** Rule V′: empty or only whitespace; only null removes a check. */
   | 'wake_check_blank'
   | 'wake_check_too_long'
   | 'wake_check_unchanged'
-  | 'unknown_browser_profile'
-  | 'browser_profile_agent_access_off'
-  | 'browser_profile_not_created'
-  | 'browser_profiles_unavailable'
+  /** CAN-9960: the proposing turn was stopped; nothing was written. */
   | 'turn_stopped'
+  /** CAN-9953: a later edit changed what undo would restore; kept. */
   | 'undo_changed'
+  /** CAN-9953: too old, or its Bot, project or name is no longer there. */
   | 'undo_gone'
   | 'storage_failed';
 
 export class BotProposalError extends Error {
+  /** True when a Bot or proposal write may have landed before it failed. */
   readonly outcomeUnknown: boolean;
+  /** A `revision_conflict` at propose time: the Bot's revision now (CAN-8702). */
   readonly currentRevision: number | null;
-  readonly browserProfile: BotProposalBrowserProfileMark | null;
 
   constructor(
     readonly reason: BotProposalFailure,
     options: {
       readonly outcomeUnknown?: boolean;
       readonly currentRevision?: number;
-      readonly browserProfile?: BotProposalBrowserProfileMark;
     } = {},
   ) {
     super(reason);
     this.name = 'BotProposalError';
     this.outcomeUnknown = options.outcomeUnknown ?? false;
     this.currentRevision = options.currentRevision ?? null;
-    this.browserProfile = options.browserProfile ?? null;
   }
 }
 
+/**
+ * Raised at the daemon write boundary when the caller's revocable desktop
+ * Bot-effect admission was revoked before the proposal was recorded or
+ * standing-applied.
+ */
 export class BotProposalAdmissionError extends Error {
   constructor(
     readonly code: string,
@@ -145,21 +166,44 @@ export class BotProposalAdmissionError extends Error {
 }
 
 export interface BotProposalTransaction {
+  /** Current proposals, with lapsed ones already marked expired. */
   readonly records: readonly BotProposalRecord[];
+  /**
+   * CAN-9953: the person's Always allow switch, read with the proposals so
+   * one transaction decides on one value. False when its file is missing,
+   * unreadable, corrupt or newer.
+   */
   readonly alwaysAllow: boolean;
+  /** False while its file is unreadable or newer, so it can't be set. */
   readonly alwaysAllowWritable: boolean;
+  /**
+   * Durably sets the switch. Refused while Bots are off or while its file
+   * is unreadable or newer. Only the person's routes call it.
+   */
   setAlwaysAllow(enabled: boolean, by: BotAlwaysAllowWriter): Promise<void>;
+  /** CAN-9953: card-free changes that can be, or were, undone. */
   readonly undoEntries: readonly BotChangeUndoEntry[];
+  /** False while their file can't be read, so none shows up above. */
   readonly undoReadable: boolean;
+  /** Durably replaces them, less the ones that lapsed. */
   writeUndoEntries(next: readonly BotChangeUndoEntry[]): Promise<void>;
+  /** The same for a Bot's routine changes, kept in the same file. */
   readonly routineUndoEntries: readonly BotRoutineUndoEntry[];
   writeRoutineUndoEntries(next: readonly BotRoutineUndoEntry[]): Promise<void>;
   readonly now: Date;
+  /** Durably replaces every proposal; refused while Bots are off. */
   write(next: readonly BotProposalRecord[]): Promise<void>;
 }
 
 export interface BotProposalStore {
+  /** Runs `operation` alone: no other read or write of the file interleaves. */
   run<T>(operation: (tx: BotProposalTransaction) => Promise<T>): Promise<T>;
+  /**
+   * CAN-9953: the Always allow switch's stored revision while it is on, or
+   * null: off, or a file that is missing, unreadable, corrupt or newer. Reads
+   * the file alone, without this store's queue or lock, so a caller holding
+   * the routines' queue can ask (a write replaces the file whole).
+   */
   alwaysAllowRevision(): Promise<number | null>;
 }
 
@@ -174,9 +218,8 @@ export interface BotProposalStoreDependencies {
   syncDirectory?: (directoryPath: string) => Promise<void>;
 }
 
+/** The lowest version whose readers know every record in the file (Rule V). */
 function proposalsFileVersion(records: readonly BotProposalRecord[]): number {
-  if (records.some((record) => record.change.kind === 'browser_profile'))
-    return PROPOSALS_BROWSER_PROFILE_VERSION;
   if (records.some((record) => record.saved !== undefined))
     return PROPOSALS_SAVED_PART_VERSION;
   if (
@@ -199,6 +242,10 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
+/**
+ * Lapses open proposals past their expiry (unless an accept already started)
+ * and drops closed ones older than the retention window, newest kept.
+ */
 function normalize(
   records: readonly BotProposalRecord[],
   now: Date,
@@ -252,6 +299,7 @@ export function createBotProposalStore(
 
   let records: BotProposalRecord[] = [];
   let loaded = false;
+  // 'retry': unreadable now, reread next time. 'permanent': a newer version.
   let readOnly: 'retry' | 'permanent' | null = null;
   let lastFileStamp: string | null = null;
   let queue: Promise<void> = Promise.resolve();
@@ -297,7 +345,9 @@ export function createBotProposalStore(
   function log(message: string, error: unknown): void {
     try {
       dependencies.log(message, error);
-    } catch {}
+    } catch {
+      // Logging must not change whether a write is safe.
+    }
   }
 
   function requireEnabled(): void {
@@ -346,10 +396,7 @@ export function createBotProposalStore(
       typeof decoded === 'object' && decoded !== null && 'version' in decoded
         ? decoded.version
         : undefined;
-    if (
-      typeof version === 'number' &&
-      version > PROPOSALS_BROWSER_PROFILE_VERSION
-    ) {
+    if (typeof version === 'number' && version > PROPOSALS_SAVED_PART_VERSION) {
       records = [];
       readOnly = 'permanent';
       lastFileStamp = await currentFileStamp();
@@ -364,6 +411,7 @@ export function createBotProposalStore(
       lastFileStamp = await currentFileStamp();
       return;
     }
+    // A corrupt file is set aside; proposals are disposable, Bots are not.
     try {
       const quarantine = join(
         dirname(dependencies.filePath),
@@ -383,6 +431,12 @@ export function createBotProposalStore(
     }
   }
 
+  /**
+   * A small versioned file beside the proposals (CAN-9953), read and written
+   * only inside `run`. Missing, unreadable, corrupt or newer reads as null;
+   * a corrupt one is set aside, and one that can't be read or is newer is
+   * never written over.
+   */
   function sideFile<T>(
     name: string,
     label: string,
@@ -411,6 +465,8 @@ export function createBotProposalStore(
         return fileReadOnly === null;
       },
       async load(): Promise<void> {
+        // A newer build's file is read again too once it changed, so this
+        // never differs for long from `alwaysAllowRevision`.
         if (
           (fileReadOnly === 'permanent' ||
             (fileLoaded && fileReadOnly === null)) &&
@@ -467,6 +523,7 @@ export function createBotProposalStore(
               `.corrupt-${dependencies.now().getTime()}.json`,
             ),
           );
+          // Not the parse error: it may quote what the file holds.
           log(`Set aside ${label}: the file was corrupt`, undefined);
           fileLoaded = true;
           fileReadOnly = null;
@@ -542,10 +599,13 @@ export function createBotProposalStore(
                 routines.length > 0
                   ? BOT_CHANGE_UNDO_VERSION
                   : BOT_CHANGE_UNDO_BOTS_ONLY_VERSION,
+              // While the proposals can't be read no entry has a record, so
+              // Bot changes stay as they are.
               entries: readOnly === null ? liveUndo(entries) : [...entries],
               ...(routines.length > 0 ? { routines } : {}),
             });
           };
+          // Replaced text leaves the file once it can't be restored.
           if (
             undoFile.writable &&
             ((readOnly === null &&
@@ -591,6 +651,9 @@ export function createBotProposalStore(
               requireEnabled();
               if (readOnly !== null)
                 throw new BotProposalError('storage_failed');
+              // An older build's per-Bot "Don't ask again" choices are left
+              // out here: no decision reads them, and one Bot's choice is
+              // never turned into the switch (CAN-9953).
               const contents = `${JSON.stringify(
                 { version: proposalsFileVersion(next), proposals: next },
                 null,
@@ -599,6 +662,7 @@ export function createBotProposalStore(
               try {
                 await atomicWrite(dependencies.filePath, contents);
               } catch (error) {
+                // Reread before the next operation: the rename may have landed.
                 loaded = false;
                 lastFileStamp = null;
                 log('Could not durably write Bot proposals', error);
@@ -638,6 +702,7 @@ export function createBotProposalStore(
   };
 }
 
+/** Maps a Bot proposal error to a typed `CanopyOperationError`. */
 export function toProposalOperationError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof BotProposalAdmissionError) {

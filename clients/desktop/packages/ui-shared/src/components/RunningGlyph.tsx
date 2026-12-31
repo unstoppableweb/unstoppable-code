@@ -3,6 +3,12 @@
 import type { JSX, ReactNode } from 'react';
 import { useContinuousMotion } from '../lib/continuous-motion';
 
+/**
+ * A glyph that turns while its work runs, such as the Orchestrator's orbit in
+ * the sidebar and its minimized bubble: one unhurried turn every 2.4s, so the
+ * glyph itself says "working" instead of a spinner drawn over it. The host
+ * keeps the glyph's size and status ink; reduced motion holds it still.
+ */
 export function RunningGlyph({
   running,
   children,

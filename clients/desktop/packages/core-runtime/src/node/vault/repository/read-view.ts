@@ -14,6 +14,16 @@ import { isSupersededCommit } from './reconciliation';
 import type { VaultStore } from './store';
 import type { VaultStoredEntry, VaultStoredIntent } from './store-records';
 
+/*
+ * The read and admission view, replayed from the store at open. Records that
+ * only remove access (tombstones, delete intents) apply without the key. A
+ * pending put intent leaves its entry `unconfirmed` and a pending delete
+ * intent leaves it `delete_unconfirmed`, so admission stays closed across a
+ * restart, unless a committed put moved the entry past the pending put. The
+ * put and delete paths settle each intent's outcome from the same records
+ * (unit E's restart reconciliation).
+ */
+
 export type VaultEntryClosure = 'open' | 'put_pending' | 'delete_pending';
 
 export interface VaultViewEntry {
@@ -24,25 +34,32 @@ export interface VaultViewEntry {
   readonly expiresAt: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+  /** The committed revision; null when only a pending intent names the entry. */
   readonly record: VaultStoredEntry | null;
+  /** False when the wire cannot carry its family: readable by ref, never listed. */
   readonly listed: boolean;
   closure: VaultEntryClosure;
+  /** The tag check, cached once the key is held; null until then. */
   verification: 'verified' | 'corrupt' | null;
 }
 
 export interface VaultReadView {
   readonly vaultId: string;
   readonly entries: Map<string, VaultViewEntry>;
+  /** Entry IDs with a tombstone: they read `deleted`, then `absent` once it goes. */
   readonly deleted: Set<string>;
+  /** Every stored intent at open, for the put path's keyed receipts. */
   readonly intents: readonly VaultStoredIntent[];
 }
 
+/** Shown when the store holds no valid label: a pending create, or a damaged row. */
 export const VAULT_UNLABELED_ENTRY = 'Unlabeled entry';
 const UNKNOWN_TIME = new Date(0).toISOString();
 const EntryIdSchema = VaultSecretRefSchema.shape.entryId;
 const TimestampSchema = VaultEntryMetadataSchema.shape.createdAt;
 const ExpiresAtSchema = VaultEntryMetadataSchema.shape.expiresAt;
 
+// No ref can name an entry ID the wire cannot carry, so such rows are skipped.
 function isAddressable(entryId: string): boolean {
   return isWellFormedText(entryId) && EntryIdSchema.safeParse(entryId).success;
 }
@@ -86,10 +103,12 @@ export function committedEntry(
     record,
     listed: isListable(record.family),
     closure: 'open',
+    // Out-of-bounds fields can never verify: corrupt, once the key is held.
     verification: inBounds === null ? 'corrupt' : null,
   };
 }
 
+// Intents carry no label or expiry: the entry lists with placeholders.
 function intentEntry(intent: VaultStoredIntent): VaultViewEntry {
   return {
     entryId: intent.entryId,
@@ -106,6 +125,7 @@ function intentEntry(intent: VaultStoredIntent): VaultViewEntry {
   };
 }
 
+// A committed delete also hides a row its tombstone no longer covers.
 function removedEntryIds(
   deleted: ReadonlySet<string>,
   intents: readonly VaultStoredIntent[],
@@ -117,9 +137,11 @@ function removedEntryIds(
   return removed;
 }
 
+/** The revisions an entry's committed put intents vouch for. */
 interface VouchedRevisions {
   readonly revisions: Set<number>;
   highest: number;
+  /** False once one vouches out of turn: not its expected successor, or twice. */
   consistent: boolean;
 }
 
@@ -145,6 +167,10 @@ function committedPutRevisions(
   return vouched;
 }
 
+// Each commit writes its row and settles its intent in one transaction, so a
+// row behind a revision its intents vouch for, or a vouch out of turn, means
+// an intent was edited, as clearing "unconfirmed" would. The entry stays
+// closed (unit E's tamper rule).
 function isBehindItsIntents(
   record: VaultStoredEntry,
   vouched: VouchedRevisions | undefined,
@@ -155,19 +181,9 @@ function isBehindItsIntents(
   );
 }
 
-export function isVaultEntryBehindItsIntents(
-  entryId: string,
-  record: VaultStoredEntry | null,
-  intents: readonly VaultStoredIntent[],
-): boolean {
-  const vouched = committedPutRevisions(
-    intents.filter((intent) => intent.entryId === entryId),
-  ).get(entryId);
-  return record === null
-    ? vouched !== undefined
-    : isBehindItsIntents(record, vouched);
-}
-
+// Only an unavailable put lets another put through. Once a committed put
+// vouches for a stored row past the revision a pending put expected, that put
+// can never commit, whichever intent came first; anything else stays closed.
 function isSuperseded(
   intent: VaultStoredIntent,
   entry: VaultViewEntry | undefined,
@@ -182,6 +198,9 @@ function isSuperseded(
   );
 }
 
+// A pending delete keeps the revision it was accepted against when the row
+// moved past it only by a put it superseded, so its same-key retry
+// re-attempts after a restart as it did before.
 function withheldRevision(
   entry: VaultViewEntry,
   intent: VaultStoredIntent,
@@ -206,11 +225,13 @@ function withheldRevision(
 }
 
 function closeFor(entry: VaultViewEntry, intent: VaultStoredIntent): void {
+  // A delete closes harder than a put, whatever their order.
   if (intent.kind === 'delete' || entry.closure === 'delete_pending')
     entry.closure = 'delete_pending';
   else entry.closure = 'put_pending';
 }
 
+/** Throws when a stored row is malformed; the caller fails closed. */
 export function replayVaultStore(
   store: VaultStore,
   vaultId: string,
@@ -229,6 +250,7 @@ export function replayVaultStore(
       entry.closure = 'put_pending';
     entries.set(record.entryId, entry);
   }
+  // An intent's own family is not checked: a closure only removes access.
   for (const intent of intents) {
     if (intent.state !== 'pending' || removed.has(intent.entryId)) continue;
     if (!isAddressable(intent.entryId)) continue;

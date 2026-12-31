@@ -109,6 +109,13 @@ function requestRendererSettingsOpen(
   );
 }
 
+/**
+ * The settings path for an in-app link to a web settings page, or `null` when
+ * the link should keep ordinary app-link routing. OS-delivered links are out
+ * of scope. Cloud configuration may not break link routing, so any failure (an unconfigured base URL throws
+ * `CanopyCloudConfigError`) means no hand-off. The renderer still decides
+ * whether Settings can open the page.
+ */
 function resolveSettingsHandoffPath(
   url: string,
   source: AppLinkOpenRequestSource,
@@ -121,13 +128,14 @@ function resolveSettingsHandoffPath(
   }
 }
 
+/**
+ * Settings requests use the single-phase acknowledge path, like browser
+ * requests for links that are not OS-delivered; any other phase is ignored.
+ */
 export function resolveAppLinkRequest(
   sender: Pick<AppLinkRendererTarget, 'id'>,
   response: BrowserOpenLinkRequestResolution,
 ): boolean {
-  if (pendingTerminalRequests.has(response.requestId)) {
-    return resolveTerminalPageRequest(sender, response);
-  }
   const pending = pendingRequests.get(response.requestId);
   if (!pending || pending.senderId !== sender.id) return false;
   if (!pending.awaitCompletion) {
@@ -188,6 +196,11 @@ export async function routeAppLink(args: {
   ) {
     return 'settings';
   }
+  // Pull requests clicked inside the app always open in the system browser,
+  // where the user is signed in to GitHub, whatever the app-link setting says.
+  // OS-delivered links keep their routing: when this app is the system
+  // default, an external open would only hand the link back to us. The shared
+  // matcher is HTTPS-only, so an http:// link is matched as its HTTPS form.
   if (
     args.source === 'app-link' &&
     isGitHubPullRequestUrl(url.replace(/^http:/, 'https:'))
@@ -196,6 +209,10 @@ export async function routeAppLink(args: {
     return 'external';
   }
   const preferences = await readPreferencesFile();
+  // Links clicked inside the app follow the app-link setting. Links handed to
+  // us by the OS arrive because the user made this app their default browser,
+  // so that setting also admits them in-app; an echo of our own external open
+  // is consumed by the loop guard before it reaches this router.
   const openInBuiltInBrowser =
     preferences.openAppLinksInBuiltInBrowser === true ||
     (args.source === 'system-default' &&
@@ -204,6 +221,8 @@ export async function routeAppLink(args: {
     url,
     openAppLinksInBuiltInBrowser: openInBuiltInBrowser,
     localServersOnly: preferences.inAppBrowserLocalServersOnly === true,
+    // Main cannot know renderer selection state. A declined acknowledgement
+    // is the no-worktree branch and preserves the external fallback.
     hasWorktreeContext: args.sender !== null && !args.sender.isDestroyed(),
   });
 
@@ -220,6 +239,9 @@ export async function routeAppLink(args: {
   }
 
   if (target === 'external-blocked-by-local-only') {
+    // Main cannot inspect renderer-owned selection state. Confirm that a
+    // worktree is actually selected before classifying this as a restriction
+    // conflict; with no worktree, the plan's earlier fallback rule wins.
     const hasWorktreeContext = await requestRendererOpen(
       args.sender,
       url,
@@ -236,7 +258,9 @@ export async function routeAppLink(args: {
           type: 'app-link-local-only-conflict',
           url,
         });
-      } catch {}
+      } catch {
+        // The URL is already open externally; this notification is best-effort.
+      }
     }
     return target;
   }
@@ -245,6 +269,13 @@ export async function routeAppLink(args: {
   return target;
 }
 
+/**
+ * The link context menu's explicit "Open in browser" (CAN-2632). The user
+ * chose the destination, so the app-link preferences are not consulted and
+ * nothing falls back to the external browser: a decline, a missing sender or
+ * an unanswered request resolves `false`. `true` means the renderer
+ * acknowledged the request; placement failures are the renderer's to report.
+ */
 export async function openLinkInBuiltInBrowser(args: {
   url: string;
   sender: AppLinkRendererTarget | null;
@@ -254,6 +285,11 @@ export async function openLinkInBuiltInBrowser(args: {
   return requestRendererOpen(args.sender, url, 'link-context-menu', true);
 }
 
+/**
+ * Routes navigation targets already admitted by the window's safe-scheme
+ * policy. Only HTTP(S) participates in app-link routing; protocols such as
+ * `mailto:` preserve the explicit OS hand-off they had before CAN-2305.
+ */
 export async function routeSafeNavigation(args: {
   url: string;
   sender: AppLinkRendererTarget | null;
@@ -272,134 +308,10 @@ export async function routeSafeNavigation(args: {
   return routeAppLink(args);
 }
 
-export type TerminalPageRouting = 'placed' | 'unplaced' | 'unconfirmed';
-
-const TERMINAL_ACKNOWLEDGE_TIMEOUT_MS = 1_500;
-const TERMINAL_RESERVE_TIMEOUT_MS = 10_000;
-const TERMINAL_COMPLETE_TIMEOUT_MS = 20_000;
-
-interface PendingTerminalRequest {
-  senderId: number;
-  resolve: (routing: TerminalPageRouting) => void;
-  timer: ReturnType<typeof setTimeout>;
-  phase: 'sent' | 'acknowledged' | 'reserved';
-}
-
-const pendingTerminalRequests = new Map<string, PendingTerminalRequest>();
-const refusedBrowserCreates = new Set<string>();
-
-export function noteBrowserCreateRefused(browserId: string): void {
-  if (pendingTerminalRequests.size > 0) refusedBrowserCreates.add(browserId);
-}
-
-export function noteBrowserCreateAdmitted(browserId: string): void {
-  refusedBrowserCreates.delete(browserId);
-}
-
-function settleTerminalRequest(
-  requestId: string,
-  routing: TerminalPageRouting,
-): void {
-  const pending = pendingTerminalRequests.get(requestId);
-  if (!pending) return;
-  pendingTerminalRequests.delete(requestId);
-  if (pendingTerminalRequests.size === 0) refusedBrowserCreates.clear();
-  clearTimeout(pending.timer);
-  pending.resolve(routing);
-}
-
-function armTerminalTimer(
-  requestId: string,
-  pending: PendingTerminalRequest,
-  ms: number,
-  routing: TerminalPageRouting,
-): void {
-  clearTimeout(pending.timer);
-  pending.timer = setTimeout(
-    () => settleTerminalRequest(requestId, routing),
-    ms,
-  );
-}
-
-function resolveTerminalPageRequest(
-  sender: Pick<AppLinkRendererTarget, 'id'>,
-  response: BrowserOpenLinkRequestResolution,
-): boolean {
-  const pending = pendingTerminalRequests.get(response.requestId);
-  if (!pending || pending.senderId !== sender.id) return false;
-  if (response.phase === 'acknowledge') {
-    if (pending.phase !== 'sent') return false;
-    if (!response.handled) {
-      settleTerminalRequest(response.requestId, 'unplaced');
-      return true;
-    }
-    pending.phase = 'acknowledged';
-    armTerminalTimer(
-      response.requestId,
-      pending,
-      TERMINAL_RESERVE_TIMEOUT_MS,
-      'unplaced',
-    );
-    return true;
-  }
-  if (response.phase === 'reserve') {
-    if (pending.phase !== 'acknowledged' || !response.handled) return false;
-    pending.phase = 'reserved';
-    armTerminalTimer(
-      response.requestId,
-      pending,
-      TERMINAL_COMPLETE_TIMEOUT_MS,
-      'unconfirmed',
-    );
-    return true;
-  }
-  if (pending.phase !== 'reserved') return false;
-  const notStarted =
-    response.outcome === 'not-started' ||
-    (response.failedBrowserId !== undefined &&
-      refusedBrowserCreates.has(response.failedBrowserId));
-  settleTerminalRequest(
-    response.requestId,
-    response.handled && response.outcome === 'loaded'
-      ? 'placed'
-      : notStarted
-        ? 'unplaced'
-        : 'unconfirmed',
-  );
-  return true;
-}
-
-export function requestTerminalPageOpen(args: {
-  url: string;
-  projectId: string;
-  worktreeId: string;
-  sender: AppLinkRendererTarget | null;
-}): Promise<TerminalPageRouting> {
-  const { sender } = args;
-  if (sender === null || sender.isDestroyed()) {
-    return Promise.resolve('unplaced');
-  }
-  const requestId = randomUUID();
-  return new Promise<TerminalPageRouting>((resolve) => {
-    pendingTerminalRequests.set(requestId, {
-      senderId: sender.id,
-      resolve,
-      timer: setTimeout(
-        () => settleTerminalRequest(requestId, 'unplaced'),
-        TERMINAL_ACKNOWLEDGE_TIMEOUT_MS,
-      ),
-      phase: 'sent',
-    });
-    try {
-      sendToWebContents(sender, IPC_CHANNELS.browserEvent, {
-        type: 'terminal-page-open-requested',
-        requestId,
-        url: args.url,
-        projectId: args.projectId,
-        worktreeId: args.worktreeId,
-      });
-    } catch {
-      settleTerminalRequest(requestId, 'unplaced');
-    }
+export function resetAppLinkRouterForTests(): void {
+  pendingRequests.forEach((pending) => {
+    clearTimeout(pending.timer);
+    pending.resolve(false);
   });
+  pendingRequests.clear();
 }

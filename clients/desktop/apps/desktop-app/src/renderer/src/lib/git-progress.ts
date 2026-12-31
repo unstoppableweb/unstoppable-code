@@ -26,6 +26,9 @@ export interface GitActionTooltipModel {
   badge: ProgressChecklistBadge;
 }
 
+// The phase→status derivation moved to `@canopy/ui-shared/lib` with the
+// CAN-1528 PullRequestSection extraction (the shared body needs it too).
+// Re-exported so existing desktop call sites keep this import path.
 export { derivePhaseStatus };
 
 function firstErrorText(
@@ -40,6 +43,7 @@ function progressBadge(isError: boolean): ProgressChecklistBadge {
     : { label: 'In progress', tone: 'progress' };
 }
 
+/** Renderer-only post-action step shown for local Git stats refresh. */
 function gitStatsRefreshStep(
   status: ProgressStepStatus,
 ): ProgressChecklistStep {
@@ -56,6 +60,13 @@ const ACTIVE_GIT_STATS_REFRESH_STEP: ProgressChecklistStep = {
   status: 'active',
 };
 
+/**
+ * Show the post-action local Git refresh as part of the same checklist. Before
+ * the refresh starts it is pending; while the refresh runs, mark the action's
+ * own steps completed and make the refresh row active. This is button-tooltip
+ * state only — the PR activity-panel card derives its steps directly (it never
+ * calls these builders), so it never shows this step.
+ */
 function withRefreshStep(
   model: GitActionTooltipModel,
   refreshing: boolean,
@@ -71,10 +82,12 @@ function withRefreshStep(
 
   return {
     steps: [
-      ...model.steps.map((step): ProgressChecklistStep => ({
-        ...step,
-        status: 'completed',
-      })),
+      ...model.steps.map(
+        (step): ProgressChecklistStep => ({
+          ...step,
+          status: 'completed',
+        }),
+      ),
       ACTIVE_GIT_STATS_REFRESH_STEP,
     ],
     error: model.error,
@@ -82,6 +95,13 @@ function withRefreshStep(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Pull Request creation
+// ---------------------------------------------------------------------------
+
+// The ordered phases + labels moved to `@canopy/ui-shared/lib` with the
+// CAN-1528 extraction (typed there on the structural `PullRequestCreationPhase`
+// twin of `PrCreationPhase`). Re-exported so desktop call sites keep this path.
 export { PR_ORDERED_PHASES, PR_PHASE_LABELS };
 
 export function isCreatePrTooltipEnabled(
@@ -120,9 +140,15 @@ export function buildCreatePrTooltipModel(
   );
 }
 
+// ---------------------------------------------------------------------------
+// Commit / Push family
+// ---------------------------------------------------------------------------
+
+// The phase copy is shared with the web header's checklist (REG-3025).
 export const COMMIT_PUSH_PHASE_LABELS: Record<CommitPushPhase, string> =
   SHARED_COMMIT_PUSH_PHASE_LABELS;
 
+/** The ordered relevant phases per branch-sync action. */
 export const COMMIT_PUSH_ACTION_PHASES: Record<
   BranchSyncAction,
   readonly CommitPushPhase[]
@@ -178,6 +204,10 @@ export function buildCommitPushTooltipModel(
   );
 }
 
+// ---------------------------------------------------------------------------
+// Merge (no sub-phases tracked)
+// ---------------------------------------------------------------------------
+
 export function buildMergeTooltipModel(
   refreshing = false,
   includeRefreshStep = false,
@@ -191,6 +221,10 @@ export function buildMergeTooltipModel(
     includeRefreshStep,
   );
 }
+
+// ---------------------------------------------------------------------------
+// Pull Request merge
+// ---------------------------------------------------------------------------
 
 const MERGE_PR_ORDERED_PHASES: readonly MergePrPhase[] = [
   'checking_mergeability',

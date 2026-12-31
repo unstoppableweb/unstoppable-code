@@ -24,6 +24,12 @@ const UNREAD: RoutineChangeLineState = {
   error: null,
 };
 
+/**
+ * The line under a Bot's routine change that applied without a card
+ * (CAN-9953), with the button that takes it back. Main says whether it still
+ * can and does it; nothing shows with Bots off or for another computer's
+ * chat.
+ */
 export const RoutineChangeToolLine = memo(function RoutineChangeToolLine({
   call,
   chatId,
@@ -34,6 +40,7 @@ export const RoutineChangeToolLine = memo(function RoutineChangeToolLine({
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const localChat = localProposalChat(chatId);
   const [line, setLine] = useState<RoutineChangeLineState>(UNREAD);
+  // Blocks a second click before React re-renders the busy button.
   const sending = useRef(false);
   const { undoId, routineId } = call;
 
@@ -47,6 +54,8 @@ export const RoutineChangeToolLine = memo(function RoutineChangeToolLine({
     window.api.botProposals
       .readRoutineUndo({ chatId: localChat, undoId })
       .then(({ state }) => {
+        // As a proposal's read does: the turn's fold keeps this row only
+        // while its button is offered.
         noteBotProposalRead(
           localChat,
           undoId,

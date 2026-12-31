@@ -1,3 +1,13 @@
+// ---------------------------------------------------------------------------
+// Terminal drawer store (renderer-only, per-worktree)
+// ---------------------------------------------------------------------------
+//
+// Owns the renderer-side state for the terminal drawer feature:
+//   - groups, splits, focused pane, active group
+//   - per-group stable ordinal (SPLIT N / TERMINAL N labels)
+//   - lazy hydration from persisted worktree terminal metadata
+//   - live/exited session flags for historical terminal entries
+
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import type { TerminalClient } from '@canopy/app-core';
 import {
@@ -19,6 +29,12 @@ import {
 } from '@canopy/protocol/terminal';
 import { useTerminalActivityStore } from './terminal-activity-store';
 
+/**
+ * Terminal metadata tracked in the renderer for both live and historical
+ * entries. Live PTYs are identified by `live === true`; exited historical
+ * terminals stay in the worktree drawer until the user explicitly removes
+ * them.
+ */
 export interface KnownTerminalSession extends TerminalSession {
   live: boolean;
   scrollbackLines: string[];
@@ -33,39 +49,63 @@ interface HydrationEdits {
   terminalGroups: Map<string, string>;
 }
 
+/**
+ * Per-worktree state. `nextGroupOrdinal` is a monotonically-increasing
+ * counter used to stamp every new group with a stable "SPLIT N" / "TERMINAL N"
+ * label that survives deletes.
+ */
 export interface WorktreeTerminalBucket {
+  /** Whether this worktree's terminal drawer is collapsed. */
   drawerCollapsed: boolean;
   groups: TerminalGroup[];
   activeGroupId: string | null;
   nextGroupOrdinal: number;
+  /** Per-group stable ordinal assigned at creation time. */
   groupOrdinals: Record<string, number>;
+  /** Terminal metadata keyed by terminal id. */
   sessions: Record<string, KnownTerminalSession>;
+  /** Renderer has been rehydrated from persisted worktree state. */
   hydrated: boolean;
+  /** A load or status probe could not read terminal history (CAN-7051). */
   historyUnavailable?: boolean;
+  /** New terminal history is held in memory, not saved yet (CAN-7051). */
   historyHeld?: boolean;
+  /** False when a status probe found an older peer without status-only support. */
   historyRefreshSupported?: boolean;
+  /** Changes only when an unavailable history load recovers. */
   historyRevision?: number;
+  /** The saving view's cumulative token, continued across refreshes (CAN-7051). */
   viewToken?: string;
+  /** Whether the load that issued `viewToken` had only partial history. */
   viewTokenPartial?: boolean;
 }
 
 interface TerminalState {
+  /** Keyed by `${projectId}/${worktreeId}`. */
   worktrees: Record<string, WorktreeTerminalBucket>;
+  /** User-assigned names keyed by terminal id. */
   terminalCustomNames: Record<string, string>;
+  /** User-assigned names keyed by group id. */
   groupCustomNames: Record<string, string>;
 
+  /** Action: hydrate one worktree from main-side persisted state. */
   hydrateWorktree: (
     projectId: string,
     worktreeId: string,
     options?: { automatic?: boolean },
   ) => Promise<void>;
 
+  /** Action: collapse or expand one worktree's terminal drawer. */
   setDrawerCollapsed: (
     projectId: string,
     worktreeId: string,
     collapsed: boolean,
   ) => void;
 
+  /**
+   * Action: set or clear a user-assigned name for an individual terminal.
+   * Pass `null` or an empty string to clear.
+   */
   setTerminalName: (
     projectId: string,
     worktreeId: string,
@@ -73,6 +113,10 @@ interface TerminalState {
     name: string | null,
   ) => void;
 
+  /**
+   * Action: set or clear a user-assigned name for a group. Pass `null` or an
+   * empty string to clear.
+   */
   setGroupName: (
     projectId: string,
     worktreeId: string,
@@ -80,13 +124,16 @@ interface TerminalState {
     name: string | null,
   ) => void;
 
+  /** Action: create a new group with a single newly-spawned terminal. */
   addGroupWithTerminal: (
     session: TerminalSession,
     options?: { activate?: boolean },
   ) => void;
 
+  /** Action: mark a historical terminal as live again after lazy restore. */
   markTerminalLive: (session: TerminalSession) => void;
 
+  /** Action: add a newly-spawned terminal as a new pane inside an existing group. */
   splitGroup: (
     projectId: string,
     worktreeId: string,
@@ -94,6 +141,7 @@ interface TerminalState {
     session: TerminalSession,
   ) => void;
 
+  /** Action: focus a pane. */
   setFocusedTerminal: (
     projectId: string,
     worktreeId: string,
@@ -101,12 +149,14 @@ interface TerminalState {
     terminalId: string,
   ) => void;
 
+  /** Action: activate a group. */
   setActiveGroup: (
     projectId: string,
     worktreeId: string,
     groupId: string,
   ) => void;
 
+  /** Action: update the split flex-basis fractions for a group. */
   setSplitSizes: (
     projectId: string,
     worktreeId: string,
@@ -114,16 +164,28 @@ interface TerminalState {
     sizes: number[],
   ) => void;
 
+  /**
+   * Action: remove a terminal entry from the drawer. If this was the last pane
+   * in the group, the group itself is removed. When the active group is
+   * removed, `activeGroupId` falls back to the first remaining group (or
+   * `null`).
+   */
   removeTerminal: (
     projectId: string,
     worktreeId: string,
     terminalId: string,
   ) => void;
 
+  /** Action: kill a whole group and remove its persisted entries. */
   removeGroup: (projectId: string, worktreeId: string, groupId: string) => void;
 
+  /** Action: apply a `terminalExit` push event without removing the entry. */
   applyExit: (event: TerminalExitEvent) => void;
 }
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
 
 const SPLIT_SIZE_PERSIST_DEBOUNCE_MS = 120;
 
@@ -234,6 +296,7 @@ function buildSaveRequest(
     groupOrdinals: { ...bucket.groupOrdinals },
     terminalCustomNames,
     groupCustomNames,
+    // Declared, so an omitted (perhaps unseen) name is never read as a clear.
     clearedTerminalNames: clearedTerminalNames.filter((terminalId) =>
       terminalIds.has(terminalId),
     ),
@@ -262,6 +325,7 @@ function mergeHydratedWorktree(
     const cached = bucket.sessions[id];
     const session = createKnownSession(terminal.session, {
       live: exit === undefined && liveTerminalIds.has(id),
+      // Partial loads may include a live session with only its unsaved tail.
       scrollbackLines: [
         ...(partial && cached && cached.scrollbackLines.length > 0
           ? cached.scrollbackLines
@@ -273,8 +337,12 @@ function mergeHydratedWorktree(
     sessions[id] = session;
   }
 
+  // A load that could not read history (CAN-7051) omits exited terminals it
+  // could not see; the drawer keeps what it already showed.
   for (const session of Object.values(bucket.sessions)) {
     if (removed.has(session.id)) continue;
+    // Only lifecycle publications invalidate history. Metadata/output projections
+    // can replace session objects without superseding the requested history.
     if (
       lifecycleChanged(session.id) ||
       rejectedMemberships.has(session.id) ||
@@ -284,6 +352,7 @@ function mergeHydratedWorktree(
     }
   }
 
+  // A partial live projection may synthesize a group without its saved binding.
   const cachedMemberships = new Map<string, string>();
   if (partial)
     for (const group of bucket.groups)
@@ -414,6 +483,8 @@ function mergeHydratedWorktree(
         ? 1
         : 0),
   };
+  // Main issues cumulative successors for the retained token carried by loads.
+  // Display retention and pending edits do not need to infer save authority.
   if (response.viewToken === undefined) {
     delete merged.viewToken;
     delete merged.viewTokenPartial;
@@ -424,12 +495,17 @@ function mergeHydratedWorktree(
   return merged;
 }
 
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+
 export interface TerminalStoreController {
   store: UseBoundStore<StoreApi<TerminalState>>;
   ensureHydrated: (projectId: string, worktreeId: string) => Promise<void>;
   reset: () => void;
   purgeWorktree: (projectId: string, worktreeId: string) => void;
   purgeWorktrees: (worktreeIds: readonly string[]) => void;
+  /** Purges each worktree whose `projectId/worktreeId` key `matches`. */
   purgeMatchingWorktrees: (matches: (key: string) => boolean) => void;
   observeHistory: (projectId: string, worktreeId: string) => () => void;
 }
@@ -459,10 +535,13 @@ function notifyTerminalRemoved(
 
 interface HistoryOutage {
   unavailable: boolean;
+  /** Available confirmations while probes still report this outage. */
   disputes: number;
+  /** When a disputed confirmation may be rechecked; never while one runs. */
   recheckAt: number;
 }
 
+// A probe cannot tell a lagging reading from a new outage after recovery.
 function settleHistoryOutage(
   outage: HistoryOutage,
   unavailable: boolean,
@@ -478,6 +557,10 @@ function settleHistoryOutage(
 }
 
 export interface TerminalStoreOptions {
+  /**
+   * Records one failed save. Defaults to the host recorder installed with
+   * `setStorePersistenceErrorReporter`.
+   */
   readonly report?: (error: unknown) => void;
 }
 
@@ -532,6 +615,8 @@ export function createTerminalStore(
       edits.terminalGroups.set(terminalId, groupId);
 
     const bucket = state.worktrees[key] ?? emptyBucket();
+    // Spawn/split assign one terminal group; panel-layout tabs are separate.
+    // Recovery may publish first; group keys do not encode reliable provenance.
     if (
       !bucket.groups.some(
         (group) =>
@@ -598,10 +683,14 @@ export function createTerminalStore(
       ids.add(terminalId);
       removedTerminals.set(key, ids);
     } else {
+      // An explicit spawn/rebind starts a new lifecycle for a closed ID.
       removedTerminals.get(key)?.delete(terminalId);
     }
   }
 
+  // One output-free probe per visible worktree, not per split pane. Failed
+  // history loads confirm once per outage, then retry after reachability returns.
+  // An available confirmation that probes dispute is rechecked with backoff.
   function observeHistory(projectId: string, worktreeId: string): () => void {
     const key = worktreeKey(projectId, worktreeId);
     const bucket = store.getState().worktrees[key];
@@ -648,6 +737,9 @@ export function createTerminalStore(
           return;
         const bucket = store.getState().worktrees[key];
         if (!bucket) return;
+        // A probe reflects only daemon health, so recovery loads that fail or
+        // stay unavailable back off until history loads or a probe reports
+        // unavailable, when the next reachability retries at once.
         if (
           !bucket.historyUnavailable ||
           response.history?.status !== 'available' ||
@@ -657,6 +749,8 @@ export function createTerminalStore(
           recoveryRetryAt = 0;
           recoveryRevision = bucket.historyRevision ?? 0;
         }
+        // An older peer ignores the optional field and returns a full load.
+        // Never merge it as status or repeatedly poll its history.
         if (response.historyRefreshSupported !== true) {
           store.setState((state) => ({
             worktrees: {
@@ -706,9 +800,14 @@ export function createTerminalStore(
             Date.now() >= recoveryRetryAt)
         ) {
           try {
+            // A daemon-only probe cannot see readable legacy history; a prior
+            // unavailable load already checked that fallback.
+            // A visibility-bound load must not supersede an explicit retry.
             await (manualHistoryLoads.get(key) ??
               loadWorktree(projectId, worktreeId, current, confirmOutage));
           } finally {
+            // Reachability can return before a worktree's legacy import finishes.
+            // Keep status probes cheap while unsuccessful full loads back off.
             if (current()) {
               const recovered = store.getState().worktrees[key];
               if (recovered?.historyUnavailable) {
@@ -732,8 +831,12 @@ export function createTerminalStore(
           !settled.historyUnavailable &&
           !settled.historyHeld;
       } catch {
+        // Keep the notice and the current terminal; nothing blocks user work.
       } finally {
         if (current()) {
+          // Repeated healthy replies back off to 30 s so idle panels stop
+          // probing every 2 s; a new outage then shows within 30 s. Anything
+          // else keeps the 2 s cadence.
           healthyProbes = healthy ? healthyProbes + 1 : 0;
           const delay = Math.min(
             30_000,
@@ -777,10 +880,16 @@ export function createTerminalStore(
     void getClient()
       .command('terminal.worktreeState.save', request)
       .catch((error: unknown): void => {
+        // A dispatched save cannot be retracted on reset. Consume transport
+        // failures without retrying this host's snapshot through a new binding.
+        // Record each failed save once: a lost layout or forget is otherwise
+        // invisible.
         if (isPersistenceCancellation(error)) return;
         try {
           report(error);
-        } catch {}
+        } catch {
+          // Recording is best effort and must not break the store.
+        }
       });
   }
 
@@ -814,6 +923,7 @@ export function createTerminalStore(
     options?: { automatic?: boolean },
   ): Promise<void> {
     const key = worktreeKey(projectId, worktreeId);
+    // Older peers retry through the Surface rather than the status observer.
     if (options?.automatic)
       return manualHistoryLoads.get(key) ?? loadWorktree(projectId, worktreeId);
     const promise = loadWorktree(projectId, worktreeId).finally(() => {
@@ -891,12 +1001,15 @@ export function createTerminalStore(
     )
       return;
     if (confirmOutage && response.historyRefreshSupported !== true) return;
+    // Remember a confirmation that outlives its pane, without publishing hidden
+    // history. A new visibility lease can use the result without another load.
     if (outage !== undefined && historyOutages.get(key) === outage)
       settleHistoryOutage(outage, response.history?.status === 'unavailable');
     if (!isCurrent()) return;
     store.setState((state) => {
       const key = worktreeKey(projectId, worktreeId);
       const previousBucket = state.worktrees[key];
+      // Confirmation observes fallback availability without merging layout.
       if (confirmOutage && previousBucket) {
         return {
           worktrees: {
@@ -909,6 +1022,7 @@ export function createTerminalStore(
           },
         };
       }
+      // Closed memberships and newer local assignments win over stale layouts.
       const rejectedMemberships = new Set<string>();
       const responseGroups = response.groups.flatMap(
         (group): TerminalGroup[] => {
@@ -946,6 +1060,8 @@ export function createTerminalStore(
 
       const nextTerminalCustomNames = { ...state.terminalCustomNames };
       const nextGroupCustomNames = { ...state.groupCustomNames };
+      // Partial loads can include live sessions without their record names.
+      // Missing names are authoritative only on a full load (R6-F2).
       if (previousBucket) {
         const partial = response.history?.status === 'unavailable';
         for (const terminalId of Object.keys(previousBucket.sessions)) {
@@ -1045,6 +1161,8 @@ export function createTerminalStore(
           }
           next[terminalId] = sanitized;
         }
+        // Before the worktree state loads, a save would overwrite the saved
+        // layout and the other terminals' names with this near-empty one.
         shouldPersist =
           state.worktrees[worktreeKey(projectId, worktreeId)]?.hydrated ===
           true;
@@ -1350,6 +1468,8 @@ export function createTerminalStore(
           groupCustomNames: nextGroupCustomNames,
         };
       });
+      // Drop the matching activity entry so the indicator does not stay pinned
+      // forever after the terminal is removed from the drawer.
       useTerminalActivityStore
         .getState()
         .handleTerminalRemoved(projectId, worktreeId, terminalId);
@@ -1371,6 +1491,8 @@ export function createTerminalStore(
       for (const terminalId of group.terminalIds) {
         const session = bucket.sessions[terminalId];
         if (session?.live) {
+          // Mark BEFORE the kill so the resulting SIGKILL `terminalExit` is
+          // suppressed by the activity store / toasts hook.
           useTerminalActivityStore
             .getState()
             .markUserInitiatedClose(terminalId);
@@ -1413,7 +1535,9 @@ export function createTerminalStore(
               groups: nextGroups,
               activeGroupId:
                 current.activeGroupId === groupId
-                  ? (nextGroups[Math.max(0, removedIndex - 1)]?.id ?? null)
+                  ? // Focus the neighbor (the tab to the left), not the first
+                    // tab: [1,2,3,4] close active 4 → 3, not 1.
+                    (nextGroups[Math.max(0, removedIndex - 1)]?.id ?? null)
                   : current.activeGroupId,
               groupOrdinals: nextGroupOrdinals,
               sessions: nextSessions,
@@ -1423,6 +1547,8 @@ export function createTerminalStore(
           groupCustomNames: nextGroupCustomNames,
         };
       });
+      // Drop the matching activity entries so the indicator does not stay
+      // pinned forever after the group is removed from the drawer.
       for (const terminalId of group.terminalIds) {
         useTerminalActivityStore
           .getState()
@@ -1436,6 +1562,8 @@ export function createTerminalStore(
       set((state) => {
         const key = worktreeKey(event.projectId, event.worktreeId);
         if (removedTerminals.get(key)?.has(event.terminalId)) return state;
+        // Unknown exits are retained only by outstanding reads, not an
+        // unbounded global dictionary of undiscovered terminal IDs.
         for (const edits of pendingHydrationEdits.get(key) ?? [])
           edits.exits.set(event.terminalId, event);
         const bucket = state.worktrees[key];
@@ -1594,6 +1722,15 @@ export {
   resetTerminalExitSubscriptionForTesting,
 } from './terminal-exit-subscription';
 
+// ---------------------------------------------------------------------------
+// Selectors / derived helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Derive the display label for a group. Groups with ≥2 terminals are rendered
+ * as `SPLIT N`; single-pane groups as `TERMINAL N`. `N` is the group's stable
+ * ordinal, preserved across deletes.
+ */
 export function formatGroupLabel(
   group: Pick<TerminalGroup, 'terminalIds'>,
   ordinal: number,
@@ -1602,6 +1739,11 @@ export function formatGroupLabel(
   return `${kind} ${ordinal}`;
 }
 
+/**
+ * What a terminal row's label is resolved from: the worktree's groups and
+ * their stable ordinals (a bucket's `groups` / `groupOrdinals`) plus the
+ * user-assigned names. No session output is involved.
+ */
 export interface TerminalRowLabelSources {
   readonly terminalCustomNames: Readonly<Record<string, string>>;
   readonly groupCustomNames: Readonly<Record<string, string>>;
@@ -1609,6 +1751,13 @@ export interface TerminalRowLabelSources {
   readonly groups: readonly Pick<TerminalGroup, 'id' | 'terminalIds'>[];
 }
 
+/**
+ * Display label for one terminal in a worktree's terminal status popover:
+ * the terminal's custom name, else its group's custom name, else the group's
+ * `TERMINAL N` / `SPLIT N` label, else `TERMINAL`. `groupId` is the group the
+ * caller already knows (an activity entry's); when it is null, the group that
+ * holds the terminal is looked up in `sources.groups`.
+ */
 export function resolveTerminalRowLabel(
   terminalId: string,
   groupId: string | null,
@@ -1636,6 +1785,7 @@ export function resolveTerminalRowLabel(
   return 'TERMINAL';
 }
 
+/** The last group listing the terminal, matching a terminal→group index. */
 function groupIdForTerminal(
   terminalId: string,
   groups: TerminalRowLabelSources['groups'],
@@ -1649,6 +1799,10 @@ function groupIdForTerminal(
   return found;
 }
 
+/**
+ * Whether a loaded worktree has the terminal outside every group. Desktop
+ * saves names only for grouped terminals, so such a terminal can't be renamed.
+ */
 export function isUngroupedTerminal(
   state: Pick<TerminalState, 'worktrees'>,
   terminalId: string,
@@ -1660,6 +1814,7 @@ export function isUngroupedTerminal(
   );
 }
 
+/** Return the bucket for a worktree, or `undefined` if none exists yet. */
 export function selectBucket(
   state: TerminalState,
   projectId: string,

@@ -6,6 +6,11 @@ import {
 
 const MALFORMED_FAILURE_MESSAGE = "Couldn't share. Try again.";
 
+/**
+ * Return a share operation's value, or throw {@link ShareFailureError} with
+ * its validated failure. A failure that doesn't validate (version skew) is
+ * reported as an unknown, uncertain failure rather than trusted.
+ */
 export function unwrapShareOperationResult<T>(
   result: ShareOperationResult<T>,
 ): T {

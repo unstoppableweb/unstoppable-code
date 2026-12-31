@@ -1,3 +1,4 @@
+/** Display layout data. No UI, host or execution dependencies. */
 type DagJobStatus =
   | 'pending'
   | 'running'
@@ -17,14 +18,17 @@ interface DagJobMeta {
 export interface GitHubWorkflowRunRowJob {
   readonly jobId: string;
   readonly name: string;
+  /** GitHub job status (`queued`, `in_progress`, `completed`, ...). */
   readonly status: string;
   readonly conclusion: string | null;
   readonly htmlUrl: string;
+  /** GitHub's `created_at`; drives dependency-tier inference. */
   readonly createdAt?: string;
   readonly startedAt?: string;
   readonly completedAt?: string;
 }
 
+/** GitHub job status/conclusion → shared DAG dot status. */
 export function githubWorkflowJobDagStatus(
   job: Pick<GitHubWorkflowRunRowJob, 'status' | 'conclusion'>,
 ): DagJobStatus | undefined {
@@ -60,6 +64,9 @@ export function githubWorkflowJobDagStatus(
   return undefined;
 }
 
+/**
+ * Display-only dependency graph shared by desktop projection and clients.
+ */
 export interface GitHubWorkflowRunRowGraphJob {
   readonly id: string;
   readonly template: string;
@@ -76,14 +83,17 @@ export interface GitHubWorkflowRunRowGraph {
 export interface GitHubWorkflowDefinitionTiers {
   tiers: string[][];
   jobs: Record<string, DagJobMeta>;
+  /** Observed jobs the definition did not account for; shown in a final tier. */
   unplaced: string[];
 }
 
+/** Prefix of placeholder dot ids for jobs GitHub has not created yet. */
 export const GITHUB_PLACEHOLDER_JOB_PREFIX = 'definition:';
 
 const EXPRESSION_SPLIT = /\$\{\{[^}]*\}\}/g;
 const HAS_EXPRESSION = /\$\{\{[^}]*\}\}/;
 
+/** A linear-time matcher for GitHub's reported templated job names. */
 function templateMatcher(
   template: string,
 ): ((value: string) => boolean) | undefined {
@@ -106,6 +116,7 @@ function templateMatcher(
   };
 }
 
+/** Match constant dynamic names from matrices or nested reusable workflows. */
 function constantDynamicMatcher(template: string): (value: string) => boolean {
   const matrixPrefix = `${template} (`;
   const reusablePrefix = `${template} / `;
@@ -114,6 +125,10 @@ function constantDynamicMatcher(template: string): (value: string) => boolean {
     value.startsWith(reusablePrefix);
 }
 
+/**
+ * Longest-path depth of every graph job over its `needs`; cycles and unknown
+ * ids count as roots. Mirrors the desktop helper so both sides agree.
+ */
 export function githubWorkflowGraphDepths(
   jobs: readonly GitHubWorkflowRunRowGraphJob[],
 ): Map<string, number> {
@@ -148,6 +163,17 @@ function dagMeta(job: GitHubWorkflowRunRowJob): DagJobMeta {
   };
 }
 
+/**
+ * Lay the run's declared job graph out as progress-bar tiers and fill each
+ * slot with the observed job GitHub reported for it, or a pending placeholder
+ * when GitHub has not created that job yet.
+ *
+ * Matching is by display name: an expanded name matches exactly; a name that
+ * still holds an expression (or a dynamic-matrix job) matches GitHub's name by
+ * pattern, including the literal template GitHub reports for skipped jobs it
+ * never evaluated. Observed jobs nothing accounts for are kept in a final
+ * tier so no reported job ever disappears from the card.
+ */
 export function githubWorkflowDefinitionTiers(
   graph: GitHubWorkflowRunRowGraph,
   observed: readonly GitHubWorkflowRunRowJob[],
@@ -193,6 +219,9 @@ export function githubWorkflowDefinitionTiers(
     return taken;
   };
 
+  // Claim every exact/expanded display name before evaluating dynamic
+  // patterns. This prevents an earlier broad dynamic job from stealing an
+  // observation that a later declared job can identify exactly.
   const exactNameMatches = new Map<
     GitHubWorkflowRunRowGraphJob,
     Array<GitHubWorkflowRunRowJob | undefined>
@@ -237,6 +266,8 @@ export function githubWorkflowDefinitionTiers(
       ids.push(placeholder);
     });
     if (graphJob.dynamic) {
+      // GitHub reports the literal template for skipped jobs it never
+      // evaluated, and the substituted name for the ones it ran.
       const matcher = HAS_EXPRESSION.test(graphJob.template)
         ? templateMatcher(graphJob.template)
         : constantDynamicMatcher(graphJob.template);
@@ -285,6 +316,20 @@ function timestampMs(value: string | undefined): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+/**
+ * Group workflow jobs into dependency tiers for the shared dot progress bar.
+ *
+ * GitHub's jobs API carries no `needs` data, but GitHub only creates a job
+ * record once every job it depends on has completed, and jobs still blocked
+ * on `needs` are not listed at all. A job therefore belongs one tier below
+ * the deepest job that had already completed when it was created; jobs that
+ * were created while nothing had completed form the first tier. Jobs are
+ * kept in their given (GitHub) order within a tier.
+ *
+ * Any job without a valid `createdAt` (cursors persisted before the timestamp
+ * was captured) makes the inference unsafe, so the jobs then render as a
+ * single tier, exactly as before.
+ */
 export function githubWorkflowJobTiers(
   jobs: readonly GitHubWorkflowRunRowJob[],
 ): string[][] {

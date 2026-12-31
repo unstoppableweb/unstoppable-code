@@ -340,6 +340,15 @@ export interface DaemonCoworkTemplateBuildHostOptions {
   readonly fetch?: typeof globalThis.fetch;
 }
 
+/**
+ * Composes core-daemon's read-only host ports for
+ * `core.workspace.templateShare.document.build` (CAN-9912 L6):
+ * - Collection reads through the daemon's single `CollectionStore`, guarded by
+ *   read-only install receipts + `workspaceContext` + `collectionShared`
+ * - Account MCP connection reads through `core.catalog.mcpAccount.list`
+ * - Skill resource-context filtering through read-only install receipts +
+ *   `workspaceContext` + `skillShared` (`core.catalog.skill.shared.get`).
+ */
 export function createDaemonCoworkTemplateBuildPorts(
   options: DaemonCoworkTemplateBuildHostOptions,
 ): CoreCoworkTemplateBuildPorts {

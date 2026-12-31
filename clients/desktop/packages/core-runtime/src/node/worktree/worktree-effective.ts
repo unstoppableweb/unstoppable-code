@@ -43,6 +43,9 @@ import type {
 } from '../workspace/workspace-config-types';
 import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-location';
 
+// CAN-9912: core.worktree.effective.get, read as main's
+// resolveWorktreeEffectiveFor: a failed read refuses, never "no overrides".
+
 export { toHookOverridesWith, toScriptOverrides };
 
 type HookInputMapNormalizer =
@@ -88,6 +91,7 @@ export interface LayerResolvers {
   root(rootPath: string, rootFile: Manifest): Promise<Layers>;
 }
 
+/** The canopy.json a folder holds, or null; a malformed one refuses. */
 export function manifestReader(
   canopyJson: CanopyJsonSourcePort,
 ): (dirPath: string) => Promise<CanopyJsonScriptsView | null> {
@@ -98,6 +102,11 @@ export function manifestReader(
   };
 }
 
+/**
+ * One project's script and hook layers at given folders, as main's
+ * script-resolver and hook-resolver read them. `pending()` is true once a
+ * resolve met hooks main's binder would write (only when `bind`).
+ */
 export function createLayerResolvers(
   { canopyJson, normalizeHookInputMap }: WorktreeEffectiveReaderOptions,
   config: WorkspaceConfigFile,
@@ -217,6 +226,7 @@ export function createWorktreeEffectiveReader(
     const checkoutRoot = worktreeCheckoutRootOfManifest(
       manifest.authority === 'ok' ? manifest.document : {},
     );
+    // Pending only where main's binder would write (a repo binds resolved).
     const layers = createLayerResolvers(options, config, bindOrganizationHooks);
 
     let resolveOne: (wtPath: string) => Promise<Overrides>;
@@ -226,6 +236,7 @@ export function createWorktreeEffectiveReader(
       resolveOne = async (wtPath): Promise<Overrides> =>
         scope(await layers.project(wtPath, await readManifest(wtPath)));
     } else {
+      // As main's readEffectiveWorkspaceConfig, outside per-worktree refusal.
       let { repos } = config;
       if (config.type !== 'single-repo' && config.sourceRepoPath) {
         const root = shadow.referenceRepoRoot(
@@ -276,6 +287,7 @@ export function createWorktreeEffectiveReader(
         throw storageUnavailable();
       }
     }
+    // No details: main binds by its own read, so this never nears the cap.
     if (layers.pending()) throw bindingPending();
     return { worktrees: answer };
   };

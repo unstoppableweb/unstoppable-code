@@ -1,3 +1,11 @@
+/**
+ * Browser-safe normalization for Codex `mcp_tool_call` transcript items.
+ *
+ * MCP results can contain several content variants plus a potentially large
+ * structured fallback. Canonical output retains all readable text while
+ * preview output stays bounded; binary payloads become placeholders.
+ */
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -117,6 +125,8 @@ function prettyJson(value: unknown): string | null {
       ? truncateOutput(formatted, CODEX_MCP_TOOL_RESULT_PREVIEW_MAX_CHARS)
       : null;
   } catch {
+    // Normalized app-server values are JSON, but an invalid caller-provided
+    // value must not break transcript reduction.
     return null;
   }
 }
@@ -151,6 +161,9 @@ function flattenContent(content: unknown): string | null {
         if (typeof item.text === 'string' && item.text.length > 0) {
           part = item.text;
         } else {
+          // An empty text item is a known-but-non-renderable content variant.
+          // Skip it so structuredContent can still provide the useful fallback
+          // instead of persisting the text item's wrapper JSON.
           continue;
         }
       } else if (item.type === 'resource') {
@@ -248,12 +261,14 @@ export function previewCodexMcpToolResult(options: {
   return { output: isError ? 'Failed' : 'Done', isError };
 }
 
+// Deeper levels share this indent so output size stays linear in the input.
 const CANONICAL_JSON_MAX_INDENT_DEPTH = 32;
 
 function indent(depth: number): string {
   return '  '.repeat(Math.min(depth, CANONICAL_JSON_MAX_INDENT_DEPTH));
 }
 
+/** Iterative JSON rendering avoids recursion limits and never invokes toJSON. */
 function canonicalPrettyJson(value: unknown): string | null {
   type Task =
     | { kind: 'value'; value: unknown; depth: number }
@@ -326,6 +341,7 @@ function canonicalPrettyJson(value: unknown): string | null {
   }
 }
 
+/** Reads only the status fields, never the result body. */
 export function codexMcpToolResultIsError(options: {
   status: string;
   result: unknown;
@@ -398,15 +414,28 @@ export function codexMcpToolResult(options: {
   return { output: isError ? 'Failed' : 'Done', isError };
 }
 
+/*
+ * Chunked canonical output. These sources produce exactly the text of the
+ * synchronous canonical functions, in bounded pieces, so a host can stream a
+ * large result into storage without building or joining the whole body. The
+ * synchronous exports above stay the legacy path and are not derived from
+ * these, so their bytes cannot drift. Sources are pull-based state machines:
+ * this package targets ES5 and uses no generators.
+ */
+
+/** Pull-based text pieces; `undefined` means done. Pieces may be empty. */
 export interface CodexOutputSource {
   next(): string | undefined;
 }
 
+/** A source, or a literal piece, in a {@link codexOutputSequence}. */
 export type CodexOutputPiece = string | CodexOutputSource;
 
+/** A yielded chunk never exceeds this many UTF-16 code units. */
 export const CODEX_TOOL_OUTPUT_CHUNK_MAX_CHARS = 64 * 1024;
 const CHUNK_TARGET_CHARS = 16 * 1024;
 const TEXT_SLICE_CHARS = 16 * 1024;
+// JSON escaping grows a code unit to at most six characters.
 const ESCAPE_SLICE_CHARS = 8 * 1024;
 
 function isHighSurrogate(code: number): boolean {
@@ -417,6 +446,7 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
+/** Slices of at most `maxChars` code units that never split a surrogate pair. */
 export function codexOutputText(
   value: string,
   maxChars: number = TEXT_SLICE_CHARS,
@@ -440,6 +470,10 @@ export function codexOutputText(
   };
 }
 
+/**
+ * Pieces from `refill`, expanding nested sources in order. `refill` returns
+ * the next pieces, or undefined when there are none.
+ */
 function refilledSource(
   refill: () => CodexOutputPiece[] | undefined,
 ): CodexOutputSource {
@@ -470,6 +504,7 @@ function refilledSource(
   };
 }
 
+/** The given pieces in order. */
 export function codexOutputSequence(
   pieces: CodexOutputPiece[],
 ): CodexOutputSource {
@@ -481,6 +516,11 @@ export function codexOutputSequence(
   });
 }
 
+/**
+ * `JSON.stringify(value)` in pieces. Escaping is per code unit except for
+ * surrogate pairs, which the slices never split, so the pieces join to the
+ * same text without one giant stringify.
+ */
 function jsonStringSource(value: string): CodexOutputSource {
   if (value.length <= ESCAPE_SLICE_CHARS)
     return codexOutputSequence([JSON.stringify(value)]);
@@ -496,6 +536,7 @@ function jsonStringSource(value: string): CodexOutputSource {
   return codexOutputSequence(['"', escaped, '"']);
 }
 
+/** Joins small pieces into chunks of about 16 KiB, each at most 64 KiB. */
 function coalescedSource(pieces: CodexOutputSource): CodexOutputSource {
   let oversized: CodexOutputSource | undefined;
   let carry: string | undefined;
@@ -538,6 +579,7 @@ function coalescedSource(pieces: CodexOutputSource): CodexOutputSource {
   };
 }
 
+/** Bounded chunks of a source, as a re-iterable that restarts the source. */
 export function codexOutputChunks(
   source: () => CodexOutputSource,
 ): Iterable<string> {
@@ -556,6 +598,11 @@ export function codexOutputChunks(
   };
 }
 
+/**
+ * The pieces of {@link canonicalPrettyJson}. Members are visited one at a
+ * time, so a wide object or array never queues all of its members at once.
+ * Throws where the synchronous form falls back to its bounded preview.
+ */
 function canonicalPrettyJsonSource(value: unknown): CodexOutputSource {
   interface Frame {
     container: object;
@@ -650,6 +697,7 @@ function mcpContentItemSource(item: unknown): CodexOutputPiece {
   return canonicalPrettyJsonSource(item);
 }
 
+/** The pieces of {@link codexMcpToolResult}'s output. */
 function mcpToolResultSource(options: {
   status: string;
   result: unknown;
@@ -691,6 +739,12 @@ function mcpToolResultSource(options: {
   ]);
 }
 
+/**
+ * {@link codexMcpToolResult} as bounded chunks that join to the same output,
+ * with the same `_meta`, media and cycle handling. Iterating can throw where
+ * the synchronous form falls back to its bounded preview (an unreadable
+ * value, such as a throwing getter); callers then use the synchronous form.
+ */
 export function codexMcpToolResultChunks(options: {
   status: string;
   result: unknown;

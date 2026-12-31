@@ -8,6 +8,11 @@ import { queryDaemonAdhocMultiRepoJoinOptions } from '../canopy-runtime/electron
 import { validateId } from './validation';
 import { readWorkspaceConfigDetailed } from './workspace-persistence';
 
+/**
+ * Projects the path-free daemon wire response of
+ * `core.workspace.adhocMultiRepoJoinOptions.list` onto the legacy desktop IPC
+ * response shape by attaching single-repo `repoPath` locally (CAN-9912).
+ */
 export async function projectDaemonAdhocJoinOptionsToLegacy(
   wire: CoreWorkspaceAdhocJoinOptionsListResult,
   lookupSingleRepoPath: (workspaceId: string) => Promise<string | undefined>,
@@ -49,6 +54,10 @@ async function readLocalSingleRepoPath(
   return detail.config.repoPath;
 }
 
+/**
+ * Desktop route entry point for `workspace:list-adhoc-multi-repo-join-options`
+ * (CAN-9912). Only the legacy single-repo path projection runs locally.
+ */
 export async function listDaemonAdhocMultiRepoJoinOptions(
   request: AdhocMultiRepoJoinOptionsRequest,
 ): Promise<AdhocMultiRepoJoinOptionsResponse> {

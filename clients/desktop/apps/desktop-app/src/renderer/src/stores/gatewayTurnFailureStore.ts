@@ -11,8 +11,18 @@ export type DesktopGatewayTurnFailure = GatewayTurnFailure & {
   readonly syntheticErrorUuid?: string;
 };
 
+/**
+ * Target-keyed gateway turn failures (CAN-9268). Main emits
+ * `canopy_gateway_turn_failed` once for a failed, gateway-routed root Claude
+ * turn; the central chat-event subscription feeds it here, keyed like the
+ * transient-retry banner, so the composer of that chat, and only that chat,
+ * shows the notice. Nothing is persisted: a restart drops the notice and the
+ * transcript keeps the failed turn.
+ */
 interface GatewayTurnFailureStore {
+  /** The latest failure per chat. */
   failureByChat: Record<string, DesktopGatewayTurnFailure | undefined>;
+  /** The turn a person dismissed per chat, so a replayed event stays hidden. */
   dismissedTurnByChat: Record<string, string | undefined>;
   retryingByChat: Record<string, true | undefined>;
   setFailure: (
@@ -20,6 +30,7 @@ interface GatewayTurnFailureStore {
     failure: DesktopGatewayTurnFailure,
     currentTurnId: string | undefined,
   ) => void;
+  /** A new turn started in the chat: the earlier failure no longer applies. */
   clearForChat: (target: ChatBannerTarget, newTurnId: string) => void;
   dismiss: (target: ChatBannerTarget, turnUserMessageId: string) => void;
   claimRetry: (target: ChatBannerTarget, turnUserMessageId: string) => boolean;
@@ -105,6 +116,7 @@ export function latestGatewayTurnId(
   return undefined;
 }
 
+/** Reactive selector: the chat's latest gateway turn failure, or null. */
 export function useGatewayTurnFailure(
   target: ChatBannerTarget | null,
 ): DesktopGatewayTurnFailure | null {

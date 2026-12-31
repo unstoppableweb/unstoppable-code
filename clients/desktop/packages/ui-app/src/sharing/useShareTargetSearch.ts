@@ -7,20 +7,44 @@ import type {
 } from '@canopy/protocol/pipelines';
 import type { ShareTarget } from '@canopy/ui-shared/components';
 
+/**
+ * The search/load behavior behind every share surface's team and organization
+ * picker: a debounced query, a request-sequence guard that ignores stale
+ * responses (after a newer query, a disable, a reset or an unmount), and error
+ * mapping. In-flight loads are not aborted; their results are dropped. Selection,
+ * remote-owner preselection and scope policy stay with each surface because
+ * they genuinely differ; this hook only owns what must behave identically.
+ */
+
 export const SHARE_TARGET_SEARCH_DEBOUNCE_MS = 250;
 
 export interface UseShareTargetSearchOptions<T> {
+  /** Load only while true — e.g. the matching scope is selected. */
   readonly enabled: boolean;
+  /**
+   * Fetch targets for a trimmed query; `undefined` means no query. Keep the
+   * reference stable (module function or `useCallback`): a new reference
+   * reloads.
+   */
   readonly load: (query?: string) => Promise<readonly T[]>;
+  /**
+   * Reloads when it changes, e.g. the signed-in account's id: switching to
+   * another account with the same capabilities leaves `enabled` and `load`
+   * untouched, so without it the picker would keep the previous account's
+   * targets. Hosts clear their selection on the same key.
+   */
   readonly resetKey?: string | null;
   readonly debounceMs?: number;
+  /** Maps a rejected load to display copy. Defaults to the error message. */
   readonly formatError?: (error: unknown) => string;
 }
 
 export interface ShareTargetSearchState<T> {
   readonly search: string;
   readonly setSearch: (next: string) => void;
+  /** `null` until the first load completes. */
   readonly items: readonly T[] | null;
+  /** Trimmed query that produced the current successful results. */
   readonly resultQuery: string | null;
   readonly loading: boolean;
   readonly error: string | null;
@@ -52,6 +76,7 @@ export function useShareTargetSearch<T>({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestSeq = useRef(0);
+  // Held in a ref so an inline formatter does not re-trigger the load.
   const formatErrorRef = useRef(formatError);
   formatErrorRef.current = formatError;
 
@@ -64,6 +89,7 @@ export function useShareTargetSearch<T>({
 
   useEffect(() => {
     if (!enabled) {
+      // Invalidate any in-flight request so it cannot land after disable.
       requestSeq.current += 1;
       setLoading(false);
       setError(null);
@@ -96,11 +122,13 @@ export function useShareTargetSearch<T>({
   return { search, setSearch, items, resultQuery, loading, error };
 }
 
+/** Adapts a team or organization summary to the shared picker row. */
 export function toShareTarget(
   target:
     | Pick<CanopyTeamSummary, 'id' | 'name' | 'organization' | 'memberCount'>
     | Pick<CanopyOrganizationSummary, 'id' | 'name' | 'memberCount'>,
 ): ShareTarget {
+  // People with access shows the count when the cloud sends one (CAN-8242).
   const memberCount =
     target.memberCount === undefined ? {} : { memberCount: target.memberCount };
   if ('organization' in target) {

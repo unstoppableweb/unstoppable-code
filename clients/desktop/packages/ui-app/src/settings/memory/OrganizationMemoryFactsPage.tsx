@@ -9,6 +9,7 @@ import {
   OrganizationMemoryLayout,
 } from './OrganizationMemoryLayout';
 
+/** `/organization/[orgId]/memory`: the fact corpus, search, and retrieval preview. */
 export function OrganizationMemoryFactsPage({
   route,
   page,

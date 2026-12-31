@@ -9,6 +9,11 @@ import {
 } from './initiated-presentation';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
 
+/**
+ * The reaction's own caller: the legacy chat push's descriptor
+ * (`ipc/chat-state.ts`) under its own client instance, reading chat events
+ * and nothing else.
+ */
 export const INITIATED_PRESENTATION_CALLER: Readonly<CanopyCallerDescriptor> =
   Object.freeze<CanopyCallerDescriptor>({
     principalId: 'local-desktop-user',
@@ -18,38 +23,39 @@ export const INITIATED_PRESENTATION_CALLER: Readonly<CanopyCallerDescriptor> =
     grants: ['core.chat.read'],
   });
 
+/** Reopens in a row, with no item between them, before it gives up. */
 export const INITIATED_PRESENTATION_MAX_REOPENS = 3;
 
 let latestReady: Promise<void> = Promise.resolve();
-let latestSurfaces:
-  | Pick<AppAdvisorToolRuntimeSurfaces, 'ensureAppAdvisorWindow'>
-  | undefined;
 
-export async function ensureRegisteredAppAdvisorWindow(): Promise<void> {
-  if (!latestSurfaces)
-    throw new Error('The App Advisor window is not registered.');
-  await latestSurfaces.ensureAppAdvisorWindow();
-}
-
+/**
+ * The latest registration's `ready`: the automations service starts after
+ * it, so a run at startup can't be accepted before the reaction listens.
+ */
 export function whenInitiatedPresentationReady(): Promise<void> {
   return latestReady;
 }
 
 export interface InitiatedPresentationRegistration {
+  /** Settles once the first subscription attached, or failed and was logged. */
   ready: Promise<void>;
   stop(): void;
 }
 
+/**
+ * CAN-4174: subscribes the Orchestrator window reaction to the dispatcher's
+ * own `core.chat.events` for the life of the IPC handlers. A stream that ends
+ * other than by cancellation is reopened with a fresh attach time, so history
+ * is never replayed; after {@link INITIATED_PRESENTATION_MAX_REOPENS} reopens
+ * with no item between them it logs once and stays down. Its only effect is
+ * the reaction's: opening or focusing the Orchestrator window.
+ */
 export function registerInitiatedPresentation(options: {
-  dispatcher: Pick<
-    DesktopCanopyDispatcher,
-    'openStream' | 'waitToReopenChatEventsForLegacyIpc'
-  >;
+  dispatcher: Pick<DesktopCanopyDispatcher, 'openStream'>;
   surfaces: Pick<AppAdvisorToolRuntimeSurfaces, 'ensureAppAdvisorWindow'>;
   now?: () => Date;
 }): InitiatedPresentationRegistration {
   let stopped = false;
-  const stopping = new AbortController();
   let current: InitiatedPresentation | undefined;
   let reopensWithoutItem = 0;
   let settleReady: () => void = () => undefined;
@@ -57,7 +63,6 @@ export function registerInitiatedPresentation(options: {
     settleReady = resolve;
   });
   latestReady = ready;
-  latestSurfaces = options.surfaces;
 
   const ended = (): void => {
     current?.stop();
@@ -70,8 +75,8 @@ export function registerInitiatedPresentation(options: {
       );
       return;
     }
-    void reopen(reopensWithoutItem);
     reopensWithoutItem += 1;
+    void attach();
   };
 
   const openChatEvents = async (
@@ -115,30 +120,12 @@ export function registerInitiatedPresentation(options: {
     }
   };
 
-  const reopen = async (attempt: number): Promise<void> => {
-    try {
-      await options.dispatcher.waitToReopenChatEventsForLegacyIpc(
-        stopping.signal,
-        attempt,
-      );
-    } catch (error: unknown) {
-      if (!stopped)
-        logMainProcessWarn(
-          'The Orchestrator presentation stream could not reopen',
-          { error },
-        );
-      return;
-    }
-    if (!stopped) await attach();
-  };
-
   void attach();
   return {
     ready,
     stop(): void {
       if (stopped) return;
       stopped = true;
-      stopping.abort();
       current?.stop();
       current = undefined;
     },

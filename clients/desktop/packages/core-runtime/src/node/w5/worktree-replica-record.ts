@@ -6,12 +6,14 @@ import {
   parseWorktreeReplica,
 } from './worktree-replica-codec';
 
+/** Trusted host identities and repository membership; never repository paths. */
 export interface LocalReplicaContext {
   authorityId: string;
   targetId: string;
   repoIds: readonly string[];
 }
 
+/** The list row fields that establish a worktree's initial replicas. */
 export interface LocalReplicaWorktree {
   uuid: string;
   branchName: string;
@@ -19,6 +21,7 @@ export interface LocalReplicaWorktree {
   includedRepoIds?: readonly string[];
 }
 
+/** Mint once on the existing list write; no Git observation or revision is implied. */
 export function recordLocalWorktreeReplica(
   workspaceId: string,
   worktree: LocalReplicaWorktree,
@@ -47,6 +50,8 @@ export function recordLocalWorktreeReplica(
       },
       replicaId: randomUUID(),
       remoteIdentity: { state: 'unknown' },
+      // Only the root branch is established by this list row. A child checkout
+      // can use another branch; do not infer it from the logical worktree name.
       branchName:
         repoId === WORKSPACE_ROOT_REPO_ID &&
         !worktree.restoredFromFilesOnlyArchiveId
@@ -60,6 +65,8 @@ export function recordLocalWorktreeReplica(
       syncState: 'not-yet-observed',
     })),
   };
+  // Legacy identity strings that cannot be admitted are kept unrecorded,
+  // rather than inventing replacements or changing existing local behavior.
   return parseWorktreeReplica(replica, workspaceId, worktree.uuid).state ===
     'recorded'
     ? replica

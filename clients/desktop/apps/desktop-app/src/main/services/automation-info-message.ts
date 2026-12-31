@@ -45,10 +45,22 @@ function isInternalRequest(request: unknown): boolean {
   });
 }
 
+/**
+ * Stable id of the automation banner that precedes one automation-initiated
+ * prompt. Every writer (the main-owned worktree and Cowork send paths, the
+ * trusted-send materialization, and the renderer's optimistic copy) derives
+ * the same id from the prompt's user-message id, so the banner is written once
+ * and a retry, queued drain, or reload never duplicates or re-times it.
+ */
 export function automationInfoMessageId(userMessageId: string): string {
   return `${userMessageId}-automation-info`;
 }
 
+/**
+ * The automation banner for an automation-initiated prompt, or `null` for any
+ * other send. When `existingMessages` already hold this prompt's banner, that
+ * message is returned unchanged so its launch time survives retries.
+ */
 export function buildAutomationInfoMessage(
   request: unknown,
   userMessageId: string,

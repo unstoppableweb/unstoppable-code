@@ -20,8 +20,13 @@ import {
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
 interface ScheduleAgendaProps {
+  /** Condensed fire groups (one row per group), pre-sorted ascending. */
   groups: CalendarEventGroup[];
   now: Date;
+  /**
+   * Whether the 30-day window is anchored on today (default / after `Today`),
+   * which selects the empty-state copy.
+   */
   isAnchoredToday: boolean;
   describeAction: (action: AutomationAction) => string;
   selectedActivityId: string | null;
@@ -57,6 +62,11 @@ function secondaryText(
   return 'Deleted activity';
 }
 
+/**
+ * Chronological agenda grouped by day — one date header per day, one row per
+ * condensed fire group (time · name · "(N times)" · action). Groups arrive
+ * pre-sorted ascending, so the day grouping is a single linear pass.
+ */
 export function ScheduleAgenda({
   groups,
   now,

@@ -13,6 +13,14 @@ import {
   type DeviceIdentity,
 } from './identity';
 
+/**
+ * Hosted delegation: a long-term hosted root identity authorizes one
+ * ephemeral session identity until `expiresAt`. It travels in handshake
+ * hello1 as `delegation`; its session key must equal hello1's initiator key,
+ * which the transcript already binds, so the delegation itself is not added
+ * to the transcript. A first-party server caller (CAN-7604) is named in the
+ * signed v2 bytes, so a host can trust it and an older host refuses it.
+ */
 export async function signHostedDelegation(
   root: DeviceIdentity,
   sessionPublicKey: string,
@@ -50,11 +58,18 @@ export type HostedDelegationVerdict =
   | { ok: false; reason: HostedDelegationRefusal };
 
 export interface VerifyHostedDelegationOptions {
+  /** hello1's initiator key, which the delegation must name. */
   initiatorKey: string;
   now: number;
+  /** Whether this root is currently pinned; checked on every call. */
   isTrustedRoot: (rootPublicKey: string) => boolean;
 }
 
+/**
+ * Checks a delegation exactly as a host must before hello2 and again after
+ * hello3: a pinned root, a matching session key, a valid root signature and
+ * `now < expiresAt <= now + 10 minutes`.
+ */
 export async function verifyHostedDelegation(
   delegation: unknown,
   options: VerifyHostedDelegationOptions,

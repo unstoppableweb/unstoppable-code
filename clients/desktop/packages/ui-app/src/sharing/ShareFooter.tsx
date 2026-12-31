@@ -1,6 +1,7 @@
 import type { JSX, ReactNode } from 'react';
 import { Surface, Button } from '@canopy/ui-shared/components';
 
+/** A second footer action between Cancel and the primary. */
 export interface ShareFooterSecondaryAction {
   readonly label: string;
   readonly onClick: () => void;
@@ -8,7 +9,12 @@ export interface ShareFooterSecondaryAction {
   readonly testId: string;
 }
 
+/**
+ * A destructive action on the share itself (Stop sharing). It takes the
+ * footer's left side, and `leading` moves to the right before the primary.
+ */
 export interface ShareFooterDestructiveAction extends ShareFooterSecondaryAction {
+  /** The action's own work is running: the footer is locked. */
   readonly busy?: boolean;
 }
 
@@ -22,10 +28,18 @@ interface ShareFooterProps {
   onSubmit: () => void;
   submitLabel: string;
   submitDisabled?: boolean;
+  /** The primary's work is running: spinner inside the button, label swap. */
   loading?: boolean;
+  /** Primary label while `loading`, e.g. `Sharing…`. */
   loadingLabel?: string;
+  /** A generic second action, rendered before the primary. */
   secondaryAction?: ShareFooterSecondaryAction;
+  /**
+   * The footer's left side: the package stage while sharing, otherwise the
+   * Copy link button when the resource has a link.
+   */
   leading?: ReactNode;
+  /** Rendered first on the left; pushes `leading` to the right group. */
   destructiveAction?: ShareFooterDestructiveAction;
   testIdPrefix: string;
   submitTestId?: string;
@@ -58,6 +72,9 @@ export function ShareFooter({
       >
         <div className="flex min-w-0 flex-1 items-center">
           {destructive ? (
+            // The shared Button has no destructive outline variant; the
+            // ghost destructive one keeps the destructive ink without
+            // competing with the primary (CAN-5904).
             <Button
               type="button"
               variant="ghost-destructive"

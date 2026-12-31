@@ -1,3 +1,4 @@
+/** The v2 chat index types and the guards every index read and commit uses. */
 import type {
   ArchivedChatEntry,
   ChatTabsFile,
@@ -16,7 +17,6 @@ export interface ChatIndexEntry extends Omit<
   'messages' | 'transcriptLoaded' | 'transcriptWindow'
 > {
   transcript: TranscriptDescriptor;
-  copiedFrom?: unknown;
 }
 
 export interface ChatLiveIndex extends Omit<ChatTabsFile, 'version' | 'tabs'> {
@@ -32,18 +32,27 @@ export interface ChatArchiveIndex {
   archived: Array<Omit<ArchivedChatEntry, 'tab'> & { tab: ChatIndexEntry }>;
 }
 
+/** Retained command/replay fences are metadata; never carry v1 message rows. */
 export interface ChatRecoveryIndex {
   version: 2;
+  /** Revision of the last committed active-tab choice in a workflow scope. */
   activeTabRevision?: number;
   receipts: PersistedCommandReceipt[];
-  secretCloseIds?: string[];
   mutationIds: string[];
   removedTabIds: string[];
   removedArchiveEntryIds: string[];
   removedMessageIds: string[];
+  /** JSON [chatId, messageId] tuples; scoped fences for new recovery writes. */
   removedMessageKeys?: string[];
+  /** First-block ownership fences for staged visuals; absent when empty. */
   visualOwnersByChatId?: Record<string, Record<string, VisualOwnerFence>>;
+  /** The chat turn launch attempts (CAN-9909 8-C D2); absent when none was minted. */
   turnLaunchAttempts?: ChatTurnLaunchAttemptLedger;
+  /**
+   * Legacy files retained as evidence: unreadable sources, and family files
+   * migration read but did not use or never reads (a superseded snapshot, the
+   * journal backup), so legacy cleanup may remove the originals.
+   */
   legacyEvidence?: Array<{
     relativePath: string;
     byteLength: number;
@@ -78,9 +87,6 @@ function isChatRecoveryIndex(value: unknown): value is ChatRecoveryIndex {
     isRecord(value) &&
     value.version === 2 &&
     Array.isArray(value.receipts) &&
-    (value.secretCloseIds === undefined ||
-      (Array.isArray(value.secretCloseIds) &&
-        value.secretCloseIds.every((id) => typeof id === 'string'))) &&
     (value.activeTabRevision === undefined ||
       (typeof value.activeTabRevision === 'number' &&
         Number.isSafeInteger(value.activeTabRevision) &&
@@ -99,8 +105,16 @@ function isChatRecoveryIndex(value: unknown): value is ChatRecoveryIndex {
   );
 }
 
+/**
+ * The live and archive indexes are each valid but carry different
+ * revisions. A lease-free reader of a version 3 scope meets this when a
+ * checkpoint publishes the two files between its reads, so it retries; every
+ * other caller fails closed on it exactly as on any invalid index. The
+ * message and name stay those of the plain error it replaces.
+ */
 export class ChatStorageIndexRevisionMismatchError extends Error {}
 
+/** Validate the same canonical index contract for disk reads and commits. */
 export function assertChatStorageIndexes(
   indexes: unknown,
   options: {
@@ -145,8 +159,10 @@ export function assertChatStorageIndexes(
   }
 }
 
+/** What a scope transaction needs to know about the committed indexes. */
 export interface ChatIndexSummary {
   revision: number;
+  /** Every indexed chat, live and archived. */
   chatIds: ReadonlySet<string>;
 }
 

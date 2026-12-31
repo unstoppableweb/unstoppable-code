@@ -57,6 +57,11 @@ const refuse = (member: string) => (): Promise<never> =>
 
 const noSubscription = (): (() => void) => () => undefined;
 
+/**
+ * The store's backend for a web core scope: R3's members over the web core,
+ * empty reads where it serves nothing yet, and a refusal for the rest. The
+ * UI hides what is refused here by capability (CAN-6175 D4).
+ */
 export function createWebCoreChatBackend(
   core: WebCoreChatBackendCore,
 ): ChatBackend {
@@ -66,6 +71,8 @@ export function createWebCoreChatBackend(
     onStateChanged: core.onStateChanged,
     getTranscriptPage: core.getTranscriptPage,
     searchTranscript: core.searchTranscript,
+    // A search the web core already runs finishes there; the find bar drops
+    // its answer by generation.
     cancelTranscriptSearch: () => Promise.resolve(),
     command: core.command,
     sendMessage: core.sendMessage,
@@ -74,7 +81,10 @@ export function createWebCoreChatBackend(
     loadArchives: core.loadArchives,
     archiveTab: core.archiveTab,
     restoreArchive: core.restoreArchive,
+    // Queued prompts as the web core serves them: Remove (CAN-6644), Edit
+    // and Run now (CAN-6651) reach Core with the entry's revision.
     getChatQueueSnapshot: core.getQueue,
+    // Main owns no journal for a web core scope: nothing to flush.
     flushScope: () => Promise.resolve(),
     onChatEvent: noSubscription,
     onChatQueueUpdated: core.onQueueUpdated,
@@ -102,9 +112,11 @@ export function createWebCoreChatBackend(
     updatePlugins: refuse('Plugin selections'),
   };
   const approvals: ChatBackendApprovalsApi = {
+    // The shown cloud chats' tool approvals, over the web core (CAN-6515).
     pendingRequests: core.approvals.pendingRequests,
     onRequest: core.approvals.onRequest,
     onCancelled: core.approvals.onCancelled,
+    // Cloud chats have no approval modes, so nothing resolves by itself.
     onAutoResolved: noSubscription,
     respond: core.approvals.respond,
     respondSecretInput: refuse('Secret input approvals'),
@@ -112,6 +124,7 @@ export function createWebCoreChatBackend(
     getResolvedDefault: refuse('Approvals'),
     setMode: refuse('Approval mode'),
   };
+  // A cloud chat's secret request answers go to the web core, never main.
   const secretRequests: ChatBackendSecretRequestApi = {
     submit: ({ chatId, requestId, values }) =>
       core.answerSecretRequest({
@@ -131,6 +144,12 @@ const relayInvoker = (): CoreCoworkInvoker | null =>
     ? createRelayCoreCoworkInvoker(window.canopyCore)
     : null;
 
+/**
+ * Where a web core chat's background processes go: the activity tray. The
+ * renderer wires it where it installs the cloud chat runtime, so this module
+ * never imports the activity store, whose import chain reaches the chat store
+ * that imports this backend.
+ */
 export interface WebCoreAgentTasksPublisher {
   publish(
     scope: { readonly projectId: string; readonly worktreeId: string },
@@ -141,12 +160,18 @@ export interface WebCoreAgentTasksPublisher {
 
 let agentTasksPublisher: WebCoreAgentTasksPublisher | null = null;
 
+/** Sets, or with `null` clears, where web core agent tasks are published. */
 export function setWebCoreAgentTasksPublisher(
   publisher: WebCoreAgentTasksPublisher | null,
 ): void {
   agentTasksPublisher = publisher;
 }
 
+/**
+ * What the window does with a cloud task the web core said was deleted
+ * (CAN-6614): the cloud chats runtime keeps its row while the task holds a
+ * draft. Installed beside the agent tasks publisher, for the same reason.
+ */
 let taskDeletionHandler:
   | ((scope: {
       readonly projectId: string;
@@ -154,6 +179,7 @@ let taskDeletionHandler:
     }) => void)
   | null = null;
 
+/** Whether a store chat holds unsent work; installed with the handler below. */
 let unsentWorkCheck:
   | ((
       scope: { readonly projectId: string; readonly worktreeId: string },
@@ -161,10 +187,13 @@ let unsentWorkCheck:
     ) => boolean)
   | null = null;
 
+/** Sets, or with `null` clears, how the backend asks about unsent work. */
 export function setWebCoreUnsentWorkCheck(check: typeof unsentWorkCheck): void {
   unsentWorkCheck = check;
 }
 
+/** Sets, or with `null` clears, what handles a cloud task deleted elsewhere. */
+/** A task deleted elsewhere was restored: its stream follows it again. */
 export function webCoreTaskRestored(scope: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -182,6 +211,10 @@ let backend: ChatBackend | null = null;
 let core: WebCoreChatBackendCore | null = null;
 let followingStoreRuntimes = false;
 
+/**
+ * Tells the web core backend each time the store's chat runtimes change, so
+ * a sent turn stops reading starting once the store runs it (CAN-6677).
+ */
 function followStoreRuntimes(): void {
   if (followingStoreRuntimes) return;
   const api = tryChatStoreApi();
@@ -193,6 +226,12 @@ function followStoreRuntimes(): void {
   });
 }
 
+/**
+ * Whether this window's web core sends `sandbox.changed` on a task's events,
+ * which keeps a published sandbox state current: it advertises events
+ * revision 3, which main then asks for (CAN-6841). False until the
+ * connection is described, or when that fails.
+ */
 function sandboxStatesServed(): boolean {
   return webCoreAdvertises(
     'core.chat.events',
@@ -202,6 +241,11 @@ function sandboxStatesServed(): boolean {
 
 let followingSandboxStates = false;
 
+/**
+ * Publishes the sandbox states held while unserved once the connection is
+ * described as serving them, and forgets the published ones when a
+ * connection no longer does (CAN-6841).
+ */
 function followSandboxStates(): void {
   if (followingSandboxStates) return;
   followingSandboxStates = true;
@@ -215,6 +259,7 @@ function followSandboxStates(): void {
   });
 }
 
+/** The one web core backend, so the store can compare backends by identity. */
 export function webCoreChatBackend(): ChatBackend {
   if (backend !== null) return backend;
   followSandboxStates();
@@ -251,6 +296,7 @@ export function webCoreChatBackend(): ChatBackend {
       unsentWorkCheck?.(scope, chatId) ?? false,
     publishAgentTasks: (scope, chatId, tasks) => {
       if (agentTasksPublisher === null) {
+        // A debug note, not an error: with no publisher there is no tray.
         // eslint-disable-next-line no-console
         console.debug(
           'Dropped web core agent tasks: no publisher is installed',
@@ -270,6 +316,11 @@ export function webCoreChatBackend(): ChatBackend {
   return backend;
 }
 
+/**
+ * Reads a cloud task ahead of a likely open, as a hover on its sidebar row
+ * asks (CAN-6774): chat reads only, so its sandbox never wakes, and nothing
+ * is installed or followed until the open takes them.
+ */
 export function readAheadWebCoreScope(scope: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -278,6 +329,7 @@ export function readAheadWebCoreScope(scope: {
   return core?.readAhead(scope) ?? null;
 }
 
+/** The secrets a cloud chat's agent holds, for its Secrets chip. */
 export function listWebCoreChatSecrets(
   chatId: string,
 ): Promise<CloudChatSecret[]> {
@@ -285,6 +337,7 @@ export function listWebCoreChatSecrets(
   return core?.listChatSecrets(chatId) ?? Promise.resolve([]);
 }
 
+/** Revokes one of a cloud chat's secrets; false when it was already gone. */
 export function revokeWebCoreChatSecret(
   chatId: string,
   name: string,
@@ -293,6 +346,7 @@ export function revokeWebCoreChatSecret(
   return core?.revokeChatSecret(chatId, name) ?? Promise.resolve(false);
 }
 
+/** Uploads a file the composer attaches to a web core chat (CAN-6175 R6). */
 export function uploadWebCoreChatAttachment(
   target: { projectId: string; worktreeId: string; chatId: string },
   file: WebCoreAttachmentFile,
@@ -302,6 +356,7 @@ export function uploadWebCoreChatAttachment(
   if (backendCore === null)
     return Promise.resolve({ ok: false, reason: 'disabled' });
   return backendCore.uploadAttachment(target, file).then((result) => {
+    // The activity rail lists the chat's attachments (CAN-6175 R8d).
     const chatId = backendCore.webCoreChatId(target.chatId);
     if (result.ok && chatId !== null)
       cloudChatAttachmentAdded(window.canopyCore, chatId);
@@ -309,6 +364,10 @@ export function uploadWebCoreChatAttachment(
   });
 }
 
+/**
+ * Whether the web core took the send posted to a chat as `commandId`
+ * (CAN-6798); `unknown` while the cloud can't say.
+ */
 export function readWebCoreSendReceipt(
   target: { projectId: string; worktreeId: string; chatId: string },
   commandId: string,
@@ -317,6 +376,10 @@ export function readWebCoreSendReceipt(
   return core?.readSendReceipt(target, commandId) ?? Promise.resolve('unknown');
 }
 
+/**
+ * Stops the send posted to a chat as `commandId` from ever applying, before
+ * it is sent again (CAN-6856); `unknown` while the cloud can't say.
+ */
 export function supersedeWebCoreSend(
   target: { projectId: string; worktreeId: string; chatId: string },
   commandId: string,
@@ -325,6 +388,10 @@ export function supersedeWebCoreSend(
   return core?.supersedeSend(target, commandId) ?? Promise.resolve('unknown');
 }
 
+/**
+ * Forks a cloud chat into a new task under `claimId` (CAN-7007); `unknown`
+ * while the cloud can't say, so only a retry with the same claim follows.
+ */
 export function forkWebCoreChat(
   target: { projectId: string; worktreeId: string; chatId: string },
   claimId: string,
@@ -336,6 +403,7 @@ export function forkWebCoreChat(
   );
 }
 
+/** Ends every web core stream: the connection went offline or was turned off. */
 export function closeWebCoreChatBackend(): void {
   core?.closeAll();
   clearTaskCreations();
@@ -346,16 +414,22 @@ export function closeWebCoreChatBackend(): void {
   clearWebCoreModelCatalog();
 }
 
+/** The web core chats this window shows, which follow their live reply. */
 export function followWebCoreLiveChats(chats: readonly LiveChat[]): void {
   webCoreChatBackend();
   core?.setLiveChats(chats);
 }
 
+/** A store chat id as the web core names it, or null for a local chat. */
 export function webCoreChatId(chatId: string): string | null {
   webCoreChatBackend();
   return core?.webCoreChatId(chatId) ?? null;
 }
 
+/**
+ * The model the web core runs for a cloud chat tab, as the newest revision
+ * this window has seen names it, or undefined before any names it (CAN-6345).
+ */
 export function webCoreTabModel(target: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -365,6 +439,10 @@ export function webCoreTabModel(target: {
   return core?.webCoreTabModel(target);
 }
 
+/**
+ * Notes the window's newest model pick for a cloud chat tab as the composer
+ * shows it, or null once it settles (CAN-6345).
+ */
 export function pickWebCoreTabModel(
   target: {
     readonly projectId: string;
@@ -379,6 +457,11 @@ export function pickWebCoreTabModel(
 
 let followingAccountChanges = false;
 
+/**
+ * Reads the locked models' workspaces again when the account's data
+ * refreshes, as a confirmed unlock announces it, so a model the owner just
+ * unlocked is listed unlocked (CAN-6937).
+ */
 function followAccountChanges(): void {
   if (followingAccountChanges) return;
   followingAccountChanges = true;
@@ -396,6 +479,12 @@ const providerKeyModelsServed = (): boolean =>
 
 let followingProviderKeyModels = false;
 
+/**
+ * Reads the listed workspaces' models again when the connection starts or
+ * stops answering the revision with own-key models. A composer that mounts
+ * before the connection is described (a cloud chat restored at launch) reads
+ * the older revision, and its catalog would otherwise keep that answer.
+ */
 function followProviderKeyModels(): void {
   if (followingProviderKeyModels) return;
   followingProviderKeyModels = true;
@@ -408,20 +497,27 @@ function followProviderKeyModels(): void {
   });
 }
 
+/** Reads a web core workspace's models for its chats' composers. */
 export function loadWebCoreModels(projectId: string): Promise<void> {
   followAccountChanges();
   followProviderKeyModels();
   return loadWebCoreModelCatalog(projectId, relayInvoker);
 }
 
+/** Reads a web core workspace's models again: its library may have changed. */
 export function reloadWebCoreModels(projectId: string): Promise<void> {
   return reloadWebCoreModelCatalog(projectId, relayInvoker);
 }
 
+/**
+ * Reads every listed web core workspace's models again: the person's own API
+ * keys changed, so the own-key models they list did too.
+ */
 export function reloadAllWebCoreModels(): Promise<void> {
   return reloadAllWebCoreModelCatalogs(relayInvoker);
 }
 
+/** Try again on a web core workspace whose models could not be read. */
 export function retryWebCoreModels(projectId: string): Promise<void> {
   return retryWebCoreModelCatalog(projectId, relayInvoker);
 }

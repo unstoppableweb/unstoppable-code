@@ -13,12 +13,20 @@ import {
   usePersonalAiGatewayAdapter,
 } from './ai-gateway-adapter';
 
+/**
+ * `/account/ai-gateway`: the Personal AI gateway. The page data names the
+ * Personal organization it was read for; every save sends it back, so a
+ * promotion since then is refused instead of saving into the new Personal.
+ */
 export function AccountAiGatewayPage({
   page,
 }: SettingsPageProps<'account.ai-gateway'>): JSX.Element {
   const client = useSettingsClient();
   const adapter = usePersonalAiGatewayAdapter(client, page.data.organizationId);
+  // The gateway list where the server keeps lists (CAN-10012); otherwise
+  // the single-gateway editor, as before.
   const multiple = useSettingsMultipleAiGateways();
+  // This computer's gateway replaced the account's: the editor restarts on it.
   const [replaced, setReplaced] = useState<{
     gateway: PersonalAiGatewayConfig | null;
     useInCloudChats: boolean;

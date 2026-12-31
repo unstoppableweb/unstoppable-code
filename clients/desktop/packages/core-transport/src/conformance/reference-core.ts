@@ -30,7 +30,9 @@ const subscribe = composeCanopyOperationEnvelopes(
 
 export interface ReferenceCoreOptions {
   readonly daemonEpoch: string;
+  /** Journal of sequenced events; resume serves entries after the cursor. */
   readonly journal: readonly CanopyEvent[];
+  /** Delivers events appended after a subscription opens; returns an unlisten. */
   readonly onAppend?: (listener: (event: CanopyEvent) => void) => () => void;
 }
 
@@ -46,6 +48,11 @@ function hasNumberArray(
   );
 }
 
+/**
+ * A scripted core that plays the server end of a pair so binding cases can
+ * exercise real envelopes. It is reference behavior for the kit, not the
+ * daemon kernel (CAN-3727).
+ */
 export async function serveReferenceCore(
   connection: CanopyFramedConnection,
   options: ReferenceCoreOptions,
@@ -137,6 +144,8 @@ export async function serveReferenceCore(
             item: event,
           },
         });
+      // Replay and listener registration share one turn, so no append is
+      // missed or duplicated; one chain keeps live items after the replay.
       let delivery = reply(message.id, {
         subscriptionId,
         acceptedCursor: after,
@@ -188,6 +197,7 @@ export interface ReferenceJournal {
   close(): Promise<void>;
 }
 
+/** A fresh live journal with its own epoch; appends reach open subscriptions. */
 export function startReferenceJournal(): ReferenceJournal {
   const daemonEpoch = `reference:${randomUUID()}`;
   const journal: CanopyEvent[] = [];
@@ -218,6 +228,7 @@ export function startReferenceJournal(): ReferenceJournal {
     },
     append,
     async expire(): Promise<CanopyStreamCursor> {
+      // Retains only the newest of three appends, so the oldest is evicted.
       await append(3);
       journal.splice(0, journal.length - 1);
       return { daemonEpoch, sequence: head - 2 };

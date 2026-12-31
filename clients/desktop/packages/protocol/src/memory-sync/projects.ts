@@ -11,12 +11,14 @@ import {
   portableFileNameIdentity,
 } from './identifiers';
 
+/** Minted on `/account` while the project identity rollout is on (CAN-5189). */
 export const PROJECT_IDENTITY_CAPABILITY = 'project-identity-v1';
 
 const PROJECTS_API_PREFIX = '/api/v1/projects';
 
 export const CLOUD_PROJECT_ROUTES = {
   createPersonal: (): string => `${PROJECTS_API_PREFIX}/personal`,
+  /** `GET`, with `deviceId` and `installationGeneration` (CAN-5192). */
   listPersonal: (): string => `${PROJECTS_API_PREFIX}/personal`,
   matchPersonal: (): string => `${PROJECTS_API_PREFIX}/personal/match`,
   manifest: (projectId: string): string =>
@@ -78,10 +80,19 @@ function hostAndPath(remote: string): { host: string; path: string } | null {
   }
   const scp = SCP_REMOTE_PATTERN.exec(remote);
   const host = scp?.[1] ?? '';
+  // Git reads `C:/path` as a Windows drive path, never as host `C`.
   if (scp === null || host.length < 2) return null;
   return { host, path: scp[2] ?? '' };
 }
 
+/**
+ * The fingerprint key of a Git remote: lower-case host and path, without
+ * scheme, credentials, port or a trailing `.git`, so the HTTPS and SSH remotes
+ * of one repository produce the same key. Local paths, `file:` URLs and
+ * bundles have no key. Case is folded for every host: GitHub and GitLab treat
+ * owner and name case-insensitively, and a generic host whose paths differ
+ * only in case is accepted as a collision risk.
+ */
 export function normalizeRepoRemote(
   remote: string,
 ): NormalizedRepoRemote | null {
@@ -142,6 +153,11 @@ export const RepoFingerprintSchema = z.strictObject({
 });
 export type RepoFingerprint = z.output<typeof RepoFingerprintSchema>;
 
+/**
+ * What a project's `fingerprintDigest` hashes (SHA-256, hex): its distinct
+ * remote keys in code-unit order, joined with LF. Keys are ASCII, so code-unit
+ * order is also Postgres `COLLATE "C"` order.
+ */
 export function cloudProjectFingerprintMaterial(
   remoteKeys: readonly string[],
 ): string | null {
@@ -149,6 +165,11 @@ export function cloudProjectFingerprintMaterial(
   return keys.length === 0 ? null : keys.join('\n');
 }
 
+/**
+ * Whether two fingerprints name one repository: by the provider's immutable ID
+ * when both carry one, otherwise by remote key. A renamed or transferred
+ * repository keeps its ID; a fork has its own.
+ */
 export function isSameRepository(
   left: RepoFingerprint,
   right: RepoFingerprint,
@@ -172,6 +193,7 @@ export type CloudProjectRepoListSource = z.output<
   typeof CloudProjectRepoListSourceSchema
 >;
 
+/** `workspace.json` `cloudBinding`; under any other account the project is unbound. */
 export const CloudProjectBindingSchema = z
   .looseObject({
     version: z.literal(1),
@@ -197,6 +219,7 @@ const DIRECTORY_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
 
 export const CloudProjectRepositorySchema = z.strictObject({
   repositoryId: MemoryUuidSchema,
+  /** The `canopy.json` repo `id` when `canopy.json` owns the repo list. */
   sourceKey: z.string().min(1).max(128).nullable(),
   fingerprint: RepoFingerprintSchema,
   defaultBranch: z.string().min(1).max(255).nullable(),
@@ -221,8 +244,11 @@ function directoryCandidate(name: string): string {
 }
 
 export interface CloudProjectDirectoryEntry {
+  /** The repository's stored directory name, null for a new repository. */
   preferred: string | null;
+  /** The repository name a new directory name is derived from. */
   fallback: string;
+  /** The repository's identity (its remote key), which orders ties. */
   key?: string;
 }
 
@@ -238,6 +264,15 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/**
+ * A portable, distinct checkout directory for each repository, returned in
+ * input order. Repositories with a usable stored name keep it first, so a new
+ * repository never takes an existing one's directory; the rest get a name
+ * derived from their fallback (the repository name), with a numeric suffix
+ * when it is taken. Ties go by name and then `key`, never by input position,
+ * so every device and the server derive the same names from the same
+ * repositories in any order.
+ */
 export function cloudProjectDirectoryNames(
   entries: readonly CloudProjectDirectoryEntry[],
 ): string[] {
@@ -292,6 +327,10 @@ function isUnique(values: readonly string[]): boolean {
 const LOCAL_PATH_PATTERN =
   /(?:^|[\s"'=:(])(?:~[\\/]|\/(?:Users|home|root|Volumes|private|var\/folders|mnt|media)\/|[A-Za-z]:[\\/]|\\\\[^\\\s]+\\)/;
 
+/**
+ * Whether a portable config string names a path that exists only on one
+ * computer: a home directory, a mounted volume, a drive or a network share.
+ */
 export function namesLocalPath(value: string): boolean {
   return LOCAL_PATH_PATTERN.test(value);
 }
@@ -337,6 +376,11 @@ const PortableHookActionSchema = z.looseObject({
   type: z.enum(['command', 'chat', 'pipeline']),
 });
 
+/**
+ * The project's scripts and hooks that travel with it to other computers, in
+ * the `canopy.json` / `workspace.json` value shapes. Nothing in it may name a
+ * local path; device-local pipelines and bindings stay on their device.
+ */
 export const CloudProjectPortableConfigSchema = z
   .strictObject({
     version: z.literal(1),
@@ -435,6 +479,7 @@ export type CloudProjectInstanceSelection = z.output<
   typeof CloudProjectInstanceSelectionSchema
 >;
 
+/** The instance claim's rule: an opaque ID, never a local path. */
 function isOpaqueLocalWorkspaceId(value: string): boolean {
   return (
     value.trim().length > 0 &&
@@ -446,6 +491,12 @@ function isOpaqueLocalWorkspaceId(value: string): boolean {
   );
 }
 
+/**
+ * The local checkout a match or create is made for, named as its instance
+ * claim names it. One cloud project holds one binding per device
+ * installation, so another checkout of the same installation needs a project
+ * of its own; without the checkout the server cannot tell them apart.
+ */
 export const CloudProjectCheckoutSchema = z.strictObject({
   deviceId: MemoryDeviceIdSchema,
   installationGeneration: MemoryInstallationGenerationSchema,
@@ -467,6 +518,11 @@ export type CloudProjectMatchRequest = z.output<
   typeof CloudProjectMatchRequestSchema
 >;
 
+/**
+ * One repository a device proposes for a project. `repositoryId` names an
+ * existing manifest entry, or is null for a new one; the list order is the
+ * ordinal. `root` marks the repository at the project root.
+ */
 export const CloudProjectRepositoryDraftSchema = z.strictObject({
   repositoryId: MemoryUuidSchema.nullable(),
   sourceKey: z.string().min(1).max(128).nullable(),
@@ -540,6 +596,12 @@ function checkRepositoryDrafts(
   }
 }
 
+/**
+ * Create, or find again, the caller's Personal cloud project for one local
+ * workspace. `creationKey` is the workspace's `personalCatalogId`, so a
+ * retried create answers the project it made, and a workspace already in the
+ * Personal catalog answers that project.
+ */
 export const CloudProjectCreateRequestSchema = z
   .strictObject({
     creationKey: MemoryUuidSchema,
@@ -556,6 +618,7 @@ export type CloudProjectCreateRequest = z.output<
   typeof CloudProjectCreateRequestSchema
 >;
 
+/** Replace a Personal project's manifest; compare-and-set on `baseRevision`. */
 export const CloudProjectManifestUpdateRequestSchema = z
   .strictObject({
     baseRevision: z.int().min(1),
@@ -587,6 +650,10 @@ export type CloudProjectLifecycleResponse = z.output<
   typeof CloudProjectLifecycleResponseSchema
 >;
 
+/**
+ * The 409 body for a project ID that now redirects: a merged duplicate, or a
+ * Personal project that moved into an organization. Bind to `projectId`.
+ */
 export const CloudProjectRedirectSchema = z.strictObject({
   error: z.string(),
   code: z.literal('project_redirected'),
@@ -675,6 +742,11 @@ export const CloudProjectLifecycleEventSchema = z.discriminatedUnion('type', [
     projectId: MemoryProjectIdSchema,
     instanceId: MemoryUuidSchema,
     deviceId: MemoryDeviceIdSchema,
+    /**
+     * The `fencingGeneration` of the claim this detach ended. A device setup
+     * claimed again keeps its instance ID under a higher generation, so a
+     * detach for a lower one is about an earlier claim.
+     */
     fencingGeneration: z.int().min(0).max(2_147_483_647),
     at: MemoryTimestampSchema,
   }),
@@ -694,6 +766,12 @@ const PROJECT_EVENT_CURSOR_PREFIX = 'pe1';
 const PROJECT_EVENT_SEQ_PATTERN = /^(?:0|[1-9][0-9]{0,9})$/;
 const PROJECT_EVENT_SEQ_MAX = 2_147_483_647;
 
+/**
+ * A position in one project's lifecycle feed: the project and its gap-free
+ * event sequence, which the server advances in commit order. Clients treat
+ * the cursor string as opaque: they keep the one a page, a claim or a nudge
+ * gave them and send it back as `after`.
+ */
 export interface CloudProjectEventCursor {
   projectId: string;
   seq: number;
@@ -758,6 +836,12 @@ function checkEventsPage(
   }
 }
 
+/**
+ * `GET /api/v1/projects/{projectId}/events?after=`: events after the cursor,
+ * oldest first; without `after`, from the first event. `eventId` identifies
+ * an event. `nextCursor` is the last event's cursor, or `after` again when
+ * nothing is newer.
+ */
 export const CloudProjectLifecycleEventsPageSchema = z
   .strictObject({
     projectId: MemoryProjectIdSchema,
@@ -780,6 +864,11 @@ export type CloudProjectLifecycleEventsPage = z.output<
 
 export const CLOUD_PROJECT_LIST_MAX = 200;
 
+/**
+ * One of the caller's Personal cloud projects, as a new device lists them to
+ * set one up (CAN-5192). `instance` is this device installation's setup of
+ * it, when there is one that is not detached.
+ */
 export const CloudProjectListEntrySchema = z.strictObject({
   projectId: MemoryProjectIdSchema,
   name: z.string().min(1).max(256),
@@ -800,6 +889,10 @@ export type CloudProjectListEntry = z.output<
   typeof CloudProjectListEntrySchema
 >;
 
+/**
+ * `GET /api/v1/projects/personal?deviceId=&installationGeneration=`: the
+ * caller's live Personal cloud projects, most recently updated first.
+ */
 export const CloudProjectListSchema = z.strictObject({
   projects: z.array(CloudProjectListEntrySchema).max(CLOUD_PROJECT_LIST_MAX),
 });

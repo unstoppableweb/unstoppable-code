@@ -20,15 +20,27 @@ import {
   useAccountRowsReload,
 } from './account-row-saves';
 
+/** How the newest pick failed, until the next pick. */
 export type SendWhileRunningSaveFailure =
   | { readonly kind: 'failed'; readonly caught: unknown }
   | { readonly kind: 'refused' };
 
+/**
+ * The account's "When a turn is running" choice as this tab knows it
+ * (CAN-7352): one state per settings client, read by Account → Appearance,
+ * by a composer's steer tip picker and by its sends (CAN-10289), so a pick in
+ * either place is the one the next send follows.
+ */
 export interface SendWhileRunningAccountState {
+  /** The account the last read answered for; `null` before one answers. */
   readonly account: string | null;
+  /** The choice the account holds, as last read or saved. */
   readonly saved: SendWhileRunning | null;
+  /** The newest pick while its save runs. */
   readonly requested: SendWhileRunning | null;
+  /** A read answered for the account shown. */
   readonly loaded: boolean;
+  /** A read is running, so a change made elsewhere may not be here yet. */
   readonly reading: boolean;
   readonly saveFailure: SendWhileRunningSaveFailure | null;
 }
@@ -45,7 +57,12 @@ const INITIAL: SendWhileRunningAccountState = {
 interface ChoiceStore {
   state: SendWhileRunningAccountState;
   readonly listeners: Set<() => void>;
+  /** Only the newest read may write. */
   readGeneration: number;
+  /**
+   * Bumped by every pick. A read waits only for saves queued before it
+   * started, so one that answers after a later pick may predate its save.
+   */
   pickEpoch: number;
 }
 
@@ -73,6 +90,14 @@ function update(
   for (const listener of store.listeners) listener();
 }
 
+/**
+ * Reads the account's choice again, after the saves already
+ * queued for it. A read superseded by a newer one changes nothing; one that
+ * a pick overtook reads again behind that pick's save. A read that fails, or
+ * that an account reload overtook, leaves the choice unknown until a read
+ * answers for the account now signed in, so sends queue meanwhile. Rejects
+ * when the read fails.
+ */
 export async function readSendWhileRunningAccountChoice(
   client: AccountOrganizationSettingsClient,
 ): Promise<void> {
@@ -91,6 +116,7 @@ export async function readSendWhileRunningAccountChoice(
     });
     if (generation !== store.readGeneration) return;
     if (loaded === null) {
+      // The tab's account changed; the reload's own read answers for it.
       update(store, { loaded: false });
       return;
     }
@@ -101,6 +127,8 @@ export async function readSendWhileRunningAccountChoice(
       saved: loaded.sendWhileRunning,
       loaded: true,
       reading: false,
+      // A fresh read shows what the account holds; an older save's failure
+      // no longer describes it.
       ...(store.state.requested === null ? { saveFailure: null } : {}),
     });
   } catch (caught: unknown) {
@@ -110,6 +138,11 @@ export async function readSendWhileRunningAccountChoice(
   }
 }
 
+/**
+ * Saves a pick for the account the state was read for. The pick shows at
+ * once; until its save settles the choice is unknown, so a send meanwhile
+ * queues (CAN-7355). Saves keep their order with the Settings row's.
+ */
 export function pickSendWhileRunningAccountChoice(
   client: AccountOrganizationSettingsClient,
   next: SendWhileRunning,
@@ -133,6 +166,7 @@ export function pickSendWhileRunningAccountChoice(
         throw new Error('Invalid send-while-running response');
       return parsed.data.sendWhileRunning;
     },
+    // Saves finish in order, so each success is what the account holds.
     onSaved: (choice) => update(store, { saved: choice }),
     onFailed: (caught) =>
       update(store, { saveFailure: { kind: 'failed', caught } }),
@@ -141,6 +175,7 @@ export function pickSendWhileRunningAccountChoice(
   });
 }
 
+/** The choice a send while a turn runs follows now, from the state as it is. */
 export function sendWhileRunningAccountSendChoice(
   state: SendWhileRunningAccountState,
 ): RunningTurnSendChoice {
@@ -151,12 +186,20 @@ export function sendWhileRunningAccountSendChoice(
   });
 }
 
+/** The state now, for a send's press-time decision. */
 export function currentSendWhileRunningAccountState(
   client: AccountOrganizationSettingsClient,
 ): SendWhileRunningAccountState {
   return storeFor(client).state;
 }
 
+/**
+ * Follows the state and reads it when it mounts and whenever the signed-in
+ * account reloads. `refreshOnFocus` also reads it when the window regains
+ * focus or becomes visible, where a choice changed in another tab or window
+ * shows up; until that read answers, sends queue. Pass `null` for a host
+ * without an account (nothing is read, and the choice stays unknown).
+ */
 export function useSendWhileRunningAccountState(
   client: AccountOrganizationSettingsClient | null,
   options: {
@@ -207,6 +250,7 @@ export function useSendWhileRunningAccountState(
   return state;
 }
 
+/** The picker's value and the choice that applies while none is saved. */
 export function sendWhileRunningAccountPicker(
   state: SendWhileRunningAccountState,
 ): {

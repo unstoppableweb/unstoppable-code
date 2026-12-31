@@ -22,8 +22,11 @@ export const CORE_WORKSPACE_PERSONAL_UPGRADE_OPERATIONS: readonly string[] = [
 ];
 
 export interface CoreWorkspacePersonalUpgradeListOptions {
+  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
+  /** Path flavor of the serving host (`win32` accepts drive/UNC paths). */
   readonly pathFlavor?: 'posix' | 'win32';
+  /** Counts committed archived containers for a workspace; never throws. */
   readonly countArchivedContainers: (workspaceId: string) => Promise<number>;
 }
 
@@ -44,6 +47,13 @@ function minimalWorktreeRow(row: W5WorktreeListReadRow): W5WorktreeListRow {
   return row;
 }
 
+/**
+ * The daemon's `core.workspace.personalUpgrade.list` (CAN-9912): lists
+ * personal single-repo and multi-repo projects eligible for preview before
+ * upgrading a Personal account to a Team. Pure read over the daemon's W5
+ * workspace index, manifests, committed worktree lists, and archived container
+ * counts. Returns only portable metadata with zero host paths on the wire.
+ */
 export function createCoreWorkspacePersonalUpgradeListModule(
   options: CoreWorkspacePersonalUpgradeListOptions,
 ): RuntimeModule {
@@ -99,6 +109,7 @@ export function createCoreWorkspacePersonalUpgradeListModule(
                 if (manifest.authority !== 'ok') return null;
                 const { owner, repoPath, temporary, alwaysShow } =
                   manifest.document;
+                // A malformed owner is also ineligible until ownership can be read.
                 if (owner !== undefined) return null;
                 if (
                   type === 'single-repo' &&

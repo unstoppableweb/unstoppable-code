@@ -20,12 +20,19 @@ export type PairingTelemetryRecorder = (
   context: PairingTelemetryContext,
 ) => PairingTelemetryAttempt | undefined;
 
+/** Controller profile of a Remote Control device; bounded, never an ID. */
 export type RemoteControlTelemetryDeviceKind =
   | 'desktop'
   | 'mobile'
   | 'browser'
   | 'hosted';
 
+/**
+ * How a pairing was approved: `link` (a pairing-link proof), `code` (the
+ * person here compared codes) or `expected` (CAN-7606: the one hosted
+ * pairing this computer's own Connect Slack click armed, approved with no
+ * prompt).
+ */
 export type RemoteControlTelemetryPairMethod = 'link' | 'code' | 'expected';
 
 export type RemoteControlPairingFailureReason =
@@ -43,6 +50,11 @@ export type RemoteControlSessionEndReason =
   | 'disabled'
   | 'removed';
 
+/**
+ * Remote Control host events. The controlled computer is the only place a
+ * pairing completes or a session is authorized, so it records each once.
+ * Values are fixed enums only: never secrets, proofs, codes, names or IDs.
+ */
 export type RemoteControlTelemetryEvent =
   | {
       event: 'device_add';

@@ -1,3 +1,18 @@
+/**
+ * The desktop port for the shared inventory-sync family (CAN-7262): this
+ * computer's "Sync lists to the web" switch.
+ *
+ * Turning the switch off deletes this computer's synced lists from the web,
+ * so the port always asks the person first, exactly as the Settings dialog
+ * does. The prompt ignores the chat's approval mode and every saved project
+ * or global rule: it offers no "always allow" (no `suggestedTarget`), no
+ * policy can decide it (`revalidate` always answers `prompt`), and an allow
+ * is never persisted. A decline, timeout or cancel is
+ * `authorization_conflict`; a missing approval surface fails closed as
+ * `surface_unavailable`. A paired controller may answer the mirrored card:
+ * controllers are the same account's own devices. Turning the switch on is
+ * not prompted by the port.
+ */
 import {
   AgentPortError,
   type AgentActionCall,
@@ -17,6 +32,10 @@ import {
 import { cancelApproval } from '../approvals/pending-approvals';
 import { peekCanopyCloudAccountId } from '../lib/canopy-cloud-account-store';
 
+// The Settings dialog's title and message for the same choice. Main can't
+// import the renderer's constants, so keep these in step with
+// INVENTORY_SYNC_TURN_OFF_MESSAGE and the dialog title in
+// renderer/src/components/settings/RemoteAccessTab.tsx.
 export const INVENTORY_SYNC_TURN_OFF_TITLE = 'Stop syncing lists to the web?';
 export const INVENTORY_SYNC_TURN_OFF_DESCRIPTION =
   "This computer's synced plugin, MCP server and pipeline lists are removed from the web. Turn it back on to sync them again.";
@@ -31,6 +50,7 @@ type RemoteControlServiceLike = {
 
 export interface DesktopInventorySyncPortDeps {
   service: () => Promise<RemoteControlServiceLike | null>;
+  /** The signed-in account's id, `null` signed out, `undefined` unknown. */
   accountId: () => string | null | undefined;
   requestApproval: typeof requestApprovalDecision;
   cancelApproval: (requestId: string, reason: string) => boolean;
@@ -60,6 +80,7 @@ function approvalWindow(
   return window && !window.isDestroyed() ? window : null;
 }
 
+/** Asks the person to approve turning the switch off; resolves only on allow. */
 async function askToTurnOff(
   deps: DesktopInventorySyncPortDeps,
   call: AgentActionCall<CanopyInjectedToolRuntime>,
@@ -93,6 +114,7 @@ async function askToTurnOff(
       sessionKey: `${scope.workspaceId}/${scope.worktreeId}/${scope.chatId}`,
       getWindow: () => approvalWindow(call),
       timeoutMs: TURN_OFF_TIMEOUT_MS,
+      // No suggestedTarget: the card offers no "always allow".
       event: {
         projectId: scope.workspaceId,
         worktreeId: scope.worktreeId,
@@ -107,6 +129,7 @@ async function askToTurnOff(
           inputSummary: INVENTORY_SYNC_TURN_OFF_TITLE,
         },
       },
+      // No chat mode, policy or saved rule decides this prompt.
       revalidate: () => Promise.resolve('prompt'),
       onRegistered: (id) => {
         approvalId = id;
@@ -132,6 +155,7 @@ async function askToTurnOff(
   } finally {
     signal?.removeEventListener('abort', cancel);
   }
+  // The decision's scope and target are ignored: nothing is remembered.
   if (result.kind !== 'decision' || result.decision.behavior !== 'allow')
     throw new AgentPortError(
       'authorization_conflict',
@@ -151,6 +175,8 @@ export function createDesktopInventorySyncPort(
       );
     return service;
   };
+  // Approved turn-offs re-check and write one at a time, so two chats
+  // approved together make one service call; the second finds it off.
   let commits: Promise<unknown> = Promise.resolve();
   const serialized = <T>(run: () => Promise<T>): Promise<T> => {
     const next = commits.then(run, run);
@@ -169,6 +195,7 @@ export function createDesktopInventorySyncPort(
       const service = await requireService();
       const before = await service.getState({ discover: false });
       const state = projectInventorySyncState(before);
+      // Settings shows no switch signed out.
       if (!before.signedIn)
         throw new AgentPortError(
           'authentication_failed',
@@ -177,9 +204,12 @@ export function createDesktopInventorySyncPort(
       if (state.enabled === request.enabled)
         return { changed: false, stateAtCommit: state };
       if (request.enabled) {
+        // The Settings switch waits for Allow incoming before turning on.
         if (!before.allowIncoming)
           throw new AgentPortError(
             'validation_failed',
+            // The visible switch label (ALLOW_INCOMING_LABEL in the renderer's
+            // remote-access-copy.ts), since agents relay this to the person.
             `Turn on "Allow your other devices to control this computer" in Settings → ${REMOTE_CONTROL_LABEL} before syncing lists to the web.`,
           );
         return {
@@ -189,7 +219,11 @@ export function createDesktopInventorySyncPort(
           ),
         };
       }
+      // Turning off asks, whether or not Allow incoming is on: a paused
+      // computer can still be opted out.
       const accountBefore = deps.accountId();
+      // Without a known account there is nothing to compare after approval,
+      // so fail before asking rather than after.
       if (!accountBefore)
         throw new AgentPortError(
           'authentication_failed',
@@ -205,6 +239,8 @@ export function createDesktopInventorySyncPort(
         );
       return serialized(async (): Promise<AgentInventorySyncWriteResult> => {
         const after = await service.getState({ discover: false });
+        // The person approved deleting the first account's lists, not
+        // another's.
         if (!after.signedIn || deps.accountId() !== accountBefore)
           throw new AgentPortError(
             'authentication_failed',
@@ -224,6 +260,9 @@ export function createDesktopInventorySyncPort(
 }
 
 export const desktopInventorySyncPort = createDesktopInventorySyncPort({
+  // Loaded on first use: the Remote Control runtime pulls in Electron-only
+  // modules at load, and this port is reachable from the shared agent-action
+  // host that main-process services (and their tests) import.
   service: async () => {
     const { getRemoteControlRuntime } =
       await import('../remote-control/electron-remote-control');

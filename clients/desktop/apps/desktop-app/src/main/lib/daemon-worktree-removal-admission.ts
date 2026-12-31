@@ -15,6 +15,17 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/*
+ * `worktree:check-removal-admission` on core-daemon (CAN-9912 L6 row 67):
+ * previews CAN-5158 worktree removal source admission through
+ * `core.worktree.removalAdmission.check` as the launching desktop's proven
+ * peer. Read-only: writes nothing, reserves nothing, and takes no mutation
+ * fence.
+ *
+ * Unavailable daemon: the read rejects. There is no in-process fallback.
+ */
+
+/** Every desktop platform routes; nothing here is POSIX-only. */
 export const DAEMON_WORKTREE_REMOVAL_ADMISSION_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -23,6 +34,7 @@ export const DAEMON_WORKTREE_REMOVAL_ADMISSION_PLATFORMS: Readonly<
   win32: true,
 };
 
+/** A stalled daemon fails the admission check rather than hanging removal UI. */
 export const DAEMON_WORKTREE_REMOVAL_ADMISSION_CALL_TIMEOUT_MS = 15_000;
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -33,8 +45,9 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-export function selectDaemonWorktreeRemovalAdmission(): boolean {
-  const platform = hostPlatform();
+export function selectDaemonWorktreeRemovalAdmission(
+  platform: PlatformOperatingSystem | null = hostPlatform(),
+): boolean {
   return (
     platform !== null &&
     DAEMON_WORKTREE_REMOVAL_ADMISSION_PLATFORMS[platform] &&
@@ -42,6 +55,7 @@ export function selectDaemonWorktreeRemovalAdmission(): boolean {
   );
 }
 
+/** One owner for every call, so calls share one session. */
 const owner = new AbortController();
 
 function withinBound<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -67,6 +81,7 @@ function withinBound<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/** Checks read-only worktree removal source admission on core-daemon. */
 export function checkWorktreeRemovalAdmissionInDaemon(
   request: CheckWorktreeRemovalAdmissionRequest,
 ): Promise<CheckWorktreeRemovalAdmissionResponse> {

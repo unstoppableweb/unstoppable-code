@@ -20,6 +20,7 @@ import {
 } from './componentsLabChatTurnHeader';
 import { SubagentsListSpecimen } from './componentsLabChatTurnSubagents';
 
+/** Sheets for the chat turn and approval parts (component completeness). */
 export const CHAT_TURN_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'chat-tool-display',
@@ -52,7 +53,7 @@ export const CHAT_TURN_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'chat-turn-work-header',
     name: 'Turn header',
     group: 'Unified',
-    note: 'The turn header shows Working, Working for 28s, Worked for 3m 24s, or how the turn ended. It can fold the steps and show outcome counts and pinned actions.',
+    note: 'The line over a turn’s steps: Starting…, Working for 28s, Worked for 3m 24s, or how it ended; foldable, with outcome counts and pinned actions.',
     source: 'packages/ui-shared/src/components/chat/TurnWorkHeader.tsx',
     prs: [],
     View: TurnWorkHeaderSpecimen,

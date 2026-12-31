@@ -31,24 +31,69 @@ import type {
   GatewayDaemonRoutePolicy,
 } from './gateway-proxy';
 
+/**
+ * The daemon-hosted model broker (CAN-6997): the portable gateway proxy with
+ * daemon credential readers. Routes are created by the daemon when a run
+ * starts, never migrated from an app-issued loopback URL, and live until the
+ * run settles or is cancelled; a client disconnect releases nothing.
+ *
+ * A child receives the loopback route, placeholder and an environment-only
+ * route secret. The URL alone never authorizes use of daemon custody.
+ * Every upstream request re-reads the account through the authority and is
+ * refused when the bound route identity (account id, else server key id, else
+ * credential digest, as the app binds it), endpoint or endpoint epoch changed, the
+ * credential was rejected, or custody became unavailable. A rejection is
+ * recorded only against the credential generation the request used.
+ *
+ * Each request's body `model` must be one the route authorizes, and passes
+ * the same policy check under its own governed id before every credential
+ * lease; any other model gets a local policy refusal and the route stays open.
+ * Once revocation begins no new upstream attempt starts; a running stream may
+ * finish while the step checkpoints. Attribution headers come only from the
+ * daemon's binding, never the child, and the funding owner sent is always the
+ * owner admission checked.
+ */
+
+/**
+ * Claude Code's built-in side-request models (titles, summaries, Explore),
+ * sent when side models are unpinned, as on the desktop's non-guest routes.
+ * Revisit when the bundled `claude-code` version changes its haiku default.
+ */
 const CLAUDE_BUILTIN_SIDE_MODELS: readonly string[] = [
   'claude-haiku-5-5',
   'claude-haiku-4-5-20251001',
   'claude-haiku-4-5',
 ];
 
-export type DaemonModelRouteBlocker = 'policy' | 'ai-credits' | 'gateway';
+export type DaemonModelRouteBlocker = 'policy' | 'ai-credits';
 
 export interface DaemonModelRouteBinding {
   readonly executionId: string;
+  /**
+   * The run owner the execution authority recorded, never from a worker:
+   * `personal` or `org:<uuid>`. Anything else opens no route.
+   */
   readonly owner: string;
   readonly harness: 'claude' | 'codex';
   readonly governedModelId: string;
+  /**
+   * Body `model` → governed policy id: the step's admitted runtime model and
+   * the run's other launch-admitted AI Credits models for this harness.
+   * Claude's built-in side models are added for non-guest accounts.
+   */
   readonly requestModels: Readonly<Record<string, string>>;
   readonly policyScope: 'owner' | 'union';
+  /** The Cloud account identity admitted at route creation. */
   readonly accountId: string | null;
+  /** The credential generation admitted at route creation. */
   readonly credentialGeneration: number;
+  /**
+   * Attribution headers; the only `x-canopy-*` sent. Its work-owner entry is
+   * always replaced by the serialized {@link owner}, so hosted billing sees
+   * the owner admission checked.
+   */
   readonly workOwnerHeader?: Readonly<Record<string, string>>;
+  /** Checkpoint a running step before revocation can surface as a provider error. */
   readonly checkpointBeforeRevoke?: (
     blocker: DaemonModelRouteBlocker,
   ) => Promise<void>;
@@ -58,6 +103,7 @@ export type DaemonModelRouteOpen =
   | {
       readonly kind: 'opened';
       readonly routeId: string;
+      /** Child-only configuration; the route capability must never enter argv. */
       readonly child: {
         readonly baseUrl: string;
         readonly authToken: string;
@@ -82,16 +128,20 @@ export interface DaemonModelBroker {
   openAiCreditsRoute(
     binding: DaemonModelRouteBinding,
   ): Promise<DaemonModelRouteOpen>;
+  /** Releases one route, only if it belongs to this execution and owner. */
   release(input: {
     readonly executionId: string;
     readonly owner: string;
     readonly routeId: string;
   }): boolean;
+  /** Settlement or cancellation: releases every route of the execution. */
   releaseExecution(executionId: string): number;
+  /** Route count per execution, for diagnostics and tests; no secrets. */
   routeCount(executionId?: string): number;
   shutdown(): Promise<void>;
 }
 
+/** Same model/scope decision at admission and every credential presentation. */
 function routeBlocker(
   read: CloudAccountAccessRead,
   binding: DaemonModelRouteBinding,
@@ -113,6 +163,7 @@ function routeBlocker(
 
 interface HeldRoute {
   readonly binding: DaemonModelRouteBinding;
+  /** The binding's owner, serialized after parsing. */
   readonly owner: string;
   readonly lease: CodexGatewayRouteLease;
   readonly upstream: AbortController;
@@ -124,8 +175,11 @@ interface HeldRoute {
 export function createDaemonModelBroker(options: {
   readonly proxy: CodexGatewayProxyService;
   readonly authority: CloudAccountAuthority;
+  /** The configured Cloud origin; throws in a local-only build. */
   readonly cloudBaseUrl: () => string;
+  /** Changes whenever the endpoint authority changes (configuration epoch). */
   readonly endpointEpoch: () => string;
+  /** Only an account probe can distinguish a bad user key from proxy failure. */
   readonly refreshAccount?: () => Promise<void>;
 }): DaemonModelBroker {
   const routes = new Map<string, HeldRoute>();
@@ -161,6 +215,9 @@ export function createDaemonModelBroker(options: {
       drop(routeId);
       return Promise.resolve();
     }
+    // Fence new attempts immediately, but let the executor record its pause
+    // before aborting a stream that would otherwise fail the running step.
+    // Failed checkpoint persistence must still withdraw authorization.
     held.revocation = Promise.resolve()
       .then(() => held.binding.checkpointBeforeRevoke?.(blocker))
       .catch(() => undefined)
@@ -181,6 +238,7 @@ export function createDaemonModelBroker(options: {
       const owner: WorkOwner | null = parseWorkspaceContext(binding.owner);
       if (!owner) return { kind: 'refused', reason: 'unavailable' };
       const ownerKey = serializeWorkspaceContext(owner);
+      // The owner admission checks is the one hosted billing is asked to fund.
       const extraHeaders: Record<string, string> = {
         ...Object.fromEntries(
           Object.entries(binding.workOwnerHeader ?? {}).filter(
@@ -214,6 +272,7 @@ export function createDaemonModelBroker(options: {
       const endpointEpoch = options.endpointEpoch();
       const upstream = new AbortController();
       const claude = binding.harness === 'claude';
+      // Set once the route is recorded; requests before then are refused.
       const recorded: { routeId?: string } = {};
       const routeSecret = randomBytes(32).toString('hex');
       const requestModels = new Map(Object.entries(binding.requestModels));
@@ -227,12 +286,18 @@ export function createDaemonModelBroker(options: {
           ? { governed: canonicalModelRoutingModelId(model), side: true }
           : undefined;
       };
+      /**
+       * Whether `read` refuses this request's own model while the route's
+       * admitted model stays allowed; route-wide refusals revoke instead.
+       */
       const requestModelRefused = (
         read: CloudAccountAccessRead,
         model: string,
       ): boolean => {
         const requested = requestedModel(model);
         if (!requested) return true;
+        // Guest routes pin side models to the admitted one's own spellings,
+        // so a built-in alias of the admitted model is refused too.
         if (requested.side && read.kind === 'ok' && read.guest) return true;
         if (requested.governed === binding.governedModelId) return false;
         return (
@@ -255,6 +320,7 @@ export function createDaemonModelBroker(options: {
         !closed &&
         currentEndpoint() === held.endpoint &&
         options.endpointEpoch() === held.endpointEpoch;
+      // No new bind once shutdown began; it would outlive the proxy.
       if (closed) return { kind: 'refused', reason: 'closed' };
       const daemon: GatewayDaemonRoutePolicy = {
         clientSecret: routeSecret,
@@ -265,6 +331,7 @@ export function createDaemonModelBroker(options: {
             await held.revocation;
             return false;
           }
+          // Fail fast before the body; each attempt's lease re-reads custody.
           const current = await readCloudAccountAccess(options.authority);
           const denied = routeBlocker(current, binding, owner, 'presentation');
           if (
@@ -280,6 +347,9 @@ export function createDaemonModelBroker(options: {
         admitModel: async (model): Promise<boolean> => {
           const requested = requestedModel(model);
           if (!requested) return false;
+          // Route-wide refusals (account, gateway, the admitted model's
+          // policy) stay with the lease path, which checkpoints first.
+          // A built-in side alias still needs the read for the guest pin.
           if (requested.governed === binding.governedModelId && !requested.side)
             return true;
           const current = await readCloudAccountAccess(options.authority);
@@ -298,6 +368,7 @@ export function createDaemonModelBroker(options: {
             return null;
           }
           let blocker: DaemonModelRouteBlocker = 'ai-credits';
+          // One fresh read permits same-account rotation, never an unbounded retry.
           for (let attempt = 0; attempt < 2; attempt++) {
             const current = await readCloudAccountAccess(options.authority);
             const denied = routeBlocker(
@@ -314,9 +385,11 @@ export function createDaemonModelBroker(options: {
               current.routeIdentity !== identity
             )
               break;
+            // The request's own model, from the same snapshot as the route.
             if (requestModelRefused(current, model)) return 'model-refused';
             let modelRefused = false;
             try {
+              // Unapplied: the proxy presents it in the tick it sends.
               return await authorization.lease(
                 current.credentialGeneration,
                 (latest) => {
@@ -354,13 +427,16 @@ export function createDaemonModelBroker(options: {
         settled: (): Promise<void> => {
           const held = heldRoute();
           if (!held) return Promise.resolve();
+          // A fence without a begun revocation (endpoint or shutdown) revokes too.
           return revoke(held.lease.routeId);
         },
+        // Policy, not credential: checkpoint and pause, keep custody.
         onPolicyRefusal: async (): Promise<void> => {
           if (recorded.routeId !== undefined)
             await revoke(recorded.routeId, 'policy');
         },
         onCredentialRejected: async (_status, credentialVersion) => {
+          // The hosted proxy relays service-key 401s too: probe user custody.
           if (credentialVersion === undefined) return;
           const generation = Number(credentialVersion);
           if (!Number.isSafeInteger(generation)) return;
@@ -387,11 +463,13 @@ export function createDaemonModelBroker(options: {
             : CODEX_BROKER_ALLOWED_PATHS,
           ...(claude ? { allowedQueries: CLAUDE_BROKER_ALLOWED_QUERIES } : {}),
           ...(claude ? { forwardHeaders: CLAUDE_BROKER_FORWARD_HEADERS } : {}),
+          // Attribution is daemon-derived; a child's labels never reach billing.
           forwardCanopyHeaders: false,
           extraHeaders,
           upstreamSignal: () => upstream.signal,
         });
       } catch (error) {
+        // Shutdown during the bind: the proxy closed its own listener.
         if (closed) return { kind: 'refused', reason: 'closed' };
         throw error;
       }
@@ -460,6 +538,7 @@ export function createDaemonModelBroker(options: {
       unsubscribe?.();
       authorization.dispose();
       for (const routeId of [...routes.keys()]) drop(routeId);
+      // Every route is withdrawn, so open requests have nothing left to serve.
       await options.proxy.shutdown({ closeActiveConnections: true });
     },
   };

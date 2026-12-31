@@ -8,6 +8,7 @@ interface StagedDraft {
   stagingIds: string[];
 }
 
+/** Interface-local composer state; never a canonical chat/transcript write. */
 export function readTryItDraft(chatId: string): StagedDraft | null {
   try {
     const raw = localStorage.getItem(PREFIX + chatId);
@@ -32,6 +33,10 @@ export function readTryItDraft(chatId: string): StagedDraft | null {
   }
 }
 
+/**
+ * Content and insertion receipts are accepted in a single storage write.
+ * Returns false, writing nothing, when the chat has no staged Try-it draft.
+ */
 export function saveTryItDraft(
   chatId: string,
   content: Descendant[],
@@ -56,18 +61,10 @@ export function saveTryItDraft(
   return true;
 }
 
-export function startTryItDraft(
-  chatId: string,
-  stagingIds: readonly string[],
-): void {
-  localStorage.setItem(
-    PREFIX + chatId,
-    JSON.stringify({ content: [], stagingIds }),
-  );
-}
-
 export function clearTryItDraft(chatId: string): void {
   try {
     localStorage.removeItem(PREFIX + chatId);
-  } catch {}
+  } catch {
+    /* Clearing must not block an explicit Send. */
+  }
 }

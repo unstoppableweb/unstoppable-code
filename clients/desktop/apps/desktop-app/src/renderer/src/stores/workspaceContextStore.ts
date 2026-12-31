@@ -10,22 +10,33 @@ import {
   type WorkspaceContextState,
 } from '@canopy/desktop-shared/types';
 import { reportRendererConsoleError } from '../lib/renderer-error-logging';
-import { readRemoteControlContext } from './remoteControlStore';
 
+/**
+ * Renderer-side mirror of the main-owned Personal/organization context
+ * (CAN-2952). Main is the source of truth: the renderer hydrates once through
+ * `window.api.workspaceContext.get()` and then applies every
+ * `workspace-context:changed` broadcast, so all windows agree. `setContext`
+ * round-trips through main and never updates local state optimistically,
+ * because the switch may be rejected (stale revision, lost membership).
+ */
 interface WorkspaceContextStoreState {
   state: WorkspaceContextState;
   hydrated: boolean;
-  hydrateFailed: boolean;
+  /** Reason of the last applied broadcast; `null` until the first one. */
   lastChangeReason: WorkspaceContextChangeReason | null;
-  accountChangeReason?: WorkspaceContextChangeReason | null;
+  /**
+   * Bumped by every account-change broadcast. An IPC reply that started
+   * under an earlier epoch belongs to another account's revision space and
+   * is dropped instead of overwriting the newer broadcast.
+   */
   accountEpoch: number;
-  identityGeneration: number | null;
-  guestGeneration?: number;
-  readsUnstamped: boolean;
-  messageOwner?: string;
-  messageOwnerEnrichedFrom?: string;
-  displayedOwner?: string;
+  /** Main-issued generation used by authority-bearing scoped requests. */
   mainAccountEpoch: number | null;
+  /**
+   * Last worktree selection per serialized context (`personal`, `org:<id>`),
+   * so switching back restores where the user was (CAN-2954). Renderer-only
+   * and per window; never persisted.
+   */
   lastSelectionByContext: Readonly<
     Record<string, { projectId: string; worktreeId: string } | null>
   >;
@@ -33,7 +44,9 @@ interface WorkspaceContextStoreState {
     contextKey: string,
     selection: { projectId: string; worktreeId: string } | null,
   ) => void;
+  /** Bumped by every applied broadcast, including membership-only updates. */
   appliedGeneration: number;
+  /** Local requests still waiting for main to apply or reject the switch. */
   pendingSwitches: number;
   hydrate: () => Promise<void>;
   applyBroadcast: (broadcast: WorkspaceContextBroadcast) => void;
@@ -70,67 +83,16 @@ const INITIAL_STATE: WorkspaceContextState = {
   organizations: [],
 };
 
-function identityOf(
-  current: WorkspaceContextStoreState,
-  snapshot: WorkspaceContextSnapshot | WorkspaceContextBroadcast,
-): Pick<
-  WorkspaceContextStoreState,
-  | 'accountEpoch'
-  | 'accountChangeReason'
-  | 'identityGeneration'
-  | 'guestGeneration'
-  | 'readsUnstamped'
-  | 'messageOwner'
-  | 'messageOwnerEnrichedFrom'
-  | 'displayedOwner'
-> {
-  const legacySwitch =
-    'reason' in snapshot && snapshot.reason === 'account-change';
-  const identityGeneration =
-    snapshot.identityGeneration ??
-    (legacySwitch ? null : current.identityGeneration);
-  const expected = current.messageOwner ?? current.displayedOwner;
-  const renamed =
-    expected !== undefined &&
-    snapshot.messageOwner !== undefined &&
-    expected !== snapshot.messageOwner;
-  const enriched =
-    renamed &&
-    current.identityGeneration !== null &&
-    current.identityGeneration === snapshot.identityGeneration &&
-    expected === snapshot.messageOwnerEnrichedFrom;
-  const changed =
-    (current.identityGeneration === null && legacySwitch) ||
-    (current.identityGeneration !== null &&
-      identityGeneration !== current.identityGeneration) ||
-    (renamed && !enriched);
-  return {
-    identityGeneration,
-    guestGeneration: snapshot.guestGeneration,
-    readsUnstamped: identityGeneration === null,
-    accountEpoch: current.accountEpoch + Number(changed),
-    accountChangeReason: changed
-      ? 'reason' in snapshot
-        ? snapshot.reason
-        : null
-      : current.accountChangeReason,
-    messageOwner: snapshot.messageOwner,
-    messageOwnerEnrichedFrom: enriched ? expected : undefined,
-    displayedOwner: changed || snapshot.messageOwner ? undefined : expected,
-  };
-}
-
+// Initial hydration and Home recovery share outstanding reads per account. A
+// timeout never releases an IPC call; only settlement permits another read.
 const hydrationInFlight = new Map<number, Promise<void>>();
 
 export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
   (set, get) => ({
     state: INITIAL_STATE,
     hydrated: false,
-    hydrateFailed: false,
     lastChangeReason: null,
     accountEpoch: 0,
-    identityGeneration: null,
-    readsUnstamped: false,
     mainAccountEpoch: null,
     lastSelectionByContext: {},
     rememberSelection: (contextKey, selection): void => {
@@ -148,25 +110,23 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
       const outstanding = hydrationInFlight.get(epoch);
       if (outstanding) return outstanding;
       const generation = get().appliedGeneration;
-      if (get().hydrateFailed) set({ hydrateFailed: false });
       const attempt = (async (): Promise<void> => {
         try {
           const snapshot = await window.api.workspaceContext.get();
+          // A broadcast that arrived while the reply was in flight is newer
+          // than the reply; never let the late reply roll it back.
           if (
             get().accountEpoch !== epoch ||
             get().appliedGeneration !== generation ||
-            (snapshot.identityGeneration === get().identityGeneration &&
-              snapshot.revision < get().state.revision)
+            snapshot.revision < get().state.revision
           ) {
-            set({ hydrated: true, hydrateFailed: false });
+            set({ hydrated: true });
             return;
           }
-          const { accountEpoch, context, organizations, revision } = snapshot;
+          const { accountEpoch, ...state } = snapshot;
           set({
-            ...identityOf(get(), snapshot),
-            state: { context, organizations, revision },
+            state,
             hydrated: true,
-            hydrateFailed: false,
             mainAccountEpoch:
               accountEpoch === undefined
                 ? get().mainAccountEpoch
@@ -176,8 +136,7 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
           reportRendererConsoleError('Failed to hydrate workspace context', {
             error,
           });
-          if (get().readsUnstamped) set({ readsUnstamped: false });
-          if (!get().hydrated) set({ hydrateFailed: true });
+          // Keep the unresolved state so Home can offer recovery.
         }
       })().finally(() => {
         if (hydrationInFlight.get(epoch) === attempt)
@@ -196,26 +155,24 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
       ) {
         return;
       }
+      // Broadcasts carry a monotonic revision per account; an account change
+      // legitimately resets it, so only same-account regressions are dropped.
       if (
         broadcast.reason !== 'account-change' &&
         broadcast.revision < current.revision
       ) {
         return;
       }
-      const {
-        accountEpoch: mainAccountEpoch,
-        context,
-        organizations,
-        revision,
-        reason,
-      } = broadcast;
+      const { accountEpoch: mainAccountEpoch, reason, ...state } = broadcast;
       set((current) => ({
-        state: { context, organizations, revision },
+        state,
         hydrated: true,
-        hydrateFailed: false,
         lastChangeReason: reason,
         appliedGeneration: current.appliedGeneration + 1,
-        ...identityOf(current, broadcast),
+        accountEpoch:
+          reason === 'account-change'
+            ? current.accountEpoch + 1
+            : current.accountEpoch,
         mainAccountEpoch:
           mainAccountEpoch === undefined
             ? current.mainAccountEpoch
@@ -244,6 +201,12 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
           current.appliedGeneration !== generation ||
           snapshot.revision < current.state.revision
         ) {
+          // A broadcast landed while the reply was in flight. Main broadcasts a
+          // switch to every window before answering the requester, so when the
+          // newer state already carries the requested context this switch
+          // succeeded: keep the newer broadcast (never roll it back to the
+          // reply) and resolve. Only a broadcast that moved the context
+          // elsewhere makes this switch stale.
           if (sameWorkspaceContext(current.state.context, context)) {
             return current.state;
           }
@@ -252,18 +215,10 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
             'The workspace context changed while the switch was in flight.',
           );
         }
-        const {
-          accountEpoch: mainAccountEpoch,
-          context: appliedContext,
-          organizations,
-          revision,
-        } = snapshot;
-        const state = { context: appliedContext, organizations, revision };
+        const { accountEpoch: mainAccountEpoch, ...state } = snapshot;
         set({
-          ...identityOf(current, snapshot),
           state,
           hydrated: true,
-          hydrateFailed: false,
           mainAccountEpoch:
             mainAccountEpoch === undefined
               ? get().mainAccountEpoch
@@ -277,48 +232,7 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
   }),
 );
 
+/** The active navigation context; Personal until main has been asked. */
 export function useWorkspaceContext(): WorkspaceContext {
   return useWorkspaceContextStore(useShallow((store) => store.state.context));
-}
-
-function controlledComputer(): string | undefined {
-  const context = readRemoteControlContext();
-  return context.mode === 'remote' ? context.deviceId : undefined;
-}
-
-export function controlsUnstampedHost(): boolean {
-  return (
-    controlledComputer() !== undefined &&
-    useWorkspaceContextStore.getState().readsUnstamped
-  );
-}
-
-export async function resolveSendIdentity(
-  epoch: number,
-): Promise<number | null | undefined> {
-  const current = useWorkspaceContextStore.getState();
-  if (current.accountEpoch !== epoch) return null;
-  const computer = controlledComputer();
-  if (current.identityGeneration === null) await current.hydrate();
-  const next = useWorkspaceContextStore.getState();
-  if (next.accountEpoch !== epoch || controlledComputer() !== computer)
-    return null;
-  return (
-    next.identityGeneration ?? (controlsUnstampedHost() ? undefined : null)
-  );
-}
-
-export async function resolvePromptOwner(
-  epoch: number,
-): Promise<number | null | undefined> {
-  const { identityGeneration } = useWorkspaceContextStore.getState();
-  const computer = controlledComputer();
-  const owner = await resolveSendIdentity(epoch);
-  if (owner !== null || identityGeneration !== null) return owner;
-  const next = useWorkspaceContextStore.getState();
-  return next.accountEpoch === epoch + 1 &&
-    next.accountChangeReason === 'account-change' &&
-    controlledComputer() === computer
-    ? (next.guestGeneration ?? null)
-    : null;
 }

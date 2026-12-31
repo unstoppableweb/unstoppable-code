@@ -61,12 +61,22 @@ function isOpenPgp(value: unknown): value is OpenPgp {
   );
 }
 
+// OpenPGP loads on first use. The Electron main build inlines dynamic imports
+// of local modules, so a static import here would load it at every launch on
+// every platform, and packaged main runs as bytecode, where import() of an
+// external module throws. scripts/check-desktop-main-bundle.mjs guards this.
+// A load failure throws; the reader reports it as `unexpected`, which keeps
+// the release-feed behavior, and the next check tries again.
 function loadVerifier(): Verifier {
   if (loadedVerifier) return loadedVerifier;
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const lib: unknown = require('openpgp');
   if (!isOpenPgp(lib)) throw new Error('OpenPGP did not load');
   const { publicKey, hash } = lib.enums;
+  // Keep the library's own certificate algorithms and certification hash
+  // policy, which accepts SHA-1 self-certifications as pacman's GnuPG does,
+  // but do not let it accept a weak digest on the database signature itself
+  // or signing algorithms outside the pacman policy.
   const rejectedPublicKeyAlgorithms = new Set<openpgp.enums.publicKey>(
     Object.values(publicKey).filter(
       (value): value is openpgp.enums.publicKey =>
@@ -179,6 +189,7 @@ async function readKeyring(
 function packetBody(bytes: Uint8Array): Uint8Array | null {
   if (bytes.length < 3 || (bytes[0] & 0x80) === 0) return null;
   if ((bytes[0] & 0x40) === 0) {
+    // The old packet header is still emitted by some v4 signing tools.
     if (((bytes[0] >> 2) & 0x0f) !== 2) return null;
     const form = bytes[0] & 3;
     if (form === 3) return null;
@@ -208,6 +219,7 @@ function packetBody(bytes: Uint8Array): Uint8Array | null {
       bytes[2] * 0x1000000 + bytes[3] * 0x10000 + bytes[4] * 0x100 + bytes[5];
     start = 6;
   } else {
+    // Partial-body packet lengths are not a single, complete signature.
     return null;
   }
   return start + length === bytes.length ? bytes.subarray(start) : null;
@@ -272,6 +284,8 @@ function scanSubpackets(
     }
     if (type === 16) {
       if (value.length !== 8) return false;
+      // Hashed issuer IDs are valid lookup hints too. Prefer one in the
+      // hashed area over an untrusted unhashed ID if both are present.
       if (hashed || !issuer.keyID) issuer.keyID = hex(value);
     }
     cursor = end;
@@ -386,6 +400,8 @@ export async function verifyPacmanSignature(
     if (expired(certExpiration, now))
       return { kind: 'unusable', reason: 'key-expired' };
     if (signingKey instanceof lib.Subkey) {
+      // verify(now) throws for both revocation and expiry; inspect those in
+      // policy order so the result preserves the specific reason.
       for (const binding of signingKey.bindingSignatures) {
         if (await signingKey.isRevoked(binding, cert.keyPacket, now, config))
           return { kind: 'unusable', reason: 'key-revoked' };
@@ -432,6 +448,8 @@ export async function verifyPacmanSignature(
     if (result.signatures.length !== 1)
       return { kind: 'unusable', reason: 'signature-invalid' };
     await result.signatures[0].verified;
+    // The verifier can resolve a different certificate member from the
+    // unhashed issuer ID. Only the member checked at the current time may sign.
     const signers = [cert, ...cert.subkeys].filter((key) =>
       key.getKeyID().equals(result.signatures[0].keyID),
     );
@@ -446,6 +464,7 @@ export async function verifyPacmanSignature(
   }
 }
 
+// K1 can check the shipped certificate without needing a release signature.
 export async function selfCheckPacmanSigningKey(
   keyringFiles: PacmanKeyringFiles,
   expectedFingerprint: string,

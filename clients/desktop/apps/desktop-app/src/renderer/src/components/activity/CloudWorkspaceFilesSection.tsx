@@ -33,6 +33,12 @@ import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import { cloudWorkspaceFilesHost } from '@/cloud-chats/cloud-workspace-file-writes';
 import type { ActivitySectionRenderProps } from './activity-sections';
 
+/**
+ * A cloud project's shared workspace files in the activity rail (CAN-6568),
+ * through the web's own list. Desktop lists them only: adding, opening and
+ * removing them stay on the web for now.
+ */
+
 function useCloudWorkspaceFileList(
   projectId: string,
 ): CloudWorkspaceFileList | undefined {
@@ -43,6 +49,7 @@ function useCloudWorkspaceFileList(
   useEffect(() => {
     if (workspaceId === null) return;
     ensureCloudWorkspaceFiles(window.canopyCore, workspaceId);
+    // A file added on the web, or by an agent, shows when the window is back.
     const visible = (): void => {
       if (document.visibilityState === 'visible')
         void refreshCloudWorkspaceFiles(window.canopyCore, workspaceId);
@@ -54,6 +61,7 @@ function useCloudWorkspaceFileList(
   return list;
 }
 
+/** The rail's header for the section, read before the section mounts. */
 export function useCloudWorkspaceFilesHeaderChrome(projectId: string): {
   readonly subtitle: string | undefined;
   readonly collapsedIconColor: CollapsedIconColor;
@@ -96,6 +104,7 @@ export function CloudWorkspaceFilesSection({
       title="Workspace files"
       subtitle={chrome.subtitle}
       collapsedIconColor={chrome.collapsedIconColor}
+      // A writable card stays mounted with no files, so Add has its picker.
       hasExpandableContent={
         rows.length > 0 || list?.kind === 'error' || writable
       }

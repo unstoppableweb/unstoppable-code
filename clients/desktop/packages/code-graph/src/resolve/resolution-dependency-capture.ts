@@ -1,3 +1,10 @@
+/**
+ * Draft for packages/code-graph/src/resolve/resolution-dependency-capture.ts
+ *
+ * Capture-only W3 module. It decorates the frozen W2 projection port without
+ * changing its eleven methods, streams one source scope at a time to the
+ * existing CodeGraphDatabase writer, and never keeps a repo-wide edge map.
+ */
 import type {
   CodeGraphConfidenceTier,
   CodeGraphEdgeKind,
@@ -41,6 +48,7 @@ export const RESOLUTION_CAPTURE_RESOLVERS: readonly ResolutionCaptureResolver[] 
     'test-linker',
   ];
 
+/** Increment only when the resolver's dependency meaning or coverage changes. */
 export const RESOLUTION_CAPTURE_ALGORITHM_VERSIONS: Readonly<
   Record<ResolutionCaptureResolver, number>
 > = {
@@ -89,16 +97,19 @@ export interface ResolutionDependencyKey {
 }
 
 export interface ResolutionDependencyObservation extends ResolutionDependencyKey {
+  /** A JSON value; persistence serializes it with stable object-key ordering. */
   dependencyValue: ResolutionDependencyJson;
 }
 
 export interface ResolutionDependencySource {
   resolver: ResolutionCaptureResolver;
   sourceFileId: string;
+  /** Empty for dependencies owned by a whole file rather than one edge. */
   sourceEdgeId: string;
 }
 
 export interface ResolutionDependencyRecord extends ResolutionDependencySource {
+  /** Opaque repositories.id / repositoryRowId, never the public repo_id. */
   repositoryId: string;
   dependencyKind: ResolutionDependencyKind;
   dependencyKey: string;
@@ -108,6 +119,7 @@ export interface ResolutionDependencyRecord extends ResolutionDependencySource {
 export interface ResolutionDependencyCaptureMetadata {
   schemaVersion: 5;
   captureVersion: 1;
+  /** Exact configured repository root; copied roots invalidate the capture. */
   rootPath: string;
   complete: boolean;
   algorithmVersions: Readonly<Record<ResolutionCaptureResolver, number>>;
@@ -131,6 +143,7 @@ export type ResolutionDependencyCaptureMetadataInput = Omit<
   'dependencyCoverage'
 >;
 
+/** Public repo_id is used only for graph_metadata; rows use repositoryRowId. */
 export function resolutionDependencyCaptureMetadataKey(repoId: string): string {
   return `resolution_dependency_capture:${repoId}`;
 }
@@ -182,6 +195,10 @@ function address(
   return { dependencyKind, dependencyKey };
 }
 
+/**
+ * Shared capture/invalidation key constructors. The closure producer must use
+ * these same constructors for both old and new facts (including absent facts).
+ */
 export const resolutionDependencyKey = {
   tsReadInput(relativePath: string): ResolutionDependencyKey {
     return address('ts-read-input', relativePathPart(relativePath));
@@ -456,6 +473,14 @@ export interface ResolutionDependencyCaptureSnapshot {
   dependencyRows: number;
 }
 
+/**
+ * Incremental coverage is trusted only when the orchestrator obtained this
+ * metadata from the existing database and checked schema/root/algorithm
+ * compatibility before beginning the facts writer. `closureComplete` is a
+ * separate proof that the changed-key reverse closure was not capped or
+ * otherwise truncated. Callers must not synthesize this object from an
+ * unknown or incomplete marker.
+ */
 export interface TrustedResolutionDependencyPrior {
   metadata: ResolutionDependencyCaptureMetadata;
   closureComplete: boolean;
@@ -606,6 +631,7 @@ export class ResolutionDependencyCapture {
     this.observe(key, normalized.value);
   }
 
+  /** Query wrappers may see intentional repo-wide setup reads outside a scope. */
   public observeIfScoped(key: ResolutionDependencyKey, value: unknown): void {
     if (this.currentSource === null) return;
     this.observeUnknown(key, value);
@@ -647,6 +673,7 @@ export class ResolutionDependencyCapture {
     return current.observationLog.slice(checkpoint);
   }
 
+  /** Replays cached reads under the current caller's source scope. */
   public replay(
     observations: readonly ResolutionDependencyObservation[],
   ): void {
@@ -747,6 +774,11 @@ export class ResolutionDependencyCapture {
   }
 }
 
+/**
+ * Strict exact-port decorator. It adds no port member and forwards writes in
+ * order. Semantic cache hits must still be explicitly replayed by resolver
+ * helpers; unscoped whole-repo setup reads are intentionally not attributed.
+ */
 export class CapturedResolutionProjectionStore implements ResolutionProjectionStore {
   public constructor(
     private readonly inner: ResolutionProjectionStore,
@@ -870,6 +902,7 @@ export class CapturedResolutionProjectionStore implements ResolutionProjectionSt
   }
 }
 
+/** Existing-port-only source selection; undefined means full, [] means none. */
 export function listEdgesForSourceFiles(
   store: ResolutionProjectionStore,
   filter: {

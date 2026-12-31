@@ -18,6 +18,18 @@ import { KeyedOutcomes } from '../operations/keyed-outcomes';
 import { assertWritable, keyReused } from './daemon-detected-plans';
 import type { PlanEngine, PlanScopeIds } from './engine';
 
+/*
+ * `core.plan.diagram.generate` on core-daemon (CAN-9910).
+ *
+ * The daemon owns request validation, scope/writability admission, stored-plan
+ * lookup and revision CAS against its own PlanEngine, keyed idempotency
+ * replay, and person-caller attendedness derivation. Because plan diagram
+ * generation runs repo-aware read-only codebase inspection helpers in the
+ * launching desktop's plan diagram scheduler (which also coordinates debounced
+ * content-change runs and window updates), the daemon dispatches scheduling to
+ * the desktop owner over `worker.pipeline.hostRequests` (`core:plan`).
+ */
+
 export interface DaemonPlanDiagramRequest {
   readonly scope: PlanScope;
   readonly planId: string;
@@ -36,6 +48,11 @@ export type DaemonPlanDiagramOutcome =
 
 const preDispatchErrors = new WeakSet<object>();
 
+/**
+ * Tags an error thrown before any owner diagram request was dispatched (or a
+ * refusal that scheduled nothing), so `KeyedOutcomes` forgets the entry and
+ * allows a same-key retry.
+ */
 export function markPlanDiagramPreDispatchError<E extends object>(error: E): E {
   preDispatchErrors.add(error);
   return error;
@@ -55,10 +72,16 @@ export interface DaemonPlanDiagramHost {
   ): Promise<DaemonPlanDiagramOutcome>;
 }
 
+/** Whether `kinds` names every diagram kind, which is all this version serves. */
 function namesEveryKind(kinds: readonly string[]): boolean {
   return PLAN_DIAGRAM_KINDS.every((kind) => kinds.includes(kind));
 }
 
+/**
+ * Whether a person asked: the desktop window's user, or a paired controller
+ * acting as its own device. Derived strictly from the binding's caller
+ * identity, never from request params (CAN-4167).
+ */
 function isPersonCaller(caller: CanopyCallerDescriptor): boolean {
   return (
     caller.principalId === 'local-desktop-user' ||

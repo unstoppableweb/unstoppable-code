@@ -24,9 +24,18 @@ import {
   type WorkerGitServedSelection,
 } from './worker-git-selection';
 
+/**
+ * Host port for `worker.git.diff.get`. The host maps the scope and `repoId`
+ * to one repository from trusted records and supplies its reads; paths never
+ * leave the host.
+ */
 export interface WorkerGitDiffHost<
   Repository,
 > extends WorkerGitServedSelection {
+  /**
+   * Throws {@link WorkerGitScopeError} for a scope it refuses; `null` when the
+   * worktree or repository cannot be located.
+   */
   resolveRepository(
     params: WorkerGitDiffGetParams,
     context: CanopyHandlerContext,
@@ -35,10 +44,15 @@ export interface WorkerGitDiffHost<
     repository: Repository,
     context: CanopyHandlerContext,
   ): GitChangeSetReader;
+  /** Patch reads; a host without them refuses `paths`. */
   patchReads?(
     repository: Repository,
     context: CanopyHandlerContext,
   ): GitPatchReader;
+  /**
+   * Sees every read of the comparison before the canonical result or error,
+   * for the host's own compatibility projection. It never changes either.
+   */
   observe?(repository: Repository, sample: GitChangeSetSample): void;
 }
 
@@ -93,14 +107,28 @@ const isObjectId = (value: string): boolean =>
   GIT_OBJECT_ID_PATTERN.test(value);
 
 const MiB = 1024 * 1024;
+// The 8 MiB default frame, less headroom for the response envelope.
 const WORKER_GIT_DIFF_RESULT_BYTES = 8 * MiB - 64 * 1024;
 
+/**
+ * Revision 3's raw bound per read. The legacy listing blanks a list whose
+ * newline text is over 8 MiB; name-status, untracked and unmerged `-z` output
+ * is never longer than that text, but numstat names a rename by both full
+ * paths where the text prints one `pre{a => b}suf` name, at most twice over.
+ */
 const WORKER_GIT_DIFF_READ_BYTES = 8 * MiB;
 const WORKER_GIT_DIFF_NUMSTAT_READ_BYTES = 16 * MiB;
 
+/**
+ * Revision 3's whole-answer cap, sent in message parts over 8 MiB frames:
+ * every read at its bound is 40 MiB of output, and its JSON adds about two
+ * bytes a field. Names JSON escapes heavily, like control characters, can
+ * still exceed it.
+ */
 export const WORKER_GIT_DIFF_READS_RESULT_BYTES = 48 * MiB;
 
 function exitCodeOf(error: unknown): number | null {
+  // A read host's rejection carries `exitCode`, the desktop's runGit `code`.
   for (const key of ['exitCode', 'code']) {
     const value: unknown = Reflect.get(Object(error), key);
     if (typeof value === 'number' && Number.isInteger(value)) return value;
@@ -115,6 +143,7 @@ function wireRead(outcome: GitReadOutcome, bound: number): WorkerGitDiffRead {
     : { ok: true, fields: parseGitPathListZ(outcome.stdout) };
 }
 
+/** Revision 3's answer: the sample's reads, failures included. */
 function readsResult(sample: GitChangeSetSample): WorkerGitDiffGetResult {
   const outcomes = [
     sample.nameStatus,
@@ -156,10 +185,16 @@ function readsResult(sample: GitChangeSetSample): WorkerGitDiffGetResult {
   };
 }
 
+/**
+ * The range a `base`..`head` pair names, or the refusal for one outside the
+ * vocabulary or one this host does not serve. A branch base is valid but
+ * unserved: the desktop is given resolved merge bases.
+ */
 export function workerGitDiffRange(
   base: string | undefined,
   head: string,
 ): GitChangeSetRange {
+  // The web core's recorded base; this host records none.
   if (base === undefined)
     throw refusal(
       'capability_unavailable',
@@ -204,6 +239,7 @@ export function createWorkerGitDiffHandlers<Repository>(
       params,
       context,
     ): Promise<WorkerGitDiffGetResult> => {
+      // The web core's revision 2 (CAN-6093) is not served here; revision 3 is.
       const reads = params.revision === WORKER_GIT_DIFF_READS_REVISION;
       if (params.revision !== undefined && !reads)
         throw new CanopyOperationError({
@@ -258,6 +294,7 @@ export function createWorkerGitDiffHandlers<Repository>(
       host.observe?.(repository, sample);
       if (reads) {
         const answer = readsResult(sample);
+        // Measured before the transport buffers or splits it.
         if (
           Buffer.byteLength(JSON.stringify(answer)) >
           WORKER_GIT_DIFF_READS_RESULT_BYTES

@@ -4,7 +4,7 @@ type ContextHookAction = Extract<HookAction, { type: 'pipeline' | 'chat' }>;
 
 function identity(action: ContextHookAction): string {
   return action.type === 'chat'
-    ? `chat:${action.prompt.trim()}`
+    ? `chat:${action.prompt.trim()}` // as getChatHookActionOverlayKey
     : JSON.stringify(['pipeline', action.source, action.id]);
 }
 
@@ -18,6 +18,7 @@ function isLocalOverlay(action: HookAction): boolean {
   );
 }
 
+/** Repair inherited enablement only; explicit/local choices retain their binding. */
 export function addOrganizationSourceHookBindings(
   source: HookOverrides | undefined,
   local: HookOverrides | undefined,

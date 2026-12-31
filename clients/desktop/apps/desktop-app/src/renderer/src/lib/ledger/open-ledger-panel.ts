@@ -5,6 +5,11 @@ import {
   usePanelLayoutStore,
 } from '@/stores/panelLayoutStore';
 
+/**
+ * Shows a scope's Ledger panel: selects and focuses it when the layout has
+ * one (the kind is a scope singleton), and otherwise adds it to the active
+ * group. False when the scope's layout is not built yet.
+ */
 export function openLedgerPanel(
   projectId: string,
   worktreeId: string,

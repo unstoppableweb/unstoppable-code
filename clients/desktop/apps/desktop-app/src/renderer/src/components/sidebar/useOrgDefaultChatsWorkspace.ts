@@ -20,6 +20,14 @@ export interface OrgDefaultChatsWorkspaceState {
   readonly eligible: boolean;
 }
 
+/**
+ * Resolve the context's real Chats workspace or its deterministic first-use
+ * placeholder. Main performs the authoritative entitlement check and binding.
+ * An ineligible answer hides Chats but is only a hint for the next render, not
+ * a latch: the org-projects capability can arrive after the flag (an account
+ * refresh), so every workspace-context broadcast re-reads eligibility. Main
+ * remembers its own permanent 403/404 refusals, so re-reading is cheap.
+ */
 export function useOrgDefaultChatsWorkspace(
   context: WorkspaceContext | undefined,
 ): OrgDefaultChatsWorkspaceState {
@@ -56,6 +64,7 @@ export function useOrgDefaultChatsWorkspace(
         current = false;
       };
     }
+    /** `null` when the read itself failed transiently. */
     const readEligibility = async (): Promise<boolean | null> => {
       try {
         const status = await api.getOrgDefaultCoworkEligibility(organizationId);
@@ -68,6 +77,8 @@ export function useOrgDefaultChatsWorkspace(
         refreshEligibilityState((revision) => revision + 1);
         return status === 'eligible';
       } catch {
+        // A status read is itself transient. Keep the current state and let
+        // the next broadcast or list retry.
         return null;
       }
     };

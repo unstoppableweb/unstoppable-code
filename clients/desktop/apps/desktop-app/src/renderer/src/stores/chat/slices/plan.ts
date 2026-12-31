@@ -1,9 +1,3 @@
-import {
-  resolveSendIdentity,
-  useWorkspaceContextStore,
-} from '@/stores/workspaceContextStore';
-import { newComposerMessageId } from '../ids';
-import { localSendOwner, ownsLocalSend } from '../local-send-owner';
 import { isScopeRevisionedLive } from './revisioned';
 import { withCommandFailedNotice } from '../chat-state-notices';
 import { canonicalTurnStateFor } from '../turn-confirmation';
@@ -16,7 +10,6 @@ import {
 } from '../revisioned-copy';
 import { PlanApprovalOutcomeError } from '@canopy/app-core';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
 import type { PairedFenceToken } from '../paired-computer/account-generation';
 import { resolvePairedComputerPlanExit } from '../paired-computer';
@@ -46,7 +39,7 @@ import {
 } from '../plan-utils';
 import { restartClaudeTerminalForSettingsChange } from '../claudeTerminalPrompt';
 import { canReceiveWorktreeChatActivity } from '../surface';
-import { chatFailurePlace, raiseActionFailure } from '../../actionFailureStore';
+import { useGitHubStore } from '../../githubStore';
 import {
   recordWorktreeChatTouch,
   scheduleIdleChatUnload,
@@ -69,14 +62,10 @@ import {
   recordCodeReviewOrigin,
   setCodeReviewChatVisibility,
 } from '../code-review-registry';
-import {
-  type TrackedPlanData,
-  type TrackedPlanSource,
-} from '@canopy/desktop-shared/types';
+import { type TrackedPlanData } from '@canopy/desktop-shared/types';
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatPlanSlice } from '../state';
 import { chatBackendFor } from '../backend';
-import { trackChatCommand } from '../in-flight-chat-commands';
 import {
   createTrackedPlan,
   updateTrackedPlan,
@@ -87,13 +76,8 @@ const pendingPlanMutationsByStore = new WeakMap<
   Map<string, symbol>
 >();
 
-export function hasPendingPlanMutation(
-  get: () => ChatState,
-  key: string,
-): boolean {
-  return pendingPlanMutationsByStore.get(get)?.has(key) ?? false;
-}
-
+// Retain the canonical identity until projection finishes, including plan-file
+// preparation. Revisions arriving meanwhile must update this same plan.
 const pendingCursorPlanRequests = new Map<
   string,
   Promise<TrackedPlanData | null>
@@ -103,29 +87,21 @@ function commitPlanExitResolution(
   getState: () => ChatState,
   target: Pick<PlanExitTarget, 'projectId' | 'worktreeId' | 'targetChatId'> & {
     expectedPendingPlanExitRequestId?: string;
-    implementationText?: string;
+    /** The revision an approval reviewed (CAN-9448). */
     expectedTrackedPlanRevision?: { planId: string; revisionNumber: number };
   },
   keepPlanMode = false,
   reviewStatus?: 'approved' | 'dismissed',
 ): Promise<boolean> {
-  const localAccountEpoch = localSendOwner(target.projectId);
-  return trackChatCommand(
-    chatBackendFor(target).chat.command({
+  return chatBackendFor(target)
+    .chat.command({
       schemaVersion: 1,
-      ...(target.implementationText &&
-        localAccountEpoch !== undefined && {
-          composerOwner: useWorkspaceContextStore.getState().identityGeneration,
-        }),
       commandId: `renderer-plan-resolution-${crypto.randomUUID()}`,
       projectId: target.projectId,
       worktreeId: target.worktreeId,
       command: {
         type: 'chat.patch_tab_settings',
         tabId: target.targetChatId,
-        ...(target.implementationText &&
-          localAccountEpoch !== undefined &&
-          reviewStatus === undefined && { startsUntrackedPlan: true as const }),
         patch: {
           pendingPlanExit: null,
           pendingPlanExitRequestId: null,
@@ -148,44 +124,9 @@ function commitPlanExitResolution(
           ? { expectedTrackedPlanRevision: target.expectedTrackedPlanRevision }
           : {}),
       },
-    }),
-  )
+    })
     .then(async (response) => {
-      if (!ownsLocalSend(localAccountEpoch)) return false;
-      if (response.outcome === 'applied') {
-        const {
-          implementationText,
-          expectedPendingPlanExitRequestId: requestId,
-          expectedTrackedPlanRevision: reviewed,
-        } = target;
-        if (!response.messageId || !implementationText) return true;
-        if (requestId && reviewed) {
-          const userMessageId = response.messageId;
-          await getState().dispatchChatCommand(
-            { projectId: target.projectId, worktreeId: target.worktreeId },
-            {
-              type: 'chat.send_message',
-              chatId: target.targetChatId,
-              userMessageId,
-              text: implementationText,
-              planReviewApproval: { ...reviewed, requestId },
-              trackedPlanImplementation: {
-                ...reviewed,
-                userMessageId,
-                startedAt: new Date().toISOString(),
-              },
-            },
-            {
-              localAccountEpoch,
-              failureNotice: {
-                title: CHAT_PLAN_SEND_FAILED_TITLE,
-                scope: 'chat',
-              },
-            },
-          );
-        }
-        return false;
-      }
+      if (response.outcome === 'applied') return true;
       getState().releaseChatScopeRevisioned(
         target.projectId,
         target.worktreeId,
@@ -210,39 +151,15 @@ function commitPlanExitResolution(
 }
 
 const planApprovalsInFlight = new Map<string, Promise<void>>();
+/** Each paired chat's latest approval; an older one's outcome is dropped. */
 const latestPairedApproval = new Map<string, symbol>();
 
-const TRACKED_PLAN_SOURCES: ReadonlySet<unknown> = new Set<TrackedPlanSource>([
-  'antigravity',
-  'claude',
-  'codex',
-  'copilot',
-  'cursor',
-  'detected',
-  'imported',
-  'ollama',
-  'opencode',
-  'pipeline',
-]);
-
-function trackPlanApproved(details: {
-  readonly source: unknown;
-  readonly proposal: boolean;
-  readonly tracked: boolean;
-  readonly paired: boolean;
-}): void {
-  trackProductEvent('Plan approved', {
-    plan_source:
-      typeof details.source === 'string' &&
-      TRACKED_PLAN_SOURCES.has(details.source)
-        ? details.source
-        : 'unknown',
-    plan_proposal: details.proposal,
-    tracked_plan: details.tracked,
-    paired_computer: details.paired,
-  });
-}
-
+/**
+ * Approves a paired chat's plan on that computer (CAN-8569), through the
+ * fenced dispatch under the click's fence, never this computer's IPC. That
+ * computer's next push shows the result; a failure says why under the chat,
+ * in the words web Remote Control uses.
+ */
 async function approvePairedPlanExit(
   fence: PairedFenceToken,
   target: PlanExitTarget,
@@ -255,6 +172,7 @@ async function approvePairedPlanExit(
   const chatKey = `${target.key}/${target.targetChatId}`;
   const attempt = Symbol(chatKey);
   latestPairedApproval.set(chatKey, attempt);
+  // A retry clears the last approval's notice, and only that one.
   set((state) => {
     const shown = state.chatStateNotices[target.key];
     if (
@@ -279,29 +197,13 @@ async function approvePairedPlanExit(
         approval: { requestId, planId, revisionNumber },
       });
       if (outcome !== 'started') error = new PlanApprovalOutcomeError(outcome);
-      else {
-        const source =
-          target.pending?.source ??
-          target.tab.pendingPlanExit?.source ??
-          target.tab.trackedPlanSource ??
-          'claude';
-        trackPlanApproved({
-          source,
-          proposal: isPlanProposal({
-            reviewMode: (
-              target.pending?.toolInput ?? target.tab.pendingPlanExit
-            )?.reviewMode,
-            source,
-          }),
-          tracked: true,
-          paired: true,
-        });
-      }
     } catch (caught: unknown) {
       reportClientAppError(caught, { source: 'chat_plan.paired_approve' });
       error = new PlanApprovalOutcomeError('disconnected');
     }
   }
+  // Another account, an unpair or One Window off meanwhile, or a later
+  // approval of this chat: nothing to say.
   if (latestPairedApproval.get(chatKey) !== attempt) return;
   latestPairedApproval.delete(chatKey);
   if (error === null || !fence.isCurrent()) return;
@@ -314,6 +216,7 @@ async function approvePairedPlanExit(
     chatId: target.targetChatId,
   };
   set((state) =>
+    // A turn already running there is the work this notice would ask for.
     canonicalTurnStateFor(state.runtimeByChatId[target.targetChatId]) ===
     'active'
       ? {}
@@ -331,49 +234,34 @@ async function approveResolvedPlanExit(
     target.tab.pendingPlanExit?.source ??
     target.tab.trackedPlanSource ??
     'claude';
+  // Cursor cannot consume its proposal until implementation admission is
+  // coordinated with the durable review resolution.
   if (source === 'cursor') return;
 
+  // A legacy tab cannot identify the revision the user reviewed. Keep its
+  // proposal available and refuse before approving or starting any work.
   if (
     target.tab.trackedPlanId &&
     target.tab.latestRevisionNumber === undefined
   ) {
-    raiseActionFailure(
-      chatFailurePlace({
-        projectId: target.projectId,
-        worktreeId: target.worktreeId,
-        chatId: target.targetChatId,
-      }),
-      {
-        source: 'chat-plan-revision',
-        message:
-          "Couldn't tell which version of the plan you reviewed. Open the plan to implement it.",
-      },
-    );
+    useGitHubStore
+      .getState()
+      .addToast(
+        "Couldn't identify the reviewed plan revision. Open the plan to implement it.",
+        'error',
+      );
     return;
   }
 
-  const localAccountEpoch = localSendOwner(target.projectId);
-  if (localAccountEpoch !== undefined) {
-    const stamp = await resolveSendIdentity(localAccountEpoch);
-    if (!ownsLocalSend(localAccountEpoch)) return;
-    if (stamp === null) {
-      set((state) =>
-        withCommandFailedNotice(state.chatStateNotices, target.key, {
-          kind: 'command_failed',
-          title: CHAT_PLAN_APPROVE_FAILED_TITLE,
-          message: CHAT_STATE_COMMAND_FAILED_NOTICE,
-          chatId: target.targetChatId,
-        }),
-      );
-      return;
-    }
-  }
   if (source === 'opencode') {
     const requestId =
       target.pending?.requestId ?? target.tab.pendingPlanExitRequestId;
     const planId = target.tab.trackedPlanId;
     const revisionNumber = target.tab.latestRevisionNumber;
     if (!requestId || !planId || revisionNumber === undefined) return;
+    // The canonical send atomically validates this proposal, persists its
+    // approval and registers the implementation link before starting
+    // implementation. Do not clear it first.
     const implementation = createTrackedPlanImplementation(
       planId,
       revisionNumber,
@@ -388,18 +276,10 @@ async function approveResolvedPlanExit(
         planReviewApproval: { requestId, planId, revisionNumber },
         trackedPlanImplementation: implementation,
       },
-      {
-        localAccountEpoch,
-        failureNotice: { title: CHAT_PLAN_SEND_FAILED_TITLE, scope: 'chat' },
-      },
+      // The plan review stays pending, so nothing but the news is lost.
+      { failureNotice: { title: CHAT_PLAN_SEND_FAILED_TITLE, scope: 'chat' } },
     );
     if (disposition !== 'accepted') return;
-    trackPlanApproved({
-      source,
-      proposal: true,
-      tracked: true,
-      paired: false,
-    });
     set((state) => {
       const pendingPlanExits = { ...state.pendingPlanExits };
       delete pendingPlanExits[requestId];
@@ -422,16 +302,14 @@ async function approveResolvedPlanExit(
   });
   const reviewedPlanId = target.tab.trackedPlanId;
   const reviewedRevision = target.tab.latestRevisionNumber;
-  const text = proposal
-    ? PLAN_PROPOSAL_APPROVAL_MESSAGE
-    : PLAN_EXIT_APPROVAL_MESSAGE;
   const applied = await commitPlanExitResolution(
     get,
     {
       ...target,
-      implementationText: text,
       expectedPendingPlanExitRequestId:
         target.pending?.requestId ?? target.tab.pendingPlanExitRequestId,
+      // The revision on screen: one the chat no longer links answers
+      // conflict and leaves the review open (CAN-9448).
       ...(reviewedPlanId && reviewedRevision !== undefined
         ? {
             expectedTrackedPlanRevision: {
@@ -444,64 +322,46 @@ async function approveResolvedPlanExit(
     false,
     target.tab.trackedPlanId ? 'approved' : undefined,
   );
-  if (!applied || !ownsLocalSend(localAccountEpoch)) return;
-  const reviewSync = updateTrackedPlanReview(
-    {
-      ...target,
-      tab: {
-        trackedPlanId: reviewedPlanId,
-        latestRevisionNumber: reviewedRevision,
-        trackedPlanReviewStatus: target.tab.trackedPlanReviewStatus,
-      },
-    },
-    'approved',
-  );
+  if (!applied) return;
+  // The chat decision is committed. Synchronize the tracked plan alongside
+  // the implementation send; a failed sync is reported, never replayed here.
+  const reviewSync = updateTrackedPlanReview(target, 'approved');
 
   set((state) =>
     applyPlanExitTabReviewState(state, target, applyApprovedTrackedPlanToTab),
   );
   scheduleIdleChatUnload();
 
+  const text = proposal
+    ? PLAN_PROPOSAL_APPROVAL_MESSAGE
+    : PLAN_EXIT_APPROVAL_MESSAGE;
   const planId = target.tab.trackedPlanId;
   const revisionNumber = target.tab.latestRevisionNumber;
-  const sendUntracked = (onDispatchAccepted: () => void): void => {
-    if (!ownsLocalSend(localAccountEpoch)) return;
-    void get().sendMessage(
-      text,
-      undefined,
-      {
-        projectId: target.projectId,
-        worktreeId: target.worktreeId,
-        chatId: target.targetChatId,
-      },
-      undefined,
-      {
-        localAccountEpoch,
-        personalPrompt: true,
-        userMessageId: newComposerMessageId(crypto.randomUUID()),
-        onDispatchAccepted,
-      },
-    );
+  const sendUntracked = (): void => {
+    void get().sendMessage(text, undefined, {
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+      chatId: target.targetChatId,
+    });
   };
   if (!planId || revisionNumber === undefined) {
     await reviewSync;
-    sendUntracked(() =>
-      trackPlanApproved({ source, proposal, tracked: false, paired: false }),
-    );
+    sendUntracked();
     return;
   }
+  // Snapshot the reviewed revision before waiting: main links an
+  // implementation only to an approved revision, so the send follows the
+  // plan's approval. A failed sync is already reported; keep the approved
+  // chat available for recovery without starting an untracked turn.
   const implementation = createTrackedPlanImplementation(
     planId,
     revisionNumber,
   );
   const synced = await reviewSync;
-  if (!ownsLocalSend(localAccountEpoch)) return;
   if (synced === 'update-failed' || synced === 'skipped') {
-    get().releaseChatScopeRevisioned(target.projectId, target.worktreeId);
-    await get().hydrateChatScopeRevisioned(target.projectId, target.worktreeId);
     return;
   }
-  const disposition = await get().dispatchChatCommand(
+  await get().dispatchChatCommand(
     { projectId: target.projectId, worktreeId: target.worktreeId },
     {
       type: 'chat.send_message',
@@ -510,13 +370,8 @@ async function approveResolvedPlanExit(
       text,
       trackedPlanImplementation: implementation,
     },
-    {
-      localAccountEpoch,
-      failureNotice: { title: CHAT_PLAN_SEND_FAILED_TITLE, scope: 'chat' },
-    },
+    { failureNotice: { title: CHAT_PLAN_SEND_FAILED_TITLE, scope: 'chat' } },
   );
-  if (disposition === 'accepted')
-    trackPlanApproved({ source, proposal, tracked: true, paired: false });
 }
 
 export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
@@ -556,6 +411,8 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
       return;
     }
 
+    // An acknowledged hint request means enable, including after waiting for
+    // eager creation. Another control may already have enabled this target.
     if (onActivated && tab.planMode) {
       onActivated(true);
       return;
@@ -613,6 +470,8 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
         () => onActivated?.(enabled),
         () => {
           if (onActivated) {
+            // Only the hint requests acknowledgement. A failed activation restores
+            // that same target; normal plan controls retain their existing behavior.
             set((state) => {
               const current = state.worktreeChats[key];
               if (!current || mutations.get(mutationKey) !== mutation)
@@ -639,6 +498,8 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
         if (mutations.get(mutationKey) === mutation)
           mutations.delete(mutationKey);
       });
+    // A live managed terminal only honors the new permission mode after a
+    // relaunch with fresh CLI args.
     void restartClaudeTerminalForSettingsChange(sel, chatId).catch(
       () => undefined,
     );
@@ -659,6 +520,8 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
       return;
     }
 
+    // Canonical deltas own review identity in revisioned scopes. A delayed
+    // notification cannot restore a retired request or replace its successor.
     if (isScopeRevisionedLive(get(), event.projectId, event.worktreeId)) {
       const tab = get().worktreeChats[key]?.tabs.find(
         (entry) => entry.id === event.chatId,
@@ -672,6 +535,8 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
 
     if (!recovering) recordWorktreeChatTouch(key);
     const source = event.source ?? getPendingPlanExitSource(event.toolInput);
+    // Read before the plan exit marks the tab pending, so a proposal after a
+    // dismissed Antigravity plan creates a new plan instead of reopening it.
     const priorReviewStatus = get().worktreeChats[key]?.tabs.find(
       (tab) => tab.id === event.chatId,
     )?.trackedPlanReviewStatus;
@@ -687,6 +552,7 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
           ? new Set(Array.from(state.unreadWorktreeKeys).concat(key))
           : state.unreadWorktreeKeys;
 
+      // Also persist on the tab so the approval bar survives app restart
       const wc = state.worktreeChats[key];
       let nextChats = state.worktreeChats;
       if (wc) {
@@ -899,8 +765,8 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
               worktreeChats: { ...state.worktreeChats, [key]: updated },
             };
           });
-          void trackChatCommand(
-            chatBackendFor(event).chat.command({
+          void chatBackendFor(event)
+            .chat.command({
               schemaVersion: 1,
               commandId: `renderer-${proposalSource}-plan-${trackedPlan.id}-${trackedPlan.latestRevisionNumber}`,
               projectId: event.projectId,
@@ -920,13 +786,15 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
                   ...(!recovering ? { attentionDismissedAt: null } : {}),
                 },
               },
-            }),
-          ).catch(() => undefined);
+            })
+            .catch(() => undefined);
           void useActivityStore
             .getState()
             .loadTrackedPlans(event.projectId, event.worktreeId);
         })
         .catch(() => {
+          // Keep the committed proposal and its request ID available for recovery.
+          // A late failure for an older revision must not replace a newer notice.
           set((state) => {
             const tab = state.worktreeChats[key]?.tabs.find(
               (entry) => entry.id === event.chatId,
@@ -961,6 +829,8 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
       return Promise.resolve();
     }
 
+    // A repeated approval for the same request while one is settling joins it
+    // instead of sending the implementation request again.
     const approvalId =
       target.pending?.requestId ??
       target.tab.pendingPlanExitRequestId ??
@@ -969,6 +839,7 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
     const inFlight = planApprovalsInFlight.get(inFlightKey);
     if (inFlight) return inFlight;
 
+    // A paired computer's chat: minted here, at the click (CAN-8569).
     const pairedFence = mintFenceTokenFor(target.projectId);
     if (pairedFence !== undefined) {
       const paired = approvePairedPlanExit(pairedFence, target, set).finally(
@@ -1018,6 +889,8 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
     );
     if (!applied) return;
 
+    // An untracked plan needs no main call: the resolution commit above is
+    // the deny (the plan:exit-deny handler never had a pending request).
     const reviewSync = target.tab.trackedPlanId
       ? updateTrackedPlanReview(target, 'dismissed')
       : undefined;
@@ -1049,6 +922,9 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
     );
     if (!applied) return;
 
+    // Implicit plan approval is performed authoritatively in the main process
+    // (`startPipelineExecutionFromMain`) for every `plan_ready` run, so we no
+    // longer emit a duplicate approval here. Refetch that authoritative plan.
     set((state) =>
       applyPlanExitTabReviewState(state, target, applyApprovedTrackedPlanToTab),
     );
@@ -1059,6 +935,7 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
     );
     scheduleIdleChatUnload();
     if (target.tab.trackedPlanId) {
+      // The workflow already launched; a failed refresh must not relaunch it.
       await reconcileExecutedPlan(
         {
           projectId: target.projectId,

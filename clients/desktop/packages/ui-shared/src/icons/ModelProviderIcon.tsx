@@ -29,12 +29,24 @@ import { isOrgGatewayVendor } from '@canopy/protocol/model-gateway/vendor';
 
 export interface ModelProviderIconProps extends SVGProps<SVGSVGElement> {
   provider: string;
+  /** Use the compact glyphs instead of the full provider marks. */
   central?: boolean;
+  /**
+   * A step of the icon scale sizes every mark and glyph, by its pixels as
+   * `width` and `height`. A number sizes the compact glyphs only; `width`
+   * and `height` then affect the full provider marks.
+   */
   size?: IconSize | number;
+  /**
+   * Renders compact glyphs at exactly `size`, skipping the Lucide 14px /
+   * 20px tiers, so they match brand marks in a one-size surface.
+   */
   exactSize?: boolean;
+  /** Host state ink; full provider marks keep their own artwork. */
   tone?: 'inherit' | 'secondary' | 'unread';
 }
 
+/** Canonical provider-to-glyph dispatch shared by every model surface. */
 export function ModelProviderIcon({
   provider,
   central = false,
@@ -65,6 +77,8 @@ export function ModelProviderIcon({
     ...(size === undefined ? {} : { size }),
     ...(exactSize ? { exactSize } : {}),
   };
+  // An organization's own models group under `org-gateway:<id>`; a neutral
+  // building stands for the organization rather than a guessed initial.
   if (isOrgGatewayVendor(provider)) {
     return <BuildingIcon size="xl" {...centralProps} />;
   }
@@ -117,10 +131,13 @@ export function ModelProviderIcon({
       return <OpenRouterIcon size="md" {...centralProps} />;
     case 'vercel':
       return <VercelIcon size="md" {...centralProps} />;
+    // Neither set has these marks, so they are repository logos from each
+    // project's own MIT repository.
     case 'requesty':
       return <RequestyLogo {...svgProps} />;
     case 'litellm':
       return <LiteLLMLogo {...svgProps} />;
+    // IBM's own icon for Bob, from bob.ibm.com.
     case 'ibm-bob':
       return <IbmBobLogo {...svgProps} />;
     default:

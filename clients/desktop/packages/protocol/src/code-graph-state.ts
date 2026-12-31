@@ -1,3 +1,4 @@
+/** Availability of retained measured data, independent of source work. */
 export type CodeGraphSnapshotState =
   | 'missing'
   | 'summary-pending'

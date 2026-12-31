@@ -16,6 +16,11 @@ export function assertMutuallyExclusiveWorktreeBaseSources(
     typeof request.existingBranch === 'string' &&
     request.existingBranch.length > 0;
 
+  // An existing branch is checkout intent, not another source for the tracked
+  // comparison base. It may therefore carry baseBranch: the existing branch
+  // wins checkout/name resolution while baseBranch is validated and persisted
+  // as tracked-base metadata. baseWorktreeId remains exclusive because it
+  // derives that tracked base from another worktree's current branch(es).
   if (hasBaseWorktree && (hasBaseBranch || hasExistingBranch)) {
     throw new Error(
       'baseWorktreeId is mutually exclusive with baseBranch and existingBranch',

@@ -12,69 +12,51 @@ import {
 import {
   createPackageAnalysisRegistry,
   type PackageAnalysisRegistry,
+  type PackageAnalysisRegistryOptions,
 } from '@canopy/core-runtime/node/catalog/package-analysis/registry';
-import {
-  SKILL_STORE_UNAVAILABLE_MESSAGE,
-  SkillContextReadError,
-} from '@canopy/core-runtime/node/catalog/skill-store-reads';
 import type {
   DaemonCloudAccountServices,
   DaemonCloudEndpoint,
 } from '@canopy/core-runtime/node/cloud-account/daemon';
-import {
-  createPackageAnalyzers,
-  type ReferencePackageAnalysisPorts,
-} from '@canopy/execution-engine/node/pipelines/subject-package-analysis';
+import { createSubjectPackageAnalyzer } from '@canopy/execution-engine/node/pipelines/subject-package-analysis';
 import {
   CORE_CATALOG_PACKAGE_ANALYSIS_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_PACKAGE_ANALYSIS_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
-import type { DaemonSkillContext } from './skill-context-access';
+
+/*
+ * Daemon module for the sole-owner capability & pipeline package analysis
+ * registry and package upload commit (CAN-9911):
+ * - `core.catalog.packageAnalysis.register`
+ * - `core.catalog.packageAnalysis.cancel`
+ * - `core.catalog.packageAnalysis.bindCloudCopy`
+ * - `core.catalog.packageAnalysis.inspect`
+ * - `core.catalog.packageAnalysis.prepareCommit`
+ * - `core.catalog.packageAnalysis.readBlob`
+ * - `core.catalog.packageAnalysis.commit`
+ * - `core.catalog.packageAnalysis.analyzeSubject` (Collection and shared
+ *   plugin reference analysis, run here when `subject` is composed)
+ *
+ * Only Electron main's proven non-window desktop peer holds
+ * `core.catalog.packageAnalysis.manage`.
+ */
 
 export interface DaemonPackageAnalysisModule {
   readonly module: RuntimeModule;
   readonly registry: PackageAnalysisRegistry;
 }
 
-export interface DaemonPackageAnalysisModuleOptions {
+export interface DaemonPackageAnalysisModuleOptions extends PackageAnalysisRegistryOptions {
   readonly commit?: PackageAnalysisCommitOptions;
+  /** What `analyzeSubject` reads; absent, the operation is declined. */
   readonly subject?: DaemonPackageAnalysisSubjectOptions;
 }
 
 export interface DaemonPackageAnalysisSubjectOptions {
   readonly dataRoot: string;
   readonly platform: NodeJS.Platform;
+  /** The invocable inventory module this daemon serves. */
   readonly inventory: RuntimeModule;
-  readonly reference?: DaemonPackageAnalysisReferenceOptions;
-}
-
-export interface DaemonPackageAnalysisReferenceOptions extends Omit<
-  ReferencePackageAnalysisPorts,
-  'withSkillAccess'
-> {
-  readonly skillContext: Pick<DaemonSkillContext, 'scoped'>;
-}
-
-function referencePorts({
-  skillContext,
-  ...ports
-}: DaemonPackageAnalysisReferenceOptions): ReferencePackageAnalysisPorts {
-  return {
-    ...ports,
-    withSkillAccess: async (expectedContext, signal, read) => {
-      try {
-        return await skillContext.scoped({ expectedContext }, signal, read);
-      } catch (error) {
-        if (!(error instanceof SkillContextReadError)) throw error;
-        throw new CanopyOperationError({
-          kind: 'unavailable',
-          message: SKILL_STORE_UNAVAILABLE_MESSAGE,
-          details: { reason: error.reason },
-          retry: { kind: 'same_request' },
-        });
-      }
-    },
-  };
 }
 
 function inventoryOperation(
@@ -93,10 +75,13 @@ function inventoryOperation(
         }),
       );
     }
+    // An inventory refusal reaches the analysis caller as this operation's
+    // own declared `unavailable`, never as an undeclared inventory code.
     return Promise.resolve(handler(params, context)).catch(() => {
       throw new CanopyOperationError({
         kind: 'unavailable',
         message: 'The invocable inventory is unavailable.',
+        // The request may already have saved dismissals: never replayed.
         retry: { kind: 'never' },
       });
     });
@@ -119,37 +104,32 @@ export function createDaemonPackageAnalysisCloudPort(
 export function createDaemonPackageAnalysisModule(
   options: DaemonPackageAnalysisModuleOptions = {},
 ): DaemonPackageAnalysisModule {
-  const registry = createPackageAnalysisRegistry();
+  const registry = createPackageAnalysisRegistry(options);
   const subject = options.subject;
-  const analyzers =
-    subject &&
-    createPackageAnalyzers(
-      {
-        dataRoot: () => subject.dataRoot,
-        platform: subject.platform,
-        inventory: {
-          load: inventoryOperation(
-            subject.inventory,
-            'queries',
-            'core.catalog.invocableInventory.load',
-          ),
-          refresh: inventoryOperation(
-            subject.inventory,
-            'instructions',
-            'core.catalog.invocableInventory.refresh',
-          ),
-        },
-        ...(subject.reference && {
-          reference: referencePorts(subject.reference),
-        }),
-      },
-      registry,
-    );
   const handlers = createCoreCatalogPackageAnalysisHandlers(
     registry,
     options.commit,
-    analyzers?.analyzeSubject,
-    analyzers?.analyzeReference,
+    subject
+      ? createSubjectPackageAnalyzer(
+          {
+            dataRoot: () => subject.dataRoot,
+            platform: subject.platform,
+            inventory: {
+              load: inventoryOperation(
+                subject.inventory,
+                'queries',
+                'core.catalog.invocableInventory.load',
+              ),
+              refresh: inventoryOperation(
+                subject.inventory,
+                'instructions',
+                'core.catalog.invocableInventory.refresh',
+              ),
+            },
+          },
+          registry,
+        )
+      : undefined,
   );
   const module = defineRuntimeModule({
     name: 'core.catalog.packageAnalysis',

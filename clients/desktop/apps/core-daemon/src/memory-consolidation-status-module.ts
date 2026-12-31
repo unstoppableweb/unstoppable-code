@@ -23,16 +23,28 @@ import {
 import type { DaemonReplicaConsolidation } from './memory-consolidation-run';
 
 export interface CoreMemoryConsolidationStatusOptions {
+  /** The canonical data root storing device-local memory folders. */
   readonly dataRoot: string;
+  /**
+   * Whether the project is one the daemon's own read-only workspace reads
+   * list. Absent, workspace memory is not served here.
+   */
   readonly workspaceKnown?: (
     workspaceId: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
+  /**
+   * The live Bots Labs gate for Bot-scope status. Absent, the daemon reads
+   * `labs-experiments/bots-effective.json` (fail closed).
+   */
   readonly isBotsEnabled?: BotsEnabledCheck;
+  /** The signed-in account's replicas a user or project scope reads (PR2). */
   readonly replicas?: Pick<DaemonReplicaConsolidation, 'resolveScope'>;
+  /** The daemon run module's tracker, overlaid as running and rebuilding. */
   readonly runTracker?: ConsolidationRunTracker;
 }
 
+/** What a leased caller needs for `core.memory.consolidation.status.get`. */
 export const CORE_MEMORY_CONSOLIDATION_STATUS_CALLER_GRANTS = [
   MEMORY_GRANTS.read,
 ] as const;
@@ -79,6 +91,12 @@ function wrapConsolidationStatusError(error: unknown): CanopyOperationError {
   return canopyInternalError('An unexpected memory error occurred.', error);
 }
 
+/**
+ * Serves `core.memory.consolidation.status.get` over device-local memory
+ * folders under `dataRoot` (CAN-9910 M2a) and the signed-in account's
+ * replicas, with the daemon's own runs overlaid (PR2). The reader is the one
+ * Electron main's in-process fallback uses, from `@canopy/memory-store`.
+ */
 export function createDaemonMemoryConsolidationStatusModule(
   options: CoreMemoryConsolidationStatusOptions,
 ): RuntimeModule {
@@ -161,6 +179,7 @@ export function createDaemonMemoryConsolidationStatusModule(
       instructions: {},
       streams: {},
     },
+    // Only a host that serves replicas advertises revision 2 (PR2).
     ...(options.replicas && {
       schemaRevisions: {
         'core.memory.consolidation.status.get':

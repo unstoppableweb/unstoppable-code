@@ -14,13 +14,22 @@ import { toAppError } from '@canopy/protocol/app-errors';
 export interface SecretRequestComposerPromptProps {
   readonly requestId: string;
   readonly request: McpSecretRequest;
+  /** The pending request's chat and project: a cloud chat answers over the web core. */
   readonly chatId: string;
   readonly projectId: string;
+  /** Keeps the request mounted while its submission is in flight. */
   readonly onDeliveryChange: (requestId: string, retained: boolean) => void;
   readonly onClose: () => void;
+  /** Shows the request read-only when this window cannot answer it. */
   readonly readOnlyHint?: string;
 }
 
+/**
+ * The composer's secret request form. A local chat's values go only to main
+ * over `secretRequest.submit`; a cloud chat's only to the web core's
+ * `core.chat.secretRequest.submit` (agent secret requests). Never through
+ * the chat store, a draft or the question answer path.
+ */
 export function SecretRequestComposerPrompt({
   requestId,
   request,
@@ -55,6 +64,8 @@ export function SecretRequestComposerPrompt({
           }
         })
         .catch((error: unknown) => {
+          // Classified for its kind only: a delivery failure never carries a
+          // value, and nothing here logs or shows its text.
           const failure = toAppError(error);
           setErrorKind(kind);
           if (failure?.kind === 'external')

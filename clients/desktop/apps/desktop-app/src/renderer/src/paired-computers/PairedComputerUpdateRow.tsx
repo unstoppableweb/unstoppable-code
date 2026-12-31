@@ -35,6 +35,18 @@ import {
 } from '@/stores/oneWindowStore';
 import { pairedSidebarStore } from './paired-computers-sidebar-store';
 
+/*
+ * The sidebar row of a paired computer that needs an update before the two
+ * computers can connect (CAN-7770). Its tasks aren't listed, only this row:
+ * a short status and one action, which opens the update notice the
+ * computer's own window shows. Nothing else is offered for it.
+ */
+
+/**
+ * What the row says under the computer's name, for each step. Short enough
+ * to fit beside the action in the narrowest sidebar; the notice the action
+ * opens says the rest.
+ */
 function statusLine(update: RemoteHostUpdateStatus): string {
   const host = update.target === 'host';
   switch (update.phase) {
@@ -68,6 +80,7 @@ function statusLine(update: RemoteHostUpdateStatus): string {
   }
 }
 
+/** Whether the action starts an update from here, rather than explaining. */
 function canStartFromHere(update: RemoteHostUpdateStatus): boolean {
   return (
     update.phase === 'ready' ||
@@ -81,14 +94,17 @@ interface RowProps {
   readonly name: string;
 }
 
+/** The row's one action: start the update here, or read why not. */
 type RowAction = 'update' | 'details';
 
 interface UpdatePopoverProps {
   readonly name: string;
   readonly action: RowAction;
+  /** Which computer the update is for: the paired one, or this one. */
   readonly target?: RemoteHostUpdateStatus['target'];
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  /** Runs when the person presses the action, before the notice opens. */
   readonly onPress?: () => void;
   readonly children: JSX.Element;
 }
@@ -114,6 +130,9 @@ function UpdatePopover({
         ? 'Update this computer'
         : 'Update'
       : 'Update details';
+  // Read before the computer's name: "Update details for Mac mini", or,
+  // when this computer is the older one, "Update this computer to control
+  // Mac mini".
   const lead = local
     ? action === 'update'
       ? 'Update this computer to control'
@@ -121,6 +140,9 @@ function UpdatePopover({
     : action === 'update'
       ? 'Update'
       : 'Update details for';
+  // The notice drops or disables its action while a step runs. When the
+  // focused one goes, focus stays in the notice instead of falling to the
+  // page, where the next Tab would close it.
   useEffect(() => {
     const content = contentRef.current;
     if (!open || content === null) return;
@@ -139,6 +161,10 @@ function UpdatePopover({
     });
     return (): void => observer.disconnect();
   }, [open]);
+  // Icon-only, as a sidebar row's actions are, so the status keeps its room
+  // in the narrowest rail. Its accessible name ("Update Mac mini") comes from
+  // hidden elements, the computer's name blocked for session replay, so no
+  // recorded attribute carries it.
   return (
     <span ref={anchorRef} className="inline-flex">
       <span id={verbId} hidden>
@@ -176,7 +202,10 @@ function UpdatePopover({
         open={open}
         onOpenChange={onOpenChange}
         anchorRef={anchorRef}
+        // Named as its action is: "Update details for Mac mini".
         aria-labelledby={`${verbId} ${nameId}`}
+        // The anchor wraps the action for placement; focus goes back to the
+        // action itself.
         returnFocusRef={buttonRef}
         placement="bottom-left"
         width="md"
@@ -190,6 +219,7 @@ function UpdatePopover({
   );
 }
 
+/** The other computer is older: Update asks it to update. */
 function HostUpdateRow({
   deviceId,
   name,
@@ -214,6 +244,8 @@ function HostUpdateRow({
           action={startable ? 'update' : 'details'}
           open={open}
           onOpenChange={setOpen}
+          // One press starts it, or tries again; the notice then shows the
+          // progress.
           onPress={
             startable && !open ? () => setStartRequested(true) : undefined
           }
@@ -233,6 +265,7 @@ function HostUpdateRow({
   );
 }
 
+/** This computer is older: Update runs this computer's own update. */
 function LocalUpdateRow({
   deviceId,
   name,
@@ -254,6 +287,7 @@ function LocalUpdateRow({
           target="this-computer"
           open={open}
           onOpenChange={setOpen}
+          // One press starts it, or tries again, as for the other computer.
           onPress={
             canStartFromHere(local.status) && !open
               ? () => setStartRequested(true)
@@ -276,6 +310,11 @@ function LocalUpdateRow({
   );
 }
 
+/**
+ * A computer that can only be updated on itself: one released before
+ * updates between computers, or one that connects but serves no sidebar.
+ * Reconnect reads it again once it has been updated there.
+ */
 function UpdateThereRow({ deviceId, name }: RowProps): JSX.Element {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -284,6 +323,7 @@ function UpdateThereRow({ deviceId, name }: RowProps): JSX.Element {
     setBusy(true);
     setError(null);
     void (async (): Promise<void> => {
+      // Read when pressed: the row itself needs nothing from the API.
       const api = getPairedComputersApi();
       if (api === null) throw new Error('This window lost that computer.');
       await api.update(deviceId, 'reconnect');
@@ -341,6 +381,7 @@ function UpdateThereRow({ deviceId, name }: RowProps): JSX.Element {
   );
 }
 
+/** The row of a paired computer that needs an update (CAN-7770). */
 export function PairedComputerUpdateRow({
   deviceId,
   name,

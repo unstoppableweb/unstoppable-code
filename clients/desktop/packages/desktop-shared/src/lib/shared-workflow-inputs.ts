@@ -3,13 +3,24 @@ import type { Pipeline } from '@canopy/pipeline-interop/document';
 import type { SharedAutomationAction } from '@canopy/protocol/automations';
 import { parsePipelineText } from '@canopy/pipeline-interop/parse-pipeline';
 
+/**
+ * How the install review binds a shared workflow's dispatch input (CAN-6548).
+ * Workflow inputs carry no project type, so the kind is read from the steps
+ * that consume the input: an input passed as a builtin step's `project_id`
+ * names a project, one passed as `bot_id` names the Orchestrator.
+ */
 export type SharedWorkflowInputKind =
   | { kind: 'project'; projectKind: SharedWorkflowProjectKind }
   | { kind: 'orchestrator'; value: string }
   | { kind: 'text' };
 
+/**
+ * `code` when the input creates a worktree, `cowork` when it creates a Cowork
+ * entry, `any` when no step settles it.
+ */
 export type SharedWorkflowProjectKind = 'code' | 'cowork' | 'any';
 
+/** Refusal when a project input is left empty. */
 export const SHARED_WORKFLOW_PROJECT_REQUIRED_MESSAGE =
   'Choose a project for this workflow before installing.';
 
@@ -29,6 +40,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Every step with a `with` map. Parsing checks only the top level, so a job,
+ * its `steps` or a step can be any YAML value; anything else is skipped
+ * rather than crashing the install review.
+ */
 function declaredSteps(
   pipeline: Pipeline | null,
 ): { uses: unknown; with: Record<string, unknown> }[] {
@@ -54,11 +70,21 @@ function parseRaw(rawPipeline: string): Pipeline | null {
   }
 }
 
+/** How a workflow's steps use one of its Bot inputs. */
 export interface WorkflowBotInput {
+  /** A step starts a new Bot task from it (`builtin/create-bot-entry`). */
   readonly createsEntry: boolean;
+  /**
+   * That step also puts the task in a sidebar group (`group`), which only
+   * the default Bot's tasks can join: a custom Bot refuses every such run.
+   */
   readonly grouped: boolean;
 }
 
+/**
+ * The inputs a workflow's steps take as their Bot (`bot_id: ${{ inputs.x }}`),
+ * each with how its steps use it. An input used only as text is not one.
+ */
 export function workflowBotInputs(
   pipeline: Pipeline | null,
 ): ReadonlyMap<string, WorkflowBotInput> {
@@ -70,16 +96,23 @@ export function workflowBotInputs(
     const previous = found.get(botInput);
     found.set(botInput, {
       createsEntry: previous?.createsEntry === true || creates,
+      // Any `group` key counts, even an empty or input-fed one: the run
+      // refuses a custom Bot whenever the step carries one.
       grouped: previous?.grouped === true || (creates && 'group' in step.with),
     });
   }
   return found;
 }
 
+/**
+ * Classify each of a shared workflow's `inputKeys` from its raw definition.
+ * Without a readable definition every input stays a text field.
+ */
 export function sharedWorkflowInputKinds(
   rawPipeline: string | undefined,
   inputKeys: readonly string[],
 ): Record<string, SharedWorkflowInputKind> {
+  // The project kinds each input's creation steps need.
   const projectKinds = new Map<string, Set<'code' | 'cowork'>>();
   const pipeline =
     rawPipeline !== undefined && rawPipeline.trim() !== ''
@@ -87,6 +120,8 @@ export function sharedWorkflowInputKinds(
       : null;
   const botInputs = workflowBotInputs(pipeline);
   for (const step of declaredSteps(pipeline)) {
+    // `builtin/create-worktree` takes the project as `workspace_id` too; on
+    // other steps `workspace_id` is the step's own input.
     const projectInput =
       referencedInput(step.with.project_id) ??
       (step.uses === 'builtin/create-worktree'
@@ -106,6 +141,7 @@ export function sharedWorkflowInputKinds(
   for (const key of inputKeys) {
     const kinds = projectKinds.get(key);
     if (kinds !== undefined) {
+      // A creation step decides the kind; other consumers take either.
       const [only, ...rest] = [...kinds];
       result[key] = {
         kind: 'project',
@@ -120,6 +156,11 @@ export function sharedWorkflowInputKinds(
   return result;
 }
 
+/**
+ * {@link sharedWorkflowInputKinds} for a shared workflow action. Only a
+ * bundled (`inline`) definition travels with the document; any other source
+ * keeps text inputs.
+ */
 export function sharedPipelineInputKinds(
   action: Extract<SharedAutomationAction, { type: 'worktree_pipeline' }>,
 ): Record<string, SharedWorkflowInputKind> {
@@ -131,6 +172,11 @@ export function sharedPipelineInputKinds(
   );
 }
 
+/**
+ * The inputs an install stores: the recipient's values, with every
+ * Orchestrator input filled in. Returns the refusal when a project input is
+ * empty.
+ */
 export function completeSharedWorkflowInputs(
   kinds: Readonly<Record<string, SharedWorkflowInputKind>>,
   inputs: Readonly<Record<string, string>> | undefined,

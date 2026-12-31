@@ -1,3 +1,14 @@
+/**
+ * A person's automation save from the edit form (CAN-4551, 7b). A convertible
+ * chat automation is stored as a pipeline it owns, or its owned pipeline is
+ * regenerated in place. An edit that no longer converts, such as one pinned
+ * to an Agent route, stores the native chat action from the form and deletes
+ * the owned pipeline.
+ *
+ * D4 sends, the Home scheduled task and other actions that stay native keep
+ * today's save. A failed conversion leaves the native save in place, which
+ * runs as it always did. Agent writes never come through here.
+ */
 import type { WorkflowProvenanceAuthor } from '@canopy/protocol/pipelines';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 import { DESKTOP_SCHEDULE_AUTHOR } from './schedule-provenance';
@@ -20,14 +31,9 @@ import type { PipelineAgentAuthor } from '@canopy/execution-engine/types/pipelin
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
-import {
-  personTakeoverHolds,
-  setUserPipelineOwnerAutomation,
-  type PersonAuthorship,
-} from '../pipelines/pipeline-local-metadata-store';
+import { setUserPipelineOwnerAutomation } from '../pipelines/pipeline-local-metadata-store';
 import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
 import { agentDispatchTargetRefusal } from './agent-dispatch-target';
-import { isTakeoverAgentSchedule } from './bot-home-schedule';
 import {
   convertsToOwnedChatPipeline,
   impliedChatTargetRequirement,
@@ -47,34 +53,36 @@ import {
 } from './owned-pipeline';
 import { projectOwnedChatAutomation } from './owned-chat-projection';
 import {
-  bundledPackageHolder,
   isSharedByOtherSchedules,
   ownedPipelineFacts,
-  possibleStoredSchedulePipelineId,
-  scheduleInstall,
   scheduledUserPipelineId,
   sharedPipelineRelease,
-  surelyRunsUserPipeline,
 } from './workflow-schedules';
 import {
   getAutomationsService,
-  UnconfirmedAutomationCommit,
   type AutomationsService,
   type AutomationTrustedCreate,
   type AutomationTrustedUpdate,
   type AutomationTrustedWrite,
 } from './service';
 
+/** A person writing the automation clears any agent marker. */
 const PERSON = { agentAuthor: null } as const;
 
+/**
+ * Who is saving through the form, as the host derived it. CAN-7409:
+ * `provenance` is the history's author for this save. CAN-8019 (A11): only
+ * the renderer's editor handlers pass `personEditor` and `artifactBinder`,
+ * which lets the save set `artifactRepublish`; an install that reuses this
+ * save does not.
+ */
 export interface FormSaveCaller {
   readonly provenance?: WorkflowProvenanceAuthor;
   readonly personEditor?: true;
   readonly artifactBinder?: true;
-  readonly createdByAccountId?: string;
-  readonly createdByDeviceId?: string;
 }
 
+/** Keeps a save's grant failure on the response a later step returns. */
 function withArtifactRepublishFailure(
   saved: AutomationMutationResponse,
   final: AutomationMutationResponse,
@@ -99,6 +107,10 @@ async function projected(
     : response;
 }
 
+/**
+ * Converts a saved native automation; a failure keeps the native save.
+ * `provenance` names the writer in the new workflow's history.
+ */
 async function convertSaved(
   saved: AutomationMutationResponse,
   service: AutomationsService,
@@ -108,6 +120,8 @@ async function convertSaved(
   if (!saved.ok || !saved.activity) return saved;
   const activity = committed ?? saved.activity;
   if (!convertsToOwnedChatPipeline(activity)) return saved;
+  // Only the revision this save wrote may convert. The display receipt can
+  // contain a newer revision when the grant request outlives the save.
   const converted = await service.replaceWithOwnedPipeline(
     activity.id,
     (fresh) => saveOwnedChatPipeline(fresh, undefined, provenance),
@@ -139,6 +153,12 @@ export async function createAutomationFromForm(
   );
 }
 
+/**
+ * CAN-9819 Rule V: a routine a shared Bot's Add just wrote on, with the
+ * person's consent, converts as the form's create converts its save. One a
+ * keyed create returned (`created: false`) is left to the startup
+ * migration: this revision guard would cover only edits made after it.
+ */
 export async function convertCreatedSharedBotRoutine(
   created: AutomationMutationResponse,
   service: AutomationsService = getAutomationsService(),
@@ -147,24 +167,42 @@ export async function convertCreatedSharedBotRoutine(
   return convertSaved(created, service);
 }
 
+/** Who writes an update, and the guard and context it writes with. */
 interface UpdateWriter {
   provenance?: WorkflowProvenanceAuthor;
+  /** `undefined` keeps the record's author (CAN-5782). */
   agentAuthor: PipelineAgentAuthor | null | undefined;
+  /** A person's automation editor. */
   personEditor?: true;
+  /** CAN-8019: the editor or an agent, the writers of `artifactRepublish`. */
   artifactBinder?: true;
   authorize?: (activity: ScheduledActivity) => Promise<boolean>;
   callerContext?: WorkspaceContext;
+  /** CAN-8174: an agent's write, held to the per-Bot schedule limit. */
   botScheduleLimit?: true;
 }
 
+/** An agent's write, which may also have to be allowed a native action. */
 interface AgentUpdateWriter extends UpdateWriter {
+  /**
+   * `null`: the workflow assistant in a turn the person started, whose write
+   * is the person's (see {@link updateAutomationForAgent}).
+   */
   agentAuthor: PipelineAgentAuthor | null;
   botScheduleLimit: true;
+  /**
+   * Whether the agent may write `action` as a native action, checked before
+   * converting back: its own access, which the converted action didn't need.
+   */
   authorizeNative?: (action: AutomationAction) => Promise<boolean>;
 }
 
 const PERSON_WRITER: UpdateWriter = PERSON;
 
+/**
+ * CAN-5782: a person's edit of a workflow schedule keeps its author, so an
+ * agent-written schedule's runs stay agent-originated.
+ */
 const SCHEDULE_EDITOR: UpdateWriter = { agentAuthor: undefined };
 
 export const OWNED_PIPELINE_SHARED =
@@ -191,6 +229,11 @@ function writeUpdate(
   });
 }
 
+/**
+ * The activity as the update would store it with chat action `action`: the
+ * request's name, run restriction (so adding one keeps it native) and install
+ * provenance, and the writer's agent author, which decide whether it converts.
+ */
 function editedActivity(
   request: AutomationUpdateRequest,
   stored: ScheduledActivity,
@@ -210,17 +253,25 @@ function editedActivity(
         ? stored.agentAuthor
         : (writer.agentAuthor ?? undefined),
     targetRequirement,
+    // An applied update replaces the provenance, as the update stores it.
     ...(request.installedFrom !== undefined
       ? { installedFrom: request.installedFrom }
       : {}),
   };
 }
 
+/** An update request and the trusted facts main writes it with. */
 interface ConvertedBack {
   request: AutomationUpdateRequest;
   trusted: Omit<AutomationTrustedWrite, 'agentAuthor'>;
 }
 
+/**
+ * A converted automation stored as its native chat action again: its run
+ * restriction, which the conversion dropped, is the one the action implies,
+ * unless the request sets its own (CAN-5479). Only main's restoration is
+ * trusted past an install's guard; a request's own restriction isn't.
+ */
 function convertedBack(
   request: AutomationUpdateRequest,
   action: ChatAutomationAction,
@@ -237,6 +288,7 @@ function convertedBack(
   };
 }
 
+/** The chat action an update request sends, if it sends one. */
 function chatActionOf(
   action: AutomationAction | undefined,
 ): ChatAutomationAction | undefined {
@@ -248,6 +300,10 @@ function chatActionOf(
     : undefined;
 }
 
+/**
+ * Regenerates the owned pipeline for `edited` and stores the activity in one
+ * queued write; `undefined` when `edited` doesn't convert.
+ */
 async function regenerateOwned(
   request: AutomationUpdateRequest,
   edited: ScheduledActivity,
@@ -257,6 +313,8 @@ async function regenerateOwned(
   service: AutomationsService,
 ): Promise<AutomationMutationResponse | undefined> {
   if (!convertsToOwnedChatPipeline(edited)) return undefined;
+  // The global pipeline's write never sees the chat's own target: check it
+  // as the native save would, before anything is written.
   const targetRefusal = await service.nativeTargetRefusal(edited);
   if (targetRefusal) return { ok: false, error: targetRefusal };
   let action: AutomationAction;
@@ -268,15 +326,20 @@ async function regenerateOwned(
       error: error instanceof Error ? error.message : String(error),
     };
   }
+  // CAN-5465: the pipeline is saved inside the update, which refuses while a
+  // run is in progress, so no run reads it with the inputs it replaces.
   return writeUpdate(
     {
       ...request,
       action,
+      // The pipeline action takes no run restriction (CAN-5479).
       ...(request.targetRequirement ? { targetRequirement: null } : {}),
     },
     writer,
     service,
     {
+      // The snapshot the hand-edit check read: a write since then fails the
+      // save's revision check instead of being overwritten.
       regeneratesOwnedPipeline: () =>
         saveOwnedChatPipeline(edited, {
           pipelineId,
@@ -297,6 +360,11 @@ async function regenerateOwned(
 export const OWNED_PIPELINE_CHANGED =
   'Its workflow was changed since you opened it. Reopen the schedule to see it.';
 
+/**
+ * Whether the workflow an automation owns, as read now, is still what its
+ * chat action stands for. A workflow changed by hand, or one that can't be
+ * read, is not, so a chat save must neither rebuild nor delete it.
+ */
 function ownedPipelineMatchesChat(
   stored: ScheduledActivity,
   current: PipelineData | undefined,
@@ -314,6 +382,7 @@ function ownedPipelineMatchesChat(
   );
 }
 
+/** Whether the update applies a new revision of the share `stored` came from. */
 function appliesSharedUpdate(
   request: AutomationUpdateRequest,
   stored: ScheduledActivity,
@@ -337,6 +406,9 @@ export async function updateAutomationFromForm(
   );
   const owned = stored ? ownedPipelineId(stored) : undefined;
   const activities = await service.allActivities();
+  // CAN-5782: a chat action would regenerate the steps other schedules run.
+  // CAN-6065: applying an installed workflow's shared update is meant to:
+  // its other schedules run with that install.
   if (
     stored &&
     owned !== undefined &&
@@ -345,10 +417,13 @@ export async function updateAutomationFromForm(
     isSharedByOtherSchedules(activities, stored, owned)
   )
     return { ok: false, error: OWNED_PIPELINE_SHARED };
+  // CAN-5782: an owner leaving a pipeline other schedules run releases it
+  // inside the update, once nothing can refuse it.
   const release =
     stored && owned !== undefined
       ? sharedPipelineRelease(activities, stored, owned, request.action)
       : undefined;
+  // CAN-5782: a person's edit of a workflow schedule keeps its author.
   const scheduled = stored ? scheduledUserPipelineId(stored) : undefined;
   const writer: UpdateWriter = {
     ...(scheduled !== undefined ? SCHEDULE_EDITOR : PERSON_WRITER),
@@ -357,11 +432,20 @@ export async function updateAutomationFromForm(
   const loaded =
     owned === undefined ? undefined : getStoredPipelineBySource('user', owned);
   const current = loaded?.success ? loaded.data : undefined;
+  // CAN-7285: a shared update that replaces a definition the share itself
+  // installed. It isn't a stale form, and it never regenerates that
+  // definition in place: a chat action converts back below into a new
+  // pipeline and the installed one stays, unowned, as a failed update's
+  // rollback expects. A pipeline converted here from a chat action keeps
+  // the stale-form refusal, so a hand edit is never lost.
   const replacesInstalled =
     stored !== undefined &&
     owned !== undefined &&
     appliesSharedUpdate(request, stored) &&
     isInstalledSharedDefinition(stored.installedFrom, owned);
+  // The form sends the chat action it loaded. When the workflow has been
+  // changed by hand since, saving it would overwrite or delete that work:
+  // refuse, and send the windows a fresh snapshot to reopen.
   if (
     stored &&
     owned !== undefined &&
@@ -394,6 +478,8 @@ export async function updateAutomationFromForm(
         await projected(regenerated, service),
       );
   }
+  // A chat action that no longer converts, for an automation that owns its
+  // pipeline, converts it back.
   const chatBack =
     stored && owned !== undefined ? chatActionOf(request.action) : undefined;
   const back = chatBack ? convertedBack(request, chatBack) : undefined;
@@ -417,6 +503,12 @@ export async function updateAutomationFromForm(
     },
   );
   if (!updated.ok || !updated.activity) return updated;
+  // Converted back, or pointed at another pipeline: it no longer owns this one.
+  // Delete the revision checked above; a write since then keeps the pipeline.
+  // CAN-7285: a shared update that drops a definition the share installed
+  // keeps it, unowned, as the package update contract keeps a dropped
+  // definition, so an update that fails later can still restore it. A
+  // pipeline converted here from a chat action goes as before.
   if (
     stored &&
     owned !== undefined &&
@@ -425,6 +517,9 @@ export async function updateAutomationFromForm(
     if (replacesInstalled) await setUserPipelineOwnerAutomation(owned, null);
     else await deleteOwnedPipeline(stored, current?.info.revision ?? null);
   }
+  // A convertible chat action runs only as its workflow (deferred item 2), so
+  // any save that leaves one stored converts it, including one that only
+  // switches it on and so clears the agent marker D11 kept it native for.
   if (ownedPipelineId(updated.activity) === undefined)
     return withArtifactRepublishFailure(
       updated,
@@ -436,6 +531,7 @@ export async function updateAutomationFromForm(
   );
 }
 
+/** An agent's create or update, refused when its target can't be its. */
 function agentTargetRefusal(
   action: unknown,
 ): AutomationMutationResponse | null {
@@ -443,17 +539,27 @@ function agentTargetRefusal(
   return error === null ? null : { ok: false, error };
 }
 
+/**
+ * An agent's create (CAN-4551, 7c): stored as the native action, then
+ * converted with the agent's marker on the automation and its pipeline, so
+ * runs stay agent-originated (D11). An action whose runs D11 would refuse
+ * doesn't convert, and keeps working natively.
+ */
 export async function createAutomationForAgent(
   request: AutomationCreateRequest,
   trusted: AutomationTrustedCreate,
   service: AutomationsService = getAutomationsService(),
 ): Promise<AutomationMutationResponse> {
+  // The service refuses an agent's target without `dispatch` after its
+  // access check, so a refusal never reveals a workflow's triggers. An agent
+  // may bind `artifactRepublish` itself (CAN-8019, amended 2026-12-11).
   const created = await service.create(request, {
     ...trusted,
     artifactBinder: true,
   });
   if (!created.ok || !created.activity) return created;
   if (!convertsToOwnedChatPipeline(created.activity)) return created;
+  // The conversion's response doesn't carry the save's grant failure.
   return withArtifactRepublishFailure(
     created,
     await convertSaved(
@@ -471,11 +577,32 @@ export const AUTOMATION_CHANGED_MEANWHILE =
 export const OWNED_PIPELINE_HAND_EDITED =
   'This schedule runs a workflow that was changed by hand. Edit that workflow with pipeline.update, or send the schedule’s worktree_pipeline action.';
 
+/**
+ * An agent's update (CAN-4551, 7c). A native automation updates as before,
+ * then converts if the edit made it convertible (deferred item 2).
+ * One that owns its pipeline is re-checked as agent-authored: while it still
+ * converts, its pipeline is regenerated with the agent's marker. An update
+ * that changes the plugins, approval mode or Orchestrator model its native
+ * grant keeps (CAN-5479) re-mints the grant with them, as the agent's create
+ * would, when the agent may write that native action. Once D11 would refuse
+ * its runs, it converts back to the native action and the pipeline is
+ * deleted. Its chat action is the one sent, else the one its pipeline stands
+ * for, with the settings `ownedPipelineAuthority` lets it keep.
+ *
+ * The workflow assistant's update in a turn the person started
+ * (`agentAuthor: null`) is the person's. It clears an author that names a
+ * workflow assistant chat, and keeps another agent's, as a person's own
+ * Trigger tab edit keeps it (CAN-5782): only their workflow save takes an
+ * agent's runs over. An author that changed before the write lands is
+ * refused, never cleared or kept by mistake.
+ */
 export async function updateAutomationForAgent(
   request: AutomationUpdateRequest,
   agentWriter: AgentUpdateWriter,
   service: AutomationsService = getAutomationsService(),
 ): Promise<AutomationMutationResponse> {
+  // An agent may bind or clear `artifactRepublish` itself (CAN-8019,
+  // amended 2026-12-11).
   const writer: AgentUpdateWriter = { ...agentWriter, artifactBinder: true };
   if (writer.agentAuthor !== null)
     return updateAutomationAs(request, writer, service);
@@ -499,6 +626,9 @@ export async function updateAutomationForAgent(
       return authorize ? authorize(fresh) : true;
     },
   };
+  // As the person's Trigger tab edit does: another agent's converted
+  // schedule regenerates its workflow only when the edit sends an action,
+  // so a rename or a new time keeps its workflow and the grant bound to it.
   const response =
     keepsAuthor &&
     stored !== undefined &&
@@ -511,6 +641,12 @@ export async function updateAutomationForAgent(
     : response;
 }
 
+/**
+ * CAN-9953: the person takes back what a Bot changed without a card. Written
+ * as the Bot's own update, so the routine keeps its agent author and the
+ * limits on its runs, which a person's save would lift; the history names
+ * the person, and the per-Bot limit on an agent's writes doesn't apply.
+ */
 export async function undoAgentAutomationUpdate(
   request: AutomationUpdateRequest,
   stored: ScheduledActivity,
@@ -528,93 +664,20 @@ export async function undoAgentAutomationUpdate(
   );
 }
 
-function gainsUnapprovedPackage(
-  activities: readonly ScheduledActivity[],
-  activity: ScheduledActivity,
-): boolean {
-  const { agentAuthor, ...persons } = activity;
-  void agentAuthor;
-  return (
-    persons.installedFrom?.capabilityPackage !== undefined ||
-    scheduleInstall(activities, persons) !== undefined ||
-    bundledPackageHolder(activities, persons)?.installedFrom
-      ?.capabilityPackage !== undefined
-  );
-}
-
-export const AGENT_SCHEDULES_KEPT =
-  "This workflow is yours, but some schedules an agent created couldn't be changed. Remove them and add them again yourself.";
-
-export const AGENT_SCHEDULES_UNCONFIRMED =
-  "This workflow is yours, but some of its schedules couldn't be confirmed. Check them on the Trigger tab.";
-
-export async function takeOverAgentSchedules(
-  pipelineId: string,
-  provenance: WorkflowProvenanceAuthor,
-  approved: PersonAuthorship | undefined,
-  service: AutomationsService = getAutomationsService(),
-): Promise<string | undefined> {
-  const warnKept = (reason: unknown): void =>
-    logMainProcessWarn(
-      '[automations] Make yours kept an agent schedule:',
-      reason,
-    );
-  let schedules: ScheduledActivity[];
-  try {
-    schedules = (await service.allActivities()).filter(
-      (activity) =>
-        isTakeoverAgentSchedule(activity) &&
-        possibleStoredSchedulePipelineId(activity) === pipelineId,
-    );
-  } catch (error) {
-    warnKept(error);
-    return AGENT_SCHEDULES_UNCONFIRMED;
-  }
-  let kept = false;
-  let unconfirmed = false;
-  for (const stored of schedules) {
-    if (!surelyRunsUserPipeline(stored, pipelineId)) {
-      kept = true;
-      continue;
-    }
-    const { agentAuthor, action } = stored;
-    try {
-      const response = await writeUpdate(
-        { id: stored.id },
-        {
-          agentAuthor: null,
-          provenance,
-          authorize: async (fresh) =>
-            isDeepStrictEqual(fresh.agentAuthor, agentAuthor) &&
-            isDeepStrictEqual(fresh.action, action) &&
-            approved !== undefined &&
-            !gainsUnapprovedPackage(await service.allActivities(), fresh) &&
-            personTakeoverHolds(pipelineId, approved.at, approved.contentHash),
-        },
-        service,
-      );
-      if (response.ok) continue;
-      kept = true;
-      warnKept(response.error);
-    } catch (error) {
-      if (error instanceof UnconfirmedAutomationCommit) unconfirmed = true;
-      else kept = true;
-      warnKept(error);
-    }
-  }
-  if (kept) return AGENT_SCHEDULES_KEPT;
-  return unconfirmed ? AGENT_SCHEDULES_UNCONFIRMED : undefined;
-}
-
 async function updateAutomationAs(
   request: AutomationUpdateRequest,
   writer: UpdateWriter & Pick<AgentUpdateWriter, 'authorizeNative'>,
   service: AutomationsService,
 ): Promise<AutomationMutationResponse> {
+  // What the agent may see: its caller's context, not the selected one.
   const snapshot = writer.callerContext
     ? await service.listForContext(writer.callerContext)
     : await service.list();
   const stored = snapshot.activities.find((entry) => entry.id === request.id);
+  // The update makes the agent its author, or keeps one, so the target it
+  // keeps, when it sends none, must declare `dispatch` too. A person's write
+  // through the workflow assistant that clears the author takes the
+  // person's trigger rules instead.
   const refused =
     writer.agentAuthor === null
       ? null
@@ -627,6 +690,8 @@ async function updateAutomationAs(
     stored.action.type !== 'worktree_pipeline'
   ) {
     const updated = await writeUpdate(request, writer, service);
+    // A native action the edit made convertible runs only as its workflow
+    // (deferred item 2), so it converts, as an agent's create does.
     if (
       updated.ok &&
       updated.activity &&
@@ -638,6 +703,9 @@ async function updateAutomationAs(
       );
     return updated;
   }
+  // CAN-5782: while other schedules share the pipeline, a chat action would
+  // regenerate the steps they run. An update without one is applied as sent,
+  // never derived from the pipeline, so it rewrites nothing there.
   const activities = await service.allActivities();
   if (isSharedByOtherSchedules(activities, stored, owned)) {
     if (chatActionOf(request.action) !== undefined)
@@ -668,6 +736,7 @@ async function updateAutomationAs(
     request.action !== undefined && request.action.type !== 'worktree_pipeline'
       ? request.action
       : undefined;
+  // A chat action would overwrite or delete a workflow changed by hand.
   if (sentChat && !ownedPipelineMatchesChat(stored, current))
     return { ok: false, error: OWNED_PIPELINE_HAND_EDITED };
   const fromPipeline =
@@ -679,6 +748,10 @@ async function updateAutomationAs(
           ownedChatPipelineState(stored.action, owned),
         )
       : null;
+  // CAN-5479: the plugins and Orchestrator model the automation has, which an
+  // agent's write keeps: its native grant's, and only while the workflow is
+  // the one it was given for (CAN-9959), never what an agent put in its
+  // pipeline. Its approval mode is the action's own and needs no grant.
   const authority =
     fromPipeline === null || current === undefined
       ? undefined
@@ -693,6 +766,7 @@ async function updateAutomationAs(
       ? withNativeGrantAuthority(fromPipeline, authority)
       : undefined);
   if (chat === undefined || current === undefined) {
+    // A pipeline action, or a workflow changed by hand: updated as sent.
     const updated = await writeUpdate(request, writer, service);
     if (
       updated.ok &&
@@ -702,6 +776,8 @@ async function updateAutomationAs(
       await deleteOwnedPipeline(stored, current?.info.revision ?? null);
     return updated;
   }
+  // A chat action read from the workflow stands for the action read above;
+  // a write since then must not be overwritten with it.
   let changedMeanwhile = false;
   const guarded: UpdateWriter = sentChat
     ? writer
@@ -722,6 +798,8 @@ async function updateAutomationAs(
       ? { ok: false, error: AUTOMATION_CHANGED_MEANWHILE }
       : response;
   const edited = editedActivity(request, stored, chat, writer);
+  // What the agent may write as the native action, checked inside the queued
+  // write: its own access, which the converted action didn't need.
   const { authorizeNative } = writer;
   const nativeWriter: UpdateWriter = authorizeNative
     ? {
@@ -731,6 +809,9 @@ async function updateAutomationAs(
           authorizeNative(chat),
       }
     : guarded;
+  // Its grant is re-minted for the new revision. An agent's change of
+  // authority is re-minted too, as its create would mint it, once the agent
+  // may write that native action, so the automation stays a workflow.
   const regenerated = await regenerateOwned(
     request,
     edited,
@@ -742,6 +823,8 @@ async function updateAutomationAs(
     service,
   );
   if (regenerated) return changed(regenerated);
+  // D11 would refuse its converted runs: back to the native action, if the
+  // agent may write that.
   const chatBack = chatActionOf(chat);
   const back = chatBack ? convertedBack(request, chatBack) : undefined;
   const updated = await writeUpdate(

@@ -1,3 +1,28 @@
+/**
+ * Plan panel ⇄ tracked-plan reconciler.
+ *
+ * Keeps open `plan` and `plan-diagram` panels consistent with their owning
+ * worktree's tracked plans: a panel whose plan was deleted is closed (both
+ * kinds), and panel titles follow plan renames. It never creates a panel, so
+ * nothing is resurrected while a group, window, or layout is being closed or
+ * torn down; the next explicit open starts combined.
+ *
+ * Owners are the worktrees the chat ⇄ panel bridge reconciles (the selected
+ * worktree and registered overlay owners) plus the owner of every open
+ * auxiliary window, because a popped-out plan panel stays live while another
+ * worktree is selected. Other cached layouts are left alone until they
+ * become owners again.
+ *
+ * A plan absent from a partially loaded list is not evidence of deletion, so
+ * an owner is reconciled only after its full tracked-plan inventory has
+ * loaded; the reconciler requests that load once per worktree and waits.
+ * Hidden plans are still tracked plans: hiding changes discovery, never an
+ * open panel.
+ *
+ * Like the other panel bridges it lives outside the stores, coalesces store
+ * changes into one microtask sweep, and ignores the store updates its own
+ * sweep dispatches.
+ */
 import type { TrackedPlanData } from '@canopy/desktop-shared/types';
 import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
@@ -19,8 +44,10 @@ let syncing = false;
 let pendingSweep = false;
 let unsubscribers: Array<() => void> = [];
 
+/** Owners whose inventory load this reconciler requested and still awaits. */
 const inventoryRequests = new Set<string>();
 
+/** Splits a `${projectId}/${worktreeId}` key (ids can't contain `/`). */
 function splitWorktreeKey(worktreeKey: string): {
   projectId: string;
   worktreeId: string;
@@ -32,6 +59,7 @@ function splitWorktreeKey(worktreeKey: string): {
   };
 }
 
+/** Sync owners plus the owners of every live auxiliary window. */
 function collectOwnerKeys(): Set<string> {
   const owners = new Set(getChatPanelSyncOwnerKeys());
   for (const record of Object.values(
@@ -42,6 +70,7 @@ function collectOwnerKeys(): Set<string> {
   return owners;
 }
 
+/** Ask for an owner's full plan inventory once while the load is pending. */
 function requestInventory(ownerKey: string): void {
   if (inventoryRequests.has(ownerKey)) return;
   inventoryRequests.add(ownerKey);
@@ -50,10 +79,12 @@ function requestInventory(ownerKey: string): void {
     .getState()
     .loadTrackedPlans(projectId, worktreeId)
     .catch(() => {
+      // A failed load leaves panels as they are; the next sweep retries.
       inventoryRequests.delete(ownerKey);
     });
 }
 
+/** Close a deleted plan's panel, or bring its title up to date. */
 function reconcileBinding(
   ownerKey: string,
   binding: PlanPanelBinding,
@@ -74,6 +105,8 @@ function reconcileOwner(
   ownerKey: string,
   layouts: Readonly<Record<string, WorktreePanelLayout>>,
 ): void {
+  // A restore commits the main layout and its windows together; until the
+  // main layout exists there is nothing settled to reconcile.
   if (layouts[ownerKey] === undefined) return;
   if (!isPlanPanelScope(splitWorktreeKey(ownerKey).projectId)) return;
   const bindings = collectPlanPanelBindings(layouts, ownerKey);
@@ -113,6 +146,10 @@ function scheduleSweep(): void {
   });
 }
 
+/**
+ * Subscribe to `select(state)` changes of a store and schedule a sweep when
+ * the selected value changes outside the sweep itself.
+ */
 function watch<TState, TValue>(
   store: {
     getState: () => TState;
@@ -129,6 +166,10 @@ function watch<TState, TValue>(
   });
 }
 
+/**
+ * Installs the reconciler (idempotent; called from `PanelGridSurface` beside
+ * the other panel bridges) and schedules the initial sweep.
+ */
 export function initPlanPanelSync(): void {
   if (installed) return;
   installed = true;
@@ -142,6 +183,7 @@ export function initPlanPanelSync(): void {
   scheduleSweep();
 }
 
+/** Test-only: tears down the subscriptions and clears all module state. */
 export function resetPlanPanelSyncForTests(): void {
   for (const unsubscribe of unsubscribers) unsubscribe();
   unsubscribers = [];

@@ -11,10 +11,9 @@ import {
   type LocalWorkerBindingClient,
 } from './local-worker-binding-client';
 import { serveLocalWorkerBinding } from './local-worker-binding-server';
-import {
-  bindOperations,
-  type WorkerBindingDefinitions,
-  type WorkerBindingPair,
+import type {
+  WorkerBindingDefinitions,
+  WorkerBindingPair,
 } from './local-worker-binding-wire';
 
 export type {
@@ -24,15 +23,21 @@ export type {
 } from './local-worker-binding-wire';
 export type { InProcessWorkerBindingForwarders } from './local-worker-binding-client';
 
+/** Both halves of a local worker binding in one process. */
 export type InProcessWorkerBinding = Omit<LocalWorkerBindingClient, 'close'> & {
   close(): void;
 };
 
 export interface CreateInProcessWorkerBindingOptions {
   readonly dispatcher: CanopyDispatcher;
+  /** The worker dispatcher's maps; the dispatcher exposes only its queries. */
   readonly definitions: WorkerBindingDefinitions;
   readonly caller: CanopyCallerDescriptor;
   readonly pair: WorkerBindingPair;
+  /**
+   * The worker's executor receipts, recorded by its wrapped instruction
+   * handlers. Without them every receipt lookup answers that nothing arrived.
+   */
   readonly receipts?: WorkerExecutorReceipts;
 }
 
@@ -43,6 +48,12 @@ function stopReason(signal: AbortSignal): CanopyOperationError {
     : canopyUnavailableError();
 }
 
+/**
+ * Carries worker queries, instructions and streams over a host-injected
+ * serializing pair: the worker half serves `pair.server` and the core half
+ * drives `pair.client`, exactly as a separate worker process would. Both
+ * sides check grants; either side stopping stops both with its reason.
+ */
 export function createInProcessWorkerBinding({
   dispatcher,
   definitions,
@@ -50,20 +61,15 @@ export function createInProcessWorkerBinding({
   pair,
   receipts,
 }: CreateInProcessWorkerBindingOptions): InProcessWorkerBinding {
-  let operations: ReturnType<typeof bindOperations> | undefined;
-  const boundOperations = (): ReturnType<typeof bindOperations> =>
-    (operations ??= bindOperations(definitions));
   const server = serveLocalWorkerBinding({
     dispatcher,
     definitions,
-    boundOperations,
     caller,
     connection: pair.server,
     ...(receipts && { receipts }),
   });
   const client = connectLocalWorkerBinding({
     definitions,
-    boundOperations,
     caller,
     connection: pair.client,
     queriesSettled: () => server.queriesSettled(),
@@ -95,6 +101,7 @@ export function createInProcessWorkerBinding({
   };
 }
 
+/** The core's dispatch transport over a local worker binding (CAN-4132). */
 export function localWorkerTransportOf(
   binding: Pick<
     LocalWorkerBindingClient,

@@ -5,6 +5,12 @@ import type {
 import { readProc } from './inspect';
 import type { SupervisionOperations } from './shared';
 
+/**
+ * Evidence only for descriptors retained in this host's private runtime.
+ * Different Linux boot IDs prove different boots, not chronology or host.
+ * Darwin clock steps beyond the tolerance can falsely authorize recovery;
+ * departed-owner proof does not independently establish socket provenance.
+ */
 export function createBootRelation(
   os: PlatformOperatingSystem,
   ops: SupervisionOperations,
@@ -21,6 +27,7 @@ export function createBootRelation(
         const uptime = ops.uptimeSeconds();
         signal?.throwIfAborted();
         const boot = Math.floor(now - uptime);
+        // Existing identities describe modern process starts; reject implausible clocks.
         if (
           !Number.isSafeInteger(pid) ||
           pid <= 1 ||

@@ -19,6 +19,7 @@ export type DataSharingOptInPhase =
   | { kind: 'saved' }
   | { kind: 'error'; error: DataSharingOptInError };
 
+/** What a submission did, for callers that close or advance on success. */
 export type DataSharingOptInSubmitOutcome =
   | 'saved'
   | 'changed'
@@ -28,7 +29,9 @@ export type DataSharingOptInSubmitOutcome =
 export interface UseDataSharingOptInOptions {
   feature: DataSharingOptInFeature;
   organizationId: string | null;
+  /** See {@link resolveDataSharingOptIn}; deliberate links pass `false`. */
   passive: boolean;
+  /** Invoked once per successful save. */
   onEnabled?: () => void;
 }
 
@@ -50,6 +53,7 @@ const LOADING: Snapshot = {
 };
 
 async function loadSnapshot(): Promise<Snapshot> {
+  // Deferred so a synchronous throw is a failed read, never an unhandled one.
   const [account, preferences] = await Promise.allSettled([
     Promise.resolve().then(() => window.api.loadCanopyCloudAccount()),
     Promise.resolve().then(() => window.api.loadPreferences()),
@@ -73,6 +77,12 @@ function accountIdentity(snapshot: Snapshot): string {
     : '';
 }
 
+/**
+ * Loads the authoritative preferences and account policy for one opt-in,
+ * keeps them fresh on preference and account events, and performs the
+ * narrow main-owned write. Stale loads and submissions are ignored once the
+ * request identity (feature, organization, or account) changes.
+ */
 export function useDataSharingOptIn({
   feature,
   organizationId,
@@ -101,6 +111,7 @@ export function useDataSharingOptIn({
     return next;
   }, []);
 
+  // A new request identity starts from loading with no stale acknowledgment.
   useEffect(() => {
     setSnapshot(LOADING);
     setPhase({ kind: 'idle' });
@@ -118,6 +129,7 @@ export function useDataSharingOptIn({
       onAccountChanged,
     );
     return (): void => {
+      // Drop any in-flight load for the old identity.
       loadGeneration.current += 1;
       submissionGeneration.current += 1;
       applicationRetryIdentity.current = null;
@@ -129,6 +141,7 @@ export function useDataSharingOptIn({
     };
   }, [requestKey, reload]);
 
+  // An account switch under the same request also clears the transient state.
   const accountId = accountIdentity(snapshot);
   const lastAccountId = useRef(accountId);
   useEffect(() => {
@@ -175,12 +188,18 @@ export function useDataSharingOptIn({
         setPhase(next);
       };
       try {
+        // Consent covers what was shown. If policy or the sharing effects moved
+        // underneath it, show the new disclosure instead of saving.
         const fresh = await reload();
         if (!isCurrent()) return 'ignored';
         if (!fresh) {
+          // An event or identity change superseded this read. Never save from
+          // the old disclosure; the next click performs a fresh review.
           finish({ kind: 'idle' });
           return 'changed';
         }
+        // Compare the returned account directly: React may not have rendered
+        // the new identity by the time this continuation resumes.
         if (accountIdentity(fresh) !== accountIdentity(snapshot)) {
           applicationRetryIdentity.current = null;
           finish({ kind: 'idle' });
@@ -220,6 +239,7 @@ export function useDataSharingOptIn({
           return 'saved';
         }
         if (result.reason === 'organization-prohibited') {
+          // Policy changed: the reload resolves to the managed explanation.
           finish({ kind: 'idle' });
           void reload();
           return 'changed';
@@ -239,6 +259,9 @@ export function useDataSharingOptIn({
       }
     }, [feature, organizationId, reload, snapshot]);
 
+  // Saved as a preferences patch over the hints as just read, which
+  // core-daemon commits (core.config.document.update, CAN-8398). A failed
+  // read saves nothing and a failed save is not durable: the hint stays.
   const dismiss = useCallback(async (): Promise<void> => {
     try {
       const fresh = await reload();
@@ -250,7 +273,9 @@ export function useDataSharingOptIn({
         },
       });
       void reload();
-    } catch {}
+    } catch {
+      // A failed dismissal is not durable; the hint stays.
+    }
   }, [feature, reload]);
 
   return { resolution, phase, enable, dismiss };

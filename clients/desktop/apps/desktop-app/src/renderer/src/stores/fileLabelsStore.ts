@@ -7,16 +7,25 @@ import {
 } from '@canopy/desktop-shared/file-labels';
 
 interface FileLabelsState {
+  /** Merged (seeded + persisted) buckets in priority order. */
   labels: FileLabelBucket[];
   labelsVersion: number;
+  /** Label ids hidden in the changed-file surfaces (empty = show all). */
   hiddenLabelIds: string[];
+  /**
+   * Bumped when something (the changed-file filter menus' Settings entry)
+   * wants the Files settings page to open with the Labels section already
+   * expanded. The Files tab expands whenever this counter changes.
+   */
   labelsSectionExpandRequest: number;
   labelsSectionExpandConsumed: number;
   requestLabelsSectionExpand: () => void;
   consumeLabelsSectionExpandRequest: () => boolean;
   loadFileLabels: () => Promise<void>;
+  /** Update runtime labels from a freshly persisted array (settings save). */
   setLabels: (persisted: FileLabelBucket[]) => void;
   setHiddenLabelIds: (ids: string[]) => void;
+  /** Classify a repo-relative path into bucket ids (cached per version). */
   classifyPath: (path: string) => string[];
 }
 
@@ -25,6 +34,8 @@ let classifierVersion = -1;
 let cache = new Map<string, string[]>();
 
 export const useFileLabelsStore = create<FileLabelsState>((set, get) => ({
+  // Seeded defaults apply immediately so classification works before the
+  // async preferences load resolves.
   labels: mergeFileLabelsWithBuiltins([]),
   labelsVersion: 0,
   hiddenLabelIds: [],
@@ -59,7 +70,9 @@ export const useFileLabelsStore = create<FileLabelsState>((set, get) => ({
         labelsVersion: s.labelsVersion + 1,
         hiddenLabelIds: prefs.changedFilesHiddenLabelIds ?? [],
       }));
-    } catch {}
+    } catch {
+      // Preferences unavailable — keep the seeded defaults.
+    }
   },
 
   setLabels: (persisted: FileLabelBucket[]): void => {
@@ -73,7 +86,9 @@ export const useFileLabelsStore = create<FileLabelsState>((set, get) => ({
     set({ hiddenLabelIds: ids });
     void window.api
       .savePreferences({ changedFilesHiddenLabelIds: ids })
-      .catch(() => {});
+      .catch(() => {
+        // The runtime store already reflects the choice for this session.
+      });
   },
 
   classifyPath: (path: string): string[] => {

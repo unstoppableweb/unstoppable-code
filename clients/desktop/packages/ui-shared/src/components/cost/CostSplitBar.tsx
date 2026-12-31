@@ -5,8 +5,11 @@ import { useCostCurrency } from './CostCurrencyContext';
 
 export interface CostSplitBarProps {
   readonly segments: readonly CostSegment[];
+  /** What the bar measures, e.g. `Fix flaky checkout test cost` or `Cost in this entry`. */
   readonly label: string;
+  /** The filled length, 0..1: the row's share of the scale maximum. Defaults to 1. */
   readonly scale?: number;
+  /** `row` (h-1) under a list row, `summary` (h-1.5) for an entry or chat bar. */
   readonly size?: 'row' | 'summary';
   readonly testId?: string;
 }

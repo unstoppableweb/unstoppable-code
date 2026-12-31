@@ -13,6 +13,20 @@ import { slackTurnGuidanceFor } from './slack-turn-guidance';
 
 const appName = BRAND.displayName;
 
+// ---------------------------------------------------------------------------
+// The extra Orchestrator instructions for a turn in a messaging channel's tab
+// (CAN-7608 for Slack, CAN-9004 for every channel).
+//
+// Slack keeps its own text, unchanged (`SLACK_TURN_GUIDANCE` and its
+// tracking variant in `system-prompt.ts`). Every later channel's text is
+// built from that channel's capabilities: who reads the reply, whether there
+// is earlier conversation to read and where it comes from, and how long and
+// how formatted a reply may be. What doesn't depend on the platform (be
+// brief, hand long work to a task with a watcher, ask for approvals plainly)
+// is the same for every channel.
+// ---------------------------------------------------------------------------
+
+/** About how much of the platform's limit the guidance asks a reply to use. */
 const REPLY_BUDGET_SHARE = 0.7;
 
 function audienceLine(
@@ -50,6 +64,7 @@ function formatParagraph(capabilities: MessagingChannelCapabilities): string {
   return `${format} Keep it under about ${budget.toLocaleString('en-US')} characters; longer replies are cut, and the rest stays in ${appName} on their computer.`;
 }
 
+/** The turn guidance for a later channel's tab, from its capabilities. */
 export function buildMessagingTurnGuidance(
   channel: Exclude<MessagingChannelId, 'slack'>,
 ): string {
@@ -81,11 +96,17 @@ export function buildMessagingTurnGuidance(
 }
 
 export interface MessagingTurnGuidanceDeps {
+  /** The channel whose conversations tab this is, or null. */
   channelOf(
     worktreeId: string,
     chatId: string,
   ): Promise<MessagingChannelId | null>;
+  /**
+   * Whether this computer serves the channel (`messagingChannelEnabled`); a
+   * synchronous in-memory read.
+   */
   flagEnabled(channel: MessagingChannelId): boolean;
+  /** Slack's own guidance, as it shipped, for the Orchestrator or a Bot. */
   slack(
     projectId: string,
     worktreeId: string,
@@ -95,11 +116,21 @@ export interface MessagingTurnGuidanceDeps {
 
 const DEFAULT_DEPS: MessagingTurnGuidanceDeps = {
   channelOf: conversationsChannelOf,
+  // The person's listening preference is deliberately not checked: a turn
+  // queued just before they turn it off still gets the guidance.
   flagEnabled: messagingChannelEnabled,
   slack: (projectId, worktreeId, chatId) =>
     slackTurnGuidanceFor(projectId, worktreeId, chatId),
 };
 
+/**
+ * The guidance for a Bot turn in a messaging channel's tab, or null: Slack's
+ * own for a Slack tab (unchanged), in the Orchestrator's or a custom Bot's
+ * own Slack conversation (CAN-9804), the capability-built text for any other
+ * channel's tab in the Orchestrator while this computer serves that channel.
+ * Fail-open: a read failure logs a warning and leaves the guidance out,
+ * never failing the turn.
+ */
 export async function messagingTurnGuidanceFor(
   projectId: string,
   worktreeId: string,
@@ -107,8 +138,12 @@ export async function messagingTurnGuidanceFor(
   deps: MessagingTurnGuidanceDeps = DEFAULT_DEPS,
 ): Promise<string | null> {
   try {
+    // With every channel off no tab can be a channel's, so the turn
+    // reads nothing, as it did before any channel (Slack's guidance checks
+    // its flag first too).
     if (!MESSAGING_CHANNEL_IDS.some((each) => deps.flagEnabled(each)))
       return null;
+    // Only Slack reaches a custom Bot's home.
     if (projectId !== APP_ADVISOR_PROJECT_ID)
       return await deps.slack(projectId, worktreeId, chatId);
     const channel = await deps.channelOf(worktreeId, chatId);

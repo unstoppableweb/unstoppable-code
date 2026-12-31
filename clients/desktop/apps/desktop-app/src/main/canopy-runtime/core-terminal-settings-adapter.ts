@@ -20,13 +20,24 @@ import type { TerminalPreset } from '@canopy/desktop-shared/types';
 import { isTerminalPresetImageDataUrl } from '@canopy/desktop-shared/lib/terminal-preset-images';
 import type { DomainPreferencesData } from '@canopy/desktop-shared/node/preferences/client-local-preferences';
 
+/**
+ * Prefix for terminal preset image artifact IDs (matches
+ * `@canopy/core-runtime/node/terminal/preset-images`, kept inline here so the
+ * main bundle does not pull in an additional module).
+ */
 export const TERMINAL_PRESET_IMAGE_ARTIFACT_PREFIX =
   'terminal-preset-image:sha256:';
 
+/** Stable content-addressed ID for a preset image data URL. */
 export function terminalPresetImageArtifactId(dataUrl: string): string {
   return `${TERMINAL_PRESET_IMAGE_ARTIFACT_PREFIX}${createHash('sha256').update(dataUrl, 'utf8').digest('hex')}`;
 }
 
+/**
+ * The preference reads and writes the store needs; defaults to Electron main's
+ * store. Domain keys only: terminal settings never touch the client-local
+ * document (CAN-4472).
+ */
 export interface DesktopTerminalSettingsPreferences {
   readAuthority(): Promise<{
     preferences: DomainPreferencesData;

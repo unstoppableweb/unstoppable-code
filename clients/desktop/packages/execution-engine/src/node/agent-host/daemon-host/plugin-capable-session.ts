@@ -1,11 +1,8 @@
 import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import { PLUGIN_CAPABLE_SESSION_MAX_PLUGINS } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
 import { load, Schema, type State } from 'js-yaml';
-import { claudeCollectionChildren } from '../../plugins/claude-mod-admission';
-import { CLAUDE_SHELL_LINE } from './claude-skill-shell';
 import {
   pluginFreeSession,
   type PluginFreeCanopyRoute,
@@ -13,19 +10,59 @@ import {
   type PluginFreeSdkOptions,
   type PluginFreeSdkSettings,
 } from './plugin-free-session';
-import {
-  claudeTurnMcpServers,
-  type ClaudeTurnMcpServer,
-  type TurnMcpServers,
-} from './turn-mcp-servers';
 
-export { PLUGIN_CAPABLE_SESSION_MAX_PLUGINS };
+/*
+ * The plugin-capable isolation variant for the daemon's long-lived Claude
+ * sessions (CAN-9909 L3). It is the plugin-free isolation with one change:
+ * the SDK attempt gets an explicit plugin list the daemon validated, instead
+ * of none. Every other field (env allowlist, no setting sources, strict MCP
+ * config with only the daemon-minted Canopy route, narrowed settings, no
+ * plugin dirs, no auto-memory) is taken from `pluginFreeSession` unchanged,
+ * so nothing here can widen what a plugin-free turn gets.
+ *
+ * A plugin is admitted only when it is a directory under one of the
+ * daemon's plugin roots (after resolving symlinks), carries a plain
+ * `.claude-plugin/plugin.json` with metadata keys only, and ships nothing
+ * that runs outside the tool permission check. Its top level holds only
+ * the manifest, the markdown component directories (commands, agents,
+ * skills, output styles) and README, LICENSE, LICENCE or CHANGELOG files,
+ * so hooks, MCP or LSP servers, settings and any component type added
+ * later are refused. No entry anywhere in it is a symlink, and every
+ * component markdown file is read. Its frontmatter is parsed as YAML (no
+ * anchors, aliases or tags) and its decoded keys must all be on its
+ * component type's short allowlist, so tool grants, hooks, MCP servers, a
+ * permission mode, a shell and any key added later are refused. Because
+ * the CLI's YAML parser can read a block differently (it quotes and
+ * reparses a block it rejects), the block's lines are checked too,
+ * independent of any parser: every column-0 line that is not blank or a
+ * `#` comment must be a plain `key:` on the same allowlist, and the root
+ * may not be indented or start with a tab. Any parser can only create a
+ * top-level key from a column-0 line, so a key the CLI could read is on
+ * the allowlist even where the parsers disagree. A quoted or escaped key
+ * at column 0 is refused for the same reason. A block holding `---`
+ * anywhere is refused, since the CLI ends frontmatter at the first `---`,
+ * even mid-line. A file that runs a shell line when it expands (`!` +
+ * backtick, a ```! block, or a marker argument substitution could
+ * complete, such as `!$ARGUMENTS` or two adjacent placeholders) is
+ * refused too, and the session's CLI runs with skill shell execution off.
+ * What loads is plain prompt text; every tool call still goes through the
+ * session's approval and fail-closed checks.
+ *
+ * The check runs when a session is prepared; the CLI reads the files when
+ * it loads them. That is safe only while the plugin roots are written by
+ * the daemon alone (never by the user or a turn), which whoever composes
+ * the roots must keep true.
+ */
+
+/** How many plugins one session may load. */
+export const PLUGIN_CAPABLE_SESSION_MAX_PLUGINS = 16;
 
 const MAX_PATH_LENGTH = 4096;
 const MAX_MANIFEST_BYTES = 64 * 1024;
 const PLUGIN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ENTRY_KEYS = ['id', 'path'];
 
+/** Manifest keys that only describe the plugin. Anything else is refused. */
 const MANIFEST_METADATA_KEYS = new Set([
   'name',
   'version',
@@ -35,70 +72,31 @@ const MANIFEST_METADATA_KEYS = new Set([
   'repository',
   'license',
   'keywords',
-  'displayName',
-  '$schema',
 ]);
 
 const MANIFEST_DIR = '.claude-plugin';
-const MANIFEST_DIR_FILES: ReadonlySet<string> = new Set([
-  'plugin.json',
-  'marketplace.json',
-  'canopy-display.json',
-]);
-const PICTURE_FILE = /\.(?:png|jpe?g|gif|webp|svg|ico)$/i;
+/** The only file the manifest directory may hold. */
+const MANIFEST_FILE = 'plugin.json';
+/** Top-level files a plugin may ship: documentation only. */
 const DOC_FILE = /^(readme|license|licence|changelog)(\.[a-z0-9]+)?$/i;
-const INDEX_FILE = 'index.md';
-const NEVER_LOADED_FILES: ReadonlySet<string> = new Set([
-  '.editorconfig',
-  '.gitattributes',
-  '.gitignore',
-  'package-lock.json',
-  'package.json',
-  'pyproject.toml',
-  'requirements.txt',
-  'tsconfig.json',
-  'uv.lock',
-]);
-const SERVER_CODE_FILE = /\.(?:[cm]?js|[cm]?ts|py)$/i;
-const NEVER_LOADED_DIRS: ReadonlySet<string> = new Set([
-  '.codex-plugin',
-  '.in_use',
-  'assets',
-  'dist',
-  'docs',
-  'examples',
-  'lib',
-  'mcp',
-  'mcp-server',
-  'mcp-servers',
-  'references',
-  'scripts',
-  'server',
-  'servers',
-  'src',
-  'tests',
-]);
-const MCP_PART = 'an MCP server';
-const LSP_PART = 'a language server';
-const SETTINGS_PART = 'its own Claude settings';
-const REFUSED_PARTS: ReadonlyMap<string, string> = new Map([
-  ['hooks', 'hooks'],
-  ['.mcp.json', MCP_PART],
-  ['mcpservers', MCP_PART],
-  ['.lsp.json', LSP_PART],
-  ['lspservers', LSP_PART],
-  ['settings.json', SETTINGS_PART],
-  ['settings', SETTINGS_PART],
-  ['monitors', 'monitors that run in the background'],
-  ['bin', 'programs of its own'],
-  ['node_modules', 'installed packages'],
-]);
 
+/** Bounds on the walk of one plugin's component directories. */
 const MAX_COMPONENT_ENTRIES = 2048;
 const MAX_COMPONENT_DEPTH = 8;
 const MAX_MARKDOWN_BYTES = 256 * 1024;
-const MAX_INDEX_BYTES = MAX_MARKDOWN_BYTES;
 
+/**
+ * The only directories a plugin's top level may hold, besides its manifest:
+ * the component types whose files are plain markdown, each checked below.
+ * Anything else (hooks, `.mcp.json`, `.lsp.json`, `settings.json`, or a
+ * component type the CLI adds later) is refused.
+ *
+ * The frontmatter keys each component type may declare: description and
+ * invocation metadata only (plus an agent's tool list, which only narrows
+ * what it may ask for). Everything else is refused, including
+ * `allowed-tools`, `hooks`, `mcpServers`, `permissionMode`, `shell`,
+ * `context`, `agent`, a `<<` merge key and any key the CLI adds later.
+ */
 const INVOCATION_KEYS = [
   'name',
   'description',
@@ -108,151 +106,73 @@ const INVOCATION_KEYS = [
   'user-invocable',
   'when_to_use',
 ];
-const SKILL_KEYS = [
-  ...INVOCATION_KEYS,
-  'license',
-  'allowed-tools',
-  'disallowed-tools',
-  'tools',
-  'effort',
-  'version',
-  'metadata',
-  'author',
-];
-const ONLY_LOADED_SKILL_FILE = /^skill\.md$/i;
-const SKILL_FILE_KEYS: ReadonlySet<string> = new Set([
-  ...SKILL_KEYS,
-  'reference',
-  'rfc',
-]);
-const PLUGIN_AGENT_KEYS_CLAUDE_IGNORES = ['permissionMode'];
 const FRONTMATTER_KEYS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ['commands', new Set(SKILL_KEYS)],
-  ['skills', SKILL_FILE_KEYS],
-  [
-    'agents',
-    new Set([
-      ...INVOCATION_KEYS,
-      'tools',
-      'color',
-      'effort',
-      'maxTurns',
-      'version',
-      ...PLUGIN_AGENT_KEYS_CLAUDE_IGNORES,
-      'skills',
-    ]),
-  ],
+  ['commands', new Set(INVOCATION_KEYS)],
+  ['skills', new Set(INVOCATION_KEYS)],
+  ['agents', new Set([...INVOCATION_KEYS, 'tools', 'color'])],
   [
     'output-styles',
     new Set(['name', 'description', 'keep-coding-instructions']),
   ],
 ]);
+/**
+ * Shell the CLI runs while it expands a command or skill, including a
+ * marker that argument substitution could complete: `!` or a backtick just
+ * before a `$` placeholder (`!$ARGUMENTS`, ``` ``$1 ```), a backtick just
+ * after one (`` $1`id` `` with `!` as the argument), or two adjacent
+ * placeholders (`$1$2` with `!` and `` `id` ``). This also refuses inline
+ * code such as `` `$HOME` ``, which fails closed. A lone placeholder whose
+ * argument is a whole marker cannot be refused statically; skill shell
+ * execution is off for that.
+ */
+const SHELL_INJECTION = /!`|```!|[!`]\$|\$[\w[\]{}]*`|\$[\w[\]{}]+\$/;
+/**
+ * A YAML schema with no types: an explicit tag (`!!str`, `!x`) is an
+ * unknown tag, a `<<` key is a plain key, and scalars stay strings.
+ */
 const NO_TYPES = new Schema({ explicit: [] });
-const FRONTMATTER_UNSAFE =
-  "the header of one of its files can't be read safely";
-const CONTAINS_LINK = 'it contains a link';
-const TOO_MANY_FILES = 'it has too many files';
-const TOO_DEEP = 'its folders are nested too deep';
-const FILE_TOO_LARGE = 'one of its files is too large';
-const FILE_UNREADABLE = "one of its files can't be read";
-const RUNS_SHELL = 'one of its files runs shell commands when it opens';
+const FRONTMATTER_KEYS_REFUSED =
+  'a plugin component declares frontmatter outside the allowed set';
+const FRONTMATTER_UNSAFE = 'a plugin component has unsafe frontmatter';
 
-const SKILL_HEADER_REFUSED = new Set(['hooks', 'mcpservers', 'permissionmode']);
-const SEQUENCE_ITEM_LINE = /^-(?:[ \t]|$)/;
-
-const HEADER_NAME = /^name:[ \t]+(["']?)(.+?)\1[ \t]*$/m;
-
-async function namesIn(
-  folder: string,
-  own: (file: string) => string | undefined,
-): Promise<string[]> {
-  const entries = await readdir(folder, {
-    recursive: true,
-    withFileTypes: true,
-  }).catch((error: unknown) => {
-    if (isMissing(error)) return [];
-    throw error;
-  });
-  const names: string[] = [];
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const file = join(entry.parentPath, entry.name);
-    const name = own(relative(folder, file).split(sep).join('/'));
-    if (name === undefined) continue;
-    const header = frontmatterOf(await readFile(file, 'utf8'));
-    const given = header && HEADER_NAME.exec(header)?.[2];
-    names.push(name, ...(given ? [given] : []));
-  }
-  return names;
-}
-
-export async function pluginSkillNames(folder: string): Promise<string[]> {
-  const manifest: unknown = JSON.parse(
-    await readFile(join(folder, MANIFEST_DIR, 'plugin.json'), 'utf8'),
-  );
-  const plugin = isRecord(manifest) ? manifest.name : undefined;
-  if (typeof plugin !== 'string') return [];
-  const names = await Promise.all([
-    namesIn(
-      join(folder, 'skills'),
-      (file) => /^([^/]+)\/SKILL\.md$/i.exec(file)?.[1],
-    ),
-    namesIn(join(folder, 'commands'), (file) =>
-      /^(.+)\.md$/i.exec(file)?.[1]?.split('/').join(':'),
-    ),
-  ]);
-  return [...new Set(names.flat())].map((name) => `${plugin}:${name}`);
-}
-
+/** Why a plugin list was refused; the message names no path. */
 export class PluginCapableListRefusedError extends Error {
-  constructor(
-    readonly reason: string,
-    readonly pluginId?: string,
-    readonly skill?: string,
-  ) {
+  constructor(readonly reason: string) {
     super(`The plugin list was refused: ${reason}.`);
     this.name = 'PluginCapableListRefusedError';
   }
 }
 
+/** One plugin as the SDK receives it. */
 export interface PluginCapableSdkPlugin {
   readonly type: 'local';
   readonly path: string;
 }
 
-export type PluginListUser = 'person' | 'chat' | 'delegate';
-
+/** A plugin list `validatePluginCapableList` admitted. */
 export interface ValidatedPluginCapableList {
+  /** Each plugin's id and resolved directory, in the order given. */
   readonly plugins: readonly {
     readonly id: string;
     readonly path: string;
   }[];
+  /** Identifies the list: equal digests load the same plugins. */
   readonly digest: string;
 }
 
+/** The fields the plugin-capable isolation rebuilds for every SDK attempt. */
 export type PluginCapableIsolatedSdkOptions = Omit<
   PluginFreeIsolatedSdkOptions,
-  'plugins' | 'settings' | 'mcpServers'
+  'plugins' | 'settings'
 > & {
   readonly plugins: PluginCapableSdkPlugin[];
-  readonly mcpServers: Record<
-    string,
-    PluginFreeIsolatedSdkOptions['mcpServers'][string] | ClaudeTurnMcpServer
-  >;
+  /** The plugin-free settings, with skill and command shell lines off. */
   readonly settings: PluginFreeSdkSettings & {
     readonly disableSkillShellExecution: true;
   };
 };
 
-export interface ClaudeTurnIsolation {
-  readonly tools: {
-    isolateSdkOptions(
-      options: PluginFreeSdkOptions,
-      canopy: PluginFreeCanopyRoute | undefined,
-    ): PluginFreeIsolatedSdkOptions | PluginCapableIsolatedSdkOptions;
-  };
-}
-
+/** Isolation contract for a plugin-capable Claude session. */
 export interface PluginCapableSessionIsolation {
   readonly plugins: ValidatedPluginCapableList;
   readonly tools: {
@@ -263,6 +183,7 @@ export interface PluginCapableSessionIsolation {
   };
 }
 
+/** Only lists this module validated are ever loaded. */
 const admitted = new WeakSet<ValidatedPluginCapableList>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -279,38 +200,29 @@ function hasExactKeys(
   return own.length === keys.length && own.every((key, i) => key === keys[i]);
 }
 
+/** True when `child` is strictly below `root` (both resolved). */
 function within(root: string, child: string): boolean {
   const rel = relative(root, child);
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
 }
 
+/**
+ * Runs a filesystem read, turning any error (a race, a permission change)
+ * into a refusal that names no path.
+ */
 function refusedOnError<T>(read: Promise<T>, reason: string): Promise<T> {
   return read.catch(() => {
     throw new PluginCapableListRefusedError(reason);
   });
 }
 
-function isMissing(error: unknown): boolean {
-  return Reflect.get(Object(error), 'code') === 'ENOENT';
-}
-
-async function resolvedRoots(
-  roots: readonly string[],
-  emptyList: boolean,
-): Promise<string[]> {
+async function resolvedRoots(roots: readonly string[]): Promise<string[]> {
   if (roots.length === 0) throw new PluginCapableListRefusedError('no roots');
   const resolved: string[] = [];
   for (const root of roots) {
     if (typeof root !== 'string' || !isAbsolute(root) || root.includes('\0'))
       throw new PluginCapableListRefusedError('a root is not absolute');
-    const real = await refusedOnError(
-      realpath(root).catch((error: unknown) => {
-        if (emptyList && isMissing(error)) return null;
-        throw error;
-      }),
-      'a root is unreadable',
-    );
-    if (real === null) continue;
+    const real = await refusedOnError(realpath(root), 'a root is unreadable');
     const info = await refusedOnError(stat(real), 'a root is unreadable');
     if (!info.isDirectory())
       throw new PluginCapableListRefusedError('a root is not a directory');
@@ -319,61 +231,10 @@ async function resolvedRoots(
   return resolved;
 }
 
-async function checkManifest(
-  dir: string,
-  usedBy: PluginListUser,
-): Promise<void> {
-  if (usedBy === 'person') return checkPersonsPluginStartsNoServer(dir);
-  await checkManifestFile(dir);
-  await checkEntries(dir, usedBy);
-}
-
-const startsServer = (name: string): boolean =>
-  REFUSED_PARTS.get(name.toLowerCase()) === MCP_PART;
-
-async function checkPersonsPluginStartsNoServer(dir: string): Promise<void> {
-  const unreadable = 'a plugin is unreadable';
-  const children = claudeCollectionChildren(dir);
-  const childDirs = (children ?? []).map((child) => join(dir, child));
-  const loadedDirs = new Set([dir, ...childDirs]);
-  const entries = await refusedOnError(
-    readdir(dir, { recursive: true, withFileTypes: true }),
-    unreadable,
-  );
-  for (const entry of entries) {
-    if (entry.isSymbolicLink())
-      throw new PluginCapableListRefusedError(CONTAINS_LINK);
-    if (
-      (!entry.isFile() && !entry.isDirectory()) ||
-      (loadedDirs.has(entry.parentPath) && startsServer(entry.name))
-    )
-      throw new PluginCapableListRefusedError(containsPart(entry.name));
-  }
-  if (!children) throw new PluginCapableListRefusedError(unreadable);
-  const manifest = join(dir, MANIFEST_DIR, 'plugin.json');
-  const manifestDirs = (await refusedOnError(isAbsent(manifest), unreadable))
-    ? childDirs
-    : [dir, ...childDirs];
-  for (const each of manifestDirs)
-    await checkManifestFile(each, (key) => !startsServer(key));
-}
-
-async function isAbsent(path: string): Promise<boolean> {
-  try {
-    await lstat(path);
-    return false;
-  } catch (error) {
-    if (isMissing(error)) return true;
-    throw error;
-  }
-}
-
-async function checkManifestFile(
-  dir: string,
-  maySet: (key: string) => boolean = (key) => MANIFEST_METADATA_KEYS.has(key),
-): Promise<void> {
+async function checkManifest(dir: string): Promise<void> {
   const manifestDir = join(dir, '.claude-plugin');
   const manifest = join(manifestDir, 'plugin.json');
+  // Both must be the plugin's own: a symlink could point anywhere.
   const dirInfo = await lstat(manifestDir).catch(() => null);
   const info = await lstat(manifest).catch(() => null);
   if (!dirInfo?.isDirectory() || !info?.isFile())
@@ -391,174 +252,45 @@ async function checkManifestFile(
       'a plugin manifest is not an object',
     );
   for (const key of Object.keys(parsed))
-    if (!maySet(key))
-      throw new PluginCapableListRefusedError(setsKey('its plugin.json', key));
-}
-
-const SHOWN_NAME = /^[\w.-]{1,40}$/;
-const ONE_FILE = 'one of its files';
-const NOT_CHECKED = "which this app can't check";
-
-function containsPart(name: string): string {
-  const part = REFUSED_PARTS.get(name.toLowerCase());
-  if (part !== undefined) return `it contains ${part}`;
-  return SHOWN_NAME.test(name)
-    ? `it contains "${name}", ${NOT_CHECKED}`
-    : `it contains a file or folder ${NOT_CHECKED}`;
-}
-
-function setsKey(where: string, key: string): string {
-  const part = REFUSED_PARTS.get(key.toLowerCase());
-  if (part !== undefined) return `it contains ${part}`;
-  return SHOWN_NAME.test(key)
-    ? `${where} sets "${key}", ${NOT_CHECKED}`
-    : `${where} has a setting ${NOT_CHECKED}`;
-}
-
-function checkSkillHeader(block: string): void {
-  const keys = new Set<string>();
-  let first = true;
-  for (const raw of block.split('\n')) {
-    const line = raw.replace(/\r+$/, '');
-    if (line.startsWith('\t'))
-      throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
-    if (/^ *(#|$)/.test(line)) continue;
-    const nested = line.startsWith(' ') || SEQUENCE_ITEM_LINE.test(line);
-    if (nested && first)
-      throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
-    first = false;
-    if (nested) continue;
-    const key = ROOT_KEY_LINE.exec(line)?.[1];
-    if (key === undefined)
-      throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
-    if (SKILL_HEADER_REFUSED.has(key.toLowerCase().replace(/[^a-z0-9]/g, '')))
+    if (!MANIFEST_METADATA_KEYS.has(key))
       throw new PluginCapableListRefusedError(
-        'it sets up hooks, servers or a permission mode',
+        'a plugin manifest declares components outside the allowed set',
       );
-    keys.add(key);
-  }
-  const parsed = skillHeaderKeys(block);
-  if (parsed.length !== keys.size || parsed.some((key) => !keys.has(key)))
-    throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
+  await checkEntries(dir);
 }
 
-function skillHeaderKeys(block: string): string[] {
-  try {
-    return frontmatterKeys(block);
-  } catch {
-    return frontmatterKeys(quotedAsClaudeRetries(block));
-  }
-}
+const SHIPS_CODE = 'a plugin ships hooks, servers or settings';
 
-function pluginHeaderKeys(block: string): string[] {
-  try {
-    return frontmatterKeys(block);
-  } catch {
-    return frontmatterKeys(quotedAsClaudeRetries(block, /^[&*!]/));
-  }
-}
-
-function quotedAsClaudeRetries(block: string, never = /(?!)/): string {
-  return block
-    .split(/\r?\n/)
-    .map((line) => {
-      const [, key, value] = ROOT_VALUE_LINE.exec(line) ?? [];
-      return key === undefined ||
-        value === undefined ||
-        never.test(value) ||
-        /^[|>]|^(["']).*\1$/.test(value.trimEnd())
-        ? line
-        : `${key}: ${JSON.stringify(value.trimEnd())}`;
-    })
-    .join('\n');
-}
-
-async function checkSkillFile(path: string, size: number): Promise<void> {
-  if (size > MAX_MARKDOWN_BYTES)
-    throw new PluginCapableListRefusedError(FILE_TOO_LARGE);
-  const text = await refusedOnError(readFile(path, 'utf8'), FILE_UNREADABLE);
-  const block = frontmatterOf(text);
-  if (block !== undefined) checkSkillHeader(block);
-  if (CLAUDE_SHELL_LINE.test(text))
-    throw new PluginCapableListRefusedError(
-      'it runs shell commands when it opens',
-    );
-}
-
-async function checkSkillCopy(dir: string): Promise<void> {
-  await checkManifestFile(dir);
-  const unreadable = 'a plugin is unreadable';
-  const top = await refusedOnError(
-    readdir(dir, { withFileTypes: true }),
-    unreadable,
-  );
-  const other = top.find(
-    (entry) =>
-      !entry.isDirectory() ||
-      (entry.name !== MANIFEST_DIR && entry.name !== 'skills'),
-  );
-  if (other) throw new PluginCapableListRefusedError(containsPart(other.name));
-  let files = 0;
-  const walk = async (path: string, depth: number): Promise<void> => {
-    if (depth > MAX_COMPONENT_DEPTH)
-      throw new PluginCapableListRefusedError(TOO_DEEP);
-    for (const entry of await refusedOnError(
-      readdir(path, { withFileTypes: true }),
-      unreadable,
-    )) {
-      const child = join(path, entry.name);
-      const info = await refusedOnError(lstat(child), unreadable);
-      if (info.isDirectory()) {
-        await walk(child, depth + 1);
-        continue;
-      }
-      if (!info.isFile())
-        throw new PluginCapableListRefusedError(CONTAINS_LINK);
-      files += 1;
-      if (files > MAX_COMPONENT_ENTRIES)
-        throw new PluginCapableListRefusedError(TOO_MANY_FILES);
-      if (depth === 2 && ONLY_LOADED_SKILL_FILE.test(entry.name))
-        await checkSkillFile(child, info.size);
-    }
-  };
-  for (const entry of await refusedOnError(
-    readdir(join(dir, 'skills'), { withFileTypes: true }),
-    unreadable,
-  )) {
-    if (!entry.isDirectory())
-      throw new PluginCapableListRefusedError(containsPart(entry.name));
-    files = 0;
-    await walk(join(dir, 'skills', entry.name), 2).catch((error: unknown) => {
-      throw error instanceof PluginCapableListRefusedError
-        ? new PluginCapableListRefusedError(error.reason, undefined, entry.name)
-        : error;
-    });
-  }
-}
-
-async function namingPlugin(id: string, check: Promise<void>): Promise<void> {
-  try {
-    await check;
-  } catch (error) {
-    throw error instanceof PluginCapableListRefusedError
-      ? new PluginCapableListRefusedError(error.reason, id, error.skill)
-      : error;
-  }
-}
-
+/** A frontmatter fence line, read loosely: trailing spaces, CR, NBSP. */
 const FENCE = /^---\s*$/;
-const PLAIN_FENCE = /^---[ \t]*$/;
+/**
+ * The CLI's own split, `/^---\s*\n([\s\S]*?)---\s*\n?/`, ends the block at
+ * the first `---` anywhere after the opener, even mid-line. A block holding
+ * `---` would be cut shorter there than here, so the CLI could parse (or
+ * quote-and-reparse) text this check never saw.
+ */
 const FENCE_MARK = '---';
+/**
+ * A column-0 frontmatter line that starts a top-level key: the union of
+ * the CLI's quote-and-retry key patterns. A quoted key does not match.
+ */
 const ROOT_KEY_LINE = /^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:[ \t]|$)/;
-const ROOT_VALUE_LINE = /^([A-Za-z0-9_][A-Za-z0-9_.-]*):[ \t]+(\S.*)$/;
-const HIDDEN_BREAK = /\r(?!\n)|(?![\t\n\r])\p{Cc}|[\u2028\u2029\uFEFF]/u;
 
+/**
+ * Checks a frontmatter block line by line, independent of any YAML
+ * parser. Each parser, including the CLI's retry of a block its parser
+ * rejects, can create a top-level key only from a column-0 line, so every
+ * such line that is not blank or a `#` comment must be an allowed plain
+ * `key:`. An indented first line (an indented root mapping) and any line
+ * that starts with a tab (which the CLI's retry widens) are refused.
+ */
 function checkRootLines(block: string, allowedKeys: ReadonlySet<string>): void {
   let first = true;
   for (const raw of block.split('\n')) {
     const line = raw.replace(/\r+$/, '');
     if (line.startsWith('\t'))
       throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
+    // Only spaces indent YAML: a line led by NBSP is content, not blank.
     if (/^ *(#|$)/.test(line)) continue;
     const indented = line.startsWith(' ');
     if (indented && first)
@@ -569,38 +301,37 @@ function checkRootLines(block: string, allowedKeys: ReadonlySet<string>): void {
     if (key === undefined)
       throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
     if (!allowedKeys.has(key))
-      throw new PluginCapableListRefusedError(setsKey(ONE_FILE, key));
+      throw new PluginCapableListRefusedError(FRONTMATTER_KEYS_REFUSED);
   }
 }
 
+/**
+ * The frontmatter block of a markdown file, or undefined when it has none.
+ * The opener is read more loosely than any CLI would (a BOM, blank lines
+ * and any trailing whitespace), so a file the CLI reads as frontmatter is
+ * never read here as plain text. An unterminated block is refused, and so
+ * is a block holding `---` anywhere: then the CLI's block and this one
+ * are always the same text.
+ */
 function frontmatterOf(text: string): string | undefined {
   const lines = text
     .replace(/^\uFEFF/, '')
     .trimStart()
     .split('\n');
-  const opening = lines[0] ?? '';
-  if (!FENCE.test(opening)) {
-    if (opening.startsWith(FENCE_MARK) && HIDDEN_BREAK.test(`${opening}\n`))
-      throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
-    return undefined;
-  }
+  if (!FENCE.test(lines[0] ?? '')) return undefined;
   const end = lines.findIndex((line, i) => i > 0 && FENCE.test(line));
-  const closing = lines[end] ?? '';
-  const second = end === 1 && lines.slice(2).some((line) => FENCE.test(line));
-  if (
-    end === -1 ||
-    second ||
-    !PLAIN_FENCE.test(
-      opening.endsWith('\r') ? closing.replace(/\r$/, '') : closing,
-    )
-  )
-    throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
+  if (end === -1) throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
   const block = lines.slice(1, end).join('\n');
-  if (block.includes(FENCE_MARK) || HIDDEN_BREAK.test(`${block}\n`))
+  if (block.includes(FENCE_MARK))
     throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
   return block;
 }
 
+/**
+ * The decoded top-level keys of a frontmatter block. Parsed as one YAML
+ * document with no types; a parse error, a duplicate key, an anchor, an
+ * alias, a tag, or a root that is not a mapping is refused.
+ */
 function frontmatterKeys(block: string): string[] {
   let marked = false;
   let nodes = 0;
@@ -609,6 +340,7 @@ function frontmatterKeys(block: string): string[] {
     nodes += 1;
     const anchor: unknown = Reflect.get(state, 'anchor');
     const tag: unknown = Reflect.get(state, 'tag');
+    // An untagged node closes with no tag, or `?` for a plain scalar.
     if (
       (anchor !== null && anchor !== undefined) ||
       (tag !== null && tag !== '?')
@@ -622,6 +354,7 @@ function frontmatterKeys(block: string): string[] {
     throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
   }
   if (parsed === undefined || parsed === null) return [];
+  // No close event for a parsed document: the parser changed, so refuse.
   if (marked || nodes === 0 || !isRecord(parsed))
     throw new PluginCapableListRefusedError(FRONTMATTER_UNSAFE);
   return Object.keys(parsed);
@@ -630,126 +363,106 @@ function frontmatterKeys(block: string): string[] {
 async function checkMarkdown(
   path: string,
   size: number,
-  allowedKeys: ReadonlySet<string> | undefined,
-  usedBy: PluginListUser,
+  allowedKeys: ReadonlySet<string>,
 ): Promise<void> {
   if (size > MAX_MARKDOWN_BYTES)
-    throw new PluginCapableListRefusedError(FILE_TOO_LARGE);
-  const text = await refusedOnError(readFile(path, 'utf8'), FILE_UNREADABLE);
-  const block = allowedKeys && frontmatterOf(text);
-  if (allowedKeys && block !== undefined) {
-    const refused = pluginHeaderKeys(block).find(
-      (key) => !allowedKeys.has(key),
-    );
-    if (refused !== undefined)
-      throw new PluginCapableListRefusedError(setsKey(ONE_FILE, refused));
+    throw new PluginCapableListRefusedError('a plugin component is too large');
+  const text = await readFile(path, 'utf8').catch(() => {
+    throw new PluginCapableListRefusedError('a plugin component is unreadable');
+  });
+  const block = frontmatterOf(text);
+  if (block !== undefined) {
+    if (frontmatterKeys(block).some((key) => !allowedKeys.has(key)))
+      throw new PluginCapableListRefusedError(FRONTMATTER_KEYS_REFUSED);
     checkRootLines(block, allowedKeys);
   }
-  if (usedBy !== 'chat' && CLAUDE_SHELL_LINE.test(text))
-    throw new PluginCapableListRefusedError(RUNS_SHELL);
+  if (SHELL_INJECTION.test(text))
+    throw new PluginCapableListRefusedError(
+      'a plugin component runs shell commands',
+    );
 }
 
-async function checkEntries(
-  dir: string,
-  usedBy: PluginListUser,
-): Promise<void> {
+/**
+ * Admits the plugin's top level against the allowlist, then walks every
+ * component directory: no symlinks, bounded size and depth, and every
+ * markdown file checked.
+ */
+async function checkEntries(dir: string): Promise<void> {
   const top = await readdir(dir, { withFileTypes: true }).catch(() => {
     throw new PluginCapableListRefusedError('a plugin is unreadable');
   });
-  const components: [string, ReadonlySet<string> | undefined][] = [];
+  const components: [string, ReadonlySet<string>][] = [];
   for (const entry of top) {
     if (entry.isSymbolicLink())
-      throw new PluginCapableListRefusedError(CONTAINS_LINK);
+      throw new PluginCapableListRefusedError('a plugin ships a symlink');
     const keys = entry.isDirectory() && FRONTMATTER_KEYS.get(entry.name);
     if (keys) components.push([join(dir, entry.name), keys]);
-    else if (entry.isDirectory() && NEVER_LOADED_DIRS.has(entry.name))
-      components.push([join(dir, entry.name), undefined]);
-    else if (entry.isFile() && entry.name === INDEX_FILE) {
-      const info = await refusedOnError(
-        lstat(join(dir, entry.name)),
-        'a plugin is unreadable',
-      );
-      if (!info.isFile())
-        throw new PluginCapableListRefusedError(containsPart(entry.name));
-      if (info.size > MAX_INDEX_BYTES)
-        throw new PluginCapableListRefusedError(FILE_TOO_LARGE);
-    } else if (entry.isDirectory() && entry.name === MANIFEST_DIR) continue;
-    else if (
-      entry.isFile() &&
-      (DOC_FILE.test(entry.name) ||
-        PICTURE_FILE.test(entry.name) ||
-        SERVER_CODE_FILE.test(entry.name) ||
-        NEVER_LOADED_FILES.has(entry.name))
-    )
-      continue;
-    else throw new PluginCapableListRefusedError(containsPart(entry.name));
+    else if (entry.isDirectory() && entry.name === MANIFEST_DIR) continue;
+    else if (entry.isFile() && DOC_FILE.test(entry.name)) continue;
+    else throw new PluginCapableListRefusedError(SHIPS_CODE);
   }
+  // The manifest directory holds the manifest alone.
   for (const entry of await refusedOnError(
     readdir(join(dir, MANIFEST_DIR), { withFileTypes: true }),
     'a plugin is unreadable',
   ))
-    if (
-      !entry.isFile() ||
-      !(MANIFEST_DIR_FILES.has(entry.name) || PICTURE_FILE.test(entry.name))
-    )
-      throw new PluginCapableListRefusedError(containsPart(entry.name));
+    if (!entry.isFile() || entry.name !== MANIFEST_FILE)
+      throw new PluginCapableListRefusedError(SHIPS_CODE);
   let seen = 0;
   const walk = async (
     path: string,
     depth: number,
-    keys: ReadonlySet<string> | undefined,
+    keys: ReadonlySet<string>,
   ): Promise<void> => {
     if (depth > MAX_COMPONENT_DEPTH)
-      throw new PluginCapableListRefusedError(TOO_DEEP);
+      throw new PluginCapableListRefusedError('a plugin is nested too deep');
     const entries = await readdir(path, { withFileTypes: true }).catch(() => {
       throw new PluginCapableListRefusedError('a plugin is unreadable');
     });
     for (const entry of entries) {
       seen += 1;
       if (seen > MAX_COMPONENT_ENTRIES)
-        throw new PluginCapableListRefusedError(TOO_MANY_FILES);
+        throw new PluginCapableListRefusedError('a plugin has too many files');
       const child = join(path, entry.name);
+      // lstat, not the dirent alone: a symlink is never followed.
       const info = await refusedOnError(lstat(child), 'a plugin is unreadable');
       if (info.isSymbolicLink())
-        throw new PluginCapableListRefusedError(CONTAINS_LINK);
+        throw new PluginCapableListRefusedError('a plugin ships a symlink');
       if (info.isDirectory()) await walk(child, depth + 1, keys);
       else if (!info.isFile())
-        throw new PluginCapableListRefusedError(containsPart(entry.name));
-      else if (keys && /\.md$/i.test(entry.name))
-        await checkMarkdown(
-          child,
-          info.size,
-          keys === SKILL_FILE_KEYS && !ONLY_LOADED_SKILL_FILE.test(entry.name)
-            ? undefined
-            : keys,
-          usedBy,
-        );
+        throw new PluginCapableListRefusedError(SHIPS_CODE);
+      else if (/\.md$/i.test(entry.name))
+        await checkMarkdown(child, info.size, keys);
     }
   };
   for (const [component, keys] of components) {
+    // The component directory itself is the plugin's own, never a link.
     const info = await refusedOnError(
       lstat(component),
       'a plugin is unreadable',
     );
     if (info.isSymbolicLink() || !info.isDirectory())
-      throw new PluginCapableListRefusedError(CONTAINS_LINK);
+      throw new PluginCapableListRefusedError('a plugin ships a symlink');
     await walk(component, 1, keys);
   }
 }
 
+/**
+ * Admits a plugin list for a plugin-capable session, or throws
+ * `PluginCapableListRefusedError`. `entries` is untrusted: each must be
+ * exactly `{ id, path }`, with an absolute path whose resolved directory is
+ * inside one of `roots`. The admitted list carries the resolved paths, so a
+ * symlink swapped later never redirects the SDK outside the roots.
+ */
 export async function validatePluginCapableList(
   entries: unknown,
   roots: readonly string[],
-  skillRoots: readonly string[] = [],
-  usedBy: PluginListUser = 'delegate',
 ): Promise<ValidatedPluginCapableList> {
   if (!Array.isArray(entries))
     throw new PluginCapableListRefusedError('the list is not an array');
   if (entries.length > PLUGIN_CAPABLE_SESSION_MAX_PLUGINS)
     throw new PluginCapableListRefusedError('the list is too long');
-  const bases = await resolvedRoots(roots, entries.length === 0);
-  const skillBases =
-    skillRoots.length === 0 ? [] : await resolvedRoots(skillRoots, true);
+  const bases = await resolvedRoots(roots);
   const ids = new Set<string>();
   const paths = new Set<string>();
   const plugins: { readonly id: string; readonly path: string }[] = [];
@@ -781,12 +494,7 @@ export async function validatePluginCapableList(
     );
     if (!info.isDirectory())
       throw new PluginCapableListRefusedError('a plugin is not a directory');
-    await namingPlugin(
-      id,
-      skillBases.some((base) => within(base, real))
-        ? checkSkillCopy(real)
-        : checkManifest(real, usedBy),
-    );
+    await checkManifest(real);
     const key = hostOperatingSystem() === 'win32' ? real.toLowerCase() : real;
     if (ids.has(id) || paths.has(key))
       throw new PluginCapableListRefusedError('a plugin is listed twice');
@@ -805,13 +513,19 @@ export async function validatePluginCapableList(
   return list;
 }
 
+/**
+ * The isolation for a session that loads `plugins`, a list
+ * `validatePluginCapableList` admitted. The plugin-free isolation runs first
+ * and owns every field; only `plugins` is replaced, with a fresh copy of
+ * the admitted list, whatever the session's own options asked for, and
+ * `settings` gains `disableSkillShellExecution` (the validator already
+ * refuses shell lines; this keeps the CLI from running any it would see).
+ */
 export function createPluginCapableSession(
   plugins: ValidatedPluginCapableList,
-  mcp?: TurnMcpServers,
 ): PluginCapableSessionIsolation {
   if (!admitted.has(plugins))
     throw new PluginCapableListRefusedError('the list was not validated');
-  const mcpServers = mcp ? claudeTurnMcpServers(mcp) : {};
   return {
     plugins,
     tools: {
@@ -826,7 +540,6 @@ export function createPluginCapableSession(
             type: 'local' as const,
             path,
           })),
-          mcpServers: { ...mcpServers, ...isolated.mcpServers },
           settings: { ...isolated.settings, disableSkillShellExecution: true },
         };
       },

@@ -64,6 +64,15 @@ import {
 } from './daemon-mcp-curated-route';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/**
+ * Electron main's daemon route for Cowork (chat project) instructions,
+ * template sharing (Cloud + plugin pins + W5 manifest metadata), default
+ * Cowork workspace provisioning, and organization default Chats binding
+ * (CAN-9912 L6).
+ *
+ * Every operation runs on `core-daemon` as the launching desktop's proven
+ * peer across macOS, Linux, and Windows (`win32: true`).
+ */
 export const DAEMON_COWORK_CHAT_PROJECT_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -154,6 +163,11 @@ function mapCloudClientError(error: CanopyClientError): Error | null {
   return reconstructed;
 }
 
+/**
+ * The daemon context a Cowork operation runs under, or the typed refusal
+ * when core-daemon can't serve it: latched, platform off, unreachable, or
+ * serving another data root.
+ */
 async function coworkDaemonContext(): Promise<{
   authorityId: string;
   canonicalDataRoot: string;
@@ -173,6 +187,11 @@ async function coworkDaemonContext(): Promise<{
   return context;
 }
 
+/**
+ * CAN-9908: refuses a template or Blueprint install, with the same typed
+ * error its seed would get, before it creates any project when core-daemon
+ * can't seed it, so an install never strands an empty project.
+ */
 export async function requireCoworkTemplateInstallDaemon(): Promise<void> {
   await coworkDaemonContext();
 }
@@ -301,6 +320,10 @@ async function onAuthenticatedCloudDaemonSession<T>(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Instructions (chat-project:load-claude-md, chat-project:save-claude-md)
+// ---------------------------------------------------------------------------
+
 function mapInstructionsClientError(
   error: unknown,
   onChanged: (message: string) => Error,
@@ -358,6 +381,10 @@ export async function saveCoworkInstructionsInDaemon(
     return mapInstructionsClientError(error, onChanged);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Template sharing (chat-project:template-share-{get,publish,revoke})
+// ---------------------------------------------------------------------------
 
 function isPublicWorkspaceTemplateShareSnapshot(
   value: unknown,
@@ -665,6 +692,10 @@ export async function recordCoworkTemplateShareInDaemon(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Provisioning & Org Default (chat-project:list, ensure-org-default-cowork)
+// ---------------------------------------------------------------------------
+
 export interface DaemonCoworkProvisionOutcome {
   readonly item: CoworkSidebarItem;
   readonly scaffold: boolean;
@@ -696,6 +727,12 @@ export async function provisionCoworkWorkspaceInDaemon(
   }
 }
 
+/**
+ * CAN-9908: seeds a Cowork workspace from a template or Blueprint, or
+ * completes a template install, as one daemon commit
+ * (`core.workspace.cowork.templateInstall.apply`). No in-process fallback:
+ * Electron main writes no W5 record or instructions file for it.
+ */
 export async function applyCoworkTemplateInstallInDaemon(
   params: CoreCoworkTemplateInstallApplyParams,
 ): Promise<CoworkSidebarItem> {

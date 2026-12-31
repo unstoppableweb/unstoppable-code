@@ -5,6 +5,7 @@ const DOWNLOAD_PREFIX = '/browser-lab/download/';
 const LARGE_ETAG = '"browser-lab-large-1"';
 const INTERRUPTED_ETAG = '"browser-lab-interrupted-1"';
 const LAST_MODIFIED = 'Wed, 01 Oct 2025 00:00:00 GMT';
+/** How long a resetting stream waits after its last byte before the reset. */
 const RESET_DELAY_MS = 1_500;
 const LARGE_SEED = 'Browser Lab large download synthetic bytes';
 const INTERRUPTED_SEED = 'Browser Lab interrupted download synthetic bytes';
@@ -375,6 +376,9 @@ function streamSynthetic(context, kit, variant, limits, options) {
     interrupt && status === 200 ? limits.downloadInterruptAfterBytes : end;
   const sendChunk = () => {
     if (closed || context.response.destroyed) return;
+    // A stalled stream trickles one byte a tick past `stallAt` until
+    // `isReleased()` turns true. The trickle keeps the browser reading, so it
+    // reports the bytes it already has.
     const stalled = stallAt !== undefined && cursor >= stallAt && !isReleased();
     const nextEnd = Math.min(
       cursor + (stalled ? 1 : limits.downloadChunkBytes),
@@ -387,10 +391,16 @@ function streamSynthetic(context, kit, variant, limits, options) {
       if (interrupt && status === 200 && cursor >= interruptEnd) {
         context.response.write(chunk, () => {
           if (closed) return;
+          // A reset is a network failure the browser leaves for the user to
+          // resume; a plain close is a short body it resumes by itself.
           if (!reset) {
             context.response.destroy();
             return;
           }
+          // The browser holds a new download paused while it admits it; a
+          // reset that arrives during that hold can go unreported, leaving
+          // the download progressing with no bytes. Reset only after the
+          // bytes have had time to be read.
           timer = setTimeout(() => {
             if (!closed) resetConnection(context);
           }, RESET_DELAY_MS);
@@ -421,6 +431,14 @@ function resetConnection(context) {
   else context.response.destroy();
 }
 
+// Electron flow extras (browser-files.spec.mjs). They stay out of the case
+// catalog, whose variants all answer a plain GET with their full length.
+//
+// `resumable` drops its first response with a connection reset after
+// `downloadInterruptAfterBytes`, which the browser reports as a resumable
+// interruption. While its `hold` token is held, every ranged retry is reset
+// too, so an automatic resume cannot finish it before the user does. A GET
+// of `resumable-release?hold=<token>` lets later ranged requests through.
 const RESUMABLE_PATH = `${DOWNLOAD_PREFIX}resumable`;
 const RESUMABLE_RELEASE_PATH = `${DOWNLOAD_PREFIX}resumable-release`;
 const RESUMABLE_ETAG = '"browser-lab-resumable-1"';
@@ -431,6 +449,9 @@ const RESUMABLE_VARIANT = {
   disposition: 'attachment; filename="browser-lab-resumable.bin"',
   contentType: 'application/octet-stream',
 };
+// `resumable?hold=<token>&stall=1` instead slows to a trickle after
+// `downloadInterruptAfterBytes` and sends the rest once the token is released:
+// a download that stays in progress for as long as a test needs.
 const STALLED_ETAG = '"browser-lab-stalled-1"';
 const STALLED_VARIANT = {
   ...RESUMABLE_VARIANT,
@@ -636,6 +657,8 @@ function loopRoute(kit, limits) {
   };
 }
 
+// `named?name=<key>` serves a small attachment under one of a few fixed
+// names, so a case can choose how two downloads' names relate.
 const NAMED_DOWNLOADS = {
   collide: 'browser-lab-collide.txt',
   'collide-partial': 'browser-lab-collide.txt.download',

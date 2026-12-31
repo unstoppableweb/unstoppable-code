@@ -11,17 +11,26 @@ import type {
 } from './migration-ports';
 import { remoteControlDeviceIdForPublicKey } from './remote-control-device-id-record';
 
+/** ADR 7's copy slot: Electron keeps its own key file until CAN-8398 retires it. */
 export const REMOTE_CONTROL_DEVICE_KEY_FAMILY = 'remote-control-device-key';
 
 export type RemoteControlDeviceKeyRead =
   | {
       readonly kind: 'available';
+      /** A fresh copy; the caller zeroes it after use. */
       readonly key: Uint8Array;
       readonly pin: VaultSecretPin;
     }
   | { readonly kind: 'absent' | 'ambiguous' | 'unavailable' }
   | { readonly kind: 'blocked'; readonly reason: VaultBlockReason };
 
+/**
+ * The daemon host's in-process read of the Remote Control device key. Trusted
+ * composition only: no core.vault operation returns it, and core-runtime's
+ * barrels don't export it (CAN-8407). It reads the macOS copy slot only; the
+ * win32 copy lives under `remote-control-device-key.mirror` (CAN-5865 q-11),
+ * so the future consumer (CAN-8407/CAN-8398) must read both names.
+ */
 export async function readRemoteControlDeviceKey(
   repository: Pick<VaultRepository, 'list' | 'get'>,
 ): Promise<RemoteControlDeviceKeyRead> {
@@ -44,6 +53,10 @@ export async function readRemoteControlDeviceKey(
   }
 }
 
+/**
+ * Electron's device ID: base64url of the first 16 bytes of SHA-256 over the
+ * raw Ed25519 public key. Null for anything that is not an Ed25519 PKCS#8 key.
+ */
 export function deriveRemoteControlDeviceId(pkcs8: Uint8Array): string | null {
   try {
     const key = createPrivateKey({
@@ -59,6 +72,10 @@ export function deriveRemoteControlDeviceId(pkcs8: Uint8Array): string | null {
   }
 }
 
+/**
+ * The slot's import and use ports. The writer is injected by trusted
+ * composition: DaemonVault.writer refuses this managed family.
+ */
 export function createRemoteControlDeviceKeyPorts(options: {
   readonly writer: VaultFamilyWriter;
   readonly repository: Pick<VaultRepository, 'list' | 'get'>;
@@ -69,7 +86,9 @@ export function createRemoteControlDeviceKeyPorts(options: {
     slot: REMOTE_CONTROL_DEVICE_KEY_FAMILY,
     snapshot: options.snapshot,
     importer: {
+      // The module zeroes `value` on every path; the writer keeps its own copy.
       import: async ({ idempotencyKey, value, replace, generation }) => {
+        // A key that isn't the observed source generation never lands.
         if (deriveRemoteControlDeviceId(value) !== generation)
           throw new Error('The value is not the observed device key.');
         const common = {
@@ -93,6 +112,8 @@ export function createRemoteControlDeviceKeyPorts(options: {
       },
     },
     use: {
+      // Verified only when the stored copy at the recorded pin derives the
+      // device ID recorded as the attempt's generation.
       use: async ({ pin, generation, successorKeys }) => {
         const read = await readRemoteControlDeviceKey(options.repository);
         if (read.kind !== 'available') return { kind: 'unavailable' };

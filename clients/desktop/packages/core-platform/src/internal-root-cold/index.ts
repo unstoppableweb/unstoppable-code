@@ -1,3 +1,6 @@
+// Native cold-process observation for the internal-root migration. Only the
+// migration's native-cold proof uses it, so it is a subpath export rather
+// than part of the package root: the Electron main bundle never loads it.
 export {
   observeLinuxColdProcess,
   observeLinuxColdProcesses,

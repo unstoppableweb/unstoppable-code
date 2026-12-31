@@ -28,6 +28,12 @@ import {
   type AdvisorSharingActionHost,
 } from './advisor-sharing-actions';
 
+/**
+ * CAN-6003 part B: App Advisor's collection sharing actions, in Electron
+ * main on the owners the window's collection, skill and plugin handlers use.
+ * A share targets the organization by the part A rules; a person confirms
+ * every import (S7), since it installs skills and plugins a later agent runs.
+ */
 export const ADVISOR_COLLECTION_SHARING_ACTION_TYPES = [
   'collections.share',
   'collections.list_shared',
@@ -49,11 +55,13 @@ export function isAdvisorCollectionSharingAction(
   );
 }
 
+/** The window's collection owners in Electron main; tests substitute them. */
 export interface AdvisorCollectionSharingHost extends Pick<
   AdvisorSharingActionHost,
   'memberOrganizationIds' | 'selectedOrganizationId'
 > {
   loadCollection(id: string): Promise<CollectionConfig | null>;
+  /** The local collection as the share dialog edits it. */
   editable(config: CollectionConfig): Promise<EditableSharedCollection>;
   payload(
     editable: EditableSharedCollection,
@@ -69,6 +77,7 @@ export interface AdvisorCollectionSharingHost extends Pick<
     request: UpdateSharedCollectionRequest,
   ): Promise<ShareOperationResult<SharedCollectionDetail>>;
   deleteShared(collectionId: string): Promise<void>;
+  /** Installs every member, as the window's import does. */
   resolveImport(
     detail: SharedCollectionDetail,
   ): Promise<SharedCollectionImportResolution>;
@@ -78,6 +87,7 @@ export interface AdvisorCollectionSharingHost extends Pick<
   installPackage(
     request: InstallCollectionCapabilityPackageRequest,
   ): Promise<InstallCollectionCapabilityPackageResult>;
+  /** One AskUserQuestion; only a person's answer can confirm. */
   confirm(
     question: string,
     options: { confirm: string; decline: string },
@@ -99,6 +109,7 @@ function failure(
   return { ok: false, error: { code, message } };
 }
 
+/** The collection to share, unless it can't be shared from here. */
 async function shareable(
   id: string,
   host: AdvisorCollectionSharingHost,
@@ -115,6 +126,10 @@ function isResponse(value: CollectionConfig | Response): value is Response {
   return 'ok' in value;
 }
 
+/**
+ * A linked custom skill keeps the shared copy it already points at, as the
+ * window's update does, so an update doesn't re-upload it.
+ */
 function keepLinkedCustomSkills(
   editable: EditableSharedCollection,
   current: SharedCollectionDetail,
@@ -143,6 +158,7 @@ function keepLinkedCustomSkills(
   };
 }
 
+/** What an import installs, as a person is asked about it (S7). */
 function importQuestion(detail: SharedCollectionDetail): string {
   const members = detail.collection.items.map((item) => {
     switch (item.type) {
@@ -172,6 +188,9 @@ async function importShared(
   host: AdvisorCollectionSharingHost,
 ): Promise<Response> {
   const detail = await host.getShared(collectionId);
+  // A share read without its custom skill texts (too large to hold whole)
+  // can't be imported from here: never a partial import. Only team and
+  // organization shares expose Collections' Add flow.
   if (detail.customSkillsOmitted === true) {
     const canImportFromCollections =
       detail.shareScope === 'team' || detail.shareScope === 'organization';
@@ -201,6 +220,7 @@ async function importShared(
     plugins: resolved.plugins,
     mcpServers: [],
   });
+  // The thrown errors stay out of the answer: it carries each member's text only.
   const failures = resolved.failures.map(({ label, required, message }) => ({
     label,
     required,

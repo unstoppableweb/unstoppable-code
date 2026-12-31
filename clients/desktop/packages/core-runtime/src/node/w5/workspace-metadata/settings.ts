@@ -30,10 +30,18 @@ import type {
   W5WorkspaceManifestView,
 } from './ports';
 
+/** A chat hook action's stable overlay identity, as desktop-shared names it. */
 export function chatHookActionOverlayKey(action: ChatHookAction): string {
   return `chat:${action.prompt.trim()}`;
 }
 
+/**
+ * Binds each chat and pipeline action of `next` to an execution context. An
+ * action that was already enabled in `previous` (the same pipeline, or the
+ * same chat action) keeps the context it was bound to; a new one takes
+ * `context`. A context the caller put on an action is always dropped first,
+ * so a binding only ever comes from the host.
+ */
 export function bindHookExecutionContexts(
   next: HookOverrides | undefined,
   previous: HookOverrides | undefined,
@@ -63,8 +71,29 @@ export function bindHookExecutionContexts(
   return next;
 }
 
+/**
+ * The caller of a script, hook, plan detection or paused-hook change: the
+ * desktop renderer, the browser Remote Control portal, or an agent's App
+ * Advisor action. A closed set; a keyed receipt's caller is named from it.
+ */
 export type ScriptHookSettingsSource = 'desktop' | 'portal' | 'app_advisor';
 
+/**
+ * A change to a workspace's persisted script overrides
+ * (`core.workspace.scripts.update`, CAN-3799).
+ *
+ * - `replace` sets the workspace-level (root or single repository) scripts.
+ * - `merge-commands` edits only the named scripts by command string: an empty
+ *   command removes that script, and a `ScriptDefinition`'s other fields
+ *   (timeout, shell, dev server) are kept.
+ * - `repositories` replaces the scripts of each named member repository; a
+ *   repository the workspace does not have is skipped, as it always was.
+ * - `definition` sets one script of the workspace, or of `repoId`, keeping the
+ *   others; `null` disables an inherited script. `remove-definition` drops
+ *   that script's setting so the inherited one applies again. Both refuse a
+ *   repository the workspace does not have
+ *   (`core.script.definition.upsert` and `.delete`, CAN-4153).
+ */
 export type WorkspaceScriptsChange =
   | { kind: 'replace'; scripts: ScriptInputMap | undefined }
   | { kind: 'merge-commands'; commands: Readonly<Record<string, string>> }
@@ -78,18 +107,29 @@ export type WorkspaceScriptsChange =
   | { kind: 'definition'; repoId?: string; name: string; value: ScriptValue }
   | { kind: 'remove-definition'; repoId?: string; name: string };
 
+/** `expectedRevision` is the workspace revision (`workspace:{id}`). */
 export interface WorkspaceScriptsUpdateRequest extends W5BoundaryOptions {
   workspaceId: string;
   change: WorkspaceScriptsChange;
   source: ScriptHookSettingsSource;
 }
 
+/** `expectedRevision` is the workspace revision (`workspace:{id}`). */
 export interface WorkspacePlanDetectionUpdateRequest extends W5BoundaryOptions {
   workspaceId: string;
+  /** The whole plan detection configuration; an empty one clears it. */
   planDetection: WorkspacePlanDetectionConfig;
   source: ScriptHookSettingsSource;
 }
 
+/**
+ * A change to a workspace's persisted hook overrides
+ * (`core.workspace.hooks.update`). `replace` sets the workspace-level hooks;
+ * `repositories` replaces each named member repository's hooks and refuses
+ * a repository the workspace does not have. An enabled pipeline or chat
+ * action keeps the execution context it was bound to; a new one is bound to
+ * the context the host captured.
+ */
 export type WorkspaceHooksChange =
   | { kind: 'replace'; hooks: HookInputMap | undefined }
   | {
@@ -97,10 +137,16 @@ export type WorkspaceHooksChange =
       repos: ReadonlyArray<{ repoId: string; hooks: HookInputMap | undefined }>;
     };
 
+/** `expectedRevision` is the workspace revision (`workspace:{id}`). */
 export interface WorkspaceHooksUpdateRequest extends W5BoundaryOptions {
   workspaceId: string;
   change: WorkspaceHooksChange;
   source: ScriptHookSettingsSource;
+  /**
+   * The execution context a host captured for this change, for a host whose
+   * capture happened before the call (the daemon, from its desktop peer);
+   * `null` binds nothing. Never part of the request a key fingerprints.
+   */
   hostExecutionContext?: string | null;
 }
 
@@ -111,6 +157,7 @@ export type ScriptHookSettingsRefusal =
   | 'configuration-unavailable'
   | 'worktrees-unavailable';
 
+/** The change was refused before anything was written. */
 export class ScriptHookSettingsRefusedError extends Error {
   constructor(
     readonly reason: ScriptHookSettingsRefusal,
@@ -123,11 +170,17 @@ export class ScriptHookSettingsRefusedError extends Error {
 
 export interface WorkspaceSettingsCommandHost extends W5WorkspaceCommandHost<ScriptHookSettingsSource> {
   manifest: W5WorkspaceManifestEditor;
+  /** Whether a caller-selected scope may reach a settings writer. */
   isWritableScope: (workspaceId: string) => boolean;
   readOnlyScopeMessage: string;
+  /** The host's hook normalizer (`WorkspaceConfigNormalizerPort`'s). */
   normalizeHookInputMap: (
     hooks: HookInputMap | HookOverrides | undefined,
   ) => HookOverrides | undefined;
+  /**
+   * The execution context new chat and pipeline actions are bound to, read
+   * once in admission when the change sets hooks; undefined binds nothing.
+   */
   captureHookExecutionContext: (
     request: WorkspaceHooksUpdateRequest,
   ) => Promise<string | undefined>;
@@ -149,6 +202,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * `merge-commands`: an empty command removes that script, and a
+ * `ScriptDefinition`'s other fields are kept.
+ */
 export function mergeScriptCommands(
   current: ScriptOverrides | undefined,
   commands: Readonly<Record<string, string>>,
@@ -167,6 +224,10 @@ export function mergeScriptCommands(
   return merged;
 }
 
+/**
+ * One script's change, normalized as it is stored, so a keyed replay of the
+ * same edit fingerprints the same request.
+ */
 function admitDefinitionChange(
   change: Extract<
     WorkspaceScriptsChange,
@@ -188,17 +249,6 @@ function admitDefinitionChange(
   return { kind: 'definition', ...repo, name, value };
 }
 
-function refuseCoworkRepository(
-  view: W5WorkspaceManifestView,
-  repoId: string,
-): void {
-  if (view.type === 'cowork' && view.repos.some((repo) => repo.id === repoId))
-    refuse(
-      'invalid-request',
-      "Repository scripts and hooks don't run in a Cowork project.",
-    );
-}
-
 function withRepositoryScripts(
   repos: readonly W5ManifestRepositoryView[],
   scripts: ReadonlyMap<W5ManifestRepositoryView, ScriptOverrides | undefined>,
@@ -208,6 +258,7 @@ function withRepositoryScripts(
   );
 }
 
+/** The scripts edit of one read; every edit writes, as it always did. */
 function applyScriptsChange(
   view: W5WorkspaceManifestView,
   workspaceId: string,
@@ -234,7 +285,6 @@ function applyScriptsChange(
         ScriptOverrides | undefined
       >();
       for (const update of change.repos) {
-        refuseCoworkRepository(view, update.repoId);
         const repo = view.repos.find(
           (candidate) => candidate.id === update.repoId,
         );
@@ -257,7 +307,6 @@ function applyScriptsChange(
       };
       if (change.repoId === undefined)
         return { result: undefined, change: { scripts: edited(view.scripts) } };
-      refuseCoworkRepository(view, change.repoId);
       const repo = view.repos.find(
         (candidate) => candidate.id === change.repoId,
       );
@@ -280,6 +329,15 @@ function applyScriptsChange(
   }
 }
 
+/**
+ * `core.workspace.scripts.update` (CAN-3816) and
+ * `core.workspace.planDetection.update` over the host's manifest editor. Each
+ * changes only the fields it names, from a fresh read inside the manifest
+ * write queue, so a competing settings write is never lost, and never changes
+ * the workspace type. A missing manifest is refused rather than created, and
+ * an unreadable one is refused and left as it is. An optional workspace
+ * revision and key are checked in the same commit (CAN-4370).
+ */
 export function createWorkspaceSettingsCommands(
   host: WorkspaceSettingsCommandHost,
 ): WorkspaceSettingsCommands {
@@ -296,6 +354,7 @@ export function createWorkspaceSettingsCommands(
     }
   }
 
+  /** A settings change never creates a manifest. */
   async function admitManifest(workspaceId: string): Promise<void> {
     if ((await host.manifest.readAuthority(workspaceId)) === 'absent') {
       refuse(
@@ -311,6 +370,10 @@ export function createWorkspaceSettingsCommands(
     return outcome.result;
   }
 
+  /**
+   * One commit of `workspace.json`, checking an optional workspace revision;
+   * the decision records the void outcome.
+   */
   function commitManifestEdit(
     workspaceId: string,
     expectedRevision: number | undefined,
@@ -391,6 +454,11 @@ export function createWorkspaceSettingsCommands(
     );
   }
 
+  /**
+   * The hooks a change names, normalized and without execution contexts: a
+   * caller's context is never stored, and the bound one is host state, so
+   * neither belongs to the request a key fingerprints.
+   */
   function admittedHooks(
     hooks: HookInputMap | undefined,
   ): HookOverrides | undefined {
@@ -419,6 +487,10 @@ export function createWorkspaceSettingsCommands(
       : change.repos.some((repo) => repo.hooks !== undefined);
   }
 
+  /**
+   * Each action is bound inside the manifest write queue, from the stored
+   * hooks, so a binding is never taken from a stale read.
+   */
   function applyHooksChange(
     view: W5WorkspaceManifestView,
     read: W5ManifestEditRead,
@@ -446,7 +518,6 @@ export function createWorkspaceSettingsCommands(
     }
     const repos = [...view.repos];
     for (const update of change.repos) {
-      refuseCoworkRepository(view, update.repoId);
       const at = repos.findIndex((candidate) => candidate.id === update.repoId);
       if (at < 0) {
         refuse(
@@ -467,6 +538,14 @@ export function createWorkspaceSettingsCommands(
     return { result: undefined, change: { repos } };
   }
 
+  /**
+   * `core.workspace.hooks.update`: the renderer's `project:save-hooks`,
+   * `workspace:save-hooks` and `workspace:save-repo-hooks`. Inherited
+   * organization hook bindings are recorded by the hook resolver in the same
+   * queue (`internal.workspace.ownership.record`); scheduling and running
+   * hooks stay with the hooks service. A keyed replay never captures the
+   * context again.
+   */
   async function updateHooks(
     request: WorkspaceHooksUpdateRequest,
   ): Promise<void> {
@@ -531,6 +610,7 @@ export function createWorkspaceSettingsCommands(
       },
       () => admitManifest(workspaceId),
       () => undefined,
+      // Stored as given; the host's manifest write normalizes it.
       (_admitted, options, save) =>
         commitManifestEdit(
           workspaceId,

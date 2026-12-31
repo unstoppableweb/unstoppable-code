@@ -6,8 +6,11 @@ import { Tooltip } from '../primitives/Tooltip';
 export const PROGRESS_DOTS_MAX = 24;
 
 export interface ProgressDotsProps {
+  /** Leaf task statuses in tree order; at most the first PROGRESS_DOTS_MAX are drawn. */
   readonly statuses: readonly LedgerStatus[];
+  /** Counts by status over every leaf task; defaults to counting `statuses`. Its sum is the total. */
   readonly counts?: Readonly<Partial<Record<LedgerStatus, number>>>;
+  /** The cell's width class; default `w-28`. Applies to empty, dotted and text cells. */
   readonly width?: string;
   readonly testId?: string;
 }
@@ -70,6 +73,7 @@ function Dot({ status }: { readonly status: LedgerStatus }): JSX.Element {
   );
 }
 
+/** Leaf task status dots with an accessible summary; the caller owns the data. */
 export function ProgressDots({
   statuses,
   counts,

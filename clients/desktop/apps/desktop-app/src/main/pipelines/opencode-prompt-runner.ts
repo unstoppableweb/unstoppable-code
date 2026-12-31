@@ -55,13 +55,17 @@ export async function runDesktopOpenCodePipelinePrompt(
           projectId: request.projectId ?? 'pipeline',
           worktreeId: request.executionId,
           chatId: sessionKey,
+          // A pipeline step: its step port decides it (CAN-10162 C4).
           chatTurn: false,
           provider: 'opencode',
           workspaceRoot: request.cwd,
+          // The declared preset is a ceiling; Full Access still honors denies.
           mode:
             request.permissionPreset === 'dangerous_all'
               ? 'full-access'
               : 'ask',
+          // The selected unattended preset grants local reads. These rules
+          // still pass through shared policy, where every saved deny wins.
           sessionRules:
             request.permissionPreset === 'read_only' ||
             request.permissionPreset === 'plan'

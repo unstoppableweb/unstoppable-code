@@ -6,10 +6,16 @@ import { Heading, Surface } from '@canopy/ui-shared/components';
 
 interface ScriptActionsSettingsSectionProps {
   readonly projectId: string;
+  /** A worktree the settings view already scopes to, such as the inspected one. */
   readonly fallbackWorktreeId?: string;
+  /** `plain` drops the frame, for a settings page section that has its own. */
   readonly surface?: 'card' | 'plain';
 }
 
+/**
+ * Detected scripts in Project and Workspace Settings → Scripts: the shared
+ * review, inline, for the selected worktree of this project.
+ */
 export function ScriptActionsSettingsSection({
   projectId,
   fallbackWorktreeId,

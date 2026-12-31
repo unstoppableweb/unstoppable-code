@@ -16,12 +16,18 @@ import {
   type OperationServicePort,
 } from '../../operations/service';
 
+/*
+ * CAN-4133: every App Advisor write is one keyed operation in the operation
+ * ledger. A repeated tool call joins the running attempt or replays the
+ * recorded result; it never runs the effect twice, across restarts.
+ */
 export const CORE_APP_ADVISOR_ACTION_DOMAIN = 'core.appAdvisor.action';
 export const CORE_APP_ADVISOR_ACTION_RUN = 'core.appAdvisor.action.run';
 
 export interface AdvisorActionRunRequest<Result extends CanopyJsonValue> {
   readonly caller: CanopyCallerDescriptor;
   readonly idempotencyKey: string;
+  /** Hashed with stableStringify; never stored. */
   readonly fingerprintInput: CanopyJsonValue;
   readonly scope: {
     readonly workspaceId: string;
@@ -31,6 +37,7 @@ export interface AdvisorActionRunRequest<Result extends CanopyJsonValue> {
   readonly actionType: string;
   readonly decode: (outcome: unknown) => Result | null;
   readonly effect: () => Promise<Result>;
+  /** The copy recorded for replays; defaults to the result itself. */
   readonly storeAs?: (result: Result) => Result;
 }
 
@@ -73,6 +80,7 @@ function actionReceipt(
 export class AdvisorActionRuns {
   private readonly operations: OperationServicePort;
   private readonly onError: (error: unknown, context: string) => void;
+  /** Terminal outcomes whose ledger write failed, by operation id. */
   private readonly unrecorded = new Map<string, TerminalOutcome>();
 
   constructor(options: {
@@ -94,6 +102,7 @@ export class AdvisorActionRuns {
     });
   }
 
+  /** Read or join an admitted attempt without starting a new effect. */
   async lookup<Result extends CanopyJsonValue>(
     request: AdvisorActionRunRequest<Result>,
   ): Promise<AdvisorActionRunOutcome<Result> | null> {
@@ -120,6 +129,7 @@ export class AdvisorActionRuns {
     }
   }
 
+  /** Never rejects except when `effect` throws, after the failure is recorded. */
   async run<Result extends CanopyJsonValue>(
     request: AdvisorActionRunRequest<Result>,
   ): Promise<AdvisorActionRunOutcome<Result>> {
@@ -186,6 +196,11 @@ export class AdvisorActionRuns {
     );
   }
 
+  /**
+   * Records a terminal outcome. A failed ledger write keeps the outcome in
+   * memory and retries it with backoff, so a same-key retry in this process
+   * replays it and a waiting joiner settles once a retry lands.
+   */
   private async finishQuietly(
     operationId: string,
     terminal: TerminalOutcome,
@@ -208,6 +223,7 @@ export class AdvisorActionRuns {
     }
   }
 
+  /** The outcome this process could not record yet, after one more try to record it. */
   private async settleUnrecorded(
     operationId: string,
   ): Promise<TerminalOutcome | null> {
@@ -218,6 +234,7 @@ export class AdvisorActionRuns {
     return terminal;
   }
 
+  /** Retries until the write lands, backing off to the last delay. */
   private scheduleRetry(operationId: string, attempt: number): void {
     const delay =
       FINISH_RETRY_DELAYS_MS[

@@ -4,6 +4,11 @@ import type {
   MemoryReportSummary,
 } from '@canopy/desktop-shared/types';
 
+/**
+ * One memory report at a time, started from Settings or the resources
+ * popover: a status check, the confirmation, then the progress overlay that
+ * stays up to show the outcome.
+ */
 export type MemoryReportFlow =
   | { readonly phase: 'idle' }
   | { readonly phase: 'confirming'; readonly estimate: string | null }
@@ -20,18 +25,28 @@ export type MemoryReportFlow =
 
 interface MemoryReportState {
   readonly flow: MemoryReportFlow;
+  /** The newest report or automatic snapshot main knows about. */
   readonly lastReport: MemoryReportSummary | null;
+  /** The status check before the confirmation is in flight. */
   readonly checking: boolean;
+  /**
+   * Whether memory diagnostics are on; `null` until first known. The sidebar
+   * seeds it from the startup preferences and their updates, and the
+   * resources popover refreshes it from main on each open, so the popover
+   * opens with its Memory report row already in place.
+   */
   readonly diagnosticsEnabled: boolean | null;
   request: () => Promise<void>;
   confirm: () => Promise<void>;
   cancel: () => void;
   dismiss: () => void;
+  /** Shows a report in the file manager; false when it is gone. */
   reveal: (reportId: string) => Promise<boolean>;
   setLastReport: (report: MemoryReportSummary | null) => void;
   setDiagnosticsEnabled: (enabled: boolean) => void;
 }
 
+/** The time a report may freeze the app, as status reports it. */
 export function formatReportEstimate(seconds: number): string | null {
   if (!Number.isFinite(seconds) || seconds < 0) {
     return null;
@@ -48,6 +63,11 @@ export function formatReportEstimate(seconds: number): string | null {
 
 const PAINT_FALLBACK_MS = 100;
 
+/**
+ * Main and this page stop responding while the report is written, so the
+ * overlay must reach the screen first. A hidden window gets no animation
+ * frames, hence the timeout.
+ */
 function afterNextPaint(): Promise<void> {
   return new Promise((resolve) => {
     const timeout = setTimeout(resolve, PAINT_FALLBACK_MS);

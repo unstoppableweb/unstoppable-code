@@ -12,16 +12,28 @@ import type {
   ResolvedCapabilityOverlaySnapshot,
 } from './types';
 
+/**
+ * A delegation's retained capability grant. References only: the plugin,
+ * skill and MCP content lives in the private capability overlay artifact
+ * named by `overlayHash`. Written only when a delegation has one.
+ */
 export interface DelegationCapabilityGrant {
+  /** False when the spawn set inheritCapabilities: false. */
   readonly inherit: boolean;
+  /** Explicitly assigned catalog IDs (deferred-tools catalog refs, `deferred:v1:<base64url>`), in request order. */
   readonly explicit: readonly string[];
+  /** Spawn-time discovery grant; the live root setting is still checked per call. */
   readonly discovery: boolean;
+  /** Catalog IDs appended by in-run loads, in load order. */
   readonly loaded: readonly string[];
+  /** Items left out of the child's set, by catalog ID. */
   readonly skipped: readonly {
     readonly id: string;
     readonly reason: DelegationCapabilitySkipReason;
   }[];
+  /** `capabilityProjectionHash` of the current overlay, or the empty hash. */
   readonly overlayHash: string;
+  /** Portal-safe projection source for `AgentDelegationSnapshot.capabilities`. */
   readonly summary: DelegationCapabilitySummary;
 }
 
@@ -31,8 +43,10 @@ export const DELEGATION_CAPABILITY_GRANT_LIMITS = Object.freeze({
   skipped: 256,
 });
 
+/** In-run capability extensions allowed per run generation. */
 export const MAX_CAPABILITY_EXTENSIONS_PER_RUN = 3;
 
+/** `overlayHash` of a grant whose child has no capability overlay. */
 export const EMPTY_CAPABILITY_OVERLAY_HASH = createHash('sha256')
   .update('canopy-delegation-empty-capability-overlay-v3')
   .digest('hex');
@@ -43,6 +57,7 @@ export function isDelegationCapabilityId(value: unknown): value is string {
   );
 }
 
+/** A display name safe for the public summary: one line, at most 200 characters. */
 export function delegationCapabilityDisplayName(value: string): string {
   const cleaned = value.replace(/[\0\r\n]+/g, ' ').trim() || 'Unnamed';
   const limit = DELEGATION_CAPABILITY_LIMITS.nameCharacters;
@@ -64,6 +79,7 @@ export interface DelegationCapabilitySummaryInput {
   }[];
 }
 
+/** Bounded, names-only summary. Order is preserved; overflow is counted. */
 export function summarizeDelegationCapabilities(
   input: DelegationCapabilitySummaryInput,
 ): DelegationCapabilitySummary {
@@ -95,7 +111,13 @@ export function summarizeDelegationCapabilities(
   });
 }
 
+/**
+ * Spawn-time discovery grant (decision A-1). A top-level child is bounded by
+ * the root chat's deferred-tools setting; a nested child never exceeds its
+ * direct parent delegate's grant, and a parent without a grant has none.
+ */
 export function resolveDelegationCapabilityDiscovery(input: {
+  /** 0 for a root chat caller; otherwise the caller is a delegate. */
   readonly callerDepth: number;
   readonly rootDeferredToolsAllowed: boolean | undefined;
   readonly parentGrant:
@@ -109,12 +131,18 @@ export function resolveDelegationCapabilityDiscovery(input: {
   return ceiling && (input.requested ?? ceiling);
 }
 
+/** Atomic mid-run grant extension (capabilities 03, swarm cleanup 01 §2.4). */
 export interface DelegationCapabilityExtensionRequest {
   readonly delegationId: string;
+  /** The caller's run generation; must be the delegation's current running one. */
   readonly runGeneration: number;
+  /** Catalog IDs to append to `loaded`; duplicates of existing entries are ignored. */
   readonly loaded: readonly string[];
+  /** Replaces the route's capability overlay; undefined removes it. */
   readonly capabilityOverlay: ResolvedCapabilityOverlaySnapshot | undefined;
+  /** Must equal `capabilityOverlay.capabilityProjectionHash`, or the empty hash. */
   readonly overlayHash: string;
+  /** Replaces the grant's public summary. */
   readonly summary: DelegationCapabilitySummary;
 }
 
@@ -132,6 +160,7 @@ export type DelegationCapabilityExtensionResult =
       readonly ok: true;
       readonly grant: DelegationCapabilityGrant;
       readonly route: ResolvedAgentRouteSnapshot;
+      /** Extensions recorded in this run generation, including this one. */
       readonly extensions: number;
     }
   | {
@@ -139,6 +168,7 @@ export type DelegationCapabilityExtensionResult =
       readonly reason: DelegationCapabilityExtensionRefusal;
     };
 
+/** Host-only view of a delegation's capabilities, for nested inheritance. */
 export interface DelegationCapabilityContext {
   readonly delegationId: string;
   readonly runGeneration: number;

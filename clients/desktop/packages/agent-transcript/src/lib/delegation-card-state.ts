@@ -12,10 +12,13 @@ export {
 } from './delegation-card-snapshot';
 
 export interface CardStateDraftOptions {
+  /** Only an amended queued prompt; never an unconditional task copy. */
   readonly prompt?: string;
+  /** Detail omission after settle must not change execution outputTruncated. */
   readonly settled?: boolean;
 }
 
+/** Reference-free stream display, independent of the legacy durable projection. */
 export function cardStateDraftFromSnapshot(
   snapshot: AgentDelegationSnapshot,
   options?: CardStateDraftOptions,
@@ -95,6 +98,7 @@ function encodedBytes(value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value)).byteLength;
 }
 
+/** Longest UTF-16 prefix fitting a JSON value budget (including quotes). */
 function fitString(value: string, cap: number): string {
   if (encodedBytes(value) <= cap) return value;
   let low = 0;
@@ -215,6 +219,8 @@ function fitRoute(route: NonNullable<CardStateDraft['routeSnapshot']>): void {
     delete route.agentOverlay;
     delete route.routeId;
   }
+  // Required route strings can jointly exceed the subtree budget. Never drop
+  // the route or any alias source; fit non-alias metadata in stable order.
   for (const key of [...strings].reverse()) {
     if (encodedBytes(route) <= STREAM_CARD_CAPS.route) break;
     if (
@@ -254,10 +260,12 @@ function draftBytes(draft: CardStateDraft): number {
   return encodedBytes(bounded);
 }
 
+/** Stream-only fitting; never changes execution outcomes or accepted references. */
 export function fitCardStateDraft(
   draft: CardStateDraft,
   options?: Pick<CardStateDraftOptions, 'settled'>,
 ): CardStateDraft {
+  // Prompt is admission-bounded, never a display field to truncate silently.
   if (
     draft.prompt !== undefined &&
     draft.prompt.length > STREAM_CARD_CAPS.promptCodeUnits
@@ -383,6 +391,7 @@ export function fitCardStateDraft(
     if (encodedBytes(stoppedBy) > STREAM_CARD_CAPS.stoppedBy)
       delete stoppedBy.description;
   }
+  // Reserve the omission flag before enforcing the enclosing draft budget.
   if (options?.settled) fitted.detailOmitted = true;
   else fitted.outputTruncated = true;
   if (
@@ -431,8 +440,10 @@ export function fitCardStateDraft(
     delete fitted.control.error;
     delete fitted.control.steeringDelivery;
   }
+  // Amendment 3 forbids omitting routeSnapshot, requestedModelId or prompt.
   if (draftBytes(fitted) > STREAM_CARD_CAPS.draft) delete fitted.control;
   if (draftBytes(fitted) > STREAM_CARD_CAPS.draft) delete fitted.capabilities;
+  // An unchanged fit must not invent an omission flag.
   if (options?.settled) {
     if (draft.detailOmitted === undefined) delete fitted.detailOmitted;
     else fitted.detailOmitted = draft.detailOmitted;

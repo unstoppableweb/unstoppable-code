@@ -10,6 +10,7 @@ export interface SidebarFadePresenceProps extends Omit<
   readonly children: ReactNode;
 }
 
+/** Immediate disclosure boundary for frequently used sidebar navigation. */
 export function SidebarFadePresence({
   open,
   children,

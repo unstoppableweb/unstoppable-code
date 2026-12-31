@@ -41,9 +41,15 @@ export interface W5MaintenanceExclusion {
   isHeld(): Promise<boolean>;
   release(): Promise<void>;
 }
+/**
+ * Windows cold recovery's host fence (CAN-10396): the startup claim plus
+ * EXCLUSIVE root presence, which every current Windows host joins. Builds
+ * before root presence (before v1.22.0) are not detected.
+ */
 export type W5MaintenanceWindowsFence = 'root-presence';
 export interface W5MaintenanceDependencies {
   readonly os: 'darwin' | 'linux' | 'win32';
+  /** Trusted daemon recovery composition on win32 only; never the app host. */
   readonly windowsFence?: W5MaintenanceWindowsFence;
   readonly backup: W5BackupPlatform;
   readonly claim: {
@@ -80,8 +86,11 @@ export {
   type W5MaintenanceResult,
 } from './maintenance-types';
 
+/** Trusted cold maintenance composition only; never the admitted app host. */
 export interface W5MaintenanceContext extends W5BackupContext {
+  /** Trusted migration qualification, not available to ordinary recovery launches. */
   readonly offlineMigration?: () => Promise<void>;
+  /** Internal-root settlement checks W5 ownership, not unrelated app payloads. */
   readonly diagnosisScope?: W5DiagnosisScope;
   readonly allowReservationRelease?: boolean;
   readonly platform: Pick<
@@ -107,8 +116,10 @@ const heldHosts = new WeakMap<
   W5MaintenanceContext['host'],
   W5ExclusiveMaintenance
 >();
+// Revocation must not let GC release root exclusion while a worker may write.
 const unconfirmedWorkerPresence = new Set<W5MaintenancePresence>();
 
+/** Cold-host admission, revoked before the exclusion or startup claim releases. */
 export async function isW5MaintenanceHostHeld(
   host: W5MaintenanceContext['host'],
   dataRoot: string,
@@ -128,6 +139,7 @@ export async function isW5MaintenanceHostHeld(
   }
 }
 
+/** Only a held restore composition may use core's cold writer admission. */
 export async function withW5MaintenanceRestoreStorage<T>(
   exclusive: W5ExclusiveMaintenance,
   dataRoot: string,
@@ -143,6 +155,7 @@ export async function withW5MaintenanceRestoreStorage<T>(
   );
 }
 
+/** Validation only: callers cannot mint or retain admission after completion. */
 export async function isW5MaintenanceHeld(
   exclusive: W5ExclusiveMaintenance,
   dataRoot: string,
@@ -167,6 +180,15 @@ function refuse(reason: W5MaintenanceRefusal, decision?: number): never {
   throw new W5MaintenanceRefusedError(reason, undefined, decision);
 }
 
+/**
+ * CAN-3797. Order: startup claim, endpoint and descriptor checks, then the
+ * host cohort (Electron main, the CLI and create-worktree children). Refuses,
+ * never waits, while holding anything. The process hosting this must never
+ * register as a host itself.
+ * Runtime must already exist and be private; maintenance never repairs it.
+ * Resolve (RX2) checks every decision against the diagnosis before its cold
+ * writer starts.
+ */
 export function runW5Maintenance(
   context: W5MaintenanceContext,
   request: W5MaintenanceRequest,
@@ -176,6 +198,7 @@ export function runW5Maintenance(
   return withW5BackupPlatform(
     {
       ...dependencies.backup,
+      // This module issues the capability, so only its held state counts.
       maintenance: {
         isHeld: isW5MaintenanceHeld,
         isHostHeld: isW5MaintenanceHostHeld,
@@ -214,6 +237,10 @@ async function runMaintenance(
       ? readW5MaintenanceDecisions(request.decisions)
       : null;
   if (request.mode === 'resolve' && !decisions) refuse('invalid-request');
+  // Windows has no general host registration. The offline migration window
+  // requires native cold proof plus CAN-5786's startup guard, never resolve.
+  // Daemon recovery relies on root presence instead (CAN-10396); restore has
+  // no Windows caller, so it stays refused there.
   if (
     dependencies.os === 'win32' &&
     !(context.offlineMigration && request.mode === 'reopen') &&
@@ -275,6 +302,7 @@ async function runMaintenance(
   });
   let exclusion: W5MaintenanceExclusion | undefined;
   let presence: W5MaintenancePresence | undefined;
+  // The cohort record goes first; hosts never touch the claim.
   async function releaseExclusion(): Promise<void> {
     try {
       await exclusion?.release();
@@ -282,10 +310,13 @@ async function runMaintenance(
       throw new W5MaintenanceRefusedError('release-uncertain', operationError);
     }
   }
+  // Set once an unconfirmed exit has been reported, so it is reported once.
   let writerExitUnconfirmed = false;
   async function stopWriter(): Promise<void> {
     if (context.host.workersStarted === 0) return;
     await context.host.shutdown();
+    // Shutdown waits a bounded time for workers to exit. A worker still
+    // alive could keep writing, so the claim must stay held.
     if (context.host.runningWorkerCount > 0) {
       writerExitUnconfirmed = true;
       throw new W5MaintenanceRefusedError(
@@ -298,6 +329,7 @@ async function runMaintenance(
     held.get(exclusive)?.cold?.revoke();
     heldHosts.delete(context.host);
     held.delete(exclusive);
+    // Preserve departed bind evidence when a refused/uncertain endpoint remains.
     try {
       if (!writerExitUnconfirmed) await stopWriter();
     } catch (error) {
@@ -311,6 +343,8 @@ async function runMaintenance(
       operationError = error;
       throw error;
     } finally {
+      // An unconfirmed worker exit keeps the record and the claim; departed-
+      // owner recovery frees both once this process has exited.
       if (context.host.runningWorkerCount === 0) {
         await releaseExclusion();
         presence?.close();
@@ -320,6 +354,8 @@ async function runMaintenance(
   try {
     signal?.throwIfAborted();
     await verifyRuntime();
+    // A published daemon no longer holds the startup claim. Probe its lifetime
+    // lock even when discovery is missing.
     const endpoints = platform.endpoints;
     const address = ((): ReturnType<typeof endpoints.address> => {
       try {
@@ -358,6 +394,7 @@ async function runMaintenance(
     } catch (error) {
       throw new W5MaintenanceRefusedError('host-active', error);
     }
+    // TRANSITIONAL cohort step: remove when the W5 rows move to `daemon`.
     try {
       exclusion = await dependencies.acquireExclusion({
         dataRoot,
@@ -449,6 +486,7 @@ async function runMaintenance(
       request.mode,
       context.host,
       async (): Promise<W5MaintenanceResult> => {
+        // Local import keeps SQLite and offline scans off the desktop startup graph.
         const { diagnoseW5State } = await import('./maintenance-diagnosis');
         const diagnosis = await diagnoseW5State(
           dataRoot,
@@ -529,11 +567,14 @@ async function runMaintenance(
               ),
             );
           }
+          // The stopped decision's outcome may be unknown, so diagnose again
+          // unless aborted; only an unconfirmed writer exit must be reported.
           const after = signal?.aborted
             ? undefined
             : await diagnoseAfter().catch(() => undefined);
           throw new W5MaintenanceDecisionError(results, failure.error, after);
         }
+        // Do not start a recovery-capable writer with unresolved decisions/effects.
         if (
           diagnosis.logIssue ||
           diagnosis.commits.length ||

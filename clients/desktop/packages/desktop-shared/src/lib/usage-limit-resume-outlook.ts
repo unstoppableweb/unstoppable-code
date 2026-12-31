@@ -8,10 +8,16 @@ import { subscriptionUsageLimits } from './subscription-usage';
 
 export const USAGE_RESUME_EXPIRY_MS = 7 * 24 * 60 * 60_000;
 export const USAGE_RESUME_FRESHNESS_MS = 30_000;
+/** Run-failure messages a stopped usage check records; hosts match on them. */
 export const USAGE_RESUME_UNCHECKABLE =
   'The interrupted provider account’s usage could not be checked.';
 export const USAGE_RESUME_EXPIRED = 'Usage did not clear within seven days.';
-export { USAGE_RESUME_NOT_PENDING } from '@canopy/protocol/automations';
+export const USAGE_RESUME_NOT_PENDING = 'This resume is no longer pending.';
+/**
+ * Why a scheduled Bot or Orchestrator resume was refused at dispatch
+ * (CAN-9878 R5): a closed set, each recorded as a fixed run message, so no
+ * thrown text or chat content reaches the notice.
+ */
 export type UsageResumeRefusal = 'ineligible' | 'not_accepted' | 'turned_off';
 export const USAGE_RESUME_REFUSAL_MESSAGES: Readonly<
   Record<UsageResumeRefusal, string>
@@ -20,6 +26,7 @@ export const USAGE_RESUME_REFUSAL_MESSAGES: Readonly<
   not_accepted: 'The chat did not accept the scheduled resume.',
   turned_off: 'Resume after usage limits is off, so the chat did not continue.',
 };
+/** Least time between two automatic chat resume starts (CAN-10174). */
 export const RESUME_START_SPACING_MS = 10_000;
 const RETRY_FLOOR_MS = 60_000;
 const DEFAULT_RETRY_MS = 15 * 60_000;

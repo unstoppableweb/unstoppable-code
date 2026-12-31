@@ -15,6 +15,11 @@ export interface VoiceErrorGuidance {
   kind: VoiceErrorKind;
   title: string;
   steps: string[];
+  /**
+   * macOS `x-apple.systempreferences:` URL that deep-links the user to the
+   * relevant pane in System Settings. Opened via `window.api.openExternal`.
+   * Linux guidance never sets one: there is no such pane to open.
+   */
   settingsUrl?: string;
   settingsLabel?: string;
 }
@@ -22,11 +27,18 @@ export interface VoiceErrorGuidance {
 export const MICROPHONE_PRIVACY_SETTINGS_URL =
   'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone';
 
+/**
+ * Built per call rather than hoisted to a module constant: `brandText` exposes
+ * lazy getters so brand-swapping test setups see new values, and a module-level
+ * object would capture the app name at import time.
+ */
 function microphoneDeniedGuidance(): VoiceErrorGuidance {
   return {
     kind: 'microphone-permission-denied',
     title: `Allow microphone access for ${brandText.appName}`,
     steps: [
+      // Leading with "won't ask again" matters: without it the user keeps
+      // clicking the microphone waiting for a prompt macOS will never show.
       'macOS blocked microphone access and will not ask again.',
       'Open System Settings → Privacy & Security → Microphone.',
       `Turn ${brandText.appName} on, then click the microphone again.`,
@@ -36,6 +48,12 @@ function microphoneDeniedGuidance(): VoiceErrorGuidance {
   };
 }
 
+/**
+ * Guidance for a microphone failure whose cause is already known, so the UI
+ * never has to infer it from an error message. macOS will not re-prompt once
+ * access is denied, which is why the denied copy leads with System Settings
+ * rather than telling the user to try again.
+ */
 export function guidanceForMicrophoneFailure(
   reason: VoiceMicrophoneFailureReason,
   platform: NodeJS.Platform = localPlatform(),
@@ -96,6 +114,17 @@ export function guidanceForMicrophoneFailure(
   }
 }
 
+/**
+ * Guidance for a microphone failure whose cause could not be identified.
+ *
+ * Deliberately does not route through {@link classifyVoiceError}: that matcher
+ * treats any message merely containing "microphone" as a denial, and the
+ * denial copy asserts macOS "will not ask again" and links a Settings toggle.
+ * The provider throws a typed `VoiceMicrophoneError` for every status it can
+ * name, so an unnamed failure reaching here is more likely a capture problem
+ * than a permission one — claiming otherwise sends the user to a switch that
+ * is already on.
+ */
 export function unknownMicrophoneFailureGuidance(
   message: string | null,
   platform: NodeJS.Platform = localPlatform(),
@@ -115,19 +144,38 @@ export function unknownMicrophoneFailureGuidance(
     kind: 'generic',
     title: "Couldn't start the microphone",
     steps: [
+      // Not attributed to macOS: the likeliest message here is Canopy's own,
+      // thrown when the renderer has no getUserMedia at all.
       `${brandText.appName} couldn't start the microphone. The reported cause was:`,
       message?.trim() || 'Unknown error.',
       'Try again. If it keeps failing, check System Settings → Privacy & Security → Microphone.',
     ],
+    // Deliberately no Settings deep link, matching `device-unavailable`. The
+    // modal renders it as the autofocused primary button and dismisses on
+    // click, so offering it here would let Enter open a pane that probably
+    // cannot help *and* discard the raw cause above — the only diagnostic the
+    // user has for a failure we could not name.
   };
 }
 
+/**
+ * Map a raw error message (from the speech engine, the microphone, or a
+ * thrown VoicePermissionError) into a structured guidance payload the UI
+ * can render. Dictation recognizes speech in the app on every platform, so
+ * no operating system speech setting can be at fault; on macOS only the
+ * microphone permission can block it.
+ */
 export function classifyVoiceError(
   message: string | null,
   platform: NodeJS.Platform = localPlatform(),
 ): VoiceErrorGuidance {
   const raw = (message ?? '').toLowerCase();
   if (platform !== 'linux') {
+    // Naming the microphone is not by itself evidence of a denial —
+    // messages like "microphone unavailable" are capture failures — and the
+    // denial copy asserts macOS will not ask again, so over-matching here
+    // sends users to a Settings toggle that is already on. Require a denial
+    // signal alongside it.
     const namesMicrophone = raw.includes('microphone');
     const signalsDenial =
       raw.includes('denied') ||
@@ -142,6 +190,9 @@ export function classifyVoiceError(
       return microphoneDeniedGuidance();
     }
   }
+  // Match the exact reasons VoiceService sends for the Linux probe codes, so
+  // a helper error that merely mentions a missing file isn't mistaken for
+  // one. A missing speech model arrives typed (`speechModelMissingGuidance`).
   if (raw.includes('it needs avx')) {
     return {
       kind: 'unsupported',
@@ -168,6 +219,12 @@ export function classifyVoiceError(
     ],
   };
 }
+
+/*
+ * Linux has no system microphone permission or Settings pane to send anyone
+ * to: the failures are a missing or busy microphone, or something on the
+ * computer blocking capture.
+ */
 
 function linuxMicrophoneFailureGuidance(
   reason: VoiceMicrophoneFailureReason,
@@ -206,6 +263,11 @@ function linuxMicrophoneFailureGuidance(
   }
 }
 
+/**
+ * No speech model is downloaded (the probe's `model-missing` code). Composers
+ * that offer the download show their notice instead; this is for those that
+ * don't, such as the automation and hook editors.
+ */
 export function speechModelMissingGuidance(): VoiceErrorGuidance {
   return {
     kind: 'unsupported',
@@ -217,6 +279,12 @@ export function speechModelMissingGuidance(): VoiceErrorGuidance {
   };
 }
 
+/**
+ * The download a composer started failed (CAN-7341). Fixed text only: the
+ * store's failure message can name paths on this computer, and this modal is
+ * recorded by session replay. Settings → Shortcuts shows the message under
+ * Dictation.
+ */
 export function speechModelDownloadFailedGuidance(): VoiceErrorGuidance {
   return {
     kind: 'generic',
@@ -228,6 +296,7 @@ export function speechModelDownloadFailedGuidance(): VoiceErrorGuidance {
   };
 }
 
+/** A composer waiting on the download lost track of it (CAN-7341). */
 export function speechModelCheckFailedGuidance(): VoiceErrorGuidance {
   return {
     kind: 'generic',
@@ -239,6 +308,7 @@ export function speechModelCheckFailedGuidance(): VoiceErrorGuidance {
   };
 }
 
+/** The model verified, but the automatic start still found none (CAN-7341). */
 export function speechModelLoadFailedGuidance(): VoiceErrorGuidance {
   return {
     kind: 'generic',

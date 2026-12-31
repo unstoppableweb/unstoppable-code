@@ -1,7 +1,19 @@
+// Workflow status reasons feed the on-quota AI Credits latch (CAN-7256).
+//
+// A workflow model step that hits a native Claude/Codex usage limit pauses
+// with a `provider_usage_limit` status reason, but nothing on that path set the
+// account-wide quota latch that `on-quota` routing reads. Resume run then went
+// back to the still-limited subscription and paused again. This module replays
+// those reasons into `markProviderQuotaReached`, from the execution-event
+// broadcaster (live runs, main- or daemon-hosted) and from the resume service
+// (a Resume after an app restart cleared the in-memory latch).
+//
+// A wrong latch spends AI Credits, so every unclear case fails closed.
+
 import type { PipelineStatusReason } from '@canopy/execution-engine/types/pipeline';
 import type { NativeAccountProvider } from '@canopy/desktop-shared/types';
-import { markLimitReachedIn } from '../agents/claude-limit-login';
 import {
+  markProviderQuotaReached,
   startQuotaObservation,
   whenQuotaSettled,
 } from '../agents/ai-credits-quota-state';
@@ -18,6 +30,12 @@ function nativeProvider(
   return null;
 }
 
+/**
+ * The native Claude/Codex account a usage-limit reason belongs to, or null
+ * for any other reason: not a `provider_usage_limit`, not native scope, a
+ * pooled account-proxy connection, or another provider. The one rule for
+ * "a native usage limit" (CAN-7256 latch, CAN-9815 Bot run resume).
+ */
 export function nativeUsageLimitProvider(
   reason: PipelineStatusReason,
 ): NativeAccountProvider | null {
@@ -34,12 +52,23 @@ function isAfterWatermark(
   return watermark === undefined || detectedAt > watermark;
 }
 
+/**
+ * Set the native quota latch from a run's native usage-limit status reasons.
+ *
+ * Latches only a `provider_usage_limit` reason for a native Claude/Codex
+ * account (never a pooled account-proxy connection, and never a reason stored
+ * without `account_scope`), detected after the provider's last account change
+ * and last successful allowance read, with a reset time still in the future.
+ * A bare `http_429` with no reset time is not evidence of a plan limit.
+ *
+ * Queues observations without delaying the renderer publish. Resume waits
+ * for the daemon acknowledgement before resolving routing.
+ */
 export function latchNativeQuotaFromPipelineReasons(
   reasons: readonly PipelineStatusReason[] | undefined,
-  projectId?: string,
+  now: number = Date.now(),
 ): void {
   if (!reasons || reasons.length === 0) return;
-  const now = Date.now();
   for (const reason of reasons) {
     const provider = nativeUsageLimitProvider(reason);
     if (provider === null) continue;
@@ -57,9 +86,7 @@ export function latchNativeQuotaFromPipelineReasons(
       resetsAt = Date.parse(reason.resets_at);
       if (!Number.isFinite(resetsAt) || resetsAt <= now) continue;
     }
-    void markLimitReachedIn(
-      projectId,
-      'pipeline',
+    void markProviderQuotaReached(
       provider,
       resetsAt,
       startQuotaObservation(detectedAt),
@@ -67,15 +94,19 @@ export function latchNativeQuotaFromPipelineReasons(
   }
 }
 
+/**
+ * Resume-service entry: replay the stored reasons a Resume answers. An empty
+ * or absent `statusReasonIds` means the Resume answers every reason.
+ */
 export async function latchNativeQuotaFromResumedReasons(
   reasons: readonly PipelineStatusReason[] | undefined,
   statusReasonIds: readonly string[] | undefined,
-  projectId?: string,
+  now: number = Date.now(),
 ): Promise<void> {
   const ids = new Set(statusReasonIds);
   latchNativeQuotaFromPipelineReasons(
     ids.size ? reasons?.filter((reason) => ids.has(reason.id)) : reasons,
-    projectId,
+    now,
   );
   await whenQuotaSettled();
 }

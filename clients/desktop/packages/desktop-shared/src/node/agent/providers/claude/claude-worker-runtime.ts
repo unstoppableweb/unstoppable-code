@@ -16,8 +16,14 @@ export interface ClaudeInvocationRequest {
   readonly reason: 'session-start' | 'model-change' | 'pipeline';
 }
 
+/** The worker-owned Claude harness runtime (CAN-4116): Claude, and Ollama over the Claude SDK transport. */
 export interface ClaudeWorkerRuntime extends WorkerProviderRuntime {
   readonly harness: 'claude';
+  /**
+   * The one entry for Claude-compatible invocation: the E2E mock override for
+   * Claude, `resolveClaudeCompatibleInvocation` for Ollama. CAN-5095 (pipeline
+   * model steps) and CAN-5097 (terminal mode) reuse it.
+   */
   prepareInvocation(
     request: ClaudeInvocationRequest,
   ): Promise<ClaudeCompatibleInvocation>;
@@ -50,6 +56,7 @@ class DesktopClaudeWorkerRuntime implements ClaudeWorkerRuntime {
     if (providerType === 'ollama') {
       const { resolveClaudeCompatibleInvocation } =
         await import('@canopy/desktop-shared/node/claude/ollama-claude-compatible');
+      // CAN-5095 D23: a pipeline step's Ollama model, as its runner asked before.
       if (reason === 'pipeline')
         return resolveClaudeCompatibleInvocation(model, {
           providerType: 'ollama',

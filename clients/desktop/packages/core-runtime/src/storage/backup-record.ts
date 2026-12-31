@@ -64,6 +64,7 @@ function nonblank(
   return undefined;
 }
 
+/** Epoch milliseconds of an RFC 3339 date-time, or undefined if invalid. */
 function instant(value: string): number | undefined {
   const match = DATE_TIME.exec(value);
   if (!match) return undefined;
@@ -110,6 +111,12 @@ function dateTime(
   return { text, at };
 }
 
+/**
+ * Data-root-relative, slash-separated, normalized. Backslashes and colons are
+ * refused outright so Windows drive, UNC, and stream forms cannot slip through.
+ * Win32 strips trailing dots and spaces, so `.. ` would traverse there; any
+ * segment ending in either is refused, which also covers `.` and `..`.
+ */
 export function backupPathError(path: string): string | undefined {
   if (path.includes('\0')) return 'backupPath must not contain NUL';
   if (path.includes('\\') || path.includes(':'))
@@ -133,6 +140,11 @@ function provenOutsideCheckouts(
   }
 }
 
+/**
+ * Why a backup path is unusable, or undefined when it is a normalized
+ * data-root-relative path proven outside every checkout. Writers check it
+ * before touching the file system.
+ */
 export function namespaceBackupPathError(
   path: string,
   isOutsideCheckouts: NamespaceBackupValidationContext['isOutsideCheckouts'],
@@ -144,6 +156,10 @@ export function namespaceBackupPathError(
   return undefined;
 }
 
+/**
+ * Validates a namespace_backup record against the schema and the namespace's
+ * ownership row. Shape only: it neither reads the copy nor checks its digest.
+ */
 export function validateNamespaceBackupRecord(
   candidate: unknown,
   context: NamespaceBackupValidationContext,
@@ -250,6 +266,7 @@ export function validateNamespaceBackupRecord(
   };
 }
 
+/** Returns a frozen, validated copy of `input`; throws on any violation. */
 export function createNamespaceBackupRecord(
   input: NamespaceBackupRecord,
   context: NamespaceBackupValidationContext,

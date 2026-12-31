@@ -26,6 +26,10 @@ function manifestPath(workspaceRoot, scopeId) {
   return path.join(workspaceRoot, 'chat-storage-manifests', `${scopeId}.json`);
 }
 
+/**
+ * Version 2 keeps every commit in its files; version 3 adds a delta journal;
+ * version 4 adds delegation streams and offloads large fields.
+ */
 function readManifest(workspaceRoot, scopeId) {
   const manifest = readJson(manifestPath(workspaceRoot, scopeId));
   assert.ok(
@@ -36,6 +40,7 @@ function readManifest(workspaceRoot, scopeId) {
   return manifest;
 }
 
+/** Version 3 always has a journal; version 4 only until it is checkpointed. */
 function journalOf(manifest) {
   return manifest.version === 3 || typeof manifest.journal === 'string';
 }
@@ -47,6 +52,7 @@ function usesDeltaJournal(workspaceRoot, scopeId) {
 
 let replayBundle;
 
+/** Bundle the replay entry once per test process; the app sources are TypeScript. */
 function replayBundlePath() {
   if (replayBundle) return replayBundle;
   const directory = mkdtempSync(
@@ -69,6 +75,11 @@ function replayBundlePath() {
   return outfile;
 }
 
+/**
+ * The committed state of a delta-journal scope: its checkpoint files with
+ * every journal record applied, read through the app's own replay helper.
+ * `chats` is a list of chat ids, or 'tabs' for every live chat tab.
+ */
 function replayDeltaJournalScope(workspaceRoot, scopeId, chats, streams = []) {
   const result = spawnSync(
     process.execPath,
@@ -98,6 +109,10 @@ function assertIndexVersions({ live, archive }) {
   return { live, archive };
 }
 
+/** Inspect the durable chat storage independently of the app's in-memory state.
+ * workspaceRoot is also the root of a retained archive container. Legacy
+ * fixtures should still be seeded as v1 to exercise direct migration.
+ */
 export function readChatStorageIndexes(workspaceRoot, scopeId) {
   if (journalOf(readManifest(workspaceRoot, scopeId)))
     return assertIndexVersions(
@@ -110,6 +125,7 @@ export function readChatStorageIndexes(workspaceRoot, scopeId) {
   });
 }
 
+/** The durable mutation ids a scope retains for idempotent replay. */
 export function readChatStorageMutationIds(workspaceRoot, scopeId) {
   const recovery = usesDeltaJournal(workspaceRoot, scopeId)
     ? replayDeltaJournalScope(workspaceRoot, scopeId, []).indexes.recovery
@@ -154,6 +170,11 @@ function readTranscriptFiles(workspaceRoot, scopeId, chatId) {
   return messages;
 }
 
+/**
+ * The committed rows of one format 4 delegation stream, oldest first. A
+ * checkpointed scope keeps them in the stream's files; otherwise the journal
+ * may still hold some.
+ */
 export function readDelegationStreamRows(workspaceRoot, scopeId, target) {
   if (usesDeltaJournal(workspaceRoot, scopeId))
     return replayDeltaJournalScope(workspaceRoot, scopeId, [], [target])
@@ -185,31 +206,6 @@ export function readDelegationStreamRows(workspaceRoot, scopeId, target) {
   return [];
 }
 
-export function readDelegationStreamDescriptor(workspaceRoot, scopeId, target) {
-  if (usesDeltaJournal(workspaceRoot, scopeId))
-    return replayDeltaJournalScope(workspaceRoot, scopeId, [], [target])
-      .descriptors[0];
-  const directory = path.join(
-    scopeDirectory(workspaceRoot, scopeId),
-    'transcripts',
-    'delegations',
-    target.chatId,
-    'v2',
-  );
-  if (!existsSync(directory)) return null;
-  for (const name of readdirSync(directory)) {
-    const descriptorPath = path.join(directory, name, 'descriptor.json');
-    if (!existsSync(descriptorPath)) continue;
-    const descriptor = readJson(descriptorPath);
-    if (
-      descriptor.target.delegationId === target.delegationId &&
-      descriptor.target.runGeneration === target.runGeneration
-    )
-      return descriptor;
-  }
-  return null;
-}
-
 export function readChatStorageMessages(workspaceRoot, scopeId, chatId) {
   if (usesDeltaJournal(workspaceRoot, scopeId))
     return replayDeltaJournalScope(workspaceRoot, scopeId, [chatId]).messages[
@@ -218,6 +214,9 @@ export function readChatStorageMessages(workspaceRoot, scopeId, chatId) {
   return readTranscriptFiles(workspaceRoot, scopeId, chatId);
 }
 
+/** Reassemble small test fixtures for assertions over complete message rows.
+ * Large output artifacts stay referenced, just as they do in the JSONL.
+ */
 export function readChatStorageTabs(workspaceRoot, scopeId) {
   if (journalOf(readManifest(workspaceRoot, scopeId))) {
     const { indexes, messages } = replayDeltaJournalScope(

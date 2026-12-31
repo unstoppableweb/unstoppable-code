@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { join, win32 } from 'node:path';
+import { join, sep, win32 } from 'node:path';
 import {
   CORE_WORKSPACE_SPLIT_TEMPORARY_APPROVAL_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_SPLIT_TEMPORARY_PREVIEW_QUERY_DEFINITIONS,
@@ -24,7 +24,6 @@ import {
   type SplitPreviewChatTabRecord,
 } from '../chat/split-preview-chat-store';
 import { isValidId } from '../identifiers';
-import { pathTailInFolder } from '../path-safety';
 import { readNodeW5File } from '../w5/file-store';
 import { createW5RecordImageReaders } from '../w5/record-image-repositories';
 import type {
@@ -93,42 +92,52 @@ export interface SplitPreviewItemsAnalysis {
 }
 
 export interface CoreWorkspaceSplitTemporaryPreviewModuleOptions {
+  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
+  /** The manifest normalizer Electron main reads with. */
   readonly normalizer: Pick<
     WorkspaceConfigNormalizer,
     'normalizeWorkspaceConfig'
   >;
+  /** Path flavor of the serving host. */
   readonly pathFlavor?: 'posix' | 'win32';
+  /** Flushes in-memory chat state for a worktree scope when chat host is active. */
   readonly flushChatScope?: (
     workspaceId: string,
     worktreeId: string,
     signal?: AbortSignal,
   ) => Promise<void>;
+  /** Reads persisted chat tabs for a worktree; returns empty array when absent. */
   readonly readChatTabs: (
     workspaceId: string,
     worktreeStorageKey: string,
     signal?: AbortSignal,
   ) => Promise<readonly SplitPreviewChatTabRecord[]>;
+  /** Reads persisted archived chats for a worktree; returns empty array when absent. */
   readonly readChatArchives: (
     workspaceId: string,
     worktreeStorageKey: string,
     signal?: AbortSignal,
   ) => Promise<readonly SplitPreviewArchivedChatRecord[]>;
+  /** Reads tracked plans for a worktree; returns empty array when absent. */
   readonly readTrackedPlans: (
     workspaceId: string,
     worktreeStorageKey: string,
     signal?: AbortSignal,
   ) => Promise<readonly SplitPreviewPlanRecord[]>;
+  /** Lists pipeline execution summaries belonging to a worktree (matched on `worktreeId` only). */
   readonly listWorktreeExecutions: (
     workspaceId: string,
     worktreeId: string,
     signal?: AbortSignal,
   ) => Promise<readonly SplitPreviewExecutionRecord[]>;
+  /** Lists flat attachment filenames under a worktree's attachments directory. */
   readonly listWorktreeAttachmentNames: (
     workspaceId: string,
     worktreeStorageKey: string,
     signal?: AbortSignal,
   ) => Promise<readonly string[]>;
+  /** Reads attachment paths referenced by a canonical V2 chat transcript. */
   readonly readChatTranscriptAttachmentPaths?: (
     workspaceId: string,
     worktreeId: string,
@@ -136,10 +145,15 @@ export interface CoreWorkspaceSplitTemporaryPreviewModuleOptions {
     tab: SplitPreviewChatTabRecord,
     signal?: AbortSignal,
   ) => Promise<readonly string[]>;
+  /**
+   * Resolves canonical `git rev-parse --git-common-dir` via the daemon's
+   * trusted Git read host. Returns `null` on failure.
+   */
   readonly readGitCommonDir: (
     repoPath: string,
     signal?: AbortSignal,
   ) => Promise<string | null>;
+  /** Clock for destructive approval TTL evaluation; defaults to `Date.now`. */
   readonly now?: () => number;
 }
 
@@ -204,6 +218,23 @@ function emptyBucket(): SplitPreviewRepoItemsBucket {
   };
 }
 
+function isPathInsideOrEqual(
+  candidate: string,
+  root: string,
+  pathFlavor: 'posix' | 'win32',
+): boolean {
+  if (pathFlavor === 'win32') {
+    const left = candidate.toLowerCase();
+    const right = root.toLowerCase();
+    return (
+      left === right ||
+      left.startsWith(`${right}\\`) ||
+      left.startsWith(`${right}/`)
+    );
+  }
+  return candidate === root || candidate.startsWith(`${root}${sep}`);
+}
+
 function chatAttachmentPaths(tab: SplitPreviewChatTabRecord): string[] {
   const paths: string[] = [];
   if (tab.pendingRevertAttachmentPath) {
@@ -225,6 +256,10 @@ function chatAttachmentPaths(tab: SplitPreviewChatTabRecord): string[] {
   return paths;
 }
 
+/**
+ * Pure item ownership partitioning matching `partitionSplitWorktreeItems` in
+ * `apps/desktop-app/src/main/lib/split-temporary-workspace-items.ts`.
+ */
 export function partitionSplitPreviewItems(input: {
   readonly repoIds: readonly string[];
   readonly repoCheckoutPathById: ReadonlyMap<string, string>;
@@ -250,7 +285,7 @@ export function partitionSplitPreviewItems(input: {
     if (tab.kind === 'file') {
       if (!tab.filePath) return undefined;
       for (const [repoId, checkoutPath] of repoCheckoutEntries) {
-        if (pathTailInFolder(checkoutPath, tab.filePath) !== null) {
+        if (isPathInsideOrEqual(tab.filePath, checkoutPath, pathFlavor)) {
           return repoId;
         }
       }
@@ -284,7 +319,7 @@ export function partitionSplitPreviewItems(input: {
     for (const [repoId, checkoutPath] of repoCheckoutEntries) {
       if (
         execution.cwd &&
-        pathTailInFolder(checkoutPath, execution.cwd) !== null
+        isPathInsideOrEqual(execution.cwd, checkoutPath, pathFlavor)
       ) {
         owner = repoId;
         break;
@@ -438,6 +473,12 @@ function buildSplitPreviewRevision(input: {
   return createHash('sha256').update(stableStringify(canonical)).digest('hex');
 }
 
+/**
+ * The daemon's `core.workspace.splitTemporary.preview` (CAN-9912):
+ * computes the read-only split preview for a temporary multi-repo workspace
+ * worktree using W5 workspace records, worktree item stores, and trusted Git
+ * common-dir matching, omitting host filesystem paths from the wire response.
+ */
 export function createCoreWorkspaceSplitTemporaryPreviewModule(
   options: CoreWorkspaceSplitTemporaryPreviewModuleOptions,
 ): RuntimeModule {

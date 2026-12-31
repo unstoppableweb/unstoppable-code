@@ -1,3 +1,5 @@
+// Exercise the Settings installer and ACP startup on a clean Windows runner.
+// Account-backed turns use qualify-runtime.mjs and qualify-write-approval.mjs.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

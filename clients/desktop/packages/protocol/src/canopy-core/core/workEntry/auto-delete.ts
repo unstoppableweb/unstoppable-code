@@ -9,16 +9,28 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
+/*
+ * `core.workEntry.autoDelete.*` (CAN-9905): agent-armed and archive-on-merge
+ * work entry auto-delete arm storage on core-daemon. The core daemon is the
+ * sole writer of each workspace's `work-entry-auto-delete.json` and the data
+ * root's `archive-on-merge.json`; Electron main reads and mutates both only
+ * through these operations as the launching desktop's proven peer.
+ */
+
+/** Issued only to the launching desktop's own proven peer. */
 export const CORE_WORK_ENTRY_AUTO_DELETE_GRANTS = {
   read: 'core.workEntry.autoDelete.read',
   write: 'core.workEntry.autoDelete.write',
 } as const;
 
+/** A full SHA-1 or SHA-256 commit ID, as GitHub reports a pull request head. */
 export const WORK_ENTRY_AUTO_DELETE_MERGED_HEAD_PATTERN =
   /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+/** The most arms one workspace's arm file may hold. */
 export const WORK_ENTRY_AUTO_DELETE_MAX_ARMS = 10_000;
 
+/** The most handled merge records `archive-on-merge.json` may hold. */
 export const WORK_ENTRY_AUTO_DELETE_MAX_HANDLED_MERGES = 50_000;
 
 const WorkEntryAutoDeleteIdSchema = z
@@ -70,6 +82,12 @@ const workEntryAutoDeleteArmBaseFields = {
   branchAnswer: z.enum(['delete-branch', 'keep-branch']).optional(),
 };
 
+/**
+ * One persisted arm (`work-entry-auto-delete.json`). Either a chat armed it
+ * (`armedBy`) or Settings -> Git "Archive on merge" did (`mergedHead`), never
+ * both and never neither. Expressed as a two-branch union so JSON Schema keeps
+ * the mutual exclusion without Zod refinements.
+ */
 export const WorkEntryAutoDeleteArmSchema = z.union([
   z.strictObject({
     ...workEntryAutoDeleteArmBaseFields,
@@ -84,6 +102,7 @@ export type CoreWorkEntryAutoDeleteArm = z.output<
   typeof WorkEntryAutoDeleteArmSchema
 >;
 
+/** The merges "Archive on merge" has handled, and its cutoff (`archive-on-merge.json`). */
 export const WorkEntryAutoDeleteArchiveOnMergeRecordsSchema = z.strictObject({
   version: z.literal(1),
   since: WorkEntryAutoDeleteIsoTimestampSchema,
@@ -97,7 +116,12 @@ export type CoreWorkEntryAutoDeleteArchiveOnMergeRecords = z.output<
 
 export const CoreWorkEntryAutoDeleteListParamsSchema = z.strictObject({
   workspaceId: WorkEntryAutoDeleteIdSchema,
+  /** When true, runs the custom-Bot storage guard before reading. */
   checkBotStorage: z.boolean().optional(),
+  /**
+   * When true, includes `legacyOversize` when valid legacy v1 arms over wire
+   * bounds remain on disk. Omitted/false keeps the strict v1 `{ arms }` reply.
+   */
   includeLegacyOversize: z.boolean().optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -107,6 +131,12 @@ export type CoreWorkEntryAutoDeleteListParams = z.output<
 
 export const CoreWorkEntryAutoDeleteListResultSchema = z.strictObject({
   arms: z.array(WorkEntryAutoDeleteArmSchema),
+  /**
+   * Valid v1 arms kept on disk that exceed the wire bounds (more than 256
+   * branch pins or a branch name over 1,024 characters), so `arms` cannot
+   * carry them. `targetIds` lists the ones `disarm` can name. Only included
+   * when `includeLegacyOversize: true` and at least one exists.
+   */
   legacyOversize: z
     .strictObject({
       count: z.number().int().min(1).max(WORK_ENTRY_AUTO_DELETE_MAX_ARMS),
@@ -120,22 +150,8 @@ export type CoreWorkEntryAutoDeleteListResult = z.output<
   typeof CoreWorkEntryAutoDeleteListResultSchema
 >;
 
+/** Optional request-scoped UUID used by `core.workEntry.autoDelete.cancel`. */
 export const WorkEntryAutoDeleteRequestIdSchema = z.string().uuid();
-
-export const CORE_WORK_ENTRY_AUTO_DELETE_EXPECTED_MARK_REVISION = 2;
-
-const WorkEntryAutoDeleteExpectedMarkSchema = z.strictObject({
-  armedAt: WorkEntryAutoDeleteIsoTimestampSchema,
-  mergedHead: z
-    .string()
-    .regex(WORK_ENTRY_AUTO_DELETE_MERGED_HEAD_PATTERN)
-    .optional(),
-});
-export type CoreWorkEntryAutoDeleteExpectedMark = z.output<
-  typeof WorkEntryAutoDeleteExpectedMarkSchema
->;
-
-const storedMarkDiffers = z.literal(true).optional();
 
 export const CoreWorkEntryAutoDeleteSetParamsSchema = z.discriminatedUnion(
   'mode',
@@ -153,7 +169,6 @@ export const CoreWorkEntryAutoDeleteSetParamsSchema = z.discriminatedUnion(
       workspaceId: WorkEntryAutoDeleteIdSchema,
       targetId: WorkEntryAutoDeleteIdSchema,
       arm: WorkEntryAutoDeleteArmSchema,
-      expected: WorkEntryAutoDeleteExpectedMarkSchema.optional(),
       requestId: WorkEntryAutoDeleteRequestIdSchema.optional(),
     }),
   ],
@@ -164,7 +179,6 @@ export type CoreWorkEntryAutoDeleteSetParams = z.output<
 
 export const CoreWorkEntryAutoDeleteSetResultSchema = z.strictObject({
   arms: z.array(WorkEntryAutoDeleteArmSchema),
-  storedMarkDiffers,
 });
 export type CoreWorkEntryAutoDeleteSetResult = z.output<
   typeof CoreWorkEntryAutoDeleteSetResultSchema
@@ -173,7 +187,6 @@ export type CoreWorkEntryAutoDeleteSetResult = z.output<
 export const CoreWorkEntryAutoDeleteDisarmParamsSchema = z.strictObject({
   workspaceId: WorkEntryAutoDeleteIdSchema,
   targetId: WorkEntryAutoDeleteIdSchema,
-  expected: WorkEntryAutoDeleteExpectedMarkSchema.optional(),
   requestId: WorkEntryAutoDeleteRequestIdSchema.optional(),
 });
 export type CoreWorkEntryAutoDeleteDisarmParams = z.output<
@@ -183,17 +196,24 @@ export type CoreWorkEntryAutoDeleteDisarmParams = z.output<
 export const CoreWorkEntryAutoDeleteDisarmResultSchema = z.strictObject({
   disarmed: z.boolean(),
   previousArm: WorkEntryAutoDeleteArmSchema.nullable(),
-  storedMarkDiffers,
 });
 export type CoreWorkEntryAutoDeleteDisarmResult = z.output<
   typeof CoreWorkEntryAutoDeleteDisarmResultSchema
 >;
 
+/**
+ * One Settings -> Git "Archive on merge" decision: records `mergeKey` as
+ * handled (dropping `dropHandled` first) and, with `arm`, arms `targetId` in
+ * the same serialized daemon mutation. The arm is durably installed before the
+ * handled key, and removing or replacing a `mergedHead` arm records its key
+ * first, so neither a failed key write nor a disarm can undo the decision.
+ */
 export const CoreWorkEntryAutoDeleteRecordMergeAndArmParamsSchema =
   z.strictObject({
     workspaceId: WorkEntryAutoDeleteIdSchema,
     targetId: WorkEntryAutoDeleteIdSchema,
     mergeKey: z.string().min(1).max(2048),
+    /** The cutoff to keep when `archive-on-merge.json` is missing or unreadable. */
     since: WorkEntryAutoDeleteIsoTimestampSchema,
     dropHandled: z
       .array(z.string().min(1).max(2048))
@@ -206,7 +226,9 @@ export type CoreWorkEntryAutoDeleteRecordMergeAndArmParams = z.output<
 
 export const CoreWorkEntryAutoDeleteRecordMergeAndArmResultSchema =
   z.strictObject({
+    /** `already-handled`: `mergeKey` was recorded before this call; nothing was written. */
     status: z.enum(['recorded', 'already-handled']),
+    /** Whether `targetId` now holds an arm for this `arm.mergedHead`. */
     armed: z.boolean(),
   });
 export type CoreWorkEntryAutoDeleteRecordMergeAndArmResult = z.output<
@@ -228,6 +250,7 @@ export const CoreWorkEntryAutoDeleteResolveBranchResultSchema =
   z.discriminatedUnion('status', [
     z.strictObject({
       status: z.literal('disarmed'),
+      // Null when only a preserved legacy arm (outside the v2 bounds) was removed.
       previousArm: WorkEntryAutoDeleteArmSchema.nullable(),
     }),
     z.strictObject({
@@ -281,49 +304,6 @@ export type CoreWorkEntryAutoDeleteArchiveOnMergeSetResult = z.output<
   typeof CoreWorkEntryAutoDeleteArchiveOnMergeSetResultSchema
 >;
 
-export const CoreWorkEntryAutoDeleteArchiveOnMergeArmParamsSchema =
-  z.strictObject({
-    workspaceId: WorkEntryAutoDeleteIdSchema,
-    worktreeId: WorkEntryAutoDeleteIdSchema,
-    mergedHead: z.string().regex(WORK_ENTRY_AUTO_DELETE_MERGED_HEAD_PATTERN),
-    mergedAt: WorkEntryAutoDeleteIsoTimestampSchema,
-  });
-export type CoreWorkEntryAutoDeleteArchiveOnMergeArmParams = z.output<
-  typeof CoreWorkEntryAutoDeleteArchiveOnMergeArmParamsSchema
->;
-
-export const CoreWorkEntryAutoDeleteArchiveOnMergeArmResultSchema =
-  z.strictObject({
-    armed: z.boolean(),
-    targetId: WorkEntryAutoDeleteIdSchema.nullable(),
-  });
-export type CoreWorkEntryAutoDeleteArchiveOnMergeArmResult = z.output<
-  typeof CoreWorkEntryAutoDeleteArchiveOnMergeArmResultSchema
->;
-
-export const CoreWorkEntryAutoDeleteArchiveOnMergeListArmedParamsSchema =
-  z.strictObject({
-    _meta: CanopyQueryRequestMetadataSchema.optional(),
-  });
-export type CoreWorkEntryAutoDeleteArchiveOnMergeListArmedParams = z.output<
-  typeof CoreWorkEntryAutoDeleteArchiveOnMergeListArmedParamsSchema
->;
-
-export const CoreWorkEntryAutoDeleteArchiveOnMergeListArmedResultSchema =
-  z.strictObject({
-    armed: z
-      .array(
-        z.strictObject({
-          workspaceId: WorkEntryAutoDeleteIdSchema,
-          targetId: WorkEntryAutoDeleteIdSchema,
-        }),
-      )
-      .max(WORK_ENTRY_AUTO_DELETE_MAX_ARMS),
-  });
-export type CoreWorkEntryAutoDeleteArchiveOnMergeListArmedResult = z.output<
-  typeof CoreWorkEntryAutoDeleteArchiveOnMergeListArmedResultSchema
->;
-
 export const CoreWorkEntryAutoDeleteCancelParamsSchema = z.strictObject({
   requestId: WorkEntryAutoDeleteRequestIdSchema,
 });
@@ -357,12 +337,16 @@ const common = {
   ]),
 } as const;
 
+// Reads can be cancelled before they finish, so that code stays typed
+// instead of becoming internal.
 const queryError = inherentOperationErrorSchema([
   CORE_WORK_ENTRY_AUTO_DELETE_ERROR_CODES.callerRefused,
   CORE_WORK_ENTRY_AUTO_DELETE_ERROR_CODES.botStorageUnavailable,
   CORE_WORK_ENTRY_AUTO_DELETE_ERROR_CODES.cancelledBeforeCommit,
 ]);
 
+// Removing a merged-head arm rewrites the bounded handled-merge list, so every
+// mutation can refuse with the typed handled-merge limit.
 const mutationError = inherentOperationErrorSchema([
   CORE_WORK_ENTRY_AUTO_DELETE_ERROR_CODES.callerRefused,
   CORE_WORK_ENTRY_AUTO_DELETE_ERROR_CODES.botStorageUnavailable,
@@ -386,13 +370,6 @@ export const CORE_WORK_ENTRY_AUTO_DELETE_QUERY_DEFINITIONS =
       requiredGrants: [CORE_WORK_ENTRY_AUTO_DELETE_GRANTS.read],
       params: CoreWorkEntryAutoDeleteArchiveOnMergeGetParamsSchema,
       result: CoreWorkEntryAutoDeleteArchiveOnMergeGetResultSchema,
-    }),
-    'core.workEntry.autoDelete.archiveOnMerge.listArmed': defineCanopyQuery({
-      ...common,
-      error: queryError,
-      requiredGrants: [CORE_WORK_ENTRY_AUTO_DELETE_GRANTS.read],
-      params: CoreWorkEntryAutoDeleteArchiveOnMergeListArmedParamsSchema,
-      result: CoreWorkEntryAutoDeleteArchiveOnMergeListArmedResultSchema,
     }),
   });
 
@@ -425,13 +402,6 @@ export const CORE_WORK_ENTRY_AUTO_DELETE_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_WORK_ENTRY_AUTO_DELETE_GRANTS.write],
       params: CoreWorkEntryAutoDeleteArchiveOnMergeSetParamsSchema,
       result: CoreWorkEntryAutoDeleteArchiveOnMergeSetResultSchema,
-    }),
-    'core.workEntry.autoDelete.archiveOnMerge.arm': defineCanopyInstruction({
-      ...common,
-      error: mutationError,
-      requiredGrants: [CORE_WORK_ENTRY_AUTO_DELETE_GRANTS.write],
-      params: CoreWorkEntryAutoDeleteArchiveOnMergeArmParamsSchema,
-      result: CoreWorkEntryAutoDeleteArchiveOnMergeArmResultSchema,
     }),
     'core.workEntry.autoDelete.recordMergeAndArm': defineCanopyInstruction({
       ...common,

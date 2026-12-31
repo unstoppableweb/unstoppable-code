@@ -11,9 +11,19 @@ import {
 } from '../bots/bot-work-limit';
 import { hasHeldMessage, listHeldStarts } from '../bots/bot-held-starts';
 
+/** S2b R21: a held link create whose prompt couldn't be held. */
 export const HELD_LINK_PROMPT_UNHELD_MESSAGE =
   "Created the worktree and its chat, but the prompt couldn't be held for a free slot. Send it into that chat with projects.send_message.";
 
+/**
+ * CAN-10290 S2b R20/R21: holds the prompt of a Bot's `create_from_link` that
+ * waits at its work limit, as its task's first message, from `request`,
+ * main's own record of the relay (undefined when the answering window isn't
+ * the one it was delivered to). The window's text is used only when it is
+ * the recorded prompt plus appended context. The answer never carries
+ * `heldPrompt`: it says `held`, or asks the Bot to send the prompt itself.
+ * Never rejects.
+ */
 export async function holdRelayedLinkPrompt(
   request: AppAdvisorRendererToolRequest | undefined,
   response: AppAdvisorRendererToolResponse,
@@ -80,6 +90,7 @@ export async function holdRelayedLinkPrompt(
     logMainProcessWarn("[bot-held-starts] A link's prompt wasn't held:", error);
     return undefined;
   });
+  // A write whose outcome was unknown may still have landed: read it back.
   const held =
     outcome === 'held' ||
     (await listHeldStarts().then(

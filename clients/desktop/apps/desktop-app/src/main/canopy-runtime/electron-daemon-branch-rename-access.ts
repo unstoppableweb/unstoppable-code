@@ -27,6 +27,7 @@ function track(pending: Promise<unknown>): void {
   pending.then(forget, forget);
 }
 
+/** Main's own session: this app's proven peer, never a window. */
 async function session(): Promise<DaemonBranchRenameClient> {
   getElectronDaemonHealth().setConsumerEnabled('worktree_branch_renames', true);
   let authorityId: string;
@@ -46,6 +47,11 @@ async function session(): Promise<DaemonBranchRenameClient> {
     .client;
 }
 
+/**
+ * Registers the production branch rename route (CAN-3820): macOS and Linux
+ * send main's unwired branch renames to the daemon. Registering makes no
+ * daemon contact.
+ */
 export function registerDesktopDaemonBranchRenameRoute(): () => void {
   return registerDaemonBranchRenameRoute(
     createDaemonBranchRenameRoute({
@@ -57,6 +63,10 @@ export function registerDesktopDaemonBranchRenameRoute(): () => void {
           'worktree_branch_renames',
           reason,
         ),
+      // Invalidate main's W5 worktree-list read cache synchronously before
+      // scheduling structural refreshes so immediate readers never see the
+      // pre-rename branchName/lastKnownPrStatus ahead of the async commit event.
+      // A rename never changes the list's membership.
       afterWrite: (workspaceId) => {
         markDesktopW5ReadCacheDirty([{ kind: 'worktrees', workspaceId }]);
         return runWorktreeListAfterWriteEffects(workspaceId, [], []);
@@ -66,6 +76,7 @@ export function registerDesktopDaemonBranchRenameRoute(): () => void {
   );
 }
 
+/** Waits for the routed branch renames still in flight, before sessions close. */
 export function settleDaemonBranchRenames(): Promise<unknown> {
   return Promise.allSettled([...routedRenames]);
 }

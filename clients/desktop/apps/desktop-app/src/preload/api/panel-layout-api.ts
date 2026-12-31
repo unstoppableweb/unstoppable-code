@@ -1,6 +1,8 @@
 import {
   IPC_CHANNELS,
   type DeleteWorktreePanelLayoutRequest,
+  type InitializeWorktreeModeRequest,
+  type InitializeWorktreeModeResponse,
   type LoadDefaultPanelLayoutRequest,
   type LoadDefaultPanelLayoutResponse,
   type LoadWorktreeModeRequest,
@@ -31,6 +33,10 @@ interface PanelLayoutIpc {
     request: LoadWorktreeModeRequest,
   ): Promise<LoadWorktreeModeResponse>;
   invoke(
+    channel: typeof IPC_CHANNELS.panelLayoutInitializeMode,
+    request: InitializeWorktreeModeRequest,
+  ): Promise<InitializeWorktreeModeResponse>;
+  invoke(
     channel: typeof IPC_CHANNELS.panelLayoutSaveMode,
     request: SaveWorktreeModeRequest,
   ): Promise<void>;
@@ -44,6 +50,7 @@ interface PanelLayoutIpc {
   ): Promise<LoadDefaultPanelLayoutResponse>;
 }
 
+/** Build the narrow panel-layout bridge against an injectable IPC seam. */
 export function createPanelLayoutApi(ipc: PanelLayoutIpc): PanelLayoutApi {
   return {
     loadWorktreeLayout: (request) =>
@@ -56,6 +63,8 @@ export function createPanelLayoutApi(ipc: PanelLayoutIpc): PanelLayoutApi {
     },
     loadWorktreeMode: (request) =>
       ipc.invoke(IPC_CHANNELS.panelLayoutLoadMode, request),
+    initializeWorktreeMode: (request) =>
+      ipc.invoke(IPC_CHANNELS.panelLayoutInitializeMode, request),
     saveWorktreeMode: async (request): Promise<void> => {
       await ipc.invoke(IPC_CHANNELS.panelLayoutSaveMode, request);
     },

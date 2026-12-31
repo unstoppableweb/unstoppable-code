@@ -56,6 +56,24 @@ const SharePluginModal = lazy(() =>
 
 const PERSONAL_WORK_CONTEXT: WorkspaceContext = { kind: 'personal' };
 
+/**
+ * The window a host serves. It decides both what the host can share and
+ * where it finds an artifact project's work owner (CAN-8225), so the two
+ * can't be combined wrongly.
+ *
+ * - `main`: every kind. The owner comes from the window's projects list,
+ *   which the main window keeps current through its ownership-change events;
+ *   a project it doesn't list keeps the selected navigation context.
+ * - `orchestrator`: artifacts only (skills, plugins and pipelines need the
+ *   main window's inventory and editors). The window keeps no projects list
+ *   and no navigation context, so the owner comes from a read of main's
+ *   sidebar items for each request. `projectsLoad` keeps its delivered-items
+ *   baseline per sender, so this read never moves the main window's save
+ *   baseline, and the Orchestrator window never saves projects. A project the
+ *   read doesn't list can't be placed, so the request is released rather
+ *   than guessed. Compatibility debt, tracked in CAN-8583: a narrow owner
+ *   read (one workspace's `owner`) would avoid running main's sidebar load.
+ */
 export type ChatShareHostWindow = 'main' | 'orchestrator';
 
 const HOST_SCOPE: Readonly<Record<ChatShareHostWindow, ShareHostScope>> = {
@@ -63,12 +81,19 @@ const HOST_SCOPE: Readonly<Record<ChatShareHostWindow, ShareHostScope>> = {
   orchestrator: 'artifacts',
 };
 
+/** How long the Orchestrator window waits for the owner before giving up. */
 const OWNER_READ_TIMEOUT_MS = 10_000;
 
 type ArtifactOwnerRead =
   | { readonly status: 'found'; readonly context: WorkspaceContext }
   | { readonly status: 'unresolved' };
 
+/**
+ * One read of main's sidebar items at a time: shares started while one is
+ * in flight wait for it instead of starting another load in main. A read
+ * older than the timeout is never joined, so one that hangs doesn't hold
+ * every later share to its fate.
+ */
 let sidebarItemsRead: {
   readonly read: ReturnType<typeof window.api.loadProjects>;
   readonly startedAt: number;
@@ -106,6 +131,8 @@ async function readArtifactOwner(
       ? { status: 'unresolved' }
       : { status: 'found', context: workspaceOwnerContext(project) };
   } catch (error: unknown) {
+    // The request is released with a toast; the cause is recorded here, but
+    // only while someone still waits for it.
     if (isCurrent()) reportClientAppError(error);
     return { status: 'unresolved' };
   } finally {
@@ -113,6 +140,11 @@ async function readArtifactOwner(
   }
 }
 
+/**
+ * The artifact's work owner, or undefined to keep the selected navigation
+ * context: personal for a Bot workspace, the read's answer in a window that
+ * reads it, otherwise the projects list's entry.
+ */
 function resolveArtifactWorkContext({
   isBot,
   readsOwner,
@@ -139,6 +171,7 @@ function resolveArtifactWorkContext({
 export const SHARE_TARGET_UNRESOLVED_MESSAGE =
   "Couldn't open sharing for this item.";
 
+/** The originating document while its window is still open, else the main one. */
 function liveDocument(candidate: Document | undefined): Document {
   if (!candidate || candidate === document) return document;
   const view = candidate.defaultView;
@@ -147,6 +180,7 @@ function liveDocument(candidate: Document | undefined): Document {
     : document;
 }
 
+/** Fires once when the lazily loaded dialog has actually mounted. */
 function DialogOpened({ onOpened }: { onOpened: () => void }): null {
   const onOpenedRef = useRef(onOpened);
   onOpenedRef.current = onOpened;
@@ -156,6 +190,7 @@ function DialogOpened({ onOpened }: { onOpened: () => void }): null {
   return null;
 }
 
+/** Each request owns its gate, so a replaced request cannot mount a late sign-in prompt. */
 function ShareRequestGate({
   request,
   onPassed,
@@ -195,6 +230,17 @@ function ShareRequestGate({
   return shareGateModal;
 }
 
+/**
+ * Serves chat-side share requests (CAN-3611): the artifact card, mention
+ * details, the activity rail, the usage nudge and the agent action all ask
+ * `shareRequestStore`, and this host opens the common skill or plugin dialog.
+ *
+ * It owns the sign-in gate. The Orchestrator window mounts it with
+ * `hostWindow="orchestrator"`: see {@link ChatShareHostWindow}. Every
+ * asynchronous step is tied to the request id: a newer request replaces the
+ * current one, and a stale gate, load or callback can neither open nor clear
+ * its replacement.
+ */
 export function ChatShareHost({
   hostWindow = 'main',
 }: {
@@ -202,14 +248,20 @@ export function ChatShareHost({
 } = {}): JSX.Element {
   const scope = HOST_SCOPE[hostWindow];
   const request = useShareRequestStore((state) => state.request);
+  // An artifact source resolves in main, not against the installed inventory.
   const data = useChatShareData(
     request !== null && request.target.kind !== 'artifact',
   );
   const sharedArtifactsHost = useSharedArtifactsHost();
+  // An artifact's work owner (CAN-8225): an org project's public link
+  // belongs to its organization.
   const artifactProjectId =
     request?.target.kind === 'artifact'
       ? request.target.source.projectId
       : null;
+  // A Bot's workspace has no owning organization (the Bot registry carries
+  // none, and org memory treats Bot projects as ownerless): it is the
+  // person's own.
   const artifactIsBot =
     artifactProjectId !== null && isBotProjectId(artifactProjectId);
   const readsOwner =
@@ -221,6 +273,8 @@ export function ChatShareHost({
       ? undefined
       : state.projects.find((project) => project.id === artifactProjectId),
   );
+  // The read is tied to its request: the dialog waits for it, and a read
+  // that can't place the project releases the request.
   const [ownerRead, setOwnerRead] = useState<{
     readonly requestId: string;
     readonly owner: ArtifactOwnerRead;
@@ -250,12 +304,18 @@ export function ChatShareHost({
     artifactOwner,
     storeProject,
   });
+  /** The request whose sign-in gate let it through. */
   const [gatePassedId, setGatePassedId] = useState<string | null>(null);
+  /** Bumped when the originating window goes away, to re-pick the document. */
   const [, setDocumentEpoch] = useState(0);
   const openedTelemetryId = useRef<string | null>(null);
   const mounted = useRef(false);
+  /** Artifact requests whose share the person changed (CAN-8230). */
   const changedArtifactRequests = useRef(new Set<string>());
+  /** Artifact requests closed, whose change is reported after the close. */
   const settlingArtifactRequests = useRef(new Set<string>());
+  // The Share button that asked, for share panel v2 to anchor to. One ref
+  // per button, so the panel isn't re-placed on every render.
   const requestAnchor = request?.anchor ?? null;
   const anchorRef = useMemo(
     () => ({ current: requestAnchor }),
@@ -274,6 +334,9 @@ export function ChatShareHost({
   const requestId = request?.id ?? null;
   const requestKind = request?.target.kind ?? null;
 
+  // A replaced request's panel goes away without closing, so its change is
+  // never reported: forget it (CAN-8241). One that just closed is reported
+  // by `finishArtifact` first.
   useEffect(() => {
     for (const id of Array.from(changedArtifactRequests.current))
       if (id !== requestId && !settlingArtifactRequests.current.has(id))
@@ -282,6 +345,8 @@ export function ChatShareHost({
 
   const gatePassed = requestId !== null && gatePassedId === requestId;
 
+  // A pipeline tile's target is a saved-item locator: load the item as it is
+  // now, per request, rather than resolving it from the installed inventory.
   const [pipelineLoad, setPipelineLoad] = useState<{
     requestId: string;
     result: AutomationPipelineDocumentResult;
@@ -338,6 +403,9 @@ export function ChatShareHost({
     ],
   );
 
+  // A current request that cannot resolve says so once and is released. An
+  // inventory that is still loading keeps waiting; one that failed to load
+  // cannot resolve either.
   const unresolvable =
     artifactOwnerFailed ||
     (resolution !== null &&
@@ -357,6 +425,11 @@ export function ChatShareHost({
       });
   }, [requestId, unresolvable]);
 
+  // An artifact request needs this window's shared artifact host
+  // (CAN-8018). The main and Orchestrator windows both mount one, so a
+  // missing one only happens in a window with no dialog to confirm in:
+  // release the request there. A host with creation off opens the shared
+  // dialog, which says sharing isn't available.
   const artifactHostMissing =
     request !== null &&
     gatePassed &&
@@ -368,6 +441,8 @@ export function ChatShareHost({
     useShareRequestStore.getState().clearRequest(requestId);
   }, [artifactHostMissing, requestId]);
 
+  // Fall back to the main window if the pop-out closes, including while the
+  // dialog chunk or the inventory is still loading.
   const requestDocument = request?.ownerDocument;
   useEffect(() => {
     const view = requestDocument?.defaultView;
@@ -402,6 +477,10 @@ export function ChatShareHost({
     trackShareDialogOpen(current.target.kind, current.source);
   }, []);
 
+  // An agent's artifact share (CAN-8230): once the person changed it and
+  // closed the panel, ask main to post the outcome and link to the chat.
+  // Stopping sharing reports its change right after the close, in the same
+  // call, so the report waits for that call to finish.
   const finishArtifact = useCallback(
     (current: ShareRequest): void => {
       finish(current);
@@ -414,6 +493,8 @@ export function ChatShareHost({
         settlingArtifactRequests.current.delete(current.id);
         const changed = changedArtifactRequests.current.delete(current.id);
         if (!changed || agentShareId === undefined) return;
+        // The chat isn't told when this fails; the person already has the
+        // link in the panel, so the failure is recorded, not shown.
         void window.api.sharedArtifacts
           .agentShareSettled({ agentShareId })
           .then((result) => {
@@ -452,6 +533,8 @@ export function ChatShareHost({
   if (request && loadedPipeline?.data) {
     const pipeline = loadedPipeline.data;
     const close = (): void => finish(request);
+    // The dialog portals itself through DialogModal. The pipeline dialog has
+    // no pop-out document support; it opens in the main window.
     dialog = (
       <Suspense key={`dialog-${request.id}`} fallback={null}>
         <DialogOpened onOpened={() => handleOpened(request)} />
@@ -472,6 +555,8 @@ export function ChatShareHost({
               useShareRequestStore.getState().request?.id !== request.id
             )
               return;
+            // The dialog stays open on its success notice; Done finishes
+            // the request through `onClose`.
             notifyShareCompleted(request);
           }}
         />
@@ -487,10 +572,13 @@ export function ChatShareHost({
   ) {
     const target = liveDocument(request.ownerDocument);
     const ownerDocument = target === document ? undefined : target;
+    // A button gone, or in another window than the dialog, anchors nothing.
     const anchored =
       anchorRef.current?.isConnected === true &&
       anchorRef.current.ownerDocument === target;
     const requestId = request.id;
+    // Looks up the source's earlier artifact, then opens the shared dialog on
+    // it or on a draft. Nothing is published until the user confirms there.
     dialog = (
       <SharedArtifactSourceShareDialog
         key={`dialog-${request.id}`}
@@ -504,6 +592,8 @@ export function ChatShareHost({
         onClose={() => finishArtifact(request)}
         onOpened={() => handleOpened(request)}
         onShareChanged={() => {
+          // Only the current request, or one whose close is being settled:
+          // a late change from a replaced panel is never reported.
           if (
             useShareRequestStore.getState().request?.id === requestId ||
             settlingArtifactRequests.current.has(requestId)
@@ -526,8 +616,16 @@ export function ChatShareHost({
       )
         return;
       resolveCompletedNudge(request);
+      // The dialog stays open on its success notice; Done finishes the
+      // request through `onClose`, which refreshes the chat's share data.
+      // Refreshing here would unsettle the inventory this dialog resolves
+      // from and remount it without its success notice.
       notifyShareCompleted(request);
     };
+    // Keyed by request so a replacement never inherits dialog state; the
+    // `dialog-` prefix keeps the key apart from the gate's beside it. The
+    // dialog portals itself (DialogModal) into `ownerDocument`, the window
+    // the request came from.
     dialog = (
       <Suspense key={`dialog-${request.id}`} fallback={null}>
         <DialogOpened onOpened={() => handleOpened(request)} />

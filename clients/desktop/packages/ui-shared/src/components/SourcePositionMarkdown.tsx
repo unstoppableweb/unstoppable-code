@@ -2,7 +2,6 @@ import {
   Children,
   cloneElement,
   isValidElement,
-  memo,
   type JSX,
   type ReactElement,
   type ReactNode,
@@ -61,6 +60,9 @@ function sourcePositions(markdown: string): SourcePosition[] {
   });
 
   return tree.children.flatMap((node) => {
+    // Definitions are collected by both parsers but do not produce a root DOM
+    // element. Footnote definitions are rendered together in a generated
+    // footer, so they also cannot map one-to-one to a root element.
     if (node.type === 'definition' || node.type === 'footnoteDefinition') {
       return [];
     }
@@ -97,10 +99,16 @@ function sourcePositions(markdown: string): SourcePosition[] {
   });
 }
 
-export const SourcePositionMarkdown = memo(function SourcePositionMarkdown({
+/**
+ * Markdown renderer for plan-review surfaces that maps each root block back to
+ * its exact source range. The review UI uses these attributes to preserve raw
+ * formatting when a rendered selection becomes an anchored comment.
+ */
+export function SourcePositionMarkdown({
   children,
   options,
 }: SourcePositionMarkdownProps): JSX.Element {
+  // Subscribes so a change to the `$...$` setting re-renders the plan.
   useSingleDollarMathEnabled();
   const positions = sourcePositions(children);
   const prepared = prepareMarkdownRender(children, options);
@@ -110,6 +118,9 @@ export const SourcePositionMarkdown = memo(function SourcePositionMarkdown({
   });
   const renderedChildren = Children.toArray(rendered);
 
+  // The source parser and renderer intentionally remain independent. If their
+  // root structures diverge, fail closed instead of attaching the wrong source
+  // range to a rendered block.
   if (
     renderedChildren.length !== positions.length ||
     !renderedChildren.every(isAnnotatableElement) ||
@@ -131,4 +142,4 @@ export const SourcePositionMarkdown = memo(function SourcePositionMarkdown({
   });
 
   return <>{annotated}</>;
-});
+}

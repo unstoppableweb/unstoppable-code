@@ -19,12 +19,6 @@ import {
 import { RemoteSuggestedBotsReplySchema } from '@canopy/protocol/remote-control/suggested-bots';
 import { RemoteBotTriggersReadReplySchema } from '@canopy/protocol/remote-control/bot-triggers-read';
 import { RemoteBotSchedulesReadReplySchema } from '@canopy/protocol/remote-control/bot-schedules-read';
-import { RemoteBotWorkReadReplySchema } from '@canopy/protocol/remote-control/bot-work-read';
-import { RemoteBotModeReadReplySchema } from '@canopy/protocol/remote-control/bot-mode-read';
-import {
-  RemoteBotSignInsAnswerReplySchema,
-  RemoteBotSignInsReadReplySchema,
-} from '@canopy/protocol/remote-control/bot-sign-ins';
 import { REMOTE_IPC_CHANNELS as C } from '@canopy/protocol/remote-control/channels';
 import {
   RemoteIpcChannelUnauthorizedError,
@@ -32,24 +26,41 @@ import {
 } from './channel-client';
 import { anyReply } from './decoders';
 
+/** A fact the computer's open session announced, read at call time. */
 type HostSupport = () => 'supported' | 'unsupported' | 'unknown';
 
 export interface ChannelBotsClientDeps {
+  /** `features.bots`: the computer serves its Bot registry read. */
   readonly botsSupport: HostSupport;
+  /**
+   * `features.botsArchive` (CAN-8299): the computer serves Archive,
+   * Unarchive and the running archive of a custom Bot. Absent: never sent.
+   */
   readonly botsArchiveSupport?: HostSupport;
+  /**
+   * `features.suggestedBots` (CAN-9877): the computer lists the
+   * organization's suggested Bots. Absent: `suggestedBots` stays unset.
+   */
   readonly suggestedBotsSupported?: () => boolean;
+  /**
+   * `features.botTriggers` (CAN-10466): the computer serves a custom Bot's
+   * triggers, read only. Absent: `botTriggers` stays unset.
+   */
   readonly botTriggersSupported?: () => boolean;
+  /**
+   * `features.botSchedules` (CAN-10512): the computer serves a custom Bot's
+   * schedules, read only. Absent: `botSchedules` stays unset.
+   */
   readonly botSchedulesSupported?: () => boolean;
-  readonly botWorkSupported?: () => boolean;
-  readonly botModeSupported?: () => boolean;
-  readonly botSignInsSupported?: () => boolean;
   readonly subscribeConnectionStatus?: (
     handler: (event: ConnectionStatusEvent) => void,
   ) => Unsubscribe;
 }
 
 const KnownReasonSchema = BotOperationErrorDetailsSchema.shape.reason;
+/** A refused archive's reason, or null for one this client doesn't know. */
 function knownArchiveReason(reason: string): BotsArchiveFailureReason | null {
+  // CAN-9988: an archive whose share the computer couldn't stop.
   if (reason === 'sharing_not_stopped' || reason === 'share_unconfirmed')
     return reason;
   const known = KnownReasonSchema.safeParse(reason);
@@ -63,12 +74,32 @@ const UNAVAILABLE_ARCHIVE: BotsArchiveResult = {
   message: null,
 };
 
+/**
+ * The paired computer's Bot registry over Remote Control (CAN-7400,
+ * CAN-8299): `bots:list`, and Archive, Unarchive and the running archive of
+ * a custom Bot (`bots:archive`, `bots:unarchive`, `bots:archive-progress`).
+ *
+ * Every call reads the session's announcement first and sends nothing to a
+ * computer that did not announce it (or whose session is not open yet): the
+ * list answers `unavailable` and Archive and Unarchive answer `unavailable`,
+ * so nothing ran. The archive stops all of the Bot's activity on the
+ * computer first and archives it only when all of it stopped; a refusal
+ * keeps the computer's own sentence. A lost reply is `offline`: the archive
+ * may still run there, and its progress read says when it ends.
+ *
+ * Other registry writes (create, edit, pins, placement, delete) are not
+ * served over Remote Control and answer `unavailable` without the transport.
+ * `writable` is whether Archive is served. The client carries no capability:
+ * a host mounts Bots UI on it. A disconnected list retains its last snapshot
+ * read-only; connection changes notify subscribers to re-read.
+ */
 export function createChannelBotsClient(
   channels: ChannelClient,
   deps: ChannelBotsClientDeps,
 ): BotsClient {
   let lastKnown: readonly BotRecord[] | null = null;
 
+  /** The link's current status; the port replays it on subscribe. */
   const currentStatus = (): RemoteControlConnectionStatus | null => {
     const subscribe = deps.subscribeConnectionStatus;
     if (subscribe === undefined) return 'active';
@@ -84,6 +115,9 @@ export function createChannelBotsClient(
     lastKnown === null
       ? { status: 'unavailable' }
       : { status: 'ready', bots: lastKnown, writable: false };
+  // A supported registry whose read failed: the last rows, or the Bots
+  // section's failure row when there are none yet.
+  // Cached rows are marked stale so the section says the read failed.
   const readFailed = (): BotsSnapshot =>
     lastKnown === null
       ? { status: 'failed' }
@@ -93,6 +127,11 @@ export function createChannelBotsClient(
   const notify = (): void => {
     for (const listener of [...listeners]) listener();
   };
+  /**
+   * Bots whose archive outcome is unknown: the reply was lost while the
+   * computer may still stop their activity. The progress read that finds the
+   * archive over re-reads the snapshot once for every Bots surface.
+   */
   const unsettledArchives = new Set<string>();
   const archiveServed = (): boolean =>
     deps.botsSupport() === 'supported' &&
@@ -107,18 +146,22 @@ export function createChannelBotsClient(
     try {
       reply = await channels.invoke(channel, anyReply(), { botId });
     } catch (error) {
+      // Refused before the transport: nothing ran.
       if (error instanceof RemoteIpcChannelUnauthorizedError)
         return UNAVAILABLE_ARCHIVE;
+      // The reply was lost: the archive may still run on the computer.
       if (channel === C.botsArchive) unsettledArchives.add(botId);
       notify();
       return { ok: false, reason: 'offline', message: null };
     }
+    // The computer answered: the outcome is known. Re-read the snapshot.
     if (channel === C.botsArchive) unsettledArchives.delete(botId);
     notify();
     const parsed = RemoteBotArchiveReplySchema.safeParse(reply);
     if (!parsed.success) return UNAVAILABLE_ARCHIVE;
     if (parsed.data.ok) return { ok: true, bot: parsed.data.bot };
     const reason = knownArchiveReason(parsed.data.reason) ?? 'unavailable';
+    // The host's own sentences, rebuilt there from fixed words.
     return {
       ok: false,
       reason,
@@ -203,102 +246,10 @@ export function createChannelBotsClient(
           },
         };
 
-  const botWorkSupported = deps.botWorkSupported;
-  const work: Pick<BotsClient, 'botWork'> =
-    botWorkSupported === undefined
-      ? {}
-      : {
-          botWork: async (botId) => {
-            const status = currentStatus();
-            if (status !== null && status !== 'active') return null;
-            if (!botWorkSupported()) return { status: 'unsupported' };
-            try {
-              const parsed = RemoteBotWorkReadReplySchema.safeParse(
-                await channels.invoke(C.botWorkRead, anyReply(), { botId }),
-              );
-              return parsed.success && parsed.data.status === 'ok'
-                ? {
-                    status: 'ok',
-                    items: parsed.data.items,
-                    checkIns: parsed.data.checkIns,
-                  }
-                : null;
-            } catch {
-              return null;
-            }
-          },
-        };
-
-  const botModeSupported = deps.botModeSupported;
-  const mode: Pick<BotsClient, 'botMode'> =
-    botModeSupported === undefined
-      ? {}
-      : {
-          botMode: async (botId) => {
-            const status = currentStatus();
-            if (status !== null && status !== 'active') return null;
-            if (!botModeSupported()) return { status: 'unsupported' };
-            try {
-              const parsed = RemoteBotModeReadReplySchema.safeParse(
-                await channels.invoke(C.botModeRead, anyReply(), { botId }),
-              );
-              return parsed.success ? parsed.data : null;
-            } catch {
-              return null;
-            }
-          },
-        };
-
-  const botSignInsSupported = deps.botSignInsSupported;
-  const signIns: Pick<BotsClient, 'botSignIns' | 'resolveBotSignIn'> =
-    botSignInsSupported === undefined
-      ? {}
-      : {
-          botSignIns: async (botId) => {
-            const status = currentStatus();
-            if (status !== null && status !== 'active') return null;
-            if (!botSignInsSupported()) return { status: 'unsupported' };
-            try {
-              const parsed = RemoteBotSignInsReadReplySchema.safeParse(
-                await channels.invoke(C.botSignInsRead, anyReply(), { botId }),
-              );
-              return parsed.success && parsed.data.status === 'ok'
-                ? { status: 'ok', items: parsed.data.items }
-                : null;
-            } catch {
-              return null;
-            }
-          },
-          resolveBotSignIn: async (notice, resolution) => {
-            const status = currentStatus();
-            if (status !== null && status !== 'active') return 'failed';
-            if (!botSignInsSupported()) return 'failed';
-            try {
-              const parsed = RemoteBotSignInsAnswerReplySchema.safeParse(
-                await channels.invoke(C.botSignInsAnswer, anyReply(), {
-                  botId: notice.botId,
-                  itemId: notice.itemId,
-                  resolution,
-                }),
-              );
-              if (!parsed.success) return 'failed';
-              const answered = parsed.data.status;
-              return answered === 'resolved' || answered === 'not_found'
-                ? answered
-                : 'failed';
-            } catch {
-              return 'failed';
-            }
-          },
-        };
-
   return {
     ...suggestions,
     ...triggers,
     ...schedules,
-    ...work,
-    ...mode,
-    ...signIns,
     list: async (): Promise<BotsSnapshot> => {
       const status = currentStatus();
       if (status !== null && status !== 'active') return readOnly();
@@ -340,6 +291,8 @@ export function createChannelBotsClient(
         if (!parsed.success) return { status: 'unavailable' };
         if (parsed.data.steps !== null)
           return { status: 'running', steps: parsed.data.steps };
+        // An archive whose reply was lost has ended: publish where the Bot
+        // settled (archived, or active again) to every Bots surface.
         if (unsettledArchives.delete(params.botId)) notify();
         return { status: 'idle' };
       } catch {
@@ -356,6 +309,8 @@ export function createChannelBotsClient(
         if (primed && changed) listener();
       });
       primed = true;
+      // An Add on the computer sends this cue too, so the list it changed is
+      // read again with the suggestions (CAN-9877).
       const stopCue =
         suggestedBotsSupported === undefined
           ? undefined

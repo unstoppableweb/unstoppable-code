@@ -1,14 +1,18 @@
 import { z } from 'zod';
 import { inherentOperationErrorSchema } from '../shared';
 
-export const CORE_RUNTIME_CLAIM_OWNER_REFUSE_WHILE_OWNER_RUNS_REVISION = 2;
-
+/**
+ * A same-user desktop's takeover of a daemon whose owner process is gone
+ * (CAN-6986). Served on ordinary local connections only; the daemon takes the
+ * claimant's user and process from the socket, never from these params.
+ */
 export const CoreRuntimeClaimOwnerParamsSchema = z.strictObject({
+  /** The new owner secret, 32 bytes as lowercase hex. */
   secret: z.string().regex(/^[0-9a-f]{64}$/),
-  refuseWhileOwnerRuns: z.boolean().optional(),
 });
 
 export const CoreRuntimeClaimOwnerResultSchema = z.strictObject({
+  /** Counts accepted takeovers since the daemon started. */
   ownerGeneration: z.number().int().nonnegative(),
 });
 

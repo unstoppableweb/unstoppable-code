@@ -18,6 +18,7 @@ import type {
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 
+/** Only a known selection refusal proves that no hosted request was accepted. */
 export class SharedMultiRepoSelectionError extends Error {
   constructor(
     public readonly code:
@@ -94,6 +95,7 @@ function refusal(message: string): CanopyOperationError {
 }
 function failure(error: unknown): { status?: number; code?: string } {
   if (typeof error !== 'object' || error === null) return {};
+  // Gateway responses cannot establish that the hosted write was rejected.
   if (
     'isValidatedServerError' in error &&
     error.isValidatedServerError === false
@@ -118,6 +120,7 @@ function publicStatus(
   return { ...journal.status };
 }
 
+/** Core owns immutable requests; closing an observer has no cancellation effect. */
 export function createSharedMultiRepoCoordinator(ports: SharedMultiRepoPorts): {
   prepare(
     caller: CanopyCallerDescriptor,
@@ -209,6 +212,8 @@ export function createSharedMultiRepoCoordinator(ports: SharedMultiRepoPorts): {
         .refresh(journal.status.organizationId)
         .catch(ports.reportError);
     } catch (error) {
+      // A failed write before POST cannot send it. After an uncertain POST,
+      // the old persisted request still retains the same replay identity.
       await save(
         journal,
         journal.status.projectId ? 'setup-failed' : 'create-unconfirmed',
@@ -242,6 +247,8 @@ export function createSharedMultiRepoCoordinator(ports: SharedMultiRepoPorts): {
           ? command.request.creationKey
           : command.creationKey;
       const lock = `${identity.accountId}:${identity.deviceId}:${creationKey}`;
+      // Serialize acceptance across product keys so two submissions cannot both
+      // miss an unresolved journal. Long-running setup remains per attempt.
       const acceptanceLock = `${identity.accountId}:${identity.deviceId}`;
       const pending = accepting.get(acceptanceLock);
       const accept = async (): Promise<SharedMultiRepoCreationStatus> => {
@@ -255,6 +262,7 @@ export function createSharedMultiRepoCoordinator(ports: SharedMultiRepoPorts): {
           if (!('request' in command))
             throw refusal('The saved request is unavailable on this desktop');
           const params = command;
+          // Unknown/corrupt versions in this account prevent replacement allocation.
           const known = await ports.journal.list(identity.accountId);
           if (
             known.some(
@@ -311,6 +319,7 @@ export function createSharedMultiRepoCoordinator(ports: SharedMultiRepoPorts): {
               updatedAt: ports.now(),
             },
           };
+          // Durable intent before scheduling any hosted side effect.
           await ports.journal.write(journal);
         }
         const active = running.get(lock);
@@ -324,6 +333,8 @@ export function createSharedMultiRepoCoordinator(ports: SharedMultiRepoPorts): {
             'access-blocked',
           ].includes(journal.status.state)
         ) {
+          // The terminal status precedes the old run's final refresh. A
+          // retry arriving in that gap must start after the run releases it.
           await active;
           const latest = await read(caller, creationKey);
           if (!latest)

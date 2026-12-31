@@ -48,11 +48,16 @@ export function cloudChatsEnabled(): boolean {
   );
 }
 
+/** The signed-in cloud account's external id, or null. */
 export async function signedInAccountId(): Promise<string | null> {
   const read = await readCanopyCloudAccountWithStatus();
   return (read.status === 'ok' ? read.entry?.account?.id : null) ?? null;
 }
 
+/**
+ * The signed-in account's cloud origin, desktop key and external id, or a
+ * rejection when signed out or the account is not yet known.
+ */
 async function readWebCoreCredentials(): Promise<WebCoreCredentials> {
   const [context, accountId] = await Promise.all([
     resolveCanopyCloudCredentialContext(),
@@ -62,6 +67,10 @@ async function readWebCoreCredentials(): Promise<WebCoreCredentials> {
   return { baseUrl: context.baseUrl, apiKey: context.apiKey, accountId };
 }
 
+/**
+ * Main's web core binding: `canopyDesktopCloudChats`, and the signed-in
+ * account's desktop key (CAN-5989).
+ */
 export function desktopWebCoreBindingOptions(): WebCoreBindingOptions {
   return {
     isEnabled: cloudChatsEnabled,
@@ -77,6 +86,11 @@ export function desktopWebCoreBindingOptions(): WebCoreBindingOptions {
   };
 }
 
+/**
+ * The cloud chats Reconnect action (CAN-4185); its throttle lives in main.
+ * Only the app's own main window may ask, by the same trusted-surface check
+ * that keeps the web-core relay main-window only.
+ */
 export function registerCloudChatsHandlers(
   resolveSurface: (event: RendererRelayEvent) => RendererRelaySurfaceResolution,
   followsCloudChat: (event: RendererRelayEvent, chatId: string) => boolean,
@@ -90,7 +104,9 @@ export function registerCloudChatsHandlers(
     let trusted = false;
     try {
       trusted = resolveSurface(event).surface === 'main';
-    } catch {}
+    } catch {
+      // An untrusted sender is refused below.
+    }
     if (!trusted) throw new Error('Untrusted cloud chats sender.');
   };
   registerIpcHandler<[], CloudChatsReconnectResult>(
@@ -100,6 +116,8 @@ export function registerCloudChatsHandlers(
       return reconnect();
     },
   );
+  // The renderer sends the bytes of a file the user picked or dropped; main
+  // uploads them on its own web core connection (CAN-5972, CAN-5988).
   const binding = desktopWebCoreBindingOptions();
   const upload = createCloudChatAttachmentUpload({
     isEnabled: binding.isEnabled,
@@ -112,6 +130,9 @@ export function registerCloudChatsHandlers(
       return upload(target, file);
     },
   );
+  // The renderer sends the bytes of a file the user picked for a cloud
+  // project's shared workspace files; main writes them on its own web core
+  // connection and never retries (CAN-7008).
   const uploadWorkspaceFile = createCloudWorkspaceFileUpload({
     isEnabled: binding.isEnabled,
     withWriter: createWebCoreWorkspaceFileWriter(binding, app.getVersion()),
@@ -123,6 +144,8 @@ export function registerCloudChatsHandlers(
       return uploadWorkspaceFile(request);
     },
   );
+  // The renderer names a cloud chat and one of its files; main asks where
+  // to save it and writes only there (CAN-6587).
   const reader = createWebCoreFileReader(binding, app.getVersion());
   registerIpcHandler<[unknown, unknown], CloudChatFileDownloadResult>(
     IPC_CHANNELS.cloudChatsDownloadFile,
@@ -135,6 +158,8 @@ export function registerCloudChatsHandlers(
       })(target, file);
     },
   );
+  // The Files panel of a sleeping cloud chat the window has open asks main
+  // to wake it, once per open; the relay never carries a wake (CAN-6724).
   const wakeFiles = createCloudFilesWake({
     isEnabled: binding.isEnabled,
     wake: createWebCoreFilesWaker(binding, app.getVersion()),
@@ -148,6 +173,7 @@ export function registerCloudChatsHandlers(
   );
 }
 
+/** The save dialog over the window that asked, in the user's Downloads folder. */
 async function chooseSavePath(
   event: IpcMainInvokeEvent,
   filename: string,

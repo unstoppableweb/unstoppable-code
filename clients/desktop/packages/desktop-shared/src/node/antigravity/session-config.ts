@@ -11,6 +11,7 @@ import {
   type ThinkingLevel,
 } from '@canopy/protocol/thinking';
 import type { AcpClient } from '@canopy/desktop-shared/node/acp';
+// Imported directly: the ACP index also loads the ESM-only SDK client.
 import { AcpClientError } from '../acp/errors';
 
 export type AntigravitySessionConfigErrorCode =
@@ -19,6 +20,7 @@ export type AntigravitySessionConfigErrorCode =
   | 'thinking'
   | 'mode';
 
+/** A setting the runtime refused or resolved differently from the request. */
 export class AntigravitySessionConfigError extends Error {
   constructor(
     readonly code: AntigravitySessionConfigErrorCode,
@@ -32,15 +34,26 @@ export class AntigravitySessionConfigError extends Error {
 export type AntigravitySessionMode = 'default' | 'plan';
 
 export interface AntigravitySessionConfigRequest {
+  /** Native model ID, without the Canopy namespace. */
   model: string;
   thinkingLevel?: ThinkingLevel;
+  /**
+   * Levels the caller showed for this model. When present, the requested
+   * level is resolved against them and the runtime must still offer it.
+   * Without them, the runtime's live levels are the only declared set.
+   */
   declaredThinkingLevels?: readonly ThinkingLevel[];
   mode: AntigravitySessionMode;
 }
 
 export interface AntigravityAppliedSessionConfig {
   model: string;
+  /**
+   * The caller showed no thinking control, but the live model now has one.
+   * Nothing was sent; the caller's catalog is out of date.
+   */
   thinkingControlAdded?: true;
+  /** Absent when the model has no thinking control. */
   thinkingLevel?: ThinkingLevel;
   supportedThinkingLevels: ThinkingLevel[];
   mode: AntigravitySessionMode;
@@ -48,11 +61,17 @@ export interface AntigravityAppliedSessionConfig {
 
 export interface AntigravitySessionConfigFence {
   signal?: AbortSignal;
+  /** Throws when the caller no longer owns the session. Runs between steps. */
   assertCurrent?: () => void;
 }
 
 type ConfigClient = Pick<AcpClient, 'setSessionConfigOption'>;
 
+/**
+ * ACP failures that end the connection, so no later model can succeed. The
+ * client closes the connection when a request times out, so a timeout ends
+ * discovery too; the caller treats it as transient.
+ */
 const CONNECTION_FAILURES: ReadonlySet<string> = new Set([
   'closed',
   'stale-generation',
@@ -60,6 +79,8 @@ const CONNECTION_FAILURES: ReadonlySet<string> = new Set([
   'timeout',
 ]);
 
+// The shared UI labels alias Low to Medium. Google declares Low as its own
+// level, so errors name it as the runtime does.
 function levelLabel(level: ThinkingLevel): string {
   return level === 'low'
     ? 'Low'
@@ -84,13 +105,22 @@ async function set(
   return antigravityLiveConfig(response.configOptions);
 }
 
+/**
+ * Resolves the level to send, or `undefined` when nothing should be sent. An
+ * absent thinking control is not an error unless the caller offered levels; a
+ * level the live model does not offer always is.
+ */
 function resolveThinkingLevel(
   request: AntigravitySessionConfigRequest,
   live: readonly ThinkingLevel[] | undefined,
 ): ThinkingLevel | undefined {
+  // No request, or a picker that showed no thinking control for this model:
+  // send nothing, whatever the runtime now offers.
   if (!request.thinkingLevel || request.declaredThinkingLevels?.length === 0)
     return undefined;
   const declared = request.declaredThinkingLevels;
+  // A select with no recognised levels is recorded by discovery as no
+  // control, so it is treated the same way here.
   if (!live || live.length === 0) {
     if (declared)
       throw new AntigravitySessionConfigError(
@@ -124,6 +154,11 @@ function modeError(
   );
 }
 
+/**
+ * A runtime without a mode option runs in its default mode. Plan mode is
+ * never assumed: it must be offered and confirmed, with the model and the
+ * thinking level unchanged.
+ */
 async function applyMode(
   client: ConfigClient,
   sessionId: string,
@@ -138,6 +173,7 @@ async function applyMode(
   const afterMode = await set(client, sessionId, 'mode', request.mode, fence);
   if (afterMode.mode !== request.mode || afterMode.model !== request.model)
     throw modeError(request.mode, 'different');
+  // Mode applied, but the runtime changed the confirmed level with it.
   if (thinkingLevel && afterMode.thinkingLevel !== thinkingLevel)
     throw new AntigravitySessionConfigError(
       'thinking',
@@ -145,6 +181,12 @@ async function applyMode(
     );
 }
 
+/**
+ * Applies a turn's model, thinking level and mode, then checks what the
+ * runtime confirmed. Thinking levels are read from the selected model's own
+ * live options, never from another model's. A request the runtime cannot
+ * honour fails before any prompt is sent.
+ */
 export async function applyAntigravitySessionConfig(
   client: ConfigClient,
   sessionId: string,
@@ -202,6 +244,11 @@ export async function applyAntigravitySessionConfig(
   };
 }
 
+/**
+ * Lists the account's models with each model's own thinking levels. Run only
+ * against a disposable discovery session: it switches the session's model.
+ * A model the runtime will not select is left out rather than guessed.
+ */
 export async function discoverAntigravityModels(
   client: ConfigClient,
   sessionId: string,
@@ -219,6 +266,9 @@ export async function discoverAntigravityModels(
     try {
       live = await set(client, sessionId, 'model', entry.rawModelId, fence);
     } catch (error) {
+      // Cancellation, supersession, a timeout and a lost connection end
+      // discovery. Anything else (a refusal, a busy or malformed reply)
+      // concerns this model only: leave it out and keep discovering.
       fence.signal?.throwIfAborted();
       fence.assertCurrent?.();
       if (

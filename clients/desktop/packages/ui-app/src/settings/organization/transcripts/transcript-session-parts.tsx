@@ -32,10 +32,17 @@ import {
   turnCountLabel,
 } from './transcripts-format';
 
+/**
+ * A shared session's display parts: its breadcrumb and header, and its
+ * turns. The page and its loading skeleton draw the same ones; the reads
+ * and downloads stay in the page.
+ */
+
 const UNAVAILABLE_TURN_COPY = "This part of the transcript isn't available.";
 
 export type DownloadFormat = 'md' | 'jsonl';
 
+/** A plain transcript the loading skeletons measure. */
 export const SAMPLE_TURN: OrgTranscriptTurn = {
   id: '00000000-0000-4000-8000-000000000000',
   startedAt: '2026-01-01T12:00:00.000Z',
@@ -171,6 +178,11 @@ function SessionMeta({
   );
 }
 
+/**
+ * A session's turns. Messages render through the host's `TranscriptMessage`
+ * slot, else `fallbackMessage`: Markdown on the page, plain text in the
+ * loading skeleton, which never loads the Markdown renderer.
+ */
 export function TranscriptTurns({
   turns,
   fallbackMessage,
@@ -211,6 +223,7 @@ export function TranscriptTurns({
   );
 }
 
+/** A plain session the header measures while the real one loads. */
 const SAMPLE_SESSION: OrgTranscriptSessionSummary = {
   id: '00000000-0000-4000-8000-000000000000',
   member: { id: null, name: 'Sam Lee', formerMember: false },
@@ -224,6 +237,10 @@ const SAMPLE_SESSION: OrgTranscriptSessionSummary = {
   status: 'done',
 };
 
+/**
+ * The way back to Sessions and the session's page header. Until `session`
+ * arrives, its branch and line of details are measured placeholders.
+ */
 export function TranscriptSessionHeader({
   organizationId,
   session,
@@ -277,6 +294,8 @@ export function TranscriptSessionHeader({
         }
         description={
           session === null ? (
+            // Reserved from the first render, so the body never moves down
+            // when the session arrives.
             <InlineMeasuredSkeleton>
               <SessionMeta session={SAMPLE_SESSION} />
             </InlineMeasuredSkeleton>

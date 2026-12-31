@@ -28,42 +28,69 @@ import { planLinkedExecutionIds } from '@/lib/plans/linked-executions';
 import { SHARE_PLAN_GATE_CONTEXT } from '@/lib/share-gate-context';
 import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
-import { failureDetails, raisePlanFailure } from '@/stores/actionFailureStore';
+import { useGitHubStore } from '@/stores/githubStore';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
 
+/** A pipeline run linked to the plan, labeled for the linked-runs menu. */
 export interface PlanLinkedExecution {
   readonly id: string;
+  /** Pipeline name, or a short id while the run's summary is unknown. */
   readonly label: string;
   readonly status?: string;
+  /** ISO start, once the run's summary is known. */
   readonly startedAt?: string;
 }
 
 export interface UsePlanFollowUpActionsOptions {
+  /**
+   * Revision on screen; `null` is Latest. Sharing, Implement and Workflow
+   * need Latest: any numbered selection is pinned (CAN-9481).
+   */
   viewedRevision: number | null;
+  /**
+   * Implement chose the plan's worktree chat. Called once, as soon as that
+   * chat is its worktree's active tab and before the send settles, so the
+   * chat can be shown right away; a send that then fails raises a toast.
+   */
   onImplemented?: (chatId: string) => void;
+  /** A `plan_ready` pipeline run started successfully. */
   onPipelineStarted?: () => void;
 }
 
+/**
+ * Plan follow-up state and handlers shared by every plan view: Implement,
+ * the `plan_ready` pipeline run, sharing, and the linked-runs menu. All of it
+ * targets the plan's own worktree.
+ */
 export interface PlanFollowUpActions {
   linkedExecutions: readonly PlanLinkedExecution[];
   executionsOpen: boolean;
   setExecutionsOpen: Dispatch<SetStateAction<boolean>>;
-  implement: () => Promise<void>;
+  implement: () => void;
   pipelineModalOpen: boolean;
   openPipelineModal: () => void;
+  /** Close the pipeline dialog; ignored while a run is starting. */
   closePipelineModal: () => void;
   pipelineRunning: boolean;
   pipelineRunError: string | null;
   runPipeline: PlanReadyPipelineModalOnRun;
+  /**
+   * Whether the Share entry is offered: the selected context has a
+   * destination, or the plan is shared.
+   */
   shareEnabled: boolean;
   sharing: boolean;
+  /** Start sharing, behind the cloud sign-in gate. */
   requestShare: () => void;
   shareModalOpen: boolean;
+  /** Close the share dialog; ignored while a share is in flight. */
   closeShareModal: () => void;
   submitShare: (
     request: SharePlanShareRequest,
   ) => Promise<TrackedPlanData | null>;
+  /** Stop sharing the plan; rejects with the reason when it failed. */
   submitUnshare: () => Promise<TrackedPlanData | null>;
+  /** Cloud sign-in prompt backing {@link requestShare}; render it once. */
   shareGateModal: JSX.Element | null;
 }
 
@@ -89,22 +116,31 @@ function useImplementAction(
   plan: TrackedPlanData,
   isPinnedRevision: boolean,
   onImplemented: ((chatId: string) => void) | undefined,
-): () => Promise<void> {
-  const implement = useCallback(async (): Promise<void> => {
+): () => void {
+  const addToast = useGitHubStore((s) => s.addToast);
+  return useCallback((): void => {
+    // Implement sends the latest plan, so a pinned revision never starts an
+    // attempt, whatever control asked (CAN-9481).
     if (isPinnedRevision) return;
-    await implementTrackedPlan(
+    // Show the chat as soon as it is chosen, not after the send, the
+    // approval, and the plan reload settle (and never again after them).
+    void implementTrackedPlan(
       plan,
       onImplemented === undefined ? {} : { onChatChosen: onImplemented },
     ).catch((error: unknown) => {
-      raisePlanFailure(plan, {
-        source: 'plan-implement',
-        message: "Couldn't start implementing the plan.",
-        ...failureDetails(error),
-        retry: implement,
-      });
+      addToast(
+        error instanceof Error ? error.message : 'Failed to start implement',
+        'error',
+        undefined,
+        {
+          category: 'Chat',
+          projectId: plan.projectId,
+          worktreeId: plan.worktreeId,
+          caught: error,
+        },
+      );
     });
-  }, [plan, isPinnedRevision, onImplemented]);
-  return implement;
+  }, [plan, isPinnedRevision, onImplemented, addToast]);
 }
 
 interface PipelineRunState {
@@ -136,6 +172,8 @@ function usePipelineRun(
       selectedRepoId: string | undefined,
       pluginCollectionContext: PipelinePluginCollectionRunContext,
     ): Promise<void> => {
+      // A workflow receives the latest plan, so a confirmation that lands
+      // after the picker pinned a revision starts nothing.
       if (isPinnedRevision) {
         setPipelineRunError(PLAN_PINNED_REVISION_EXECUTE_TITLE);
         return;
@@ -177,6 +215,10 @@ function usePipelineRun(
 
         succeeded = true;
         markTrackedPlanExecuted({ projectId, worktreeId, planId: plan.id });
+        // Implicit plan approval is performed authoritatively in the main
+        // process (`startPipelineExecutionFromMain`) for every `plan_ready`
+        // run, so the renderer no longer emits a duplicate approval. The
+        // refetch below pulls the already-approved state back from main.
         await reconcileExecutedPlan({ projectId, worktreeId }, plan.id);
       } catch (error: unknown) {
         setPipelineRunError(extractIpcErrorMessage(error));
@@ -222,6 +264,8 @@ function usePlanShare(
   const [sharing, setSharing] = useState(false);
   const { projectId, worktreeId, id: planId } = plan;
 
+  // Share always targets the latest local plan, never the revision being
+  // viewed — sharing an old revision is disabled in the UI.
   const submitShare = useCallback(
     async (request: SharePlanShareRequest): Promise<TrackedPlanData | null> => {
       setSharing(true);
@@ -234,12 +278,16 @@ function usePlanShare(
     [projectId, worktreeId, planId, shareTrackedPlan],
   );
 
+  // Leaves `sharing` alone: the dialog locks itself while it stops, and
+  // closes through `closeShareModal` the moment the stop lands.
   const submitUnshare = useCallback(
     (): Promise<TrackedPlanData | null> =>
       unshareTrackedPlan(projectId, worktreeId, planId),
     [projectId, worktreeId, planId, unshareTrackedPlan],
   );
 
+  // A shared plan opens its access view; nothing is pushed until the
+  // dialog's own actions ask (CAN-5904).
   const startShare = useCallback((): void => {
     if (viewedRevision !== null) {
       return;
@@ -270,6 +318,8 @@ export function usePlanFollowUpActions(
   const pipeline = usePipelineRun(plan, isPinnedRevision, onPipelineStarted);
   const share = usePlanShare(plan, viewedRevision);
   const { requestShare: requestGatedShare, shareGateModal } = useShareAccess();
+  // Personal has no Team/Organization destination for a brand-new share, so
+  // the entry appears there only for an existing share (CAN-3460).
   const shareEntryVisible = useTeamOrgShareEntryVisible(
     hasVisiblePlanShare(plan),
   );
@@ -278,6 +328,7 @@ export function usePlanFollowUpActions(
     pipeline;
   const { setShareModalOpen, setSharing, sharing, startShare } = share;
 
+  // Reset transient view state whenever a different plan is shown.
   useEffect(() => {
     setExecutionsOpen(false);
     setPipelineModalOpen(false);
@@ -292,6 +343,8 @@ export function usePlanFollowUpActions(
     setSharing,
   ]);
 
+  // Pinning a revision closes a workflow dialog that is not yet running, so
+  // it cannot start the latest plan from a pinned view.
   useEffect(() => {
     if (isPinnedRevision && !pipelineRunning) {
       setPipelineModalOpen(false);

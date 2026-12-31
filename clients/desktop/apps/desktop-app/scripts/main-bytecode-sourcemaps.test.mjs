@@ -24,232 +24,6 @@ import {
 } from '../../../scripts/lib/main-sourcemaps.mjs';
 
 const require = createRequire(import.meta.url);
-test('the JSON schema and Markdown libraries load from their own files on first use', async (t) => {
-  const { rollup } = await import('rollup');
-  const { separateMainFilesPlugin } =
-    await import('../src/main/build/separate-main-files.ts');
-  const repoRoot = resolve(import.meta.dirname, '../../..');
-  const dir = await mkdtemp(join(tmpdir(), 'separate-libraries-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const probe = join(repoRoot, 'apps/desktop-app/src/main/probe.ts');
-  const bundle = await rollup({
-    input: probe,
-    plugins: [
-      separateMainFilesPlugin(repoRoot),
-      {
-        name: 'sources',
-        resolveId: (source) => source,
-        load: (id) =>
-          id === probe
-            ? `export { default as Ajv } from 'ajv';
-    export { default as Ajv2019 } from 'ajv/dist/2019';
-    export { default as Ajv2020 } from 'ajv/dist/2020';
-    export { default as addFormats } from 'ajv-formats';
-    export { fromMarkdown } from 'mdast-util-from-markdown';
-    export { gfmFromMarkdown } from 'mdast-util-gfm';
-    export { parse, postprocess, preprocess } from 'micromark';
-    export { gfm } from 'micromark-extension-gfm';
-    export { decodeString } from 'micromark-util-decode-string';`
-            : null,
-      },
-    ],
-  });
-  await bundle.write({ dir, format: 'cjs', entryFileNames: '_index.js' });
-  assert.deepEqual(readdirSync(dir).sort(), [
-    '_index.js',
-    'json-schema-validator.js',
-    'markdown-parser.js',
-  ]);
-  const loaded = () =>
-    Object.keys(require.cache)
-      .filter((path) => path.includes('separate-libraries-'))
-      .map((path) => path.split(/[\\/]/).at(-1));
-  const built = require(join(dir, '_index.js'));
-  assert.deepEqual(loaded(), ['_index.js']);
-
-  const schema = {
-    type: 'object',
-    properties: { at: { type: 'string', format: 'date-time' } },
-    required: ['at'],
-  };
-  const checks = (Ajv, addFormats) => {
-    const ajv = new Ajv({ strict: false, allErrors: true });
-    addFormats(ajv);
-    const validate = ajv.compile(schema);
-    return [{ at: '2026-01-02T03:04:05Z' }, { at: 'soon' }, {}].map((value) => [
-      validate(value),
-      ajv.errorsText(validate.errors),
-    ]);
-  };
-  const originalFormats = require('ajv-formats');
-  for (const [name, source] of [
-    ['Ajv', 'ajv'],
-    ['Ajv2019', 'ajv/dist/2019'],
-    ['Ajv2020', 'ajv/dist/2020'],
-  ]) {
-    const results = checks(built[name], built.addFormats);
-    assert.deepEqual(
-      results.map(([valid]) => valid),
-      [true, false, false],
-    );
-    assert.deepEqual(results, checks(require(source), originalFormats));
-  }
-  assert.ok(!loaded().includes('markdown-parser.js'));
-
-  const original = {
-    ...(await import('mdast-util-from-markdown')),
-    ...(await import('mdast-util-gfm')),
-    ...(await import('micromark')),
-    ...(await import('micromark-extension-gfm')),
-    ...(await import('micromark-util-decode-string')),
-  };
-  const text =
-    '# Title &amp; more\n\n| a | b |\n| - | - |\n| ~~1~~ | www.a.test |\n';
-  const tree = (library) =>
-    library.fromMarkdown(text, {
-      extensions: [library.gfm()],
-      mdastExtensions: [library.gfmFromMarkdown()],
-    });
-  const events = (library) =>
-    library
-      .postprocess(
-        library
-          .parse({ extensions: [library.gfm()] })
-          .document()
-          .write(library.preprocess()(text, 'utf8', true)),
-      )
-      .map(([kind, token]) => [kind, token.type, token.start, token.end]);
-  assert.equal(tree(built).children[1].type, 'table');
-  assert.deepEqual(tree(built), tree(original));
-  assert.deepEqual(events(built), events(original));
-  assert.equal(built.decodeString('a &amp; b'), 'a & b');
-});
-
-test('the modules main rarely needs load from their own files on first use', async (t) => {
-  const { rollup } = await import('rollup');
-  const { separateMainFilesPlugin } =
-    await import('../src/main/build/separate-main-files.ts');
-  const repoRoot = resolve(import.meta.dirname, '../../..');
-  const main = join(repoRoot, 'apps/desktop-app/src/main');
-  const dir = await mkdtemp(join(tmpdir(), 'separate-main-files-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const probe = join(main, 'probe.ts');
-  const build = async (code) => {
-    const bundle = await rollup({
-      input: probe,
-      plugins: [
-        separateMainFilesPlugin(repoRoot),
-        {
-          name: 'sources',
-          resolveId: (source, importer) =>
-            importer ? `${resolve(importer, '..', source)}.ts` : source,
-          load: (id) => (id === probe ? code : null),
-        },
-      ],
-    });
-    await bundle.write({
-      dir,
-      format: 'cjs',
-      inlineDynamicImports: true,
-      entryFileNames: '_index.js',
-    });
-    return readdirSync(dir).sort();
-  };
-  const update = `export async function read(query) {
-    const { readPacmanRepository } = await import('./updater/linux-pacman-repository');
-    return readPacmanRepository(query);
-  }`;
-  assert.deepEqual(await build(update), [
-    '_index.js',
-    'linux-pacman-repository.js',
-  ]);
-  assert.deepEqual(
-    await build(`${update}
-    export async function start() {
-      if (false) await import('./lib/e2e-windows-boundary-diagnostics');
-    }`),
-    ['_index.js', 'linux-pacman-repository.js'],
-  );
-  const names = [
-    'installE2eWindowsBoundaryDiagnostics',
-    'captureBrowserBoundary',
-    'observeBrowserCreate',
-    'observeLoadedTaskReset',
-    'observeProfileOperations',
-  ];
-  assert.deepEqual(
-    await build(`${update}
-    export { ${names[0]} } from './lib/e2e-windows-boundary-diagnostics';
-    export { ${names.slice(1).join(', ')} } from './lib/e2e-profile-operation-diagnostics';`),
-    ['_index.js', 'e2e-diagnostics.js', 'linux-pacman-repository.js'],
-  );
-  const cached = () =>
-    Object.keys(require.cache)
-      .filter((path) => path.includes('separate-main-files-'))
-      .map((path) => path.split(/[\\/]/).at(-1));
-  const built = require(join(dir, '_index.js'));
-  assert.deepEqual(cached(), ['_index.js']);
-  const diagnostics = require(join(dir, 'e2e-diagnostics.js'));
-  assert.deepEqual(Object.keys(diagnostics).sort(), [...names].sort());
-  for (const name of names) {
-    assert.equal(typeof diagnostics[name], 'function');
-    assert.equal(typeof built[name], 'function');
-  }
-  assert.deepEqual(await built.read({ baseUrl: 'http://updates.invalid' }), {
-    kind: 'unusable',
-    reason: 'not-configured',
-  });
-  assert.ok(cached().includes('linux-pacman-repository.js'));
-  assert.deepEqual(
-    await build(`export { isBroadGlobCall } from '../../../../packages/execution-engine/src/node/claude/code-graph-search-scan';
-    export { resolveWindow } from '../../../../packages/core-runtime/src/observability/usage-tab-aggregation';
-    export { openCodeApprovalPlugin } from '../../../../packages/desktop-shared/src/node/opencode/approval-plugin';
-    export { createCodexBackgroundWorkRegistry } from '../../../../packages/execution-engine/src/node/codex-runtime/background-work-registry';
-    export { validateBrowserAutomationCommand } from './browser/actions/automation-validation';`),
-    [
-      '_index.js',
-      'browser-automation-validation.js',
-      'code-graph-search-scan.js',
-      'codex-background-work-registry.js',
-      'e2e-diagnostics.js',
-      'linux-pacman-repository.js',
-      'opencode-approval-plugin.js',
-      'usage-tab-aggregation.js',
-    ],
-  );
-  for (const [file, entry] of [
-    [
-      'code-graph-search-scan.js',
-      'packages/execution-engine/src/node/claude/code-graph-search-scan.ts',
-    ],
-    [
-      'usage-tab-aggregation.js',
-      'packages/core-runtime/src/observability/usage-tab-aggregation.ts',
-    ],
-    [
-      'opencode-approval-plugin.js',
-      'packages/desktop-shared/src/node/opencode/approval-plugin.ts',
-    ],
-    [
-      'codex-background-work-registry.js',
-      'packages/execution-engine/src/node/codex-runtime/background-work-registry.ts',
-    ],
-    [
-      'browser-automation-validation.js',
-      'apps/desktop-app/src/main/browser/actions/automation-validation.ts',
-    ],
-  ]) {
-    const source = readFileSync(join(repoRoot, entry), 'utf8');
-    const exported = [
-      ...source.matchAll(/^export (?:async )?function (\w+)/gm),
-    ];
-    assert.deepEqual(
-      Object.keys(require(join(dir, file))).sort(),
-      exported.map(([, name]) => name).sort(),
-    );
-  }
-});
-
 test('Electron bytecode and fallback exception frames resolve to the original TypeScript lines', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'main-map-golden-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -266,6 +40,7 @@ test('Electron bytecode and fallback exception frames resolve to the original Ty
   ];
   await writeFile(entry, lines.join('\n'));
   const out = join(root, 'out');
+  // Use the production plugin, compiler, loader and the repo-pinned Electron.
   const { build } = await import('electron-vite');
   const config = {
     main: {
@@ -314,6 +89,7 @@ test('Electron bytecode and fallback exception frames resolve to the original Ty
   );
   for (const position of positions)
     assert.ok(position.source.endsWith('/probe.ts'), position.source);
+  // The unconverted map must not silently report plausible but wrong source lines.
   assert.notDeepEqual(
     frames.slice(0, 3).map(
       (frame) =>
@@ -368,9 +144,17 @@ test('Electron bytecode and fallback exception frames resolve to the original Ty
   assert.deepEqual(await readdir(upload), ['unrelated.txt']);
 });
 
+// CAN-9199: main's build lowers every arrow to a function
+// (canopy:main-bytecode-arrows in apps/desktop-app/electron.vite.config.ts)
+// and declares the captured `this` alias in the enclosing function's body. A
+// parameter default runs before that body, so an arrow in a method's default
+// parameter that reads `this` throws ReferenceError in the built app only:
+// Jest and tsc run the source and pass. #13487 shipped one in
+// ChatStateV2Backend.view, and every chat state read in the built app failed.
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..', '..');
 const ts = createRequire(join(REPO_ROOT, 'package.json'))('typescript');
 
+/** The transform the main build applies, with the plugin's options. */
 function lowerArrows(code) {
   return require('@babel/core').transformSync(code, {
     plugins: ['@babel/plugin-transform-arrow-functions'],
@@ -380,6 +164,8 @@ function lowerArrows(code) {
   }).code;
 }
 
+// Main's sources: the desktop app's tree (main imports shared, preload and
+// renderer helpers), the daemon modules it bundles, and the workspace packages.
 const SOURCE_ROOTS = [
   'apps/desktop-app/src',
   'apps/core-daemon/src',
@@ -398,6 +184,8 @@ function* sourceFiles(directory) {
   for (const name of readdirSync(directory)) {
     if (SKIPPED_DIRECTORIES.has(name)) continue;
     const path = join(directory, name);
+    // Links could reach outside the checkout or dangle; main's sources are
+    // plain files.
     const entry = lstatSync(path);
     if (entry.isDirectory()) yield* sourceFiles(path);
     else if (
@@ -409,6 +197,7 @@ function* sourceFiles(directory) {
   }
 }
 
+/** Functions that own `this`; an arrow's alias lands in their body. */
 function ownsThis(node) {
   return (
     ts.isFunctionDeclaration(node) ||
@@ -420,11 +209,16 @@ function ownsThis(node) {
   );
 }
 
+/**
+ * Whether `node` reads from inside an arrow what the transform aliases in its
+ * owner's body: `this`, `arguments` or `new.target`.
+ */
 function ownerBindingRead(node) {
   if (node.kind === ts.SyntaxKind.ThisKeyword) return true;
   if (ts.isMetaProperty(node))
     return node.keywordToken === ts.SyntaxKind.NewKeyword;
   if (!ts.isIdentifier(node) || node.text !== 'arguments') return false;
+  // A property name such as `x.arguments` or `{ arguments: 1 }` is no read.
   const { parent } = node;
   return !(
     parent &&
@@ -433,10 +227,13 @@ function ownerBindingRead(node) {
   );
 }
 
+/** Whether `node` reads its owner's bindings from inside an arrow. */
 function arrowReadsOwner(node, inArrow) {
   if (ownerBindingRead(node)) return inArrow;
   const outer = (child) =>
     arrowReadsOwner(child, inArrow || ts.isArrowFunction(child));
+  // A nested function or class binds its own `this`; only its computed
+  // names and `extends` clause run in the enclosing scope.
   if (ownsThis(node))
     return node.name !== undefined && ts.isComputedPropertyName(node.name)
       ? outer(node.name)
@@ -456,6 +253,11 @@ function arrowReadsOwner(node, inArrow) {
   return ts.forEachChild(node, outer) === true;
 }
 
+/**
+ * `file:line` of each parameter the lowered build breaks: its default, or a
+ * default nested in its destructuring, has an arrow that reads `this`,
+ * `arguments` or `new.target`.
+ */
 function thisArrowDefaults(file, code) {
   const source = ts.createSourceFile(
     file,
@@ -510,6 +312,7 @@ test('the main build breaks an arrow default that reads this, and the body form 
   assert.equal(runInNewContext(lowerArrows(SAFE), {}), 'own');
   assert.deepEqual(thisArrowDefaults('hazard.ts', HAZARD), ['hazard.ts:3']);
   assert.deepEqual(thisArrowDefaults('safe.ts', SAFE), []);
+  // A default inside a destructured parameter runs before the body too.
   assert.equal(runInNewContext(DESTRUCTURED_HAZARD, {}), 'own');
   assert.throws(
     () => runInNewContext(lowerArrows(DESTRUCTURED_HAZARD), {}),
@@ -518,6 +321,7 @@ test('the main build breaks an arrow default that reads this, and the body form 
   assert.deepEqual(thisArrowDefaults('destructured.ts', DESTRUCTURED_HAZARD), [
     'destructured.ts:3',
   ]);
+  // `arguments` and `new.target` get the same body alias.
   for (const code of [
     `function g(a, f = () => arguments[0]) { return f(); }\nresult = g(1);`,
     `function G(f = () => new.target) { this.t = f(); }\nresult = new G().t;`,
@@ -529,6 +333,7 @@ test('the main build breaks an arrow default that reads this, and the body form 
     );
     assert.deepEqual(thisArrowDefaults('owner.ts', code), ['owner.ts:1']);
   }
+  // Computed names and `extends` of a nested class or method run outside it.
   assert.deepEqual(
     thisArrowDefaults(
       'outer.ts',
@@ -540,6 +345,8 @@ test('the main build breaks an arrow default that reads this, and the body form 
     ),
     ['outer.ts:2', 'outer.ts:3'],
   );
+  // `this` read directly, or by an arrow inside a nested function or class,
+  // is not the hazard.
   assert.deepEqual(
     thisArrowDefaults(
       'other.ts',
@@ -554,8 +361,10 @@ test('the main build breaks an arrow default that reads this, and the body form 
   );
 });
 
+// Files that could hold the hazard: an arrow and one of the owner's bindings.
 const OWNER_BINDING = /\bthis\b|\barguments\b|\bnew\s*\.\s*target\b/;
 
+/** Each broken default under `roots` of `base`, as `relative/path:line`. */
 function scanSources(base, roots) {
   const found = [];
   for (const root of roots) {

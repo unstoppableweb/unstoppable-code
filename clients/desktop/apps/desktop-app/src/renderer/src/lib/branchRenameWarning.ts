@@ -13,6 +13,7 @@ interface BranchRenameWarningResult {
 }
 
 export function shouldWarnBranchNotRenamed(params: {
+  /** The worktree's generated name, not its ID. */
   worktreeName: string;
   worktreeBranchName: string;
   isMultiRepo: boolean;

@@ -8,6 +8,10 @@ interface QueuedMessageEditFailureBannerProps {
   readonly className?: string;
 }
 
+/**
+ * A failed attempt to edit this queued message, shown on its row. It stays
+ * until it is dismissed, the next edit starts, or the row's text changes.
+ */
 export function QueuedMessageEditFailureBanner({
   message,
   className = '',

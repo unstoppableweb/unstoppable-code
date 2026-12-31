@@ -21,6 +21,23 @@ import { hashLedgerCanonicalValue } from './hashing';
 import { normalizeLedgerTimeBound } from './time';
 import type { LedgerSearchEntriesInput } from './types';
 
+/**
+ * Literal search semantics.
+ *
+ * The query is split on whitespace into words, and every word must match.
+ * Each word is passed to FTS5 as a quoted string, so FTS operators (`AND`,
+ * `OR`, `NOT`, `NEAR`), column filters, a `*` typed by the person, grouping
+ * and quotes are matched as ordinary text rather than interpreted. FTS
+ * tokenizes a word the same way it indexed the entry: letters and digits are
+ * compared case-insensitively with diacritics significant, and a word
+ * containing punctuation (`foo-bar`) matches its parts as consecutive tokens.
+ * Words with no letters or digits (punctuation, symbols, emoji) are not
+ * indexed, so they are dropped; a query with no indexable word matches
+ * nothing. A word's last token matches as a prefix, so a word matches the
+ * start of a word as people type (`say h` finds "Say hello", `efix` does not
+ * find "Prefix"); there is no stemmed matching.
+ */
+// Constructed at runtime: the package's compile target predates the `u` flag.
 const INDEXABLE_CHARACTER = new RegExp('[\\p{L}\\p{N}\\p{Co}]', 'u');
 const WORD_SEPARATOR = new RegExp('[\\s\\p{Cc}]+', 'u');
 
@@ -30,21 +47,30 @@ export function splitLedgerSearchWords(query: string): string[] {
     .filter((word: string): boolean => INDEXABLE_CHARACTER.test(word));
 }
 
+/**
+ * Every word must match, each by the start of a word, as people type: "say h"
+ * finds "Say hello". A word is quoted, so its characters stay literal, and its
+ * last token is a prefix (FTS5 `"word"*`).
+ */
 export function buildLedgerFtsQuery(words: readonly string[]): string {
   return words
     .map((word: string): string => `"${word.replace(/"/g, '""')}"*`)
     .join(' ');
 }
 
+/** Search filters after validation, normalization and hashing. */
 export interface LedgerNormalizedSearch {
   readonly sort: LedgerSearchSort;
   readonly limit: number;
+  /** Null without a query; empty when the query cannot match anything. */
   readonly words: readonly string[] | null;
+  /** Internal store filter: null is unrestricted and [] intentionally matches nothing. */
   readonly ownerIn: readonly string[] | null;
   readonly openOnly: boolean;
   readonly entryIds: readonly string[] | null;
   readonly ownerActorId: string | null;
   readonly authorActorId: string | null;
+  /** Undefined means unrestricted; null means a top-level entry. */
   readonly parentEntryId: string | null | undefined;
   readonly rootEntryId: string | null;
   readonly authorIn: readonly string[] | null;
@@ -53,6 +79,7 @@ export interface LedgerNormalizedSearch {
     readonly rootOnly: boolean;
     readonly chatId: string | null;
   } | null;
+  /** Owners under `rootChat.chatId`; derived, so left out of the filter hash. */
   readonly rootChatOwnerIn: readonly string[];
   readonly types: readonly LedgerEntryType[] | null;
   readonly statuses: readonly LedgerStatus[] | null;
@@ -61,9 +88,11 @@ export interface LedgerNormalizedSearch {
   readonly createdBefore: string | null;
   readonly updatedAfter: string | null;
   readonly updatedBefore: string | null;
+  /** SHA-256 of every normalized filter and the sort; excludes the limit. */
   readonly filterHash: string;
 }
 
+/** Protocol actor filters (`{ actorId }`) arrive as flat actor-ID inputs. */
 const INPUT_FIELD_BY_PARAM: { readonly [param: string]: string } = {
   owner: 'ownerActorId',
   author: 'authorActorId',
@@ -75,6 +104,7 @@ const LEDGER_OPEN_STATUSES = LEDGER_STATUSES.filter(isLedgerEntryOpen);
 function invalidSearchField(path: readonly PropertyKey[]): LedgerStoreError {
   const segments = path.map((segment: PropertyKey): string => String(segment));
   const head = segments[0];
+  // A root-level issue (such as the request size limit) names no field.
   return new LedgerStoreError(
     'INVALID_INPUT',
     head === undefined
@@ -202,6 +232,11 @@ function parseSearchParams(
   return parsed.data;
 }
 
+/**
+ * Validates search input with the protocol schema, normalizes it (sorted
+ * unique arrays, UTC time bounds, literal words) and hashes the filters so a
+ * cursor can detect a change of filters between pages.
+ */
 export function normalizeLedgerSearch(
   input: LedgerSearchEntriesInput,
 ): LedgerNormalizedSearch {
@@ -243,8 +278,11 @@ export function normalizeLedgerSearch(
   return { ...filters, filterHash: hashSearchFilters(filters) };
 }
 
+/** Where a page starts inside the snapshot. */
 export interface LedgerSearchPagePosition {
+  /** Scope-sequence watermark of the snapshot. */
   readonly watermark: number;
+  /** Sort key of the previous page's last item, or null for page one. */
   readonly after: {
     readonly sortValue: string;
     readonly entryId: string;
@@ -286,6 +324,20 @@ class ClauseBuilder {
   }
 }
 
+/**
+ * Builds one snapshot page. Each entry contributes its latest version at or
+ * below the watermark, so entries created after the first page are excluded
+ * and a status or owner change between pages cannot move an entry out of, or
+ * back into, the result set. Filters and the cursor position are applied in
+ * SQL before any row is hydrated.
+ *
+ * While nothing in the scope changed after the snapshot (its watermark is at
+ * or past `currentSequence`, the scope's sequence now), every entry's version
+ * at the watermark is its current row: the repository writes an entry's row
+ * and its version in one transaction, from the same entry. So the page reads
+ * `ledger_entries` alone, in the order of its sort index, instead of finding
+ * each entry's version and sorting them all. Every first page is such a page.
+ */
 export function buildLedgerSearchPageStatement(
   ledgerId: string,
   search: LedgerNormalizedSearch,
@@ -294,6 +346,7 @@ export function buildLedgerSearchPageStatement(
   currentSequence: number,
 ): LedgerSqlStatement {
   const unchanged = position.watermark >= currentSequence;
+  // The row each entry contributes: its current row, or its version.
   const row = unchanged ? 'e' : 'v';
   const sortColumn =
     search.sort === 'updated_desc' ? `${row}.updated_at` : `${row}.created_at`;
@@ -350,6 +403,7 @@ export function buildLedgerSearchPageStatement(
     where.oneOf(sourceKindExpression, search.sourceKinds);
   }
   if (search.rootChat !== null) {
+    // The origin is the creator's: an update keeps the entry's origin.
     const origin = (path: string): string =>
       `json_extract(${row}.projection_json, '$.origin${path}')`;
     const { rootOnly, chatId } = search.rootChat;
@@ -357,6 +411,7 @@ export function buildLedgerSearchPageStatement(
       where.raw(`${origin('.kind')} = 'chat'`);
       if (chatId !== null) where.raw(`${origin('.chatId')} = ?`, chatId);
     } else {
+      // The chat itself, a delegate under it, or anyone it or they own for.
       where.raw(
         `((${origin('.kind')} = 'chat' AND ${origin('.chatId')} = ?)
           OR (${origin('.kind')} = 'managed_delegation'

@@ -1,3 +1,4 @@
+/** Tag before path redaction: bytecode uses flattened coordinates, fallback JS does not. */
 function mainChunkId(filename: unknown): string | undefined {
   if (typeof filename !== 'string') return undefined;
   const path = filename.replace(/\\/g, '/');

@@ -34,8 +34,6 @@ import {
   truncateQuote,
 } from '@/components/plan-explore/usePlanComments';
 import { ChangeDiagramIcon, MapIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { OpenEdit } from '@/components/shared/openEdits';
-import { planViewKey } from '@/stores/planViewStore';
 import { CommentsTray } from '@/components/shared/CommentsTray';
 import {
   clampPlanExploreTrayHeight,
@@ -58,6 +56,12 @@ import {
   type PopoverAnchorRect,
 } from '@canopy/ui-shared/components';
 
+/**
+ * Map a comment to the shared review author shape, from the plan owner's
+ * perspective on the desktop (CAN-393): their own comments are "You", a web
+ * teammate uses their display name, and
+ * the agent keeps its role.
+ */
 function toReviewAuthor(comment: PlanComment): PlanReviewAuthor {
   switch (comment.author) {
     case 'user':
@@ -71,25 +75,49 @@ function toReviewAuthor(comment: PlanComment): PlanReviewAuthor {
   }
 }
 
+/** Custom Highlight API registration names (styled in globals.css). */
 const DRAFT_HIGHLIGHT = 'plan-comment-draft';
 const ANCHOR_HIGHLIGHT = 'plan-comment-anchor';
 
 export interface PlanDocumentPanelProps {
+  /** The latest tracked plan; used for raw content and heading resolution. */
   plan: TrackedPlanData;
+  /** Markdown content to render (may be an older revision). */
   displayContent: string;
+  /**
+   * When true the panel renders read-only: existing threads are listed but no
+   * new comments can be added (e.g. when viewing a non-latest revision).
+   */
   readOnly: boolean;
+  /**
+   * Comment threads owned by `usePlanComments` in the parent modal (single
+   * source of truth). This panel renders + anchors them but never mutates the
+   * list directly.
+   */
   threads: PlanCommentThread[];
+  /** Count of staged comments in open threads (for the submit button). */
   stagedCount: number;
+  /** Stage an anchored (or general/unanchored) document comment. */
   addDocumentComment: (anchor: PlanCommentAnchor, body: string) => void;
+  /** Append a staged reply to an existing thread. */
   addReply: (threadId: string, body: string) => void;
+  /** Update a not-yet-submitted comment body. */
   editStagedComment: (
     threadId: string,
     commentId: string,
     body: string,
   ) => void;
+  /** Remove a not-yet-submitted comment (drops the thread when last). */
   deleteStagedComment: (threadId: string, commentId: string) => void;
+  /** Flip a thread between open and resolved. */
   toggleResolved: (threadId: string) => void;
+  /**
+   * Submit all staged comments to chat. When omitted, the tray offers no
+   * submit action (comments are staged in shared storage only).
+   */
   onSubmit?: () => void;
+  /** Switch to a diagram-anchored comment's diagram and reveal its node
+   * (bottom-tray diagram jump), routed to `PlanVisualizerPanel` by the modal. */
   onRevealDiagramNode?: (
     diagramKind: 'sequence' | 'logicDiff' | 'dataModelDiff',
     nodeId: string,
@@ -97,11 +125,16 @@ export interface PlanDocumentPanelProps {
 }
 
 interface PendingSelection {
+  /** Exact raw markdown of the anchored block(s). */
   rawQuote: string;
+  /** Rendered text the user selected (for display/highlight). */
   renderedText: string;
+  /** 1-based canonical line range, when resolvable from source positions. */
   lineStart?: number;
   lineEnd?: number;
+  /** The selection's box, where the draft popover hangs. */
   anchorRect: PopoverAnchorRect;
+  /** The document showing the panel; the popover opens in its window. */
   ownerDocument: Document;
 }
 
@@ -110,6 +143,11 @@ interface SourceLineRange {
   end: number;
 }
 
+/**
+ * Walk up from a DOM node to the nearest ancestor carrying a
+ * `data-sourcepos="start:end"` attribute (stamped by the shared source-position
+ * renderer) and parse its 1-based source line range.
+ */
 function nearestSourcePos(node: Node | null): SourceLineRange | null {
   let element = node instanceof Element ? node : (node?.parentElement ?? null);
   while (element) {
@@ -127,6 +165,11 @@ function nearestSourcePos(node: Node | null): SourceLineRange | null {
   return null;
 }
 
+/**
+ * Locate the nearest preceding markdown heading for the first occurrence of
+ * `quote` in `content`. Returns a single-element heading path, or `[]` when no
+ * heading precedes the quote.
+ */
 function nearestHeadingPath(content: string, quote: string): string[] {
   const index = content.indexOf(quote);
   if (index < 0) {
@@ -158,11 +201,19 @@ function PlanDocumentPanelImpl({
   onSubmit,
   onRevealDiagramNode,
 }: PlanDocumentPanelProps): JSX.Element {
+  // Wraps the scrollable document AND the bottom tray, so the tray's resize
+  // drag can compute its height as a percentage of this whole column — mirrors
+  // `CodeChangesPanel.tsx`'s `panelRootRef`.
   const panelRootRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  // Exact range of the in-progress draft selection (kept so the highlight and
+  // popover survive the native selection clearing when the user clicks away).
   const draftRangeRef = useRef<Range | null>(null);
+  // Resolved ranges for committed threads, keyed by thread id.
   const threadRangesRef = useRef<Map<string, Range>>(new Map());
+  // This panel's share of the named highlights in the window that shows it.
+  // Other plan views paint the same names; each keeps its own ranges.
   const highlightContributorRef = useRef<HighlightContributor | null>(null);
   const highlights = useCallback((): HighlightContributor | null => {
     const ownerDocument = containerRef.current?.ownerDocument;
@@ -170,6 +221,7 @@ function PlanDocumentPanelImpl({
     if (!ownerDocument || current?.ownerDocument === ownerDocument) {
       return current;
     }
+    // First paint, or the panel moved to another window's document.
     current?.dispose();
     const next = createHighlightContributor(ownerDocument);
     highlightContributorRef.current = next;
@@ -187,6 +239,10 @@ function PlanDocumentPanelImpl({
     body: string;
   } | null>(null);
 
+  // Resizable bottom comments tray (height as a % of this panel). The
+  // drag/paint mechanics live in the shared `CommentsTray` component — this
+  // only owns the committed value + persistence. Mirrors
+  // `CodeChangesPanel.tsx`'s `trayHeightPercent`.
   const [trayHeightPercent, setTrayHeightPercent] = useState<number>(() =>
     loadPlanExploreTrayHeight(),
   );
@@ -195,6 +251,8 @@ function PlanDocumentPanelImpl({
     savePlanExploreTrayHeight(percent);
   }, []);
 
+  // Collapsible comments tray (mirrors the code-review modal), persisted across
+  // sessions like the tray height above.
   const [commentsCollapsed, setCommentsCollapsed] = useState<boolean>(() =>
     loadPlanExploreCommentsCollapsed(),
   );
@@ -215,6 +273,10 @@ function PlanDocumentPanelImpl({
     });
   }, []);
 
+  // Stage a general (unanchored) note — reuses `addDocumentComment` with an
+  // empty, unanchored anchor rather than a dedicated mutator (there is no
+  // `addGeneralComment` on `usePlanComments`; `addDocumentComment` already
+  // spreads `source: 'document'` over whatever anchor it's given).
   const addNote = useCallback(
     (body: string): void => {
       addDocumentComment({ quote: '', unanchored: true }, body);
@@ -222,6 +284,10 @@ function PlanDocumentPanelImpl({
     [addDocumentComment],
   );
 
+  // The markdown actually rendered (title line stripped). Source positions from
+  // the rehype plugin are relative to THIS string; `lineOffset` maps them back
+  // to canonical `displayContent` line numbers so we can slice the exact raw
+  // markdown the agent must edit.
   const renderedSource = useMemo(
     () => stripPlanTitleLine(displayContent),
     [displayContent],
@@ -247,8 +313,13 @@ function PlanDocumentPanelImpl({
     if (!container) {
       return;
     }
+    // Read the selection of the document showing the panel (a popped-out
+    // panel lives in another window).
     const ownerDocument = container.ownerDocument;
     const selection = ownerDocument.getSelection();
+    // A collapsed selection means a plain click (including clicks that land
+    // after the popover opened). The popover only closes via Cancel/Comment, so
+    // we leave any in-progress draft untouched here.
     if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
       return;
     }
@@ -264,6 +335,9 @@ function PlanDocumentPanelImpl({
       return;
     }
 
+    // Resolve the canonical source line range from the rehype-stamped DOM, then
+    // slice the EXACT raw markdown (formatting intact) from the canonical
+    // content. Fall back to the rendered text when positions are unavailable.
     const startPos = nearestSourcePos(range.startContainer);
     const endPos = nearestSourcePos(range.endContainer);
     let rawQuote = renderedText;
@@ -313,6 +387,10 @@ function PlanDocumentPanelImpl({
     if (body.length === 0) {
       return;
     }
+    // Build the document anchor from the captured selection (raw markdown +
+    // rendered text + canonical line range + enclosing heading). The hook owns
+    // the thread/comment ids and persistence; this panel only computes the
+    // anchor and hands it over.
     const anchor: PlanCommentAnchor = {
       quote: pendingSelection.rawQuote,
       renderedText: pendingSelection.renderedText,
@@ -324,6 +402,8 @@ function PlanDocumentPanelImpl({
         : {}),
       headingPath: nearestHeadingPath(
         plan.content,
+        // The raw quote is an exact slice of the plan content, so it locates
+        // the enclosing heading reliably; fall back to the rendered text.
         pendingSelection.rawQuote || pendingSelection.renderedText,
       ),
     };
@@ -391,7 +471,8 @@ function PlanDocumentPanelImpl({
     }
   }, [threads, editingComment]);
 
-  const editScope = planViewKey(plan.projectId, plan.worktreeId, plan.id);
+  // Active threads stay in the main list; resolved or outdated ones move into a
+  // collapsed "archived" section the user can expand to interact with again.
   const activeThreads = useMemo(
     () =>
       threads.filter(
@@ -416,6 +497,9 @@ function PlanDocumentPanelImpl({
     onSubmit?.();
   }, [stagedCount, onSubmit]);
 
+  // Recompute the committed-anchor highlight whenever threads or the rendered
+  // content change. Prefer the exact captured range; fall back to locating the
+  // quote in the freshly rendered DOM (e.g. after a reload re-created nodes).
   useEffect(() => {
     const container = containerRef.current;
     if (!container) {
@@ -438,6 +522,8 @@ function PlanDocumentPanelImpl({
       let range =
         existing && isRangeInContainer(existing, container) ? existing : null;
       if (!range) {
+        // Highlight by the rendered selection text (the raw markdown quote
+        // contains syntax that isn't present in the rendered DOM).
         range = findTextRange(
           container,
           thread.anchor.renderedText ?? thread.anchor.quote,
@@ -455,6 +541,7 @@ function PlanDocumentPanelImpl({
     highlights()?.set(ANCHOR_HIGHLIGHT, ranges);
   }, [threads, displayContent, highlights]);
 
+  // Remove this panel's highlights on unmount; other views keep theirs.
   useEffect(
     () => (): void => {
       highlightContributorRef.current?.dispose();
@@ -463,6 +550,8 @@ function PlanDocumentPanelImpl({
     [],
   );
 
+  // Scroll the active thread card into view when a committed highlight is
+  // clicked.
   useEffect(() => {
     if (commentsCollapsed || !activeThreadId || !listRef.current) {
       return;
@@ -478,6 +567,7 @@ function PlanDocumentPanelImpl({
   const handleContainerClick = useCallback(
     (event: React.MouseEvent<HTMLDivElement>): void => {
       const selection = event.currentTarget.ownerDocument.getSelection();
+      // Ignore clicks that are part of a drag-selection.
       if (selection && !selection.isCollapsed) {
         return;
       }
@@ -493,6 +583,17 @@ function PlanDocumentPanelImpl({
     [expandComments, threads],
   );
 
+  // Jump to a tray card's anchor: a diagram-anchored comment switches the
+  // visualizer to its diagram and reveals the node; a document-anchored
+  // comment scrolls its already-highlighted passage into view (the
+  // `ANCHOR_HIGHLIGHT` effect above keeps `threadRangesRef` current). A
+  // general (unanchored) note has nothing to jump to. `Range` has no
+  // `scrollIntoView` of its own, so this resolves the nearest element
+  // ancestor of the range's start, mirroring how `handleContainerClick`
+  // above already reasons about ranges. Mirrors `CodeChangesPanel.tsx`'s
+  // `handleJumpToThread`; a full cross-file-style jump (re-selecting a
+  // stale/outdated revision, etc.) isn't applicable here since the document
+  // is always the single active plan view.
   const handleJumpToThread = useCallback(
     (thread: PlanCommentThread): void => {
       if (thread.anchor.source === 'diagram') {
@@ -537,6 +638,7 @@ function PlanDocumentPanelImpl({
         <MapIcon size="sm" />
       ),
       iconLabel: fromDiagram ? 'From diagram' : 'From plan document',
+      // A general note has nothing to jump to; document/diagram anchors do.
       ...(generalComment
         ? {}
         : {
@@ -669,6 +771,7 @@ function PlanDocumentPanelImpl({
   };
 
   return (
+    // Blocked from session replay: the plan and its comment threads.
     <div
       ref={panelRootRef}
       className={`${POSTHOG_REPLAY_BLOCK_CLASS} flex min-h-0 min-w-0 flex-1 flex-col`}
@@ -688,6 +791,9 @@ function PlanDocumentPanelImpl({
       </div>
 
       {!readOnly && pendingSelection ? (
+        // The shared popover at the selection: focus goes to the comment
+        // field, Escape and an outside press cancel the draft, and presses
+        // inside never reach the panel's selection and click handlers.
         <Popover
           open
           onOpenChange={(next): void => {
@@ -701,6 +807,8 @@ function PlanDocumentPanelImpl({
           aria-label="Comment on the plan"
           data-testid="plan-comment-draft"
         >
+          {/* Portaled out of the panel's block with the selected plan text
+              and the draft, so it carries its own. */}
           <div
             className={`${POSTHOG_REPLAY_BLOCK_CLASS} flex flex-col gap-1.5`}
           >
@@ -744,7 +852,6 @@ function PlanDocumentPanelImpl({
         </Popover>
       ) : null}
 
-      {editingComment && <OpenEdit scope={editScope} />}
       <CommentsTray
         containerRef={panelRootRef}
         rootRef={listRef}
@@ -763,9 +870,9 @@ function PlanDocumentPanelImpl({
         readOnly={readOnly}
         onAddNote={addNote}
         stagedCount={stagedCount}
-        editScope={editScope}
         onSubmitStaged={onSubmit ? handleSubmit : undefined}
         emptyStateText={
+          // A paired plan is read-only on every revision (CAN-7777).
           readOnly && isPairedComputerId(plan.projectId)
             ? 'Add comments to this plan on that computer.'
             : readOnly

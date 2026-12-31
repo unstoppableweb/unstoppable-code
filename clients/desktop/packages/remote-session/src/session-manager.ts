@@ -30,12 +30,14 @@ import {
 } from './envelope';
 import { randomBytes } from './web-crypto';
 
+/** Minimal view of the relay connection the session layer needs. */
 export interface RelayTransport {
   sendFrame(peerDeviceId: string, payload: Uint8Array): boolean;
   onFrame(
     listener: (peerDeviceId: string, payload: Uint8Array) => void,
   ): () => void;
   onPeerOffline(listener: (peerDeviceId: string) => void): () => void;
+  /** The relay could not deliver a frame because the peer is not connected. */
   onUndeliverable(listener: (peerDeviceId: string) => void): () => void;
 }
 
@@ -52,15 +54,26 @@ export type SessionCloseReason =
 export const HANDSHAKE_TIMEOUT_MS = 15_000;
 export const MAX_PENDING_HANDSHAKES_PER_PEER = 4;
 export const MAX_SESSIONS_PER_PEER = 8;
+/** One abort per unknown session per this window, at most this many tracked. */
 export const UNKNOWN_SESSION_ABORT_WINDOW_MS = 5_000;
 export const MAX_TRACKED_UNKNOWN_SESSIONS = 256;
+/** Serialized bytes a session may hold waiting to be sealed and sent. */
 export const MAX_SESSION_QUEUED_SEND_BYTES = 2 * MAX_MESSAGE_BYTES;
 export const MAX_SESSION_QUEUED_SENDS = 1_024;
+/** Sealed bytes a session may hold waiting to be opened. */
 export const MAX_SESSION_QUEUED_RECEIVE_BYTES = 2 * MAX_MESSAGE_BYTES;
+/** Frames one handshake may queue while an earlier step is still running. */
 const MAX_QUEUED_HANDSHAKE_FRAMES = 32;
 
+/** Abort reason for traffic to a session this side does not have. */
 export const UNKNOWN_SESSION_MESSAGE = 'unknown_session';
 
+/**
+ * Whether a failed `connect` means the peer refused this device itself (not
+ * paired there, removed, kind refused, or incoming control turned off), as
+ * opposed to admission limits, timeouts or protocol failures. A controller
+ * whose pinned host refuses it must pair again; retrying cannot help.
+ */
 export function isPeerRefusal(error: unknown): boolean {
   return (
     error instanceof HandshakeError &&
@@ -70,6 +83,14 @@ export function isPeerRefusal(error: unknown): boolean {
   );
 }
 
+/**
+ * An established, end-to-end encrypted session with one peer device.
+ *
+ * Sending and receiving each run on one serialized chain: messages are
+ * sealed and transmitted in call order, and frames are opened and reassembled
+ * in arrival order. Any failure on either chain closes the session, which
+ * fails everything still queued; nothing is retried.
+ */
 export class SecureSession {
   private readonly assembler = new MessageAssembler();
   private readonly dataHeader: Bytes;
@@ -80,8 +101,6 @@ export class SecureSession {
   private closedReason: SessionCloseReason | null = null;
   private lastReceivedAtValue: number;
   private sendChain: Promise<void> = Promise.resolve();
-  private sendGeneration = 0;
-  private sendsEnded = false;
   private receiveChain: Promise<void> = Promise.resolve();
   private queuedSendBytes = 0;
   private queuedSends = 0;
@@ -133,6 +152,10 @@ export class SecureSession {
     return this.closedReason;
   }
 
+  /**
+   * When an authenticated frame last arrived, whole message or fragment, so
+   * a large message still arriving counts as activity.
+   */
   get lastReceivedAt(): number {
     return this.lastReceivedAtValue;
   }
@@ -151,37 +174,24 @@ export class SecureSession {
     return () => this.closeListeners.delete(listener);
   }
 
+  /**
+   * Sends one message. The value is serialized now; an unserializable or
+   * oversized value rejects with `MessageCodecError` and leaves the session
+   * open. A full queue rejects with `queue_full` and sends nothing. Resolves
+   * once every fragment was handed to the relay.
+   */
   send(value: unknown): Promise<void> {
     const queued = this.enqueue(value);
     return queued.accepted ? queued.sent : Promise.reject(queued.error);
   }
 
+  /**
+   * `send`, reporting synchronously whether the message was queued: refused
+   * when the session is closed, the value cannot be serialized, or the queue
+   * is full.
+   */
   enqueue(
     value: unknown,
-  ):
-    | { accepted: true; sent: Promise<void> }
-    | { accepted: false; error: Error } {
-    return this.queue(value, false);
-  }
-
-  endSends(): void {
-    if (this.closedReason !== null || this.sendsEnded) return;
-    this.sendsEnded = true;
-    this.sendGeneration += 1;
-  }
-
-  sendFinal(
-    value: unknown,
-  ):
-    | { accepted: true; sent: Promise<void> }
-    | { accepted: false; error: Error } {
-    this.endSends();
-    return this.queue(value, true);
-  }
-
-  private queue(
-    value: unknown,
-    final: boolean,
   ):
     | { accepted: true; sent: Promise<void> }
     | { accepted: false; error: Error } {
@@ -203,20 +213,10 @@ export class SecureSession {
         error: error instanceof Error ? error : new Error(String(error)),
       };
     }
-    if (this.sendsEnded && !final) {
-      return {
-        accepted: false,
-        error: new RemoteSessionError(
-          'session_ended',
-          'The session ended before this was sent.',
-        ),
-      };
-    }
     if (
-      !final &&
-      (this.queuedSends >= MAX_SESSION_QUEUED_SENDS ||
-        this.queuedSendBytes + serialized.byteLength >
-          MAX_SESSION_QUEUED_SEND_BYTES)
+      this.queuedSends >= MAX_SESSION_QUEUED_SENDS ||
+      this.queuedSendBytes + serialized.byteLength >
+        MAX_SESSION_QUEUED_SEND_BYTES
     ) {
       return {
         accepted: false,
@@ -228,14 +228,8 @@ export class SecureSession {
     }
     this.queuedSends += 1;
     this.queuedSendBytes += serialized.byteLength;
-    const generation = this.sendGeneration;
     const step = this.sendChain.then(async () => {
       try {
-        if (generation !== this.sendGeneration)
-          throw new RemoteSessionError(
-            'session_ended',
-            'The session ended before this was sent.',
-          );
         await this.transmit(serialized);
       } finally {
         this.queuedSends -= 1;
@@ -279,11 +273,14 @@ export class SecureSession {
         }
       }
     } catch (error) {
+      // A sealed counter was used or a frame may be missing: the peer would
+      // see a gap, so the session cannot continue.
       this.close('transport_error');
       throw error;
     }
   }
 
+  /** Feeds one data envelope body; protocol violations end the session. */
   receive(body: Uint8Array): void {
     if (this.closedReason !== null) return;
     this.queuedReceiveBytes += body.byteLength;
@@ -309,6 +306,12 @@ export class SecureSession {
       });
   }
 
+  /**
+   * Closes once every frame that arrived before now has been delivered. A
+   * peer's abort follows its last data frames on the wire, and opening a
+   * frame here is asynchronous, so closing at once would drop them (the
+   * answer to a `pair.revoke` among them).
+   */
   closeAfterReceived(reason: SessionCloseReason): void {
     if (this.closedReason !== null) return;
     this.receiveChain = this.receiveChain.then(() => this.close(reason));
@@ -324,18 +327,26 @@ export class SecureSession {
   }
 }
 
+/** What a responder is asked before hello2 and again after hello3. */
 export interface IncomingSessionAuthorization {
   stage: 'hello1' | 'hello3';
   purpose: HandshakePurpose;
   initiatorKey: string;
   peerDeviceId: string;
   delegation: HostedDelegation | null;
+  /** Present after hello3 only. */
   transcriptHash: Bytes | null;
 }
 
 export interface SessionManagerOptions {
   transport: RelayTransport;
   identity: () => DeviceIdentity;
+  /**
+   * Responder-side authorization, asked before hello2 and again after hello3
+   * so a revocation or delegation expiry in between refuses the session.
+   * Without it, every incoming handshake is refused (controllers only
+   * initiate).
+   */
   authorize?: (
     request: IncomingSessionAuthorization,
   ) => boolean | Promise<boolean>;
@@ -348,6 +359,7 @@ export interface ConnectOptions {
   peerDeviceId: string;
   purpose: HandshakePurpose;
   pinnedPeerPublicKey: string | null;
+  /** Hosted delegation for this manager's identity, carried in hello1. */
   delegation?: HostedDelegation | null;
 }
 
@@ -390,11 +402,22 @@ function asError(error: unknown, fallback: string): Error {
   return error instanceof Error ? error : new Error(fallback);
 }
 
+/**
+ * Runs handshakes and routes encrypted envelopes for every session over one
+ * relay connection, with the desktop's limits: a 15 s handshake deadline, 4
+ * pending handshakes and 8 sessions per peer (both directions counted), and
+ * one unknown-session abort per session per 5 s (256 tracked).
+ *
+ * WebCrypto makes handshake steps asynchronous, so frames for a session whose
+ * handshake step is still running wait behind it (bounded); established data
+ * frames go straight to their session's receive chain.
+ */
 export class RemoteSessionManager {
   private readonly sessions = new Map<string, SecureSession>();
   private readonly initiators = new Map<string, PendingInitiator>();
   private readonly responders = new Map<string, PendingResponder>();
   private readonly chains = new Map<string, KeyChain>();
+  /** Unknown sessions recently answered with an abort, and when. */
   private readonly abortedUnknown = new Map<string, number>();
   private readonly unsubscribers: Array<() => void>;
   private readonly scheduler: SchedulerPort;
@@ -407,6 +430,8 @@ export class RemoteSessionManager {
         this.handleFrame(peer, payload),
       ),
       options.transport.onPeerOffline((peer) => this.handlePeerOffline(peer)),
+      // A frame to a peer the relay does not have: it is offline, whatever
+      // presence said. Fail its handshakes now instead of at their timeout.
       options.transport.onUndeliverable((peer) => this.handlePeerOffline(peer)),
     ];
   }
@@ -415,6 +440,7 @@ export class RemoteSessionManager {
     return this.options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
   }
 
+  /** Sessions and handshakes currently held, for diagnostics and tests. */
   get counts(): { sessions: number; initiators: number; responders: number } {
     return {
       sessions: this.sessions.size,
@@ -453,6 +479,7 @@ export class RemoteSessionManager {
           );
         }, this.handshakeTimeoutMs),
       };
+      // Registered before any await, so admission limits hold.
       this.initiators.set(key, entry);
       void this.startInitiator(options, sessionId, key, entry);
     });
@@ -506,6 +533,7 @@ export class RemoteSessionManager {
     if (this.responders.get(key) === entry) this.responders.delete(key);
   }
 
+  /** Closes every session with one peer (for example after revocation). */
   closePeer(peerDeviceId: string, reason: SessionCloseReason): void {
     this.cancelHandshakes(peerDeviceId, reason);
     for (const session of Array.from(this.sessions.values())) {
@@ -536,12 +564,20 @@ export class RemoteSessionManager {
     this.sessions.set(key, session);
     session.onClose((reason) => {
       if (this.sessions.get(key) === session) this.sessions.delete(key);
+      // Tell the peer at once instead of leaving it to its keepalive. The
+      // abort is unauthenticated, so it can only end a session, which a
+      // relay could already do by dropping frames.
       if (reason !== 'peer_closed' && reason !== 'peer_offline') {
         this.abort(session.peerDeviceId, session.sessionId, reason);
       }
     });
   }
 
+  /**
+   * Why another handshake with this peer, in either direction, is refused,
+   * or null. Both directions count, so two devices connecting to each other
+   * at once cannot pass the limits together.
+   */
   private admissionRefusal(peer: string): string | null {
     const pending =
       countForPeer(this.initiators, peer) + countForPeer(this.responders, peer);
@@ -619,6 +655,7 @@ export class RemoteSessionManager {
     );
   }
 
+  /** Runs frame work for one session key strictly in arrival order. */
   private enqueue(key: string, work: () => Promise<void>): void {
     const chain = this.chains.get(key) ?? {
       tail: Promise.resolve(),
@@ -693,6 +730,7 @@ export class RemoteSessionManager {
     this.abort(peer, sessionId, message);
   }
 
+  /** Synchronous admission for hello1, so limits hold before any await. */
   private admitHello1(peer: string, sessionId: Bytes, key: string): boolean {
     if (this.responders.has(key) || this.sessions.has(key)) return false;
     const refusal = this.admissionRefusal(peer);
@@ -743,6 +781,11 @@ export class RemoteSessionManager {
     this.send(peer, 'hello2', sessionId, hello2);
   }
 
+  /**
+   * Tells a peer that a session it is using does not exist here, so it ends
+   * it at once instead of waiting for its keepalive. Throttled per session;
+   * never sent in reply to an abort, so two sides cannot bounce aborts.
+   */
   private answerUnknownSession(
     peer: string,
     sessionId: Uint8Array,
@@ -797,6 +840,8 @@ export class RemoteSessionManager {
     );
     if (this.responders.get(key) !== entry) return;
     this.dropResponder(key, entry);
+    // Authorized before hello2; ask again now, since the peer may have been
+    // revoked, or its delegation expired, while the handshake was in flight.
     const authorize = this.options.authorize;
     const allowed =
       authorize !== undefined &&
@@ -824,6 +869,8 @@ export class RemoteSessionManager {
     }
     this.trackSession(key, session);
     if (!this.send(peer, 'hello4', sessionId, hello4)) {
+      // The initiator never learns the handshake finished, so it would never
+      // use this session: end it rather than serve one side of it.
       session.close('transport_error');
       return;
     }
@@ -838,6 +885,8 @@ export class RemoteSessionManager {
   ): Promise<void> {
     const entry = this.initiators.get(key);
     if (!entry || entry.handshake === null) {
+      // The initiator gave up (timed out); the responder's new session must
+      // not wait for a keepalive timeout to end.
       this.answerUnknownSession(peer, sessionId, key);
       return;
     }
@@ -868,6 +917,7 @@ export class RemoteSessionManager {
     }
     const responder = this.responders.get(key);
     if (responder) {
+      // The initiator gave up; free its slot now, not at the timeout.
       this.dropResponder(key, responder);
       return;
     }
@@ -885,6 +935,10 @@ export class RemoteSessionManager {
     pending.reject(new HandshakeError('unauthorized_peer', message));
   }
 
+  /**
+   * Abandons every handshake in flight with `peer`, so a handshake that was
+   * authorized before a revocation cannot finish after it.
+   */
   private cancelHandshakes(peer: string, reason: SessionCloseReason): void {
     const message =
       reason === 'peer_offline'

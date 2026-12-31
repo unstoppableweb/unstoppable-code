@@ -1,8 +1,21 @@
 import path from 'node:path';
 import { writeJson } from './fsHelpers.mjs';
 
+/**
+ * Mirrors `SHARED_WORKSPACE_TEMPLATE_API_VERSION` in
+ * `packages/protocol/src/workspace-templates/index.ts`. Kept as a literal
+ * here (this is a plain .mjs harness fixture, not part of the TS build graph);
+ * the main-process reader rejects the whole cache on any drift, so a bump
+ * there fails this fixture loudly rather than silently.
+ */
 const WORKSPACE_TEMPLATE_API_VERSION = 2;
 
+/**
+ * The seeded curated Blueprints. `externalId` must be a real UUID and
+ * `contentHash` 64 lowercase hex characters: `normalizeCachedBlueprint()` in
+ * `apps/desktop-app/src/main/blueprints/blueprint-catalog.ts` rejects the
+ * ENTIRE cache (returns null, not a filtered list) on the first bad entry.
+ */
 const BLUEPRINT_DEFS = [
   {
     externalId: '11111111-1111-4111-8111-111111111111',
@@ -55,6 +68,11 @@ const BLUEPRINT_DEFS = [
         setupHint: 'Connect Linear in Settings.',
       },
     ],
+    // A built-in skill ref that this device does not have. Deliberately
+    // `builtin`, not `github`: `prepareDesktopWorkspaceTemplateRefs` only
+    // reaches the network for GitHub-backed sources, so a builtin ref stays
+    // fully offline and resolves to a stable `unmatched` result. Exercises the
+    // seed path's unresolved-ref warning without a marketplace fetch.
     plugins: [
       {
         type: 'skill',
@@ -65,6 +83,15 @@ const BLUEPRINT_DEFS = [
   },
 ];
 
+/**
+ * Exactly the `SharedWorkspaceTemplateDocument` field set. There is no
+ * `defaultPluginSelections` or `githubRepositories` on this contract:
+ * `validateSharedWorkspaceTemplateDocument()` requires a `plugins` array of
+ * shareable refs, and a document missing it fails validation, which makes
+ * `normalizeCachedBlueprint()` reject the WHOLE seeded cache and leaves the
+ * picker empty. A def may carry its own `plugins` refs or `customSkills`;
+ * each must satisfy the shared document validator for the same reason.
+ */
 function documentFor(def) {
   return {
     version: WORKSPACE_TEMPLATE_API_VERSION,
@@ -77,6 +104,23 @@ function documentFor(def) {
   };
 }
 
+/**
+ * Seeds the prefetched curated Blueprint catalog cache (CAN-2964 §6.1) so the
+ * create-project picker resolves without any network access.
+ *
+ * Main-process reader: `apps/desktop-app/src/main/blueprints/blueprint-catalog.ts`
+ *   `getBlueprintCatalogCacheFilePath()` →
+ *   `path.join(getDataDir(), 'blueprint-catalog-cache.json')`
+ *
+ * `fetchedAt` is stamped at seed time so `cacheIsFresh()` passes its 24h gate
+ * and `listBlueprints()` serves the cache instead of attempting a fetch. A
+ * stale stamp would send the read to the cloud and the picker would render
+ * empty.
+ *
+ * @param {object} options
+ * @param {string} options.userDataDir absolute CANOPY_DATA_DIR
+ * @returns {{ cacheFilePath: string, blueprints: Array<object> }}
+ */
 export function seedBlueprintCatalog(options) {
   const { userDataDir } = options ?? {};
   if (!userDataDir) {

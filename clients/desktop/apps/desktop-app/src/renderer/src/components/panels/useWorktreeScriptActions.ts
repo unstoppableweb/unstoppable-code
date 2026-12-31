@@ -25,10 +25,7 @@ import {
   revealDesktopTerminal,
 } from '@/lib/script-actions-terminal-host';
 import { useChatStore } from '@/stores/chatStore';
-import {
-  raiseActionFailure,
-  worktreeFailurePlace,
-} from '@/stores/actionFailureStore';
+import { useGitHubStore } from '@/stores/githubStore';
 import { useGlobalFocusShortcutStore } from '@/stores/globalFocusShortcutStore';
 
 const DEFAULT_SPAWN_SIZE = { cols: 80, rows: 24 } as const;
@@ -43,6 +40,13 @@ function runFailureMessage(action: ScriptAction, error: unknown): string {
     : `${lead} The terminal didn't start.`;
 }
 
+/**
+ * Desktop wiring for the active worktree's pinned and shortcut-bound
+ * scripts: one snapshot, one runner, and the window's single shortcut
+ * dispatcher. Mounted once by `WorktreePart`; `active` is that part's
+ * on-screen state, which already excludes Settings, split locks and archived
+ * worktree viewers.
+ */
 export function useWorktreeScriptActions({
   projectId,
   worktreeId,
@@ -125,21 +129,24 @@ export function useWorktreeScriptActions({
   const { run } = runner;
 
   const runAndReport = useCallback(
-    (action: ScriptAction, via: ScriptActionRunVia): Promise<void> =>
-      run(action, via)
-        .then((): void => undefined)
-        .catch((error: unknown) => {
-          if (projectId === null || worktreeId === null) return;
-          raiseActionFailure(worktreeFailurePlace({ projectId, worktreeId }), {
-            source: 'script-action-run',
-            message: runFailureMessage(action, error),
+    (action: ScriptAction, via: ScriptActionRunVia): void => {
+      run(action, via).catch((error: unknown) => {
+        useGitHubStore
+          .getState()
+          .addToast(runFailureMessage(action, error), 'error', undefined, {
+            category: 'Terminal',
             caught: error,
-            retry: () => runAndReport(action, via),
+            ...(projectId !== null ? { projectId } : {}),
+            ...(worktreeId !== null ? { worktreeId } : {}),
           });
-        }),
+      });
+    },
     [projectId, run, worktreeId],
   );
 
+  // The OS takes a registered global chord before the renderer sees it; the
+  // service reports that conflict too, and this keeps dispatch consistent
+  // before its snapshot catches up. The default is reserved until loaded.
   const reserved = useMemo<readonly ReservedScriptActionChord[]>(
     () =>
       focusShortcut === null
@@ -155,7 +162,7 @@ export function useWorktreeScriptActions({
     [focusShortcut],
   );
   const onShortcut = useCallback(
-    (action: ScriptAction): void => void runAndReport(action, 'shortcut'),
+    (action: ScriptAction): void => runAndReport(action, 'shortcut'),
     [runAndReport],
   );
   useScriptActionShortcutDispatcher({
@@ -170,7 +177,7 @@ export function useWorktreeScriptActions({
     () =>
       buildScriptActionPins(actions, runner, {
         platform,
-        onRun: (action): void => void runAndReport(action, 'pin'),
+        onRun: (action) => runAndReport(action, 'pin'),
       }),
     [actions, platform, runAndReport, runner],
   );

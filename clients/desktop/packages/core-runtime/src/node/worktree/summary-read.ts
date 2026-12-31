@@ -15,10 +15,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Pure read-only worktree summary leaf (CAN-9912). Imports no writer, lock,
+ * or desktop-shared module so the daemon's read graph reaches zero writers.
+ */
+
 export const SUMMARY_NONE = 'none';
 
 const WORKTREE_SUMMARY_FILE_VERSION = 2;
 
+/** Cap summary file reads before buffering in the shared daemon process. */
 const MAX_WORKTREE_SUMMARY_FILE_BYTES = 4 * 1024 * 1024;
 
 export interface NormalizedWorktreeSummarySnapshot {
@@ -99,6 +105,11 @@ function isWorktreeSummarySnapshot(
   );
 }
 
+/**
+ * Normalize an unknown parsed JSON value from disk to the v2 summary shape.
+ * Legacy v1 files upgrade to a single-entry v2 history with a deterministic
+ * `legacy-<fnv1a>` snapshotId. Corrupt or newer-version files return null.
+ */
 export function parseNormalizedWorktreeSummaryFile(
   value: unknown,
 ): NormalizedWorktreeSummaryFile | null {
@@ -172,18 +183,19 @@ function normalizeSummaryData(
   };
 }
 
-type SummaryWorkspacesDir = 'workspaces' | 'app-workspaces';
-
+/**
+ * Resolves the workspace summary file path under `dataRoot` for ordinary
+ * workspace scopes (`workspaces/<workspaceId>/summaries/<storageKey>.json`).
+ */
 export function resolveDaemonWorktreeSummaryFilePath(
   dataRoot: string,
   workspaceId: string,
   worktreeId: string,
-  workspacesDir: SummaryWorkspacesDir = 'workspaces',
 ): string {
   const storageKey = worktreeStorageKey(workspaceId, worktreeId);
   return join(
     dataRoot,
-    workspacesDir,
+    'workspaces',
     workspaceId,
     'summaries',
     `${storageKey}.json`,
@@ -196,41 +208,22 @@ function isMissingFileError(error: unknown): boolean {
   );
 }
 
-interface WorktreeSummaryFileReadOptions {
-  readonly workspacesDir?: SummaryWorkspacesDir;
-  readonly wantedSnapshotId?: string;
-}
-
-function canAnswerForSnapshot(
-  parsed: unknown,
-  file: NormalizedWorktreeSummaryFile | null,
-  snapshotId: string,
-): boolean {
-  if (file === null) return false;
-  const droppedRows =
-    isRecord(parsed) &&
-    parsed.version === 2 &&
-    Array.isArray(parsed.history) &&
-    parsed.history.length > file.history.length;
-  return (
-    !droppedRows || file.history.some((row) => row.snapshotId === snapshotId)
-  );
-}
-
 export async function readWorktreeSummaryFileFromDataRoot(
   dataRoot: string,
   workspaceId: string,
   worktreeId: string,
-  { workspacesDir, wantedSnapshotId }: WorktreeSummaryFileReadOptions = {},
 ): Promise<NormalizedWorktreeSummaryFile | null> {
   const filePath = resolveDaemonWorktreeSummaryFilePath(
     dataRoot,
     workspaceId,
     worktreeId,
-    workspacesDir,
   );
   let raw: string;
   try {
+    // Open the final path component with O_NOFOLLOW and fstat the descriptor
+    // to protect the shared daemon process against leaf symlinks and oversized
+    // files without an lstat/readFile TOCTOU race. Ineligible files return
+    // capability_unavailable so Electron main falls back to its existing reader.
     const handle = await open(
       filePath,
       fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
@@ -257,22 +250,11 @@ export async function readWorktreeSummaryFileFromDataRoot(
       retry: { kind: 'never' },
     });
   }
-  let parsed: unknown;
-  let file: NormalizedWorktreeSummaryFile | null = null;
   try {
-    parsed = JSON.parse(raw);
-    file = parseNormalizedWorktreeSummaryFile(parsed);
-  } catch {}
-  if (
-    wantedSnapshotId !== undefined &&
-    !canAnswerForSnapshot(parsed, file, wantedSnapshotId)
-  )
-    throw new CanopyOperationError({
-      kind: 'capability_unavailable',
-      message: 'The worktree summary file is damaged or from a newer version.',
-      retry: { kind: 'never' },
-    });
-  return file;
+    return parseNormalizedWorktreeSummaryFile(JSON.parse(raw));
+  } catch {
+    return null;
+  }
 }
 
 export function summarySourceRevision(
@@ -302,6 +284,7 @@ function summaryRevision(generatedAt: string | undefined): number {
   return Number.isFinite(parsed) ? Math.max(0, Math.trunc(parsed)) : 0;
 }
 
+/** Shared `core.summary.get` projection over a normalized summary file. */
 export function projectCoreSummaryGetResult(
   scope: { readonly workspaceId: string; readonly worktreeId: string },
   file: NormalizedWorktreeSummaryFile | null,

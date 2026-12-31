@@ -1,9 +1,5 @@
 import { TELEMETRY_SHARE_SCOPES } from '@canopy/protocol/telemetry';
 import {
-  ISSUE_TRACKER_ENRICHMENT_MODES_MAX,
-  ISSUE_TRACKER_ID_PATTERN,
-} from '@canopy/protocol/reference-previews';
-import {
   expandLegacyProfileRoles,
   PROFILE_ROLES,
 } from '@canopy/protocol/plugin-catalog';
@@ -58,8 +54,6 @@ import {
 } from '@canopy/protocol/preferences';
 import {
   GLOBAL_FOCUS_SHORTCUT_DEFAULT_ACCELERATOR,
-  normalizeAccelerator,
-  parseAccelerator,
   validateGlobalShortcut,
 } from '@canopy/protocol/shortcuts';
 import { preferencesNormalizationEnvironment } from './normalization-environment';
@@ -85,11 +79,20 @@ const VALID_AI_CREDITS_ROUTING_MODES = new Set<string>(
   AI_CREDITS_ROUTING_MODES,
 );
 const VALID_CHAT_BILLING_FRAMEWORKS = new Set<string>(CHAT_BILLING_FRAMEWORKS);
+// Derive from the canonical protocol scope vocabulary plus the Canopy-local
+// `off` sentinel so a new scope added to `TELEMETRY_SHARE_SCOPES` is accepted
+// automatically rather than being silently coerced to `off`.
 const VALID_TELEMETRY_SHARING_VISIBILITIES = new Set<string>([
   'off',
   ...TELEMETRY_SHARE_SCOPES,
 ]);
 
+/**
+ * Coerces a persisted `lastActiveContext` value to a valid `LastActiveContext`
+ * or `null`. Malformed shapes (wrong/missing `kind`, missing or non-string
+ * ids) normalize to `null` rather than throwing or partially trusting the
+ * input.
+ */
 export function normalizeLastActiveContext(
   value: unknown,
 ): LastActiveContext | null {
@@ -111,6 +114,8 @@ export function normalizeLastActiveContext(
     return {
       kind: 'cowork',
       workspaceId: value.workspaceId,
+      // Optional Work Entry id (cowork entries occupy the worktreeId slot).
+      // Round-trip it when present; older contexts simply omit it.
       ...(typeof value.workEntryId === 'string'
         ? { workEntryId: value.workEntryId }
         : {}),
@@ -167,35 +172,6 @@ export function isScrollbarBehavior(
   return typeof value === 'string' && VALID_SCROLLBAR_BEHAVIORS.has(value);
 }
 
-export function normalizeIssueTrackerChatEnrichmentModes(
-  value: unknown,
-): Readonly<
-  Record<string, NonNullable<PreferencesData['linearChatEnrichmentMode']>>
-> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return {};
-  }
-  const modes: Record<
-    string,
-    NonNullable<PreferencesData['linearChatEnrichmentMode']>
-  > = {};
-  let count = 0;
-  for (const [providerId, mode] of Object.entries(value)) {
-    if (count >= ISSUE_TRACKER_ENRICHMENT_MODES_MAX) break;
-    if (
-      providerId === 'linear' ||
-      providerId === 'github' ||
-      !ISSUE_TRACKER_ID_PATTERN.test(providerId) ||
-      !isChatEnrichmentMode(mode)
-    ) {
-      continue;
-    }
-    modes[providerId] = mode;
-    count += 1;
-  }
-  return modes;
-}
-
 export function isChatEnrichmentMode(
   value: unknown,
 ): value is NonNullable<PreferencesData['linearChatEnrichmentMode']> {
@@ -228,6 +204,11 @@ function normalizeOptionalFreeText(
   return trimmed.slice(0, maxLength);
 }
 
+/**
+ * Onboarding profile answers (CAN-1009). All five fields are intentionally
+ * absent until the user answers — skipping a step must stay distinguishable
+ * from any concrete answer, so none of them get defaults.
+ */
 export function buildOnboardingProfileFields(
   data: Partial<PreferencesData> | undefined,
 ): Partial<PreferencesData> {
@@ -250,6 +231,8 @@ export function buildOnboardingProfileFields(
       ? [data.profileRole]
       : [];
   const profileRoles = expandLegacyProfileRoles(rawRoles ?? []);
+  // An explicit empty list means the user cleared their answer. It must stay
+  // authoritative over a stale legacy primary role across reloads.
   const rolesWereCleared =
     hasExplicitRoleList && data.profileRoles?.length === 0;
   const requestedPrimary = isProfileRoleId(data?.profileRole)
@@ -323,6 +306,12 @@ export function normalizeTelemetrySharing(
     transcripts: normalizeTelemetrySharingVisibility(value.transcripts),
     plans: normalizeTelemetrySharingVisibility(value.plans),
     metadata,
+    // MIGRATION (summaries split): AI-generated worktree summaries used to ride
+    // on `metadata`, so a preferences file written before the split has no
+    // `summaries` key at all. Reading that absence back as `'off'` would
+    // silently stop summaries for every existing user, so an ABSENT key
+    // inherits the stored `metadata` value. A key that is present but
+    // unrecognized still coerces to `'off'` like every other visibility.
     summaries:
       value.summaries === undefined
         ? metadata
@@ -330,6 +319,10 @@ export function normalizeTelemetrySharing(
   };
 }
 
+/**
+ * Every usage-data switch defaults on. A non-record value or a non-boolean
+ * field falls back to `true`; unknown fields are dropped.
+ */
 export function normalizeUsageData(value: unknown): UsageDataPreferences {
   const record = isRecord(value) ? value : {};
   const normalized: UsageDataPreferences = {
@@ -400,6 +393,12 @@ function normalizeFileLabelMatcher(value: unknown): FileLabelMatcher | null {
   };
 }
 
+/**
+ * Shape validation only. The renderer merges the persisted array with the
+ * seeded built-in buckets (`mergeFileLabelsWithBuiltins`) on read, so this
+ * pass just drops malformed entries and dedupes ids; an empty array means
+ * "seeded defaults, untouched".
+ */
 export function normalizeFileLabels(value: unknown): FileLabelBucket[] {
   if (!Array.isArray(value)) {
     return [];
@@ -471,27 +470,12 @@ export function normalizePlanDetectionPreferences(
   return { disabledBuiltinRuleIds, customRules };
 }
 
-export function normalizePromptStashShortcut(value: unknown): {
-  promptStashShortcut?: string | null;
-} {
-  if (value === null) return { promptStashShortcut: null };
-  const accelerator = normalizeAccelerator(value);
-  const parsed = accelerator === null ? null : parseAccelerator(accelerator);
-  return parsed === null ||
-    !parsed.modifiers.some((modifier) =>
-      PROMPT_STASH_CHORD_MODIFIERS.has(modifier),
-    )
-    ? {}
-    : { promptStashShortcut: accelerator };
-}
-
-const PROMPT_STASH_CHORD_MODIFIERS: ReadonlySet<string> = new Set([
-  'CommandOrControl',
-  'Command',
-  'Control',
-  'Alt',
-]);
-
+/**
+ * A saved OS focus shortcut (CAN-1963) is only kept when it would pass the
+ * same validation the Settings recorder applies. Electron silently registers
+ * unknown tokens as bare keys, so a corrupt value must never reach it as a
+ * typing-stealing global hotkey; the default chord is the safe fallback.
+ */
 export function normalizeGlobalFocusShortcut(value: unknown): string {
   if (typeof value !== 'string') {
     return GLOBAL_FOCUS_SHORTCUT_DEFAULT_ACCELERATOR;
@@ -565,6 +549,9 @@ function normalizeTerminalPresetIcon(
   }
   if (value.kind !== 'image') return undefined;
 
+  // `dataUrl` is the pre-themed persisted shape. Treat it as the light asset;
+  // the renderer's fallback rule still uses it in dark mode until the user
+  // optionally configures a dedicated dark image.
   const lightDataUrl =
     normalizeTerminalPresetImageDataUrl(value.lightDataUrl) ??
     normalizeTerminalPresetImageDataUrl(value.dataUrl);

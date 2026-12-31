@@ -2,6 +2,7 @@ import { lstat, opendir, realpath } from 'node:fs/promises';
 import type { Dir } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 
+/** Worker-only traversal. No native database contents or paths leave this module. */
 export interface BrowserInventoryTotals {
   approximateBytes: number | null;
   files: number;

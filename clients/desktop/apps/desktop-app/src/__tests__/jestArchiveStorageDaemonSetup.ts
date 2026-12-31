@@ -8,6 +8,9 @@ import type * as Storage from '../../../core-daemon/src/archive-storage';
 import type * as Route from '../main/lib/daemon-archive-storage-route';
 import type * as Paths from '../main/lib/paths';
 
+// Main's goldens have no daemon process. Keep target preparation and the real
+// storage handlers on the fixture's root, replacing just the transport. The
+// daemon socket suite covers peer proof and lease admission.
 jest.mock('../main/lib/daemon-archive-storage-route', (): typeof Route => {
   const actual = jest.requireActual<typeof Route>(
     '../main/lib/daemon-archive-storage-route',
@@ -26,6 +29,7 @@ jest.mock('../main/lib/daemon-archive-storage-route', (): typeof Route => {
   const roots = new Map<string, Handlers>();
 
   function handlers(): Handlers {
+    // Suites change data roots between cases, including inside isolateModules.
     const { getDataDir } =
       jest.requireActual<typeof Paths>('../main/lib/paths');
     const dataRoot = jest

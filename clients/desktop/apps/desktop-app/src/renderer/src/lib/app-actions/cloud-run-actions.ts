@@ -10,6 +10,15 @@ import type {
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { cloudRunsInvoker } from '@/lib/workflows/cloud-runs';
 
+/**
+ * Orchestrator's execution actions on cloud runs (CAN-6354, plan CP-42):
+ * the shared cloud run calls of `@canopy/agent-actions` over the renderer
+ * relay the Runs feed reads (CAN-6326), answering what cloud chats answer.
+ * Orchestrator acts for the person across their owners, so it reaches every
+ * cloud run the signed-in account reads, as its local execution actions
+ * reach every run on this computer.
+ */
+
 type ActionAnswer = {
   ok: boolean;
   result?: AppAdvisorJson;
@@ -25,15 +34,18 @@ const CLOUD_RUNS_UNAVAILABLE: ActionAnswer = {
   },
 };
 
+/** Whether main says the signed-in account's web core serves cloud runs. */
 async function cloudRunsAvailable(): Promise<boolean> {
   try {
     return (await window.pipelines.cloudRunsAvailability()).pipelineCloudRuns;
   } catch (error) {
+    // Main answers false on every failure it knows; this one is unexpected.
     reportClientAppError(error);
     return false;
   }
 }
 
+/** Every cloud run the account reads, over the relay; null without it. */
 async function cloudAccess(): Promise<CloudRunAccess | null> {
   const invoker = cloudRunsInvoker();
   if (invoker === null || !(await cloudRunsAvailable())) return null;
@@ -67,6 +79,7 @@ async function answered(
   }
 }
 
+/** A cloud call, or why cloud runs can't be reached here. */
 export async function withCloudRuns(
   run: (access: CloudRunAccess) => Promise<AgentJson>,
 ): Promise<ActionAnswer> {
@@ -74,6 +87,11 @@ export async function withCloudRuns(
   return access === null ? CLOUD_RUNS_UNAVAILABLE : answered(run, access);
 }
 
+/**
+ * The cloud answer for an id that names no run on this computer, or null to
+ * answer locally: a failed local read, cloud runs unavailable, or a run the
+ * cloud doesn't know either.
+ */
 export async function cloudExecutionAnswer(
   executionId: string,
   run: (access: CloudRunAccess) => Promise<AgentJson>,

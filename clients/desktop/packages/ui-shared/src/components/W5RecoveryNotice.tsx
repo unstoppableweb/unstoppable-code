@@ -2,31 +2,42 @@
 import type { JSX } from 'react';
 import type { W5RecoveryStatus } from '@canopy/protocol/remote-control/shell';
 import {
-  w5RecoveryDetails,
-  w5RecoveryDetailsCount,
   w5RecoveryGuidance,
   W5_RECOVERY_QUIT_ALL_GUIDANCE,
 } from '../lib/w5-recovery-copy';
+import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import {
   BackgroundServiceNotice,
   type BackgroundServiceNoticeProps,
 } from './BackgroundServiceNotice';
 import { Button } from '../primitives/Button';
-import { CopyDetailsButton } from '../primitives/CopyDetailsButton';
 import { ToastCardNotice } from '../primitives/ToastNotice';
 
 export interface W5RecoveryNoticeProps {
   readonly status?: W5RecoveryStatus;
+  /** Cold notice visibility is UI policy owned by the feature host. */
   readonly dismissed?: boolean;
   readonly onDismiss?: () => void;
+  /**
+   * The background service failure behind blocked changes (CAN-7061),
+   * shown as its own notice above this one; `recovery` is this `status`.
+   */
   readonly service?: Omit<BackgroundServiceNoticeProps, 'recovery'>;
+  /** Live archive review does not grant access to cold workspace recovery. */
   readonly archiveRecovery?: {
     readonly unavailable: boolean;
     readonly cleanupOnly?: boolean;
+    /**
+     * Review lists the records without any recovery action (CAN-7439), so
+     * the copy names no action the reader can take here. It means the
+     * actions run on another computer: the copy names "the connected
+     * computer", so set it only for a remote controller.
+     */
     readonly readOnly?: boolean;
     readonly onReview: () => void;
     readonly onDismiss?: () => void;
   };
+  /** Host capability, independent from the target desktop's status. Default-deny. */
   readonly canRecover?: boolean;
   readonly onRecover?: () => void;
   readonly busy?: boolean;
@@ -60,8 +71,6 @@ function BlockedChangesNotice({
   if (!cold && !archiveRecovery) return null;
   const restart = cold?.state === 'restart-required';
   const complete = cold?.state === 'complete';
-  const entries = cold?.entries ?? [];
-  const recoverable = Boolean(canRecover && cold?.canRecover && onRecover);
   return (
     <ToastCardNotice
       intent={complete && !archiveRecovery ? 'positive' : 'attention'}
@@ -96,15 +105,8 @@ function BlockedChangesNotice({
       }
       data-testid="w5-recovery-notice"
       actions={
-        archiveRecovery || recoverable || entries.length > 0 ? (
+        archiveRecovery || (canRecover && cold?.canRecover && onRecover) ? (
           <>
-            {entries.length > 0 ? (
-              <CopyDetailsButton
-                details={w5RecoveryDetails(entries)}
-                size="sm"
-                data-testid="w5-recovery-copy-details"
-              />
-            ) : null}
             {archiveRecovery ? (
               <Button
                 size="sm"
@@ -138,7 +140,8 @@ function BlockedChangesNotice({
           {archiveRecovery.unavailable
             ? "Some archive recovery records couldn't be checked."
             : archiveRecovery.readOnly
-              ? 'Some archives on the connected computer need recovery or cleanup. Review them here, then finish on that computer.'
+              ? // Read only (CAN-7439): the actions run on the computer itself.
+                'Some archives on the connected computer need recovery or cleanup. Review them here, then finish on that computer.'
               : archiveRecovery.cleanupOnly
                 ? 'The archives finished. Leftover saved change data still needs cleanup.'
                 : 'Some archives need recovery or cleanup. Choose how to continue or get details to share with support.'}
@@ -146,6 +149,8 @@ function BlockedChangesNotice({
       ) : null}
       {cold ? (
         <>
+          {/* Native dialogs keep generic restart copy; running notices need a
+              target. Older desktops report no target to a remote viewer. */}
           <p>
             {restart
               ? 'Quit and reopen the app to inspect the records and choose what to do. Writes are paused until restart.'
@@ -171,10 +176,17 @@ function BlockedChangesNotice({
               them. This step cannot run from Remote control.
             </p>
           )}
-          {entries.length > 0 && (
-            <p data-testid="w5-recovery-details-count">
-              {w5RecoveryDetailsCount(entries.length)}
-            </p>
+          {cold.entries.length > 0 && (
+            <ul className={REPLAY_BLOCK_CLASS}>
+              {cold.entries.slice(0, 5).map((entry) => (
+                <li key={entry.id}>
+                  {entry.operation}: {entry.detail.slice(0, 160)}
+                </li>
+              ))}
+            </ul>
+          )}
+          {cold.entries.length > 5 && (
+            <p>More changes are included in the recovery diagnosis.</p>
           )}
         </>
       ) : null}

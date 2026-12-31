@@ -34,6 +34,10 @@ function remainingTimeout(deadline: number): number {
   return timeout;
 }
 
+// Fixed OS adapter helper: intentionally bypass user/bundled binary lookup
+// and getEnhancedEnv() to avoid PATH substitution and secret-injection recursion.
+// See the fixed-system-helper exception in bundled-runtime-maintenance.md.
+// No shell, activation, or secrets in argv/output.
 function gdbusOptions(timeout: number): {
   encoding: 'utf8';
   timeout: number;
@@ -50,6 +54,10 @@ function gdbusOptions(timeout: number): {
   };
 }
 
+/**
+ * The probe's D-Bus conversation, shared by the synchronous and asynchronous
+ * drivers. Each yield is one gdbus call; the driver sends back its trimmed reply.
+ */
 function* secretServiceProbe(): Generator<
   GdbusCall,
   SecretServiceState,
@@ -63,6 +71,8 @@ function* secretServiceProbe(): Generator<
   };
   const owner = /^\('(:[0-9]+\.[0-9]+)',\)$/.exec(ownerReply)?.[1];
   if (!owner) return 'unavailable';
+  // Bind both observations to this provider. A daemon replacement must not
+  // combine an old alias with a different provider's collection state.
   const aliasReply = yield {
     destination: owner,
     objectPath: '/org/freedesktop/secrets',
@@ -85,6 +95,7 @@ function* secretServiceProbe(): Generator<
 }
 
 function call(request: GdbusCall, deadline: number): string {
+  // Keep this bounded: the native safeStorage facade is synchronous too.
   return execFileSync('/usr/bin/gdbus', gdbusArgs(request), {
     ...gdbusOptions(remainingTimeout(deadline)),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -98,14 +109,17 @@ function callAsync(request: GdbusCall, deadline: number): Promise<string> {
       gdbusArgs(request),
       gdbusOptions(remainingTimeout(deadline)),
       (error, stdout) => {
+        // Native diagnostics never leave this adapter.
         if (error) reject(new Error('Secret Service probe failed'));
         else resolve(stdout.trim());
       },
     );
+    // gdbus never reads stdin; close it rather than leave a pipe open.
     child.stdin?.end();
   });
 }
 
+/** Read the real provider and default collection on every attempt. No unlock UI. */
 export function getLinuxSecretServiceState(): SecretServiceState {
   try {
     const deadline = performance.now() + PROBE_DEADLINE_MS;
@@ -114,10 +128,16 @@ export function getLinuxSecretServiceState(): SecretServiceState {
     while (!step.done) step = probe.next(call(step.value, deadline));
     return step.value;
   } catch {
+    // Includes absent service/helper, malformed replies and bounded failures.
+    // Never expose native diagnostics to credential consumers or logs.
     return 'unavailable';
   }
 }
 
+/**
+ * The same bounded probe without blocking the main thread on D-Bus replies.
+ * Never rejects; failures classify as `unavailable` exactly like the sync probe.
+ */
 export async function getLinuxSecretServiceStateAsync(): Promise<SecretServiceState> {
   try {
     const deadline = performance.now() + PROBE_DEADLINE_MS;

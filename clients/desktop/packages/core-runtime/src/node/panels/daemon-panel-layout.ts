@@ -6,7 +6,7 @@ import {
   CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
   CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
   CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES,
-  CorePanelLayoutDefaultFileSchema,
+  CorePanelLayoutFileSchema,
   CorePanelLayoutWorktreeRawSchema,
   isWithinPanelLayoutTreeBounds,
   normalizePanelLayoutForWire,
@@ -54,12 +54,6 @@ import {
   verifyPanelLayoutCleanupStorageKey,
 } from './panel-layout-target-exists';
 
-export {
-  panelLayoutModeTargetExists,
-  readBoundedContainedUtf8,
-  verifyPanelLayoutCleanupStorageKey,
-};
-
 const DEFAULT_PANEL_LAYOUT_CODE_FILENAME = 'default-panel-layout.json';
 const DEFAULT_PANEL_LAYOUT_COWORK_FILENAME = 'default-panel-layout.cowork.json';
 const PANEL_LAYOUT_MODE_FILENAME = 'panel-layout-mode.json';
@@ -70,11 +64,13 @@ const MAX_MODE_FILE_BYTES = 16 * 1024;
 const WINDOWS_RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const WINDOWS_RENAME_MAX_ATTEMPTS = 6;
 
+/** Grants held by the launching desktop's proven peer for panel-layout storage. */
 export const CORE_PANEL_LAYOUT_CALLER_GRANTS = [
   CORE_PANEL_LAYOUT_GRANTS.read,
   CORE_PANEL_LAYOUT_GRANTS.write,
 ] as const;
 
+/** All core.panelLayout.* operations bound to the caller's client lease. */
 export const CORE_PANEL_LAYOUT_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_PANEL_LAYOUT_QUERY_DEFINITIONS),
   ...Object.keys(CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS),
@@ -103,14 +99,44 @@ export type PanelLayoutConfinedAtomicWrite = ((
 };
 
 export interface DaemonPanelLayoutOptions {
+  /** Canonical data root served by the core daemon. */
   readonly dataRoot: string;
+  /**
+   * Full-lifecycle handle-relative atomic file writer (wired by core-daemon
+   * via the owned-child addon on Darwin, Linux, and Windows) covering missing
+   * directory creation, exclusive temp file creation, write + flush, atomic
+   * rename, and error-path identity-verified temp-file + empty-directory
+   * rollback relative to opened
+   * directory handles under `dataRoot`. When absent, writes fail closed with
+   * `unavailable`.
+   */
   readonly confinedWriteAtomic?: PanelLayoutConfinedAtomicWrite;
+  /**
+   * Optional handle-relative single-entry unlink helper. Defaults to
+   * `confinedWriteAtomic?.unlinkEntry` when wired from `loadConfinedAtomicWrite`.
+   * When absent, deletes fail closed with `unavailable`.
+   */
   readonly confinedUnlink?: PanelLayoutFolderEntryUnlink;
+  /**
+   * Optional daemon-side worktree-data deletion hold admission
+   * (`mutationFence.admit(worktreeDataFenceKey(workspaceId, worktreeId), scope, 'fence')`).
+   * When provided, mode writes hold the fence through disk replacement and
+   * refuse creating missing metadata for a deleted worktree or Work Entry.
+   */
   readonly admitWorktreeDataKey?: (
     key: string,
     scope: { readonly workspaceId: string; readonly worktreeId: string },
   ) => () => void;
+  /**
+   * Optional daemon-side check asserting that desktop currently holds the
+   * `dataCleanup` fence for `key` (and nothing else fences it) before daemon
+   * cleanup unlinks `panel-layout.json` under a captured `storageKey`.
+   */
   readonly assertDataCleanupHeld?: (key: string) => void;
+  /**
+   * Optional W5 / scope-backed worktree ID reader used alongside confined
+   * workspace registry lookups before creating missing mode files.
+   */
   readonly listRecordedWorktrees?: (
     workspaceId: string,
   ) => Promise<readonly string[] | null>;
@@ -175,7 +201,7 @@ function defaultLayoutFilename(surface: CorePanelLayoutSurface): string {
     : DEFAULT_PANEL_LAYOUT_CODE_FILENAME;
 }
 
-export type IndexedWorkspaceMembership = 'indexed' | 'absent' | 'incomplete';
+type IndexedWorkspaceMembership = 'indexed' | 'absent' | 'incomplete';
 
 interface OperationCancellation {
   readonly signal?: AbortSignal;
@@ -225,10 +251,20 @@ function throwIfAborted(cancellation: OperationCancellation | undefined): void {
   }
 }
 
+/**
+ * Races a strictly read-only lookup or queue wait against caller cancellation
+ * and wire `metadata.deadlineAt` so a stalled registry or index read cannot
+ * keep holding a workspace mode queue after the RPC has already aborted or
+ * expired. Never wrap in-flight disk writes with this helper: writes keep the
+ * queue and mutation fence held until they finish or abort before `rename()`.
+ */
 async function awaitReadOnlyWithCancellation<T>(
   operation: Promise<T>,
   cancellation?: OperationCancellation,
 ): Promise<T> {
+  // Observe the already-started promise BEFORE any early throw (such as
+  // `throwIfAborted`) so a late rejection on `operation` can never escape as an
+  // unhandled rejection and terminate the daemon process.
   void operation.catch(() => undefined);
   throwIfAborted(cancellation);
   if (!cancellation) {
@@ -305,12 +341,15 @@ async function awaitReadOnlyWithCancellation<T>(
   });
 }
 
-export function createIndexedWorkspaceLookup(
+function createIndexedWorkspaceLookup(
   dataRoot: string,
 ): (workspaceId: string) => Promise<IndexedWorkspaceMembership> {
   const indexPath = join(dataRoot, 'workspaces', 'index.json');
 
   return async (workspaceId: string): Promise<IndexedWorkspaceMembership> => {
+    // Read via bounded withContainedFile (O_NOFOLLOW + realpath confinement +
+    // regular-file verification + size limit) so symlinks, FIFOs, and oversized
+    // index files cannot escape dataRoot or exhaust daemon memory.
     const read = await readBoundedContainedUtf8(dataRoot, indexPath);
     if (read.status === 'absent') {
       return 'absent';
@@ -332,7 +371,7 @@ export function createIndexedWorkspaceLookup(
   };
 }
 
-export async function isAppManagedWorkspace(
+async function isAppManagedWorkspace(
   workspaceId: string,
   lookupIndexedWorkspace: (
     workspaceId: string,
@@ -481,6 +520,9 @@ export function createDaemonPanelLayoutModule(
     });
     const queued = previous.then(() => current);
     fileQueues.set(filePath, queued);
+    // Clean up the queue slot only once BOTH `previous` and `current` settle so
+    // cancelling the tail waiter while its predecessor is still running never
+    // removes the predecessor from the queue.
     void queued.finally(() => {
       if (fileQueues.get(filePath) === queued) {
         fileQueues.delete(filePath);
@@ -958,6 +1000,9 @@ export function createDaemonPanelLayoutModule(
     }
     try {
       throwIfAborted(cancellation);
+      // Re-verify target existence and canonical identity under the admitted
+      // fence so a concurrent registry change before admission cannot escape
+      // cleanup fencing or redirect onto a wrong storageKey.
       const targetState = await awaitReadOnlyWithCancellation(
         panelLayoutModeTargetExists({
           dataRoot,
@@ -1136,6 +1181,9 @@ export function createDaemonPanelLayoutModule(
                 return { layout: null };
               }
               if (!isWithinPanelLayoutTreeBounds(parsed.layout)) {
+                // Return a typed incompatibility error instead of null so
+                // destructive callers (such as Reset) stop before teardown and
+                // leave a legacy-valid over-bound template intact on disk.
                 throw new CanopyOperationError({
                   kind: 'failed_precondition',
                   message:
@@ -1150,8 +1198,7 @@ export function createDaemonPanelLayoutModule(
                 return { layout: null };
               }
               const normalized = normalizePanelLayoutForWire(layout);
-              const checked =
-                CorePanelLayoutDefaultFileSchema.safeParse(normalized);
+              const checked = CorePanelLayoutFileSchema.safeParse(normalized);
               if (!checked.success) {
                 throw new CanopyOperationError({
                   kind: 'failed_precondition',
@@ -1388,6 +1435,9 @@ export function createDaemonPanelLayoutModule(
             }
             return { mode: 'advanced' };
           }
+          // Serialize workspace mode mutations before the first async registry
+          // lookup so arrival order holds across both UUID and legacy storageKey
+          // aliases for the same physical file.
           const workspaceQueueKey = `mode-workspace:${params.workspaceId}`;
           return withFileQueue(
             workspaceQueueKey,
@@ -1460,6 +1510,9 @@ export function createDaemonPanelLayoutModule(
             }
             return {};
           }
+          // Serialize workspace mode mutations before the first async registry
+          // lookup so an earlier slow lookup (including across UUID vs legacy
+          // storageKey aliases) can never overwrite a newer save.
           const workspaceQueueKey = `mode-workspace:${params.workspaceId}`;
           return withFileQueue(
             workspaceQueueKey,

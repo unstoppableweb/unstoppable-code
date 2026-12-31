@@ -3,7 +3,7 @@ import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import type { CloudAccountRequestPort } from '@canopy/core-runtime/node/cloud-account/request-port';
 import {
   LEDGER_USER_ACTOR_DISPLAY_NAME,
-  readLedgerContainerLiveChats,
+  type LedgerLiveChat,
 } from '@canopy/core-runtime/node/ledger/actor-directory';
 import type { LedgerCallerBinding } from '@canopy/core-runtime/node/ledger/caller-bindings';
 import {
@@ -31,7 +31,18 @@ import {
 import type { LedgerViewResult } from '@canopy/protocol/ledger-view';
 import type { DaemonLedgerHost } from './ledger-host';
 import type { LedgerHostAsk } from './ledger-lifecycle';
-import type { DaemonLedgerLocalReads } from './ledger-local-reads';
+
+/*
+ * The Agent Ledger Feed on core-daemon (CAN-9905 LG-4, folded into LG-3b2,
+ * Rulings 20:27 and 21:29 UK Dec 14). This device's scopes come from the
+ * daemon's own store, each page read as the local user through a binding
+ * registered for that one call; other devices' and teammates' rows come from
+ * the mirror through the daemon's cloud custody. Project and task names and
+ * live chats are main's, read over the host channel (names only).
+ *
+ * Every committed change, change in how entries sync, or account change drops
+ * the cached first pages; sync runs here, so nothing crosses for that.
+ */
 
 type FeedDefinitions = typeof LEDGER_FEED_QUERY_DEFINITIONS;
 type FeedHandlers = {
@@ -44,11 +55,12 @@ type FeedHandlers = {
 export interface DaemonLedgerFeedOptions {
   readonly host: DaemonLedgerHost;
   readonly service: LedgerCoreService;
+  /** The daemon's caller bindings, keyed by the principal a call runs as. */
   readonly bindings: Map<string, LedgerCallerBinding>;
   readonly ask: LedgerHostAsk;
   readonly isEnabled: () => boolean;
+  /** The daemon's cloud custody; absent without a provisioned account. */
   readonly requests: () => CloudAccountRequestPort | undefined;
-  readonly readWorkNames?: DaemonLedgerLocalReads['workNames'];
 }
 
 export interface DaemonLedgerFeed {
@@ -95,7 +107,6 @@ export function createDaemonLedgerFeed({
   ask,
   isEnabled,
   requests,
-  readWorkNames,
 }: DaemonLedgerFeedOptions): DaemonLedgerFeed {
   const inactive = Promise.resolve({
     kind: 'refused',
@@ -121,6 +132,7 @@ export function createDaemonLedgerFeed({
       : { kind: 'unknown' };
   };
 
+  /** This device's live scopes; none before the Ledger database exists. */
   const listScopes = async (): Promise<LedgerFeedLocalScope[]> => {
     if (!(await host.databaseMayExist())) return [];
     const records = await host.store().listSyncScopes();
@@ -144,13 +156,12 @@ export function createDaemonLedgerFeed({
     mirror: createLedgerFeedMirrorReader(port),
     readWorkContext: createLedgerFeedWorkContextReader(service.actors, {
       workNames: (container) =>
-        readWorkNames
-          ? readWorkNames(container)
-          : (ask('workNames', { container }) as Promise<{
-              projectName: string | null;
-              taskName: string | null;
-            }>),
-      liveChats: readLedgerContainerLiveChats,
+        ask('workNames', { container }) as Promise<{
+          projectName: string | null;
+          taskName: string | null;
+        }>,
+      liveChats: (container) =>
+        ask('liveChats', { container }) as Promise<readonly LedgerLiveChat[]>,
     }),
   });
   const stops = [
@@ -159,6 +170,10 @@ export function createDaemonLedgerFeed({
     port.onAccountChanged((): void => feed.invalidate()),
   ];
 
+  /**
+   * Runs one read of a local scope as the local user, through a binding
+   * registered for that call only and holding only `core.ledger.read`.
+   */
   const asLocalUser = async <Value>(
     incarnation: { container: LedgerContainer; containerCreatedAt: string },
     context: CanopyHandlerContext,

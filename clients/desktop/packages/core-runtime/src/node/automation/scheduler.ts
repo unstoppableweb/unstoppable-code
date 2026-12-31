@@ -4,21 +4,31 @@ import {
   type CoreAutomationRunRecord,
 } from '@canopy/protocol/canopy-core';
 import type { AutomationStore } from './store';
-import { firesLocally } from './occurrences';
 import { skipWhileHostUnavailable } from './host-unavailable-skip';
 import { notLiveEnd, staleRunCandidates } from './settlement';
 
+/** The longest the scheduler waits between two reads of the store. */
 export const AUTOMATION_SCHEDULER_TICK_MS = 30_000;
+/**
+ * How long no desktop may be attached before a due schedule is skipped. A
+ * daemon that starts before its desktop attaches waits this long first.
+ */
 export const AUTOMATION_HOST_GRACE_MS = 120_000;
 const RECENT_TERMINAL_RUNS = 100;
 
 export interface AutomationExecuteAnswer {
   readonly status: 'done' | 'busy' | 'not_ready';
   readonly unconfirmed: readonly { activityId: string; runId: string }[];
+  /** Every run main holds in flight; absent from a desktop too old to say. */
   readonly live?: readonly string[];
 }
 
+/** Electron main, over the daemon's owner channel. */
 export interface AutomationSchedulerHost {
+  /**
+   * `attached`: a desktop serves `owner.automation.run.execute`. `unserved`:
+   * a desktop is attached that does not, so nothing is run or skipped.
+   */
   presence(): 'attached' | 'unserved' | 'detached';
   onPresenceChange(listener: () => void): () => void;
   execute(
@@ -33,21 +43,6 @@ export interface AutomationSchedulerOptions {
   readonly tickMs?: number;
   readonly graceMs?: number;
   readonly warn?: (message: string) => void;
-  readonly unattended?: AutomationUnattendedRunner;
-}
-
-export type UnattendedDueAnswer = 'done' | 'attached' | 'again' | 'unowned';
-
-export interface AutomationUnattendedRunner {
-  runDue(
-    store: AutomationStore,
-    read: { revision: string | null; state: StoredState },
-    now: number,
-    signal: AbortSignal,
-    detached: () => boolean,
-    detachedSince: number,
-  ): Promise<UnattendedDueAnswer>;
-  settle(store: AutomationStore, signal: AbortSignal): Promise<void>;
 }
 
 export type StoredState = NonNullable<AutomationStateResult['state']>;
@@ -64,13 +59,16 @@ export function storedActivities(state: StoredState): StoredActivity[] {
   );
 }
 
+/** A schedule this device fires: enabled and not a cloud schedule. */
 function firesHere(activity: StoredActivity): boolean {
   return (
     activity.enabled === true &&
-    firesLocally({ executionLocation: activity.executionLocation })
+    (activity.executionLocation === undefined ||
+      activity.executionLocation === 'local')
   );
 }
 
+/** The saved next run of a schedule this device fires, when it has one. */
 export function savedNextRun(activity: StoredActivity): number | undefined {
   if (!firesHere(activity) || typeof activity.nextRunAt !== 'string')
     return undefined;
@@ -78,6 +76,10 @@ export function savedNextRun(activity: StoredActivity): number | undefined {
   return Number.isFinite(at) ? at : undefined;
 }
 
+/**
+ * Schedules due at `now`, and those with no saved next run yet, which only
+ * Electron main can compute (it saves one on its pass).
+ */
 export function dueActivityIds(state: StoredState, now: number): string[] {
   return storedActivities(state)
     .filter((activity) => {
@@ -88,6 +90,7 @@ export function dueActivityIds(state: StoredState, now: number): string[] {
     .map((activity) => activity.id);
 }
 
+/** Every running run, then the newest terminal ones the file keeps. */
 export function keptRecentRuns(
   runs: readonly CoreAutomationRunRecord[],
 ): CoreAutomationRunRecord[] {
@@ -97,6 +100,10 @@ export function keptRecentRuns(
   );
 }
 
+/**
+ * Saves `change` over the state read at `revision`. A refused or malformed
+ * save writes nothing: the next pass reads again.
+ */
 export async function commitStoredState(
   store: AutomationStore,
   revision: string | null,
@@ -120,6 +127,11 @@ export async function commitStoredState(
   await store.commit(parsed.data, signal);
 }
 
+/**
+ * Ends each run Electron main admitted but never started because its save
+ * could not be confirmed: the daemon is the store's writer, so it settles
+ * them, and main owes nothing.
+ */
 async function failUnconfirmedStarts(
   store: AutomationStore,
   unconfirmed: AutomationExecuteAnswer['unconfirmed'],
@@ -154,6 +166,14 @@ async function failUnconfirmedStarts(
   for (const run of ended) await store.append(run, signal);
 }
 
+/**
+ * CAN-9910 A1: core-daemon owns the automation clock. Each pass reads the
+ * store, asks the attached desktop to run what is due, and otherwise skips
+ * it (see host-unavailable-skip.ts). It keeps no state between passes, so a
+ * restart neither loses nor repeats an occurrence: the store's next run and
+ * its run rows are the record. A wall-clock read each pass, at most one tick
+ * apart, keeps it right across sleep and clock changes.
+ */
 export class AutomationScheduler {
   private readonly now: () => number;
   private readonly setTimer: (run: () => void, ms: number) => () => void;
@@ -202,6 +222,7 @@ export class AutomationScheduler {
     this.stopPresence = null;
   }
 
+  /** Runs a pass now, or right after the one in flight. */
   kick(): void {
     if (this.stopped) return;
     if (this.running) {
@@ -219,14 +240,6 @@ export class AutomationScheduler {
     const signal = this.lifetime.signal;
     let delay = this.tickMs;
     try {
-      await this.options.unattended
-        ?.settle(this.store, signal)
-        .catch((error: unknown) => {
-          if (!signal.aborted)
-            this.options.warn?.(
-              `Automation run settlement failed: ${error instanceof Error ? error.name : typeof error}`,
-            );
-        });
       const { revision, state } = await this.store.get(signal);
       const now = this.now();
       const presence = this.host.presence();
@@ -239,6 +252,9 @@ export class AutomationScheduler {
         if (next !== undefined && next > now)
           delay = Math.min(delay, next - now);
       }
+      // CAN-9910 A2-core: a run still `running` that main no longer holds
+      // (its end could not be saved) is ended here, never left to hold its
+      // routine and skip later occurrences as already running.
       const stale =
         presence === 'attached'
           ? staleRunCandidates(state.recentRuns, now)
@@ -259,6 +275,7 @@ export class AutomationScheduler {
               { run: notLiveEnd(run, this.now()) },
               signal,
             );
+            // Main held the routine's due occurrence: run it now.
             this.again = true;
           }
         }
@@ -266,29 +283,13 @@ export class AutomationScheduler {
         presence === 'detached' &&
         now - (this.detachedSince ?? now) >= this.graceMs
       ) {
-        const answer = this.options.unattended
-          ? await this.options.unattended.runDue(
-              this.store,
-              { revision, state },
-              now,
-              signal,
-              () => this.host.presence() === 'detached',
-              this.detachedSince ?? now,
-            )
-          : 'unowned';
-        if (answer === 'attached' || answer === 'again') this.again = true;
-        else if (
-          answer === 'unowned' &&
-          (await skipWhileHostUnavailable(
-            this.store,
-            revision,
-            state,
-            now,
-            () => this.host.presence() === 'detached',
-            signal,
-          )) === 'attached'
-        )
-          this.again = true;
+        await skipWhileHostUnavailable(
+          this.store,
+          revision,
+          state,
+          now,
+          signal,
+        );
       }
     } catch (error) {
       if (!signal.aborted)

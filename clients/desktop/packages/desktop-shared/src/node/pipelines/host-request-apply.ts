@@ -16,7 +16,6 @@ import type {
   PipelineHostActionCaller,
   PipelineHostActionControls,
   PipelineHostActionResult,
-  PipelineHostRunResult,
   PipelineHostActions,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
 import {
@@ -25,6 +24,16 @@ import {
   UNPORTABLE_HOST_RESULT,
 } from '@canopy/execution-engine/node/pipelines/host-request-portable';
 
+/*
+ * The owner's side of a daemon host step (CAN-5771): one request raised by a
+ * daemon run, applied with the desktop host of the run's start. The caller
+ * and controls the executor built in process are rebuilt from the request
+ * and the run, and the deadline and timeout finalizer are enforced here, as
+ * the executor enforces them in process. Shared by Electron main and the
+ * CAN-4151 slice, so both compositions run one copy.
+ */
+
+/** The run a daemon host request belongs to, as its admitting core knows it (CAN-5771). */
 export interface PortableHostRunContext {
   readonly executionsDir: string;
   readonly pipelineId?: string;
@@ -32,10 +41,12 @@ export interface PortableHostRunContext {
   readonly executionContext?: string;
   readonly initiationSource?: UsageInitiationSource;
   readonly agentOrigin?: PipelineAgentChatAddress;
+  /** The run's stored `bot_mode_origins` (CAN-10162). */
   readonly botModeOrigins?: StoredBotModeOrigins;
   readonly initiator?: PipelineExecutionInitiator;
 }
 
+/** The owner's answer to one host request: the portable result and its host-local values. */
 export interface PortableHostAnswer {
   readonly result: WorkerPipelineHostResult;
   readonly values: WorkerPipelineHostStepValues;
@@ -73,6 +84,7 @@ const FAILED_UNEXPECTEDLY: WorkerPipelineHostResult = {
 
 const ERROR_MESSAGE_MAX = 8_192;
 
+/** `setTimeout`'s longest delay; a later deadline re-arms. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const settledWith = (
@@ -80,8 +92,9 @@ const settledWith = (
   timeout: WorkerPipelineHostStepValues['timeout'],
 ): PortableHostAnswer => ({ result, values: { pathOutputs: {}, timeout } });
 
+/** A host result as it crosses: portable outputs, and its host paths host-locally. */
 function answerOf(
-  result: PipelineHostRunResult,
+  result: PipelineHostActionResult,
   timeout: WorkerPipelineHostStepValues['timeout'],
 ): PortableHostAnswer {
   const { portable, pathOutputs, invalidChatSend } =
@@ -115,6 +128,13 @@ function unexpectedAnswer(error: unknown): PortableHostAnswer {
   };
 }
 
+/**
+ * Applies one host request raised by a daemon run with `host`, rebuilding the
+ * executor's caller and controls, enforcing the request's deadline and
+ * running the host's timeout finalizer as the executor does in process.
+ * Never throws; an unexpected host error is answered redacted, with its own
+ * message in `values.errorMessage`, and reported to `onError`.
+ */
 export function applyPortableHostRequest(options: {
   readonly request: WorkerPipelineHostRequest;
   readonly host: PipelineHostActions;
@@ -145,6 +165,7 @@ export function applyPortableHostRequest(options: {
     );
   if (signal.aborted) return Promise.resolve(settledWith(WITHDRAWN, 'none'));
   const deadlineAt = Date.parse(request.deadlineAt);
+  // Past its deadline the step has already timed out: no host effect starts.
   if (Date.now() >= deadlineAt)
     return Promise.resolve(settledWith(TIMED_OUT, 'unfinalized'));
 
@@ -188,6 +209,7 @@ export function applyPortableHostRequest(options: {
   const deadline = new AbortController();
 
   return new Promise<PortableHostAnswer>((resolve) => {
+    // The first of the deadline, a withdrawal and the host's own answer wins.
     let decided = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const decide = (): boolean => {
@@ -204,7 +226,9 @@ export function applyPortableHostRequest(options: {
       try {
         const result = finalizer ? await finalizer() : undefined;
         if (result !== undefined) return answerOf(result, 'finalized');
-      } catch {}
+      } catch {
+        // A finalizer that throws counts as none.
+      }
       return settledWith(TIMED_OUT, 'unfinalized');
     };
     const onDeadline = (): void => {
@@ -221,7 +245,7 @@ export function applyPortableHostRequest(options: {
     };
     signal.addEventListener('abort', withdrawn, { once: true });
     arm();
-    (async (): Promise<PipelineHostRunResult> =>
+    (async (): Promise<PipelineHostActionResult> =>
       host.run(
         hostRequest,
         caller,
@@ -243,7 +267,9 @@ export function applyPortableHostRequest(options: {
     function unexpected(error: unknown): PortableHostAnswer {
       try {
         options.onError?.(error);
-      } catch {}
+      } catch {
+        // Reporting never changes the answer.
+      }
       return unexpectedAnswer(error);
     }
   });

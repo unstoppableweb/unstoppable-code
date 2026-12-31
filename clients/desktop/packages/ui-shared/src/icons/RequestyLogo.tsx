@@ -1,11 +1,13 @@
-/**
- * Path data from https://github.com/requestyai/n8n-requesty
- * Original source: MIT License
- * icons/requesty.svg
- */
-
 import type { JSX, SVGProps } from 'react';
 
+/**
+ * Requesty's terminal-bubble mark, from requestyai/n8n-requesty (MIT)
+ * `icons/requesty.svg`: the bubble and its prompt only, without the wordmark
+ * the file carries outside its viewBox, optimized with svgo. Monochrome in
+ * `currentColor`, as the other gateway marks are: the bubble is one shape
+ * with the prompt cut out of it (`evenodd`). The viewBox pads the bubble by
+ * 2 units on a 24 grid, as OpenRouter's mark is.
+ */
 export function RequestyLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

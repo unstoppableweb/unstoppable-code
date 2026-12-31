@@ -8,10 +8,16 @@ export type TranscriptExportsStatus =
   | { readonly status: 'error' }
   | {
       readonly status: 'ready';
+      /** An export is preparing: Export stays off until it finishes. */
       readonly activeExport: boolean;
       readonly storageAvailable: boolean;
     };
 
+/**
+ * Whether Export can start: the organization has no preparing export and
+ * the server can store one. Read from `exports.list`, as the Exports tab is.
+ * A failed read keeps Export off; the server refuses a second export anyway.
+ */
 export function useTranscriptExportsStatus(
   organizationId: string,
 ): TranscriptExportsStatus {

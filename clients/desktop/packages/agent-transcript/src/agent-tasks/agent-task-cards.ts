@@ -1,9 +1,15 @@
+/**
+ * How an agent task's state shows on its transcript card, shared by every
+ * host that renders cloud agent tasks (CAN-5976): the web's cloud task fold
+ * and the desktop's web-core cloud chats compute the card the same way.
+ */
 import {
   isAgentTaskTerminalStatus,
   type AgentTaskRow,
 } from '@canopy/protocol/cloud-session';
 import type { RemoteControlChatAgentBlockData } from '@canopy/protocol/remote-control/shell';
 
+/** The task fields a card reads. */
 export type AgentTaskCardTask = Pick<
   AgentTaskRow,
   | 'taskId'
@@ -22,6 +28,7 @@ export type AgentTaskCardTask = Pick<
   | 'completedAtMs'
 >;
 
+/** Whether the task has settled, as far as this build knows its status. */
 export function isAgentTaskCardTerminal(
   task: Pick<AgentTaskRow, 'status'> | undefined,
 ): boolean {
@@ -32,6 +39,7 @@ export function isAgentTaskCardTerminal(
   );
 }
 
+/** The fields a card takes from its task. */
 export function agentTaskCardFields(
   task: AgentTaskCardTask,
 ): Partial<RemoteControlChatAgentBlockData> {
@@ -50,8 +58,15 @@ export function agentTaskCardFields(
   };
 }
 
+/**
+ * A card's result, running and error state. A background agent's spawn
+ * result only says it started, so once its task settles the task's summary
+ * (or error) is the result; a status this build does not know falls back to
+ * the spawn call's own result.
+ */
 export function agentTaskCardState(input: {
   readonly task: AgentTaskCardTask | undefined;
+  /** The spawn call's displayed result, when it has one. */
   readonly result:
     | { readonly output: string; readonly isError: boolean }
     | undefined;
@@ -82,6 +97,7 @@ export function agentTaskCardState(input: {
   };
 }
 
+/** A card's usage line from its task, with the tool calls the card shows. */
 export function agentTaskCardUsage(
   task: AgentTaskCardTask | undefined,
   toolUses: number,

@@ -12,16 +12,22 @@ import {
   type RemoteControlChatToolFamily,
 } from '@canopy/protocol/remote-control/shell';
 
+/** Maximum serialized UTF-8 bytes for one managed delegation Portal part. */
 export const REMOTE_CONTROL_DELEGATION_PART_MAX_BYTES = 24 * 1024;
 
+/** Target and hard ceiling for the whitelisted delegation snapshot/card data. */
 export const REMOTE_CONTROL_DELEGATION_SNAPSHOT_MAX_BYTES = 12 * 1024;
 
+/** Hard ceiling for serialized child parts, including the array delimiters. */
 export const REMOTE_CONTROL_DELEGATION_SUB_BLOCKS_MAX_BYTES = 10 * 1024;
 
+/** Maximum number of most-recent child Portal parts retained on one card. */
 export const REMOTE_CONTROL_DELEGATION_SUB_BLOCKS_MAX_COUNT = 24;
 
+/** Maximum generic string leaf length, matching the Portal outbox compactor. */
 export const REMOTE_CONTROL_DELEGATION_CHILD_TEXT_MAX_CHARS = 4_000;
 
+/** Original Portal outbox limits applied to generic child tool data. */
 export const REMOTE_CONTROL_DELEGATION_CHILD_JSON_MAX_DEPTH = 3;
 export const REMOTE_CONTROL_DELEGATION_CHILD_JSON_MAX_KEYS = 24;
 export const REMOTE_CONTROL_DELEGATION_CHILD_JSON_MAX_ARRAY_ITEMS = 24;
@@ -264,6 +270,7 @@ function summarizeRemoteControlJson(value: unknown): string {
   }
 }
 
+/** Mirrors the Portal outbox's generic depth-three JSON compaction. */
 function compactRemoteControlJson(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') {
     return truncateRemoteControlString(
@@ -735,7 +742,9 @@ function projectControl(
       copyLabel(source, 'attemptId', delivery, 512, context, true)
     ) {
       delivery.kind = source.kind;
-      copyLabel(source, 'providerTurnId', delivery, 512, context);
+      if (copyLabel(source, 'providerTurnId', delivery, 512, context)) {
+        // Optional provider turn identity retained for route correlation.
+      }
       if (typeof source.reason === 'string') {
         copyString(source, 'reason', delivery, 512, context);
       }
@@ -1253,6 +1262,7 @@ function projectChildren(
   return { parts: retained, omitted };
 }
 
+/** Count suppressed children without visiting stale stream-backed payloads. */
 function omittedChildren(data: Record<string, unknown>): ProjectedChildren {
   return {
     parts: [],
@@ -1264,6 +1274,7 @@ function omittedChildren(data: Record<string, unknown>): ProjectedChildren {
   };
 }
 
+/** No actionable identity survives a card that cannot be represented safely. */
 function unavailableDelegationPart(
   data: Record<string, unknown>,
   source: Record<string, unknown>,
@@ -1348,6 +1359,12 @@ function projectRemoteControlDelegationPartAtDepth(
   return sanitizedResult;
 }
 
+/**
+ * Project only a managed delegation card to a bounded browser-safe Portal
+ * part. Only non-managed parts return `null`; invalid managed cards return
+ * bounded omission-only data without a usable read identity. Unknown markers
+ * retain the validated card, but never inline children.
+ */
 export function projectRemoteControlDelegationPart(
   part: unknown,
 ): RemoteControlChatPart | null {

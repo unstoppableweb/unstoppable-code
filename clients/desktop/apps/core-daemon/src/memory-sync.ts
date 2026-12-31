@@ -76,6 +76,7 @@ interface Options {
   cloud: DaemonCloudEndpoint | null | undefined;
   normalizer: WorkspaceConfigNormalizer;
   owner?: DaemonMemoryConsolidationRunOptions['owner'];
+  /** Arms the daemon's background consolidation again after a dropped run (O6). */
   retryConsolidation?: (
     target: Exclude<ExplorerMemoryTarget, { scope: 'bot' }>,
     delayMs: number,
@@ -93,12 +94,16 @@ function unavailable(): CanopyOperationError {
   });
 }
 
+/** Account replicas with the hooks the memory tools save and count uses with. */
 export type DaemonMemoryToolsReplicas = DaemonMemoryReplicas & {
   readonly replicaHooks: LocalMemoryReplicaHooks;
+  /** Whether the authority still names `accountId` (false if unreadable). */
   confirmAccount(accountId: string): Promise<boolean>;
+  /** Changes with replicas, project bindings or first enables (not status). */
   routingVersion(): number;
 };
 
+/** Same account, credential generation and offered sync; not refused. */
 export function replicaSessionCurrent(
   read: CloudAccountAuthorityRead,
   session: {
@@ -119,51 +124,10 @@ export function replicaSessionCurrent(
   );
 }
 
-type AccountEligibility =
-  | { readonly kind: 'unavailable' }
-  | { readonly kind: 'signed_out' }
-  | { readonly kind: 'not_offered' }
-  | {
-      readonly kind: 'offered';
-      readonly accountId: string;
-      readonly credentialGeneration: number;
-    };
-
-function accountEligibility(
-  account: CloudAccountAuthorityRead,
-): AccountEligibility {
-  if (account.kind === 'unavailable') return { kind: 'unavailable' };
-  if (
-    account.kind !== 'ok' ||
-    account.sessionExpired ||
-    !hasCloudAccountCredential(account.record) ||
-    isGuestCloudAccount(account.record)
-  )
-    return { kind: 'signed_out' };
-  const parsed = MemoryAccountIdSchema.safeParse(account.record.accountId);
-  const capabilities = account.record.entry.capabilities;
-  if (
-    !parsed.success ||
-    !Array.isArray(capabilities) ||
-    !capabilities.includes(MEMORY_SYNC_CAPABILITY)
-  )
-    return { kind: 'not_offered' };
-  return {
-    kind: 'offered',
-    accountId: parsed.data,
-    credentialGeneration: account.credentialGeneration,
-  };
-}
-
-function noDeviceDecision(
-  account: CloudAccountAuthorityRead,
-): 'settled' | 'unsettled' {
-  const eligibility = accountEligibility(account);
-  return eligibility.kind === 'signed_out' || eligibility.kind === 'not_offered'
-    ? 'settled'
-    : 'unsettled';
-}
-
+/**
+ * A user or project scope whose routing no reconciliation has decided: the
+ * desktop surfaces it, never reading the scope in process instead.
+ */
 function routingUnsettled(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -190,6 +154,8 @@ export function createDaemonMemorySyncModule({
   const emit = (event: Event): void => {
     for (const listener of listeners) listener(event);
   };
+  // The scope watch retargets on every routing change (CAN-9910 PR1); kept
+  // apart from the desktop's event listeners, whose count owns the device.
   const routingListeners = new Set<() => void>();
   const changed = (): void => {
     emit({ kind: 'changed' });
@@ -201,12 +167,7 @@ export function createDaemonMemorySyncModule({
     changed();
   };
   const registry = new MemoryReplicaRegistry(rerouted);
-  const replicaHooks = createMemoryReplicaHooks(registry);
-  const hooks: LocalMemoryReplicaHooks = {
-    ...replicaHooks,
-    replicaAccountId: (dir) =>
-      undecided() ? null : replicaHooks.replicaAccountId(dir),
-  };
+  const hooks = createMemoryReplicaHooks(registry);
   let stopped = false;
   let device: SyncDevice | undefined;
   interface Session {
@@ -216,20 +177,15 @@ export function createDaemonMemorySyncModule({
     abort: AbortController;
   }
   let active: Session | undefined;
+  // The session that admitted the running control. A merge helper started
+  // for it never runs under a newer account's session and model route.
   const admitted = new AsyncLocalStorage<Session | undefined>();
   let availability: SyncState['availability'] = 'signed_out';
   let epoch = 0;
+  // The epoch whose reconciliation decided the account's routing: until then
+  // its replicas are not yet (or no longer) registered, so routing is
+  // unsettled. Without an account authority and Cloud, nothing ever syncs.
   let settledEpoch = authority && cloud ? -1 : 0;
-  let noDeviceRouting: 'settled' | 'unsettled' | null = null;
-  let notices = 0;
-  let noticeChecks = 0;
-  let refusedDuringCheck = false;
-  const undecided = (): boolean => {
-    if (settledEpoch !== epoch) return true;
-    if (noticeChecks === 0) return false;
-    refusedDuringCheck = true;
-    return true;
-  };
   let pending = Promise.resolve();
   let restart: ReturnType<typeof setTimeout> | undefined;
   let bindingRead = Promise.resolve();
@@ -237,7 +193,7 @@ export function createDaemonMemorySyncModule({
     active?.engine.projectEligibilityChanged(ids);
     rerouted();
   });
-  let bindingReads = 0;
+  let bindingReads = 0; // pending: named tool calls refuse (confirmAccount)
   const refreshBindings = (): Promise<void> => {
     bindingReads += 1;
     routingChanges += 1;
@@ -271,7 +227,7 @@ export function createDaemonMemorySyncModule({
           workspaceId ? { scope: 'workspace', workspaceId } : { scope: 'user' },
           session.abort.signal,
         );
-        if (!model || active !== session || undecided())
+        if (!model || active !== session)
           return {
             output: null,
             consumedFileKeys: [],
@@ -281,28 +237,40 @@ export function createDaemonMemorySyncModule({
         return previewMemoryMerge(input, topics, model);
       },
   });
-  const reconcile = async (version: number, seen: number): Promise<boolean> => {
-    if (stopped || version !== epoch) return false;
-    if (!authority || !cloud) return true;
+  // True once the account's routing is decided: no synced account, or its
+  // replicas registered. A skipped run (stopped, superseded, or a signed-in
+  // account without a device session to load replicas) decides nothing.
+  const reconcile = async (version: number): Promise<boolean> => {
+    if (stopped || !authority || !cloud || version !== epoch) return false;
     const account = await authority.read({ settleMutations: true });
+    if (account.kind === 'unavailable') throw unavailable();
     if (stopped || version !== epoch) return false;
-    const eligibility = accountEligibility(account);
-    if (eligibility.kind === 'unavailable') throw unavailable();
-    if (eligibility.kind === 'signed_out') return notices === seen;
-    if (eligibility.kind === 'not_offered') {
-      if (notices !== seen) return false;
+    if (
+      account.kind !== 'ok' ||
+      account.sessionExpired ||
+      !hasCloudAccountCredential(account.record) ||
+      isGuestCloudAccount(account.record)
+    )
+      return true;
+    const parsed = MemoryAccountIdSchema.safeParse(account.record.accountId);
+    const capabilities = account.record.entry.capabilities;
+    if (
+      !parsed.success ||
+      !Array.isArray(capabilities) ||
+      !capabilities.includes(MEMORY_SYNC_CAPABILITY)
+    ) {
       if (device) availability = 'not_offered';
       return true;
     }
     if (!device) return false;
-    const { accountId, credentialGeneration } = eligibility;
+    const accountId = parsed.data;
     await backupMemoryReplicas(dataRoot);
     if (stopped || version !== epoch) return false;
     const connection = syncCloud(
       authority,
       cloud.baseUrl,
       accountId,
-      credentialGeneration,
+      account.credentialGeneration,
     );
     const abort = new AbortController();
     const engine = new MemorySyncEngine({
@@ -311,8 +279,7 @@ export function createDaemonMemorySyncModule({
       registry,
       replicasRoot,
       transport: createMemorySyncTransport(accountId, connection.cloudHttp),
-      accountEligible: (): boolean =>
-        !stopped && epoch === version && noticeChecks === 0,
+      accountEligible: (): boolean => !stopped && epoch === version,
       deviceLocalDir: (scope): string | null => {
         if (scope.kind === 'user') return join(dataRoot, 'memory');
         const id = projects.workspaceFor(accountId, scope.projectId);
@@ -355,7 +322,7 @@ export function createDaemonMemorySyncModule({
     });
     let stream: { stop(): void } | undefined;
     active = {
-      credentialGeneration,
+      credentialGeneration: account.credentialGeneration,
       engine,
       abort,
       close: (): void => {
@@ -382,10 +349,11 @@ export function createDaemonMemorySyncModule({
       throw error;
     }
   };
+  // Retire the old generation synchronously, including queued HTTP and SSE.
+  // A replacement may not open the same replicas until stop has drained.
   const reset = (): Promise<void> => {
     clearTimeout(restart);
     const version = ++epoch;
-    noDeviceRouting = null;
     const previous = active;
     active = undefined;
     availability = 'signed_out';
@@ -396,28 +364,10 @@ export function createDaemonMemorySyncModule({
     const run = async (): Promise<void> => {
       await stop;
       if (previous) registry.unregisterAccount(previous.engine.accountId);
-      const seen = notices;
-      try {
-        const decided = await runWithMemoryDataDir(dataRoot, () =>
-          reconcile(version, seen),
-        );
-        if (version === epoch) {
-          if (decided) settledEpoch = version;
-          if (!stopped && !device && authority && cloud && notices === seen)
-            noDeviceRouting = decided ? 'settled' : 'unsettled';
-        }
-      } catch (error) {
-        if (
-          version === epoch &&
-          !stopped &&
-          !device &&
-          authority &&
-          cloud &&
-          notices === seen
-        )
-          noDeviceRouting = 'unsettled';
-        throw error;
-      }
+      const decided = await runWithMemoryDataDir(dataRoot, () =>
+        reconcile(version),
+      );
+      if (decided && version === epoch) settledEpoch = version;
     };
     pending = pending.then(run, run);
     void pending.then(changed, () => {
@@ -432,6 +382,12 @@ export function createDaemonMemorySyncModule({
   const invalidate = (): void => {
     void reset();
   };
+  // The account authority also announces profile refreshes, probe results and
+  // uncertain writes. Reset only when the identity, credential generation,
+  // session or offer actually changed: a reset stops the engine, reloads the
+  // replicas, reopens the nudge stream and aborts previews and leased commits.
+  // Requests stay fenced meanwhile: every Cloud call takes a fresh lease that
+  // rechecks the generation and account (memory-sync-cloud.ts).
   let checking = Promise.resolve();
   const sameSession = (read: CloudAccountAuthorityRead): boolean => {
     if (read.kind !== 'ok' || read.sessionExpired) return false;
@@ -449,61 +405,43 @@ export function createDaemonMemorySyncModule({
         read.credentialGeneration === active.credentialGeneration &&
         read.record.accountId === active.engine.accountId
       );
+    // Not offered before and still not offered: nothing to start.
     return availability === 'not_offered' && !offered;
   };
+  let notices = 0; // synchronous: a confirmation spanning one is refused
   const notice = (): void => {
     notices += 1;
-    noticeChecks += 1;
     const version = epoch;
     const inspect = async (): Promise<void> => {
-      if (!authority || !cloud || stopped || version !== epoch) return;
+      if (!authority || stopped || version !== epoch) return;
+      // No session runs: re-decide the routing from the account itself.
       if (!device) {
-        if (noDeviceRouting === null) {
-          invalidate();
-          return;
-        }
-        const read = await authority.read({ settleMutations: true });
-        if (stopped || version !== epoch || device) return;
-        if (noDeviceDecision(read) !== noDeviceRouting) invalidate();
+        invalidate();
         return;
       }
       if (!active && availability === 'signed_out') {
+        // Nothing runs: a sign-in must start the engine.
         invalidate();
         return;
       }
       const read = await authority.read({ settleMutations: true });
       if (stopped || version !== epoch) return;
+      // An unreadable authority is not a change; leases still fail closed.
+      if (read.kind === 'unavailable') return;
       if (!sameSession(read)) invalidate();
     };
-    checking = checking
-      .then(inspect)
-      .catch(() => {
-        if (stopped || version !== epoch) return;
-        if (!device && noDeviceRouting === 'unsettled') return;
-        invalidate();
-      })
-      .then(() => {
-        noticeChecks -= 1;
-        if (noticeChecks > 0 || !refusedDuringCheck) return;
-        refusedDuringCheck = false;
-        if (!stopped) changed();
-      });
+    checking = checking.then(inspect).catch(invalidate);
   };
   const unsubscribe = authority?.onAccountChanged(notice);
   const unsubscribeInvalidation = authority?.onCustodyInvalidated?.(notice);
-  const decided = async (): Promise<void> => {
-    do {
-      await checking;
-      await pending.catch(() => {
-        throw unavailable();
-      });
-    } while (noticeChecks > 0);
-  };
   const run = async <T>(
     accountId: string | null | undefined,
     work: () => Promise<T>,
   ): Promise<T> => {
-    await decided();
+    await checking;
+    await pending.catch(() => {
+      throw unavailable();
+    });
     const session = active;
     if (
       stopped ||
@@ -514,7 +452,6 @@ export function createDaemonMemorySyncModule({
     const value = await runWithMemoryDataDir(dataRoot, () =>
       admitted.run(session, work),
     );
-    await decided();
     if (active !== session || stopped) throw unavailable();
     return value;
   };
@@ -525,6 +462,8 @@ export function createDaemonMemorySyncModule({
   ): SyncReplica | null => {
     const dir = registry.dirFor(accountId, scope);
     if (!dir) return null;
+    // A project may have been re-keyed by the Cloud without moving its local
+    // folder. Keep the physical project ID separate from its current binding.
     const project =
       dirname(dir) === memoryReplicaProjectsDir(replicasRoot, accountId);
     return {
@@ -552,6 +491,7 @@ export function createDaemonMemorySyncModule({
     }
     return { state, accountId, replicas };
   };
+  // Each replica's running synced consolidation, for the desktop's cancel.
   const consolidations = new Map<string, AbortController>();
   async function change(
     accountId: string,
@@ -568,7 +508,6 @@ export function createDaemonMemorySyncModule({
       return { status: 'cancelled', reason: 'cancelled' };
     const current = (): boolean =>
       active === session &&
-      !undecided() &&
       registry.dirFor(accountId, scope) === dir &&
       (scope.kind === 'user'
         ? workspaceId === undefined
@@ -588,6 +527,7 @@ export function createDaemonMemorySyncModule({
       hooks.usageRecorded(dir, new Map(effect.counts), effect.usedAt);
     else if (effect.kind === 'cancel') consolidations.get(dir)?.abort();
     else if (effect.kind === 'consolidate') {
+      // The desktop scheduler's admission ends the run before it commits.
       const run = new AbortController();
       consolidations.get(dir)?.abort();
       consolidations.set(dir, run);
@@ -634,10 +574,12 @@ export function createDaemonMemorySyncModule({
     }
     return { status: 'ok' as const };
   }
+  // The device-local tools and Explorer check the same registry as the
+  // desktop projection, under the lock that serializes first enable.
   const canWriteDeviceLocal = (target: ExplorerMemoryTarget): boolean => {
     if (stopped || enabling) return false;
     if (target.scope === 'bot') return true;
-    if (undecided()) return false;
+    if (settledEpoch !== epoch) return false;
     const id = active?.engine.accountId;
     if (!id) return true;
     if (target.scope === 'user') return !registry.dirFor(id, { kind: 'user' });
@@ -649,10 +591,19 @@ export function createDaemonMemorySyncModule({
           registry.dirFor(id, entry.scope) !== null,
       );
   };
+  // CAN-9910 PR1: the replica a user or project scope resolves to for the
+  // signed-in account, from the same registry and bindings the engine keeps.
+  // The Explorer, snapshot list and restore and the scope watch write and
+  // read it here; the write path rechecks the account under the scope lock.
+  // Null only when the scope is this device's own folder (as
+  // canWriteDeviceLocal says); while that is unsettled (stopping, a first
+  // enable, a reconciliation in progress or failed, two replicas for one
+  // project) it throws and nothing is served.
   const replicas: DaemonMemoryToolsReplicas & DaemonReplicaConsolidation = {
     resolveScope: (target) => {
       if (target.scope === 'bot') return null;
-      if (stopped || enabling || undecided()) throw routingUnsettled();
+      if (stopped || enabling || settledEpoch !== epoch)
+        throw routingUnsettled();
       const id = active?.engine.accountId;
       if (!id) return null;
       const dirs = new Set<string>();
@@ -675,6 +626,7 @@ export function createDaemonMemorySyncModule({
     },
     replicaHooks: hooks,
     routingVersion: () => routingChanges + epoch,
+    // Refuses after a sign-out or switch even before the notice's reset.
     confirmAccount: async (accountId) => {
       await checking;
       const seen = notices;
@@ -697,6 +649,10 @@ export function createDaemonMemorySyncModule({
         })
       );
     },
+    // CAN-9910 PR2: a manual run takes the scheduled run's path, under the
+    // replica's lease, and the desktop's cancel aborts it the same way. It
+    // keeps the replica it was admitted to (`dir`, which names its account
+    // and scope): one the active account no longer resolves to is cancelled.
     consolidate: async (target, dir, signal) => {
       const id = active?.engine.accountId;
       const workspaceId =
@@ -709,13 +665,7 @@ export function createDaemonMemorySyncModule({
               .targets(id)
               .find((entry) => entry.workspaceId === workspaceId)?.scope;
       const replica = id && scope ? describe(id, scope, workspaceId) : null;
-      if (
-        !id ||
-        !scope ||
-        !replica ||
-        undecided() ||
-        registry.dirFor(id, scope) !== dir
-      )
+      if (!id || !scope || !replica || registry.dirFor(id, scope) !== dir)
         return { status: 'cancelled', reason: 'cancelled' };
       const effect = { kind: 'consolidate', reason: 'manual' } as const;
       const { status, ...rest } = await change(
@@ -743,6 +693,7 @@ export function createDaemonMemorySyncModule({
       {
         name: 'core.memory.sync',
         plane: 'core',
+        // Decide the routing before any desktop session opens one.
         start: (): void => {
           if (authority && cloud) invalidate();
         },
@@ -803,6 +754,7 @@ export function createDaemonMemorySyncModule({
         'core.memory.sync.refresh': (p) =>
           run(undefined, async () => {
             if (p.reason === 'bindings') {
+              // Fence in-flight project sends before awaiting the index read.
               active?.engine.projectEligibilityChanged();
               await refreshBindings();
             }

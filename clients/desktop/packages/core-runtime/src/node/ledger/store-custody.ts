@@ -20,6 +20,20 @@ import {
   toLedgerStorageJson,
 } from './storage-worker-contract';
 
+/*
+ * The Agent Ledger store's custody (CAN-9905 LG-2a): the only writer of
+ * `<data>/ledger/ledger.sqlite` and the intent journals beside it. core-daemon
+ * holds one, and since LG-3b runs the whole Ledger engine over it in process;
+ * Electron main only probes for the database.
+ *
+ * The database opens on the first valid store call, never before: a probe,
+ * a refused call or a journal read creates nothing. Once open, the
+ * connection holds the EXCLUSIVE lock until `close()`, so a second opener (a
+ * stale Electron main, another daemon) fails WRITER_UNAVAILABLE having
+ * written nothing. A failed open is tried again on the next call. Calls run
+ * to completion one at a time on that connection, as in the storage worker.
+ */
+
 const UNSENDABLE_RESULT_MESSAGE = 'The Ledger storage result could not be sent';
 
 const JOURNAL_FILES: Readonly<Record<LedgerJournal, string>> = {
@@ -28,20 +42,28 @@ const JOURNAL_FILES: Readonly<Record<LedgerJournal, string>> = {
   sessionEndIntents: 'session-end-intents.json',
 };
 
+/** The host platform's durable file steps (`@canopy/core-platform`). */
 export interface LedgerStoreCustodyFiles {
+  /** Renames over the target, retrying transient sharing violations. */
   readonly renameWithRetry: (from: string, to: string) => Promise<void>;
+  /** Persists a folder's entries; rejects when it cannot. */
   readonly flushDirectory: (directoryPath: string) => Promise<unknown>;
 }
 
 export interface LedgerStoreCustodyOptions {
+  /** `<data>/ledger`: the database and its journals. */
   readonly ledgerDir: string;
   readonly files: LedgerStoreCustodyFiles;
 }
 
 export interface LedgerStoreCustody {
+  /** False only once the database file is known not to exist. */
   databaseMayExist(): Promise<boolean>;
+  /** One storage contract call; refuses anything else. Never rejects. */
   call(method: string, args: unknown): Promise<LedgerStoreCallOutcome>;
+  /** The journal's file, as the intent journals read and replace it. */
   journal(name: LedgerJournal): LedgerLifecycleIntentFile;
+  /** Releases the database and its lock. */
   close(): void;
 }
 
@@ -52,6 +74,12 @@ function isMissingPath(error: unknown): boolean {
   return error.code === 'ENOENT';
 }
 
+/**
+ * Writes a complete, synced sibling file, then renames it over `path`. The
+ * directory is created first, as for every persisted file; a journal is only
+ * written once the Ledger database exists, so this never brings the Ledger
+ * directory into being on its own.
+ */
 async function replaceDurably(
   files: LedgerStoreCustodyFiles,
   path: string,
@@ -77,9 +105,12 @@ async function replaceDurably(
   } finally {
     if (!installed) await unlink(temporary).catch(() => undefined);
   }
+  // Until the directory is flushed, a crash can undo the rename, so a
+  // failure here fails the write.
   await files.flushDirectory(directory);
 }
 
+/** The journal file at `path`. */
 const CLOSED_MESSAGE = 'The Ledger store is closed';
 
 function journalFile(
@@ -87,6 +118,7 @@ function journalFile(
   path: string,
   isClosed: () => boolean,
 ): LedgerLifecycleIntentFile {
+  // Checked per operation: a journal taken before close() is refused after.
   const assertOpen = (): void => {
     if (isClosed())
       throw new LedgerStorageHostError('STORAGE_UNAVAILABLE', CLOSED_MESSAGE);
@@ -129,6 +161,8 @@ export function openLedgerStoreCustody({
   let closed = false;
 
   function opened(): LedgerRepository {
+    // Creates, migrates and exclusively locks the database. Another holder
+    // fails the open with WRITER_UNAVAILABLE, having written nothing.
     repository ??= LedgerRepository.open({ databasePath });
     return repository;
   }

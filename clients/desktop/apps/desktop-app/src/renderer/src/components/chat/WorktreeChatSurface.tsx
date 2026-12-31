@@ -60,8 +60,8 @@ import { ChatInput } from './ChatInput';
 import { VoiceModeViewHost } from '@canopy/ui-app/voice';
 import { BrandLogo } from '@/components/BrandLogo';
 import { TryItSetupPaneHost } from './TryItSetupPaneHost';
+import { extractUserMessageHistory } from './message-history';
 import type { ActiveComposerView, ActiveTranscriptView } from './types';
-import { useUserMessageHistory } from './useUserMessageHistory';
 import { useWorktreeChatTabSurfaceState } from './useWorktreeChatSurfaceState';
 import { useQueuedMessageComposerEditor } from './useQueuedMessageComposerEditor';
 import { SHARED_CHAT_TRANSCRIPT_PROJECTION_ENABLED } from './shared-chat-projection-gate';
@@ -71,14 +71,55 @@ const NO_PROJECTED_MESSAGES: ReturnType<typeof projectPersistedChatTranscript> =
   [];
 
 interface WorktreeChatSurfaceProps {
+  /** The chatStore tab this surface renders (the panel's instance binding). */
   chatTabId: string;
+  /** Owning worktree for popped-out panels; falls back to global selection. */
   worktreeSelection?: WorktreeSelection | null;
+  /**
+   * Whether the hosting panel is currently shown (selected tab of a visible
+   * group). Gates the managed Claude Code terminal mount: mounting it spawns
+   * a terminal via `ensureClaudeTerminal`, which must not happen for hidden
+   * panels (parity with the old active-tab-only surface).
+   */
   visible: boolean;
+  /**
+   * Whether the hosting panel is the active panel of the active group (at most
+   * one in the whole layout). Forwarded to `ChatContent` so the Cmd/Ctrl+F
+   * search shortcut only opens the search tray on the focused chat panel.
+   */
   isActivePanel: boolean;
+  /**
+   * Whether the hosting panel is on screen (the selected tab of a visible
+   * group), active or not. Forwarded to `ChatContent` so a shown chat beside
+   * the active browser group still registers with the floating find bar.
+   * Defaults to `isActivePanel`.
+   */
   isVisiblePanel?: boolean;
+  /**
+   * Host content for a chat with no messages, at the bottom of the empty
+   * transcript above the composer (the floating App Advisor's recent chats).
+   */
   emptyStateCenter?: ReactNode;
 }
 
+/**
+ * ONE chat tab's surface: (ClaudeCodeTerminalExperience | ChatContent) for
+ * the bound tab, with the interface-mode toggle. No PrStatusBar (lives in
+ * `WorktreeTopBar`), no ChatTabBar (panel tabs replace it), no
+ * FileViewerPanelHost (file tabs are their own `file-diff` panels).
+ *
+ * Every derivation and dispatched action is parameterized by `chatTabId` via
+ * {@link useWorktreeChatTabSurfaceState}: the composer routes sends through
+ * `targetOverride`, so a visible-but-non-focused chat panel still sends to
+ * its OWN tab. (The chat ⇄ panel sync bridge makes the focused panel's tab
+ * the chat store's active tab, so residual active-tab store paths agree with
+ * the focused panel.)
+ *
+ * Renders a fragment (no wrapper element) so the panel registry's `chat`
+ * wrapper owns the containing flex-column. Renders null when no worktree is
+ * selected or the bound tab is gone — the registry wrapper provides the
+ * empty states.
+ */
 export const WorktreeChatSurface = memo(function WorktreeChatSurface({
   chatTabId,
   worktreeSelection,
@@ -114,7 +155,13 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     handleClearScheduledMessage,
     handleSendScheduledMessageNow,
   } = useWorktreeChatTabSurfaceState(chatTabId, worktreeSelection);
+  // Read-only scopes render the same transcript
+  // with nothing that sends or acts on a turn: no composer, no interface-mode
+  // toggle, and no managed Claude Code terminal (mounting one spawns a PTY).
   const readOnly = useWorkspaceIsReadOnly();
+  // This renderer is reused for synthetic assistant scopes and Cowork entries.
+  // A real Code worktree, a Cowork Work Entry, and the App Advisor may opt
+  // into the Cursor harness; every other scope keeps Cursor out of its picker.
   const selectedProjectId = selectedWorktree?.projectId;
   const {
     chatInterfaceModes,
@@ -127,6 +174,7 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
   } = useScopeCapabilities({
     projectId: selectedProjectId ?? '',
   });
+  // A paired task's Claude terminal would run here, not on its computer.
   const terminalMode =
     isClaudeCodeChatMode &&
     !readOnly &&
@@ -152,7 +200,12 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
   const cancelShortcutTargetRootRef = useRef<HTMLDivElement | null>(null);
   const [voiceModeHost, setVoiceModeHost] = useState<HTMLElement | null>(null);
   const cancelShortcutOwnerDocument = usePanelOwnerDocument();
-  const userMessageHistory = useUserMessageHistory(transcript);
+  const userMessageHistory = useMemo(
+    () => extractUserMessageHistory(transcript?.messages ?? []),
+    [transcript?.messages],
+  );
+  // The queued or scheduled message being edited takes the composer's place
+  // in the shared panel (CAN-3607).
   const queuedMessageEditor = useQueuedMessageComposerEditor({
     queuedMessages: transcript?.queuedMessages,
     editingQueuedMessageIndex: transcript?.editingQueuedMessageIndex,
@@ -168,10 +221,14 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     scheduledMessages,
     editingScheduledMessageId: editingScheduledId,
     composerTab,
+    // A paired computer's row is edited as text only (CAN-8586).
     scheduleEnabled: !isPairedComputerId(selectedProjectId ?? ''),
     pickersEnabled: !isPairedComputerId(selectedProjectId ?? ''),
   });
 
+  // Recurring automations surface as a composer notice, not transcript
+  // content, so only one-time sends keep the chat out of its empty state
+  // (same rule as ChatContent).
   const transcriptEmpty =
     !transcript ||
     (transcript.messages.length === 0 &&
@@ -180,6 +237,8 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
         (scheduled) => scheduled.scheduleKind === 'one_time',
       ));
   const suggestedPromptsFlagEnabled = useCanopyDesktopSuggestedPromptsEnabled();
+  // Live draft gate: suggestions are an empty-state affordance and must not
+  // stay clickable (appending to the draft) while the user is typing.
   const composerHasText = useChatStore(
     (s) => s.composerTextPresent[chatTabId] === true,
   );
@@ -189,6 +248,10 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     selectedWorktree?.worktreeId ?? null,
     chatTabId,
   );
+  // Cowork projects are not git-backed, so the code-flavored `chat` pool is
+  // wrong for them (CAN-2964 §8). The `cowork` surface carries an
+  // outcome-flavored pool instead, and a project that owns starter prompts
+  // (seeded from a Blueprint, or edited in its settings) tops up from those.
   const coworkProjectId = isCoworkChatTarget(selectedWorktree?.projectId ?? '')
     ? (selectedWorktree?.projectId ?? null)
     : null;
@@ -200,6 +263,7 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
   const projectStarterPrompts = coworkProject?.starterPrompts;
   const seededFromBlueprintExternalId =
     coworkProject?.seededFromBlueprintExternalId;
+  // Read the cached template's starter prompts when the project owns none.
   const blueprintCatalog = useBlueprintCatalog(
     coworkProjectId !== null && seededFromBlueprintExternalId !== undefined,
   );
@@ -221,7 +285,12 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
       !isBotProjectId(selectedWorktree.projectId)) &&
     !isClaudeCodeChatMode &&
     transcriptEmpty &&
+    // Hidden panels must not fetch inventory or record impressions; the
+    // hidden -> visible flip also refetches so eligibility picks up MCP
+    // auth changes made elsewhere.
     visible;
+  // `null` is reserved for excluded/hidden surfaces; enabled chats without
+  // any configured selections still get the generic fallback prompts.
   const {
     prompts: suggestedPrompts,
     reservedCount: suggestedPromptsReservedCount,
@@ -230,7 +299,10 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     {
       surface: coworkProjectId === null ? 'chat' : 'cowork',
       seedKey: chatTabId,
+      // A revisit shows the chat's own prompts from its first frame.
       keepWhileAppRuns: true,
+      // A cloud chat's MCP servers are its cloud account's, not this
+      // computer's: it takes the cowork pool (CAN-6175 R5).
       localInventory:
         !isWebCoreScope(selectedWorktree?.projectId ?? '') &&
         !isPairedComputerId(selectedWorktree?.projectId ?? ''),
@@ -243,6 +315,8 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     },
   );
 
+  // The composer is memoized, and the surface re-renders on every update of
+  // its chat, so both objects keep their identity while their values hold.
   const targetProjectId = selectedWorktree?.projectId;
   const targetWorktreeId = selectedWorktree?.worktreeId;
   const targetOverride = useMemo(
@@ -257,6 +331,8 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
     [targetProjectId, targetWorktreeId, chatTabId],
   );
   const canopyNativeBusy = composerTab?.status === 'streaming';
+  // The chat's interface modes: the composer offers them in its + menu, and
+  // the terminal surface floats a toggle to switch back.
   const interfaceModeControl = useMemo(
     (): ChatInterfaceModeControl | undefined =>
       !readOnly &&
@@ -300,11 +376,17 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
       {isActiveTab && chatActiveTabReport !== null && (
         <ActiveChatTabUiStateReporter value={chatActiveTabReport} />
       )}
+      {/* A row so a Try it authorization pane can sit beside the chat column
+          in either layout without touching the composer stack. It is also the
+          size container the pane measures to cover the column when narrow. */}
       <div
         ref={setVoiceModeHost}
         className="@container/try-it relative flex min-h-0 min-w-0 flex-1"
+        // Scopes a Claude Mod's selection read to this chat, in any layout.
         data-chat-surface=""
       >
+        {/* Voice mode's view covers this chat pane, never the sidebar or
+            other panels (CAN-8468). */}
         <VoiceModeViewHost
           element={voiceModeHost}
           title={composerTab?.title ?? null}
@@ -317,7 +399,12 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
               ref={cancelShortcutTargetRootRef}
               className="relative flex min-h-0 min-w-0 flex-1 flex-col"
             >
+              {/* The terminal's own box, so the floating toggle stays over the
+                terminal rather than the approval card below it. */}
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+                {/* Floating mode toggle stays pinned to the lower-right corner of
+                the terminal surface (the Canopy display surface instead docks it
+                into the composer next to the send button). */}
                 <div className="pointer-events-none absolute right-3 bottom-2 z-20 flex items-center gap-2">
                   {claudeTerminalRuntime?.sdkSessionId ? (
                     <TerminalChatControls>
@@ -367,6 +454,8 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
                     isActivePanel={isActivePanel}
                     cancelShortcutOwnerDocument={cancelShortcutOwnerDocument}
                     cancelShortcutTargetRootRef={cancelShortcutTargetRootRef}
+                    // App Advisor entry chats keep App Advisor assistant mode in
+                    // the managed-terminal runtime, matching the native send path.
                     assistantMode={
                       isBotProjectId(selectedWorktree.projectId)
                         ? 'app-advisor'
@@ -386,9 +475,15 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
           ) : (
             <div
               ref={cancelShortcutTargetRootRef}
+              // The whole chat takes dropped files (see ChatDropOverlay).
               data-chat-drop-zone
               className="relative flex min-h-0 min-w-0 flex-1 flex-col"
             >
+              {/* The Claude interface modes live in the composer's + menu (via
+              ChatContent's interfaceModeControl) rather than floating over
+              the transcript. */}
+              {/* One composer notice at a time for this chat, across the
+                shared panel's queue list and the composer it renders. */}
               <ComposerNoticeScope scopeKey={chatTabId}>
                 <ComposerWorkDrawerProvider>
                   <DesktopSharedChatPanelBridge
@@ -397,6 +492,8 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
                     transcript={transcript}
                     composerTab={composerTab}
                     onSend={(text): void => {
+                      // The press is the intent: a paired chat's send carries
+                      // its fence (CAN-8042).
                       const pairedFence = mintFenceTokenFor(
                         targetOverride?.projectId ?? '',
                       );
@@ -405,9 +502,7 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
                         undefined,
                         targetOverride,
                         undefined,
-                        pairedFence
-                          ? { pairedFence }
-                          : { personalPrompt: true },
+                        pairedFence ? { pairedFence } : undefined,
                       );
                     }}
                     onStop={(): void => {
@@ -426,6 +521,8 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
                         searchShortcutActive={isActivePanel}
                         findSurfaceVisible={isVisiblePanel}
                         interfaceModeControl={interfaceModeControl}
+                        // A projected published chat carries no queue; the required
+                        // clear handler stays wired, every other turn action is off.
                         {...(readOnly || chatQueueCancel === false
                           ? {}
                           : { onClearQueuedMessage: handleClearQueuedMessage })}
@@ -470,6 +567,8 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
                               }}
                             />
                           ) : suggestionsEnabled ? (
+                            // Their room is kept while they are picked, so the
+                            // hint above does not move when they arrive.
                             <SuggestedPromptsPlaceholder
                               count={suggestedPromptsReservedCount}
                               surface={
@@ -505,6 +604,8 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
               </ComposerNoticeScope>
             </div>
           )}
+          {/* Try it sets plugins up on this computer: a paired computer's
+            chat has none (CAN-8379). */}
           {isPairedComputerId(selectedWorktree.projectId) ? null : (
             <TryItSetupPaneHost
               projectId={selectedWorktree.projectId}
@@ -531,6 +632,11 @@ interface DesktopSharedChatPanelBridgeProps {
   renderComposer: (controls: ChatComposerHostControls) => ReactNode;
 }
 
+/**
+ * Desktop host adapter for the shared store-backed panel shell. Kept as a
+ * child so terminal-mode and empty surfaces do not instantiate a shared store
+ * unnecessarily; the app-level provider owns this component in production.
+ */
 export function DesktopSharedChatPanelBridge({
   chatId,
   selectedWorktree,
@@ -542,8 +648,14 @@ export function DesktopSharedChatPanelBridge({
   renderTranscript,
   renderComposer,
 }: DesktopSharedChatPanelBridgeProps): JSX.Element {
+  // Zustand actions are closure-based and never use `this`; selecting the
+  // stable action reference avoids re-running the hydration effect per render.
   // eslint-disable-next-line @typescript-eslint/unbound-method
   const hydrateSharedThread = useSharedChatStore((s) => s.hydrate);
+  // Gated off (see `shared-chat-projection-gate.ts`): nothing on this host
+  // renders the shared transcript, so a transcript change must not re-project
+  // or re-hydrate it. `projectionSource` is undefined while gated, which also
+  // keeps the hydration effect below from re-running per transcript change.
   const projectionSource = SHARED_CHAT_TRANSCRIPT_PROJECTION_ENABLED
     ? transcript?.messages
     : undefined;
@@ -557,6 +669,14 @@ export function DesktopSharedChatPanelBridge({
             worktreeLocalId: selectedWorktree.worktreeId,
             chatId,
             messages: projectionSource ?? [],
+            // Deliberately the wire-fidelity projection for now: `fidelity:
+            // 'local'` (the whole transcript, untruncated) is what the shared
+            // transcript will render from, but this bridge re-projects the
+            // entire transcript on every change and nothing on this host
+            // renders the shared transcript yet. A matched perf run showed the
+            // local projection alone costing +50% on large-transcript chat
+            // switches and +85MB working set, so it lands with incremental
+            // hydration in the transcript slice's final PR, not before.
           }),
     [
       chatId,
@@ -569,6 +689,8 @@ export function DesktopSharedChatPanelBridge({
 
   useEffect(() => {
     hydrateSharedThread(chatId, projectedMessages, {
+      // While gated, hydrate only status, route and settings: an empty,
+      // non-replacing message list leaves the thread's messages untouched.
       replaceMessages: SHARED_CHAT_TRANSCRIPT_PROJECTION_ENABLED,
       status: composerTab?.status ?? 'idle',
       error: composerTab?.error ?? null,
@@ -603,6 +725,10 @@ export function DesktopSharedChatPanelBridge({
     <SharedChatPanel
       chatId={chatId}
       providerType={composerTab?.providerType}
+      // Desktop keeps its text-only `onSend`: deliberately discard the shared
+      // panel's `ChatPanelSendContext` (CAN-1429) so desktop send state, native
+      // optimistic user/timer insertion, and error handling are unchanged and
+      // never depend on portal rollback semantics.
       onSend={(text): void => {
         onSend(text);
       }}
@@ -614,10 +740,18 @@ export function DesktopSharedChatPanelBridge({
   );
 }
 
+/** The product mark in voice mode's view and bar, for a chat with no Bot. */
 function renderVoiceModeProductMark(size: number): ReactNode {
   return <BrandLogo size={size} aria-hidden />;
 }
 
+/**
+ * Single-owner `chat.activeTab` slice reporter: mounted ONLY by the surface
+ * whose bound tab is the chat store's active tab. Ownership handoff on tab
+ * switches is safe because within one React commit the outgoing instance's
+ * unmount cleanup (which clears the slice) runs before the incoming
+ * instance's mount effect (which writes it).
+ */
 function ActiveChatTabUiStateReporter({
   value,
 }: {

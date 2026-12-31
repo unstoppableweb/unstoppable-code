@@ -4,10 +4,6 @@ import {
 } from '@canopy/agent-transcript/lib/visual-ref';
 
 import {
-  AGENT_VISUAL_CONTROL_STYLES,
-  AGENT_VISUAL_RANGE_SCRIPT,
-} from './agent-visual-controls';
-import {
   AGENT_VISUAL_FONT_FACES_PROPERTY,
   AGENT_VISUAL_FONT_FACES_SOURCE,
   AGENT_VISUAL_FONTS_METHOD,
@@ -20,8 +16,28 @@ export const AGENT_VISUAL_CDN_HOSTS = [
   'https://cdnjs.cloudflare.com',
 ] as const;
 
+/**
+ * What a visual's document may load from the network.
+ *
+ * - `none`: nothing. Fonts come only from the faces the host posts or the
+ *   bundled fallbacks.
+ * - `cdn`: scripts, styles and fonts from `AGENT_VISUAL_CDN_HOSTS` only, the
+ *   default for chat visuals on a host whose `agentVisualRemoteAssets`
+ *   capability is on. No images and no `fetch`: an agent's visual must not be
+ *   a way for a prompt-injected agent to send data out.
+ * - `web`: any `https:` script, style, font, image, media or `fetch`, for a
+ *   shared artifact the viewer opened on purpose. The artifact's own content
+ *   was already published, but a request can also carry what the viewer
+ *   types into the page, and a remote script stays live and its host can
+ *   change it later. The author's hosts
+ *   see each viewer's address. Frames, plugins, forms and `<base>` stay
+ *   blocked, and the opaque origin can't read Canopy's responses, though in
+ *   WebKit its requests still carry Canopy's cookies (docs/shared-artifacts.md,
+ *   Accepted trade-offs).
+ */
 export type AgentVisualNetworkAccess = 'none' | 'cdn' | 'web';
 
+/** Build the visual's content security policy for its network access. */
 export function buildAgentVisualCsp(network: AgentVisualNetworkAccess): string {
   const web = network === 'web' ? ' https:' : '';
   const cdn = network === 'cdn' ? ` ${AGENT_VISUAL_CDN_HOSTS.join(' ')}` : '';
@@ -43,7 +59,13 @@ export function buildAgentVisualCsp(network: AgentVisualNetworkAccess): string {
   ].join('; ');
 }
 
+/** Options shared by the documents that carry the visual's policy. */
 export interface AgentVisualDocumentOptions {
+  /**
+   * What the visual may load. Defaults to `cdn`; chat hosts pass
+   * `allowsAgentVisualRemoteAssets(capabilities) ? 'cdn' : 'none'`, and
+   * shared artifact viewers pass `web`.
+   */
   network?: AgentVisualNetworkAccess;
 }
 
@@ -63,12 +85,9 @@ export const AGENT_VISUAL_THEME_VARIABLES = [
   '--bg-primary',
   '--bg-secondary',
   '--bg-tertiary',
-  '--bg-quaternary',
-  '--bg-disabled',
   '--bg-subtle',
   '--bg-muted',
   '--bg-accent',
-  '--bg-accent-hover',
   '--bg-accent-muted',
   '--bg-positive',
   '--bg-positive-muted',
@@ -80,7 +99,6 @@ export const AGENT_VISUAL_THEME_VARIABLES = [
   '--fg-secondary',
   '--fg-tertiary',
   '--fg-quaternary',
-  '--fg-disabled',
   '--fg-emphasis',
   '--fg-accent',
   '--fg-positive',
@@ -91,9 +109,6 @@ export const AGENT_VISUAL_THEME_VARIABLES = [
   '--line-secondary',
   '--line-accent',
   '--line-focus',
-  '--line-destructive',
-  '--shadow-surface-sm',
-  '--shadow-surface-lg',
   '--categorical-1',
   '--categorical-2',
   '--categorical-3',
@@ -126,20 +141,75 @@ export const AGENT_VISUAL_HELLO_METHOD = 'canopy/visual/hello';
 export const AGENT_VISUAL_PING_METHOD = 'canopy/visual/ping';
 export const AGENT_VISUAL_PONG_METHOD = 'canopy/visual/pong';
 export const AGENT_VISUAL_STATUS_METHOD = 'canopy/visual/status';
+/**
+ * A trusted click on a relative link in the agent frame (CAN-8079). The frame
+ * resolves nothing itself: it hands the raw `href` to a host that opted in
+ * (`AgentVisualFrame`'s `onNavigate`), which decides whether it names another
+ * page of a shared site. A host without the handler ignores it, so relative
+ * links in chat visuals still do nothing.
+ */
 export const AGENT_VISUAL_NAVIGATE_METHOD = 'canopy/visual/navigate';
+/**
+ * The host asks the agent document to scroll to a fragment, as a click on a
+ * `#fragment` link would: after a page swap whose link carried one, or for a
+ * link to the page already shown. An empty fragment scrolls to the top.
+ */
 export const AGENT_VISUAL_SCROLL_TO_FRAGMENT_METHOD =
   'canopy/visual/scroll-to-fragment';
+/** The longest `href` a frame forwards, and the longest fragment it takes. */
 export const AGENT_VISUAL_NAVIGATE_MAX_LENGTH = 2048;
-const AGENT_VISUAL_FRAGMENT_WAIT_MS = 10_000;
+/**
+ * The host hands the agent document to a relay that was served as a shell
+ * (`buildAgentVisualShellDocument`) and asked for it with the
+ * `awaiting-document` status. A relay built around its document inline never
+ * takes one.
+ */
 export const AGENT_VISUAL_LOAD_METHOD = 'canopy/visual/load';
+/**
+ * The longest agent document a shell takes: the 4 MiB a visual may reach once
+ * its images are inlined, with room for the bridge and theme around it. A
+ * shared artifact may be 8 MiB of bytes (`MAX_SHARED_ARTIFACT_BYTES`), which
+ * decodes to at most as many characters, and the builder wraps it in about
+ * 10 KB, so the cap carries a fixed 64 KiB of headroom over 8 MiB (CAN-8017).
+ * A size bound, not a security boundary.
+ */
 export const AGENT_VISUAL_LOAD_MAX_CHARS = 8 * 1024 * 1024 + 64 * 1024;
+/**
+ * The host asks the relay whether focus entered the visual by the user's own
+ * press inside it, and the relay answers from its user activation. A gesture
+ * in the agent frame activates its ancestors, the relay among them; a gesture
+ * in the host does not reach the relay, and no script can fake one.
+ *
+ * A key typed into a field the page focused by itself activates the frame
+ * too, so activation alone is not enough: the relay answers `inside` only
+ * when it saw the activation before it saw focus enter, `none` when it saw
+ * focus first or no activation at all, and `unclear` when it first saw both
+ * in the same sample, as when the visual's thread was busy.
+ */
 export const AGENT_VISUAL_GESTURE_METHOD = 'canopy/visual/gesture';
+/**
+ * Tells the relay to sample its focus and activation, which it does only
+ * while the pointer has the visual open, so that it can order the two.
+ */
 export const AGENT_VISUAL_GESTURE_WATCH_METHOD = 'canopy/visual/gesture-watch';
+/** How often a watching relay samples focus and activation. */
 export const AGENT_VISUAL_GESTURE_SAMPLE_MS = 5;
+/**
+ * A press and the focus it moves arrive in one task when the visual and its
+ * relay share a renderer, so the relay first sees them in the same sample.
+ * That counts as a press only when the sample ran on time: a later one means
+ * the thread was held, and a key typed meanwhile cannot be told apart.
+ */
 export const AGENT_VISUAL_GESTURE_PROMPT_SAMPLE_MS = 40;
 
 export type AgentVisualGesture = 'inside' | 'none' | 'unclear';
 
+/**
+ * The relay pings the agent frame at this interval and reports `alive` for
+ * each answer. Both frames share one renderer process, so a busy agent frame
+ * stalls the relay too: the host must treat missing `alive` reports as
+ * unresponsive instead of waiting for the relay to say so.
+ */
 export const AGENT_VISUAL_HEARTBEAT_INTERVAL_MS = 3000;
 export const AGENT_VISUAL_HEARTBEAT_MISSES = 3;
 
@@ -168,21 +238,27 @@ function isThemeValueSafe(value: string): boolean {
   );
 }
 
+/** Keep only bounded values for the CSS variables exposed to agent visuals. */
 export function sanitizeAgentVisualTheme(input: unknown): AgentVisualTheme {
-  if (!isRecord(input)) return { appearance: 'light', variables: {} };
-  const appearance = input.appearance === 'dark' ? 'dark' : 'light';
-  const rawVariables = input.variables;
-  if (!isRecord(rawVariables)) return { appearance, variables: {} };
+  const emptyTheme: AgentVisualTheme = { appearance: 'light', variables: {} };
+  try {
+    if (!isRecord(input)) return emptyTheme;
+    const appearance = input.appearance === 'dark' ? 'dark' : 'light';
+    const rawVariables = input.variables;
+    if (!isRecord(rawVariables)) return { appearance, variables: {} };
 
-  const variables: Record<string, string> = {};
-  for (const [name, candidate] of Object.entries(rawVariables)) {
-    if (!THEME_VARIABLE_SET.has(name) || typeof candidate !== 'string')
-      continue;
-    if (!isThemeValueSafe(candidate)) continue;
-    const value = candidate.trim();
-    if (value.length > 0) variables[name] = value;
+    const variables: Record<string, string> = {};
+    for (const [name, candidate] of Object.entries(rawVariables)) {
+      if (!THEME_VARIABLE_SET.has(name) || typeof candidate !== 'string')
+        continue;
+      if (!isThemeValueSafe(candidate)) continue;
+      const value = candidate.trim();
+      if (value.length > 0) variables[name] = value;
+    }
+    return { appearance, variables };
+  } catch {
+    return emptyTheme;
   }
-  return { appearance, variables };
 }
 
 function buildThemeStyles(theme: AgentVisualTheme): string {
@@ -202,10 +278,17 @@ function cspMeta(options: AgentVisualDocumentOptions | undefined): string {
 }
 const DNS_PREFETCH_META =
   '<meta http-equiv="x-dns-prefetch-control" content="off">';
+/** Runs first in the agent frame: theme, size reports, links, liveness. */
 
+/**
+ * The bridge's height rule, as source. The preview service evaluates exactly
+ * this in the agent frame, so a measured hint matches what the frame reports.
+ */
 export const AGENT_VISUAL_DOCUMENT_HEIGHT_SOURCE = `function documentHeight(){
     const root = document.documentElement;
     if (!root) return 0;
+    // scrollHeight never drops below the frame's own height, so it counts only
+    // when the document overflows; the root box measures shorter content.
     const overflow = root.scrollHeight > root.clientHeight ? root.scrollHeight : 0;
     return Math.ceil(Math.max(root.getBoundingClientRect().height, overflow));
   }`;
@@ -227,7 +310,6 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
   const NAVIGATE_MAX_LENGTH = ${JSON.stringify(AGENT_VISUAL_NAVIGATE_MAX_LENGTH)};
   const THEME_VARIABLES = ${JSON.stringify(AGENT_VISUAL_THEME_VARIABLES)};
   const THEME_VARIABLE_SET = new Set(THEME_VARIABLES);
-  const FRAGMENT_WAIT_MS = ${JSON.stringify(AGENT_VISUAL_FRAGMENT_WAIT_MS)};
   const installedFonts = new Set();
   let lastHeight = null;
   let heightFrameQueued = false;
@@ -268,10 +350,6 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
     scheduleHeight();
   }
 
-  function surfaceError(error){
-    setTimeout(function(){ throw error; });
-  }
-
   function decodeFragment(fragment){
     try { return decodeURIComponent(fragment); }
     catch { return fragment; }
@@ -282,46 +360,23 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
   }
 
   function scrollToFragmentText(fragment){
-    stopWaitingForFragment();
-    if (showFragment(fragment)) return;
-    fragmentObserver = new MutationObserver(function(){
-      if (showFragment(fragment)) stopWaitingForFragment();
-    });
-    fragmentObserver.observe(document, {childList:true, subtree:true, attributes:true, attributeFilter:['id', 'name']});
-    if (document.readyState === 'complete') limitFragmentWait();
-    else window.addEventListener('load', limitFragmentWait, {once:true});
-  }
-
-  function limitFragmentWait(){
-    fragmentTimer = setTimeout(stopWaitingForFragment, FRAGMENT_WAIT_MS);
-  }
-
-  function stopWaitingForFragment(){
-    if (fragmentObserver) fragmentObserver.disconnect();
-    fragmentObserver = null;
-    window.removeEventListener('load', limitFragmentWait);
-    clearTimeout(fragmentTimer);
-  }
-
-  function showFragment(fragment){
     if (fragment.length === 0) {
       window.scrollTo(0, 0);
-      return true;
+      return;
     }
     const target = document.getElementById(fragment);
     if (target) {
       target.scrollIntoView();
-      return true;
+      return;
     }
     const namedAnchors = document.querySelectorAll('a[name]');
     for (let index = 0; index < namedAnchors.length; index += 1) {
       const anchor = namedAnchors[index];
       if (anchor.getAttribute('name') === fragment) {
         anchor.scrollIntoView();
-        return true;
+        return;
       }
     }
-    return false;
   }
 
   function anchorForTarget(target){
@@ -347,6 +402,7 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
     let absolute = null;
     try { absolute = new URL(rawHref); } catch {}
     if (absolute === null) {
+      // A relative link: only a host that serves pages acts on it.
       if (rawHref.length <= NAVIGATE_MAX_LENGTH) post(METHODS.navigate, {href:rawHref});
       return;
     }
@@ -354,9 +410,7 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
     try {
       const resolved = new URL(rawHref, document.baseURI);
       post(METHODS.openLink, {url:resolved.href});
-    } catch (error) {
-      surfaceError(error);
-    }
+    } catch {}
   }
 
   function applyTheme(theme){
@@ -374,6 +428,8 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
     }
   }
 
+  // The app's own font faces, registered under the family names the theme
+  // variables use, so var(--font-sans) resolves here as it does in the app.
   function installFonts(value){
     if (typeof FontFace !== 'function' || !document.fonts) return;
     const faces = cleanFontFaces(value);
@@ -384,20 +440,21 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
       if (installedFonts.has(key)) continue;
       installedFonts.add(key);
       try {
-        const loaded = new FontFace(face.family, face.data, {
+        const loaded = new FontFace(JSON.stringify(face.family), face.data, {
           style: face.style,
           weight: face.weight,
           stretch: face.stretch,
           unicodeRange: face.unicodeRange,
         });
         document.fonts.add(loaded);
-        pending.push(loaded.loaded.then(function(){}, surfaceError));
-      } catch (error) {
-        surfaceError(error);
-      }
+        pending.push(loaded.loaded.then(function(){}, function(){}));
+      } catch {}
     }
     if (pending.length === 0) return;
     Promise.all(pending).then(function(){
+      // HTML and SVG text take the faces by themselves; text already drawn on
+      // a canvas does not. A page that redraws on a theme change watches the
+      // root's style, so mark the arrival there.
       const root = document.documentElement;
       if (root) root.style.setProperty(${JSON.stringify(AGENT_VISUAL_FONT_FACES_PROPERTY)}, String(installedFonts.size));
       scheduleHeight();
@@ -433,8 +490,6 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
 
   let observer = null;
   let observedBody = null;
-  let fragmentObserver = null;
-  let fragmentTimer = 0;
   if (typeof ResizeObserver === 'function') {
     observer = new ResizeObserver(scheduleHeight);
     if (document.documentElement) observer.observe(document.documentElement);
@@ -443,9 +498,6 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
   document.addEventListener('DOMContentLoaded', observeBody, {once:true});
   document.addEventListener('DOMContentLoaded', scheduleHeight);
   window.addEventListener('load', scheduleHeight);
-  for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
-    document.addEventListener(type, stopWaitingForFragment, {capture:true, passive:true});
-  }
   document.addEventListener('click', handleClick, true);
   document.addEventListener('auxclick', handleClick, true);
   window.addEventListener('message', handleMessage);
@@ -453,6 +505,7 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
 })();
 `;
 
+/** Runs in the wrapper frame and forwards validated messages both ways. */
 export const AGENT_VISUAL_RELAY_SCRIPT = `
 (function(){
   'use strict';
@@ -481,6 +534,8 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
   const THEME_VARIABLE_SET = new Set(THEME_VARIABLES);
   const HEARTBEAT_INTERVAL_MS = ${JSON.stringify(AGENT_VISUAL_HEARTBEAT_INTERVAL_MS)};
   const HEARTBEAT_MISSES = ${JSON.stringify(AGENT_VISUAL_HEARTBEAT_MISSES)};
+  // Built around its agent frame, or served as a shell that takes the agent
+  // document from its host once.
   let agentFrame = document.querySelector('iframe');
   let nextPingId = 0;
   let currentPingId = 0;
@@ -540,6 +595,9 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
     post(METHODS.status, {state:state});
   }
 
+  // Focus and activation, in the order this frame first saw them. A press
+  // inside the agent frame activates it before focus moves there; a key typed
+  // into a field the page focused by itself comes after.
   let gestureTimer = null;
   let sampleCount = 0;
   let lastSampleAt = null;
@@ -588,8 +646,11 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
     sampleGesture();
     if (!sawActive) return 'none';
     if (!sawFocus) return 'unclear';
+    // An activation already in effect when watching began came from an
+    // earlier press; it says nothing about how focus got here this time.
     if (gestureTimer !== null && activeSample === 1) return 'unclear';
     if (activeSample === focusSample) {
+      // Seen together: one task, as a press is, when the sample came on time.
       return gestureTimer !== null && focusSampleGap <= GESTURE_PROMPT_SAMPLE_MS ? 'inside' : 'unclear';
     }
     return activeSample < focusSample ? 'inside' : 'none';
@@ -601,6 +662,8 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
     heartbeatTimer = setInterval(sendPing, HEARTBEAT_INTERVAL_MS);
   }
 
+  // The frame gets its sandbox before its document, and both before it is
+  // attached, so the agent document never loads outside the sandbox.
   function loadDocument(params){
     if (agentFrame || !isRecord(params)) return;
     const srcdoc = params.srcdoc;
@@ -632,6 +695,8 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
     }
     if (validEnvelope(data, METHODS.gesture) && isRecord(data.params)) {
       const id = data.params.id;
+      // Answered here and never passed on: this frame's activation comes only
+      // from a real press inside the agent frame, which the agent cannot fake.
       if (typeof id === 'number' && Number.isFinite(id)) {
         post(METHODS.gesture, {id:id, gesture:gestureState()});
       }
@@ -665,11 +730,14 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
     }
     if (validEnvelope(data, METHODS.openLink) && isRecord(data.params)) {
       const url = validUrl(data.params.url);
+      // A host activation gesture does not activate this cross-origin relay.
+      // Only an actual gesture inside the agent frame propagates here.
       if (url && navigator.userActivation && navigator.userActivation.isActive) post(METHODS.openLink, {url:url});
       return;
     }
     if (validEnvelope(data, METHODS.navigate) && isRecord(data.params)) {
       const href = data.params.href;
+      // Under a gesture inside the agent frame only, as for open-link.
       if (typeof href === 'string' && href.length <= NAVIGATE_MAX_LENGTH && navigator.userActivation && navigator.userActivation.isActive) post(METHODS.navigate, {href:href});
       return;
     }
@@ -743,22 +811,18 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
     watchAgentFrame();
     return;
   }
+  // A shell opened outside a frame has no host to take a document from.
   if (window.parent === window) return;
   window.addEventListener('message', handleMessage);
   sendStatus('awaiting-document');
 })();
 `;
 
-const INLINE_VISUAL_STYLES = `
-:root,:root body{font-family:var(--font-sans,sans-serif)}
-body{line-height:calc(20 / 14);text-wrap:pretty}
-:where(code,kbd,pre,samp){font-family:var(--font-mono,monospace)}
-`;
-
+/** Build the sandboxed agent document with its policy and host bridge first. */
 export function buildAgentVisualSrcDoc(
   document: string,
   theme: AgentVisualTheme,
-  options?: AgentVisualDocumentOptions & { inline?: boolean },
+  options?: AgentVisualDocumentOptions,
 ): string {
   const withoutBom = document.startsWith('\uFEFF')
     ? document.slice(1)
@@ -770,12 +834,9 @@ export function buildAgentVisualSrcDoc(
   const markup = stripLeadingDoctype(stripped);
   const sanitizedTheme = sanitizeAgentVisualTheme(theme);
   const themeStyle = `<style>${buildThemeStyles(sanitizedTheme)}</style>`;
-  const background = options?.inline ? 'transparent' : 'var(--bg-base)';
-  const inlineStyles = options?.inline ? INLINE_VISUAL_STYLES : '';
-  const controls =
-    options?.network === 'web' ? '' : AGENT_VISUAL_CONTROL_STYLES;
-  const baseStyle = `<style>html{background:${background};color:var(--fg-primary);font:14px/1.5 var(--font-sans)}body{margin:0}html{scrollbar-width:none}html::-webkit-scrollbar{display:none}${inlineStyles}${controls}</style>`;
-  return `<!doctype html>\n${cspMeta(options)}\n${DNS_PREFETCH_META}\n<meta charset="utf-8">\n${themeStyle}\n${baseStyle}\n<script>${AGENT_VISUAL_BRIDGE_SCRIPT}${controls ? AGENT_VISUAL_RANGE_SCRIPT : ''}</script>\n${markup}`;
+  const baseStyle =
+    '<style>html{background:var(--bg-base);color:var(--fg-primary);font:14px/1.5 var(--font-sans)}body{margin:0}html{scrollbar-width:none}html::-webkit-scrollbar{display:none}</style>';
+  return `<!doctype html>\n${cspMeta(options)}\n${DNS_PREFETCH_META}\n<meta charset="utf-8">\n${themeStyle}\n${baseStyle}\n<script>${AGENT_VISUAL_BRIDGE_SCRIPT}</script>\n${markup}`;
 }
 
 function escapeHtmlAttribute(value: string): string {
@@ -791,6 +852,7 @@ function escapeSrcDocAttribute(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
 }
 
+/** Build the trusted relay document that contains exactly one agent frame. */
 export function buildAgentVisualWrapperSrcDoc(
   agentSrcDoc: string,
   options: {
@@ -807,12 +869,29 @@ export function buildAgentVisualWrapperSrcDoc(
 const WRAPPER_FRAME_STYLE =
   'html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}';
 
+/**
+ * The relay with no agent frame yet, for a host whose own page policy would
+ * otherwise apply to an inline frame. A `srcdoc` frame inherits the policy of
+ * the page that holds it; a document the host serves does not. The host
+ * serves this one with `buildAgentVisualShellHeaders`, frames it by URL, and
+ * hands it the agent document when it asks (`AGENT_VISUAL_LOAD_METHOD`). It is
+ * the same for every visual and holds nothing about any of them. The shell's
+ * network access must match the document's: the agent frame inherits the
+ * shell's policy, and the stricter of the two wins.
+ */
 export function buildAgentVisualShellDocument(
   options?: AgentVisualDocumentOptions,
 ): string {
   return `<!doctype html>\n${cspMeta(options)}\n<meta charset="utf-8">\n<style>${WRAPPER_FRAME_STYLE}</style>\n<body><script>${AGENT_VISUAL_RELAY_SCRIPT}</script>`;
 }
 
+/**
+ * Response headers for the shell document. The policy is the visual's own,
+ * as in the document's meta tag, with the two directives a meta tag cannot
+ * carry: `sandbox`, so the document has an opaque origin even when it is
+ * opened outside the sandboxed frame, and `frame-ancestors`, so only its own
+ * origin can frame it.
+ */
 export function buildAgentVisualShellHeaders(
   options?: AgentVisualDocumentOptions,
 ): Record<string, string> {
@@ -823,10 +902,12 @@ export function buildAgentVisualShellHeaders(
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'Cross-Origin-Resource-Policy': 'same-origin',
+    // The shell and the host that frames it speak one protocol version.
     'Cache-Control': 'no-store',
   };
 }
 
+/** Hand the agent document to a shell that asked for it. */
 export function buildAgentVisualLoadMessage(input: {
   srcdoc: string;
   title: string;
@@ -847,6 +928,7 @@ export function buildAgentVisualLoadMessage(input: {
   };
 }
 
+/** A downloadable document keeps agent markup in an opaque, sandboxed child. */
 export function buildAgentVisualExportDocument(
   document: string,
   theme: AgentVisualTheme,
@@ -867,6 +949,7 @@ export type AgentVisualHostContextMessage = {
   params: { theme: AgentVisualTheme };
 };
 
+/** Create the theme message sent from the host to the wrapper frame. */
 export function buildAgentVisualHostContextMessage(
   theme: AgentVisualTheme,
 ): AgentVisualHostContextMessage {
@@ -877,6 +960,7 @@ export function buildAgentVisualHostContextMessage(
   };
 }
 
+/** Ask the agent document to scroll to `fragment` (empty: the top). */
 export function buildAgentVisualScrollToFragmentMessage(fragment: string): {
   jsonrpc: '2.0';
   method: typeof AGENT_VISUAL_SCROLL_TO_FRAGMENT_METHOD;
@@ -889,6 +973,7 @@ export function buildAgentVisualScrollToFragmentMessage(fragment: string): {
   };
 }
 
+/** Start or stop the relay's sampling of focus and activation. */
 export function buildAgentVisualGestureWatchMessage(watching: boolean): {
   jsonrpc: '2.0';
   method: typeof AGENT_VISUAL_GESTURE_WATCH_METHOD;
@@ -901,6 +986,7 @@ export function buildAgentVisualGestureWatchMessage(watching: boolean): {
   };
 }
 
+/** Ask the relay whether focus entered the visual by a press inside it. */
 export function buildAgentVisualGestureRequest(id: number): {
   jsonrpc: '2.0';
   method: typeof AGENT_VISUAL_GESTURE_METHOD;
@@ -916,6 +1002,7 @@ export function buildAgentVisualGestureRequest(id: number): {
 export type AgentVisualFrameMessage =
   | { kind: 'size-changed'; height: number }
   | { kind: 'open-link'; url: string }
+  /** A relative link, raw, for a host that serves pages (CAN-8079). */
   | { kind: 'navigate'; href: string }
   | { kind: 'gesture'; id: number; gesture: AgentVisualGesture }
   | {
@@ -925,6 +1012,7 @@ export type AgentVisualFrameMessage =
         | 'alive'
         | 'unresponsive'
         | 'navigated'
+        // A shell with no agent document yet; the host answers with one.
         | 'awaiting-document';
     };
 
@@ -945,6 +1033,7 @@ function parseSafeHttpUrl(value: unknown): string | null {
   }
 }
 
+/** Validate one frame-originated protocol message without throwing. */
 export function parseAgentVisualFrameMessage(
   data: unknown,
 ): AgentVisualFrameMessage | null {
@@ -1007,6 +1096,7 @@ export function parseAgentVisualFrameMessage(
   }
 }
 
+/** Round a visual height upward and keep it within the supported range. */
 export function clampAgentVisualHeight(
   height: number,
   maxHeight: number,
@@ -1022,6 +1112,11 @@ export function clampAgentVisualHeight(
   return Math.max(VISUAL_MIN_HEIGHT, Math.min(Math.ceil(height), upperBound));
 }
 
+/**
+ * The reserved height for a visual before its first report: the measured pair
+ * whose width is nearest the frame's width, else the visual's `maxHeight`.
+ * Without a known width there is no basis to pick a pair.
+ */
 export function pickAgentVisualHeightHint(
   heights: ReadonlyArray<readonly [number, number]> | undefined,
   width: number | undefined,
@@ -1039,6 +1134,7 @@ export function pickAgentVisualHeightHint(
     }
     const distance = Math.abs(pair[0] - width);
     const bestDistance = Math.abs(best[0] - width);
+    // On a tie, reserve the taller height so the first paint does not clip.
     if (
       distance < bestDistance ||
       (distance === bestDistance && pair[1] > best[1])
@@ -1049,6 +1145,11 @@ export function pickAgentVisualHeightHint(
   return clampAgentVisualHeight(best ? best[1] : maxHeight, bound);
 }
 
+/**
+ * The trusted top-level document for an offscreen preview. It holds one relay
+ * frame with the same attributes as `AgentVisualFrame`'s iframe, kept inert as
+ * a view-only visual is, at an exact CSS size.
+ */
 export function buildAgentVisualPreviewHostDocument(
   wrapperSrcDoc: string,
   options: { title: string; width: number; height: number },

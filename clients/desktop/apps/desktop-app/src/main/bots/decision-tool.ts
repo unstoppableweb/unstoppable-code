@@ -1,10 +1,16 @@
+/**
+ * RecordDecision (CAN-10156): a Bot records a decision it made on its own.
+ * The call itself is the record: the chat history keeps its input, and the
+ * chat shows it as a "Decided" row. The handler only checks the input, so it
+ * writes nothing and is classed `read`.
+ */
 import type { AgentJsonSchema } from '@canopy/agent-actions';
 import {
   BOT_DECISION_REASON_MAX_LENGTH,
   BOT_DECISION_WHAT_MAX_LENGTH,
+  parseBotDecision,
 } from '@canopy/desktop-shared/lib/bot-decisions';
 import { BOT_ACTION_CLASS_IDS } from '@canopy/desktop-shared/lib/bot-mode-action-classes';
-import { executeRecordDecision } from '@canopy/execution-engine/node/bot-tools/decision';
 import type { CanopyInjectedToolTextResult } from '../canopy-tools/core';
 import { isBotModesEnabled } from './bot-modes-rollout';
 
@@ -44,6 +50,10 @@ export const RECORD_DECISION_JSON_SCHEMA: AgentJsonSchema = {
   additionalProperties: false,
 };
 
+/**
+ * Runs a RecordDecision call. `sessionHasTool` is the calling session's
+ * start-time binding; the switch is read again here, at the call.
+ */
 export function runRecordDecisionTool(
   rawArgs: unknown,
   sessionHasTool: boolean,
@@ -53,5 +63,10 @@ export function runRecordDecisionTool(
       text: 'RecordDecision is not available in this chat.',
       isError: true,
     };
-  return executeRecordDecision(rawArgs);
+  if (parseBotDecision(rawArgs) === null)
+    return {
+      text: `RecordDecision needs exactly what (1-${BOT_DECISION_WHAT_MAX_LENGTH} characters, one line, no double quotes or backticks), reason (1-${BOT_DECISION_REASON_MAX_LENGTH} characters, the same), actionClass (${BOT_ACTION_CLASS_IDS.join(', ')}) and undoable (true or false).`,
+      isError: true,
+    };
+  return { text: 'Recorded. The chat shows it as decided.' };
 }

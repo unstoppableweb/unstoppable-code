@@ -18,6 +18,24 @@ import { isValidId } from '../identifiers';
 import { githubRepositoryOfRemote } from './daemon-pull-request-host';
 import type { PrTrackingReader } from './pr-tracking-snapshot';
 
+/*
+ * `core.pullRequest.worktreeStatus.read` (CAN-9912 L6 row 16,
+ * `github:get-pr-state`): live read-only pull request status for a single-repo
+ * or multi-repo worktree, served to the launching desktop's proven peer.
+ *
+ * Parity with Electron main's `fetchPrStatusForWorktree`:
+ * - Multi-repo workspaces list repo entries and fetch up to 4 repos in
+ *   parallel; an empty repo list answers `{ status: null }`.
+ * - Single-repo workspaces read the checkout's current branch; a missing or
+ *   unreadable branch answers `{ status: null }`.
+ * - Non-code (cowork) workspaces answer `{ status: null }`.
+ * - Per-repo Git remote or GitHub lookup failures catch to
+ *   `{ status: null, prLookupAvailable: false }` rather than rejecting the
+ *   whole worktree read, unless the request itself was cancelled.
+ * - No durable state is written (`github_pr_state` and `worktree_list` are
+ *   untouched).
+ */
+
 const WORKTREE_STATUS_CALLER = 'core.pullRequest.worktreeStatus.read';
 const MULTI_REPO_CONCURRENCY = 4;
 
@@ -204,15 +222,10 @@ export async function readWorktreePrStatus(
 
   const branch = await host
     .readCurrentBranch(target.repo.repoPath, signal)
-    .catch(() => null);
+    .catch(() => '');
   if (signal.aborted) throw canopyCancelledError();
-  if (branch === '') return null;
-  const repoResult = await fetchRepoStatus(
-    host,
-    target.repo,
-    branch ?? '',
-    signal,
-  );
+  if (!branch) return null;
+  const repoResult = await fetchRepoStatus(host, target.repo, branch, signal);
   if (signal.aborted) throw canopyCancelledError();
   return normalizeWorktreeStatus({
     repos: [repoResult],
@@ -220,6 +233,7 @@ export async function readWorktreePrStatus(
   });
 }
 
+/** `core.pullRequest.worktreeStatus.read` for the launching desktop's proven peer. */
 export function createCorePullRequestWorktreeStatusModule(
   host: WorktreePrStatusReadHost,
 ): RuntimeModule {

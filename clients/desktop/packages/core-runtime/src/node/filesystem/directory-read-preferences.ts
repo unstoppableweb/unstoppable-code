@@ -11,6 +11,7 @@ const DIRECTORY_LAST_GOOD_PREFERENCES_FILE_NAME = 'preferences.last-good.json';
 
 export interface DirectoryReadPreferences {
   readonly fileIndexing: FileIndexingPreferences;
+  /** Saved verbatim; Git selection owns trimming. */
   readonly gitExecutablePath: string;
 }
 
@@ -27,6 +28,10 @@ export interface DirectoryReadPreferenceSource {
 }
 
 export interface DirectoryReadPreferenceSourceOptions {
+  /**
+   * Trusted-host precondition: the host has already resolved this to the
+   * canonical data root. `isAbsolute` below only rejects obvious misuse.
+   */
   readonly canonicalDataRoot: string;
   readonly paths: {
     join(this: void, ...parts: string[]): string;
@@ -61,6 +66,11 @@ function createDefaultDirectoryReadPreferences(): DirectoryReadPreferences {
   };
 }
 
+/**
+ * The `preferences` record of a desktop preferences file, or null when the
+ * envelope is unusable (not JSON, an unreadable version, no `preferences`
+ * record). Fields inside are not checked; each reader normalizes its own.
+ */
 export function readDesktopPreferencesRecord(
   raw: string,
 ): Record<string, unknown> | null {
@@ -73,6 +83,10 @@ export function readDesktopPreferencesRecord(
   return readPreferencesEnvelopeRecord(parsed);
 }
 
+/**
+ * Mirrors desktop `normalizeParsedPreferencesFile`: the envelope decides the
+ * selected file; fields inside it only normalize, never fall through.
+ */
 function selectPreferencesEnvelope(
   raw: string,
 ): DirectoryReadPreferences | null {
@@ -88,6 +102,11 @@ function selectPreferencesEnvelope(
   };
 }
 
+/**
+ * Read-only projection of desktop preference read selection for directory
+ * policy. Desktop recovery (backup, restore and last-good writes) stays with
+ * the desktop single writer; this never creates, repairs or caches anything.
+ */
 export function createDirectoryReadPreferenceSource(
   options: DirectoryReadPreferenceSourceOptions,
 ): DirectoryReadPreferenceSource {
@@ -116,6 +135,7 @@ export function createDirectoryReadPreferenceSource(
     try {
       raw = await readText(absolutePath, signal);
     } catch (error) {
+      // Cancellation is not an unreadable file and must not select defaults.
       signal.throwIfAborted();
       if (isAbortError(error)) {
         throw error;
@@ -128,6 +148,8 @@ export function createDirectoryReadPreferenceSource(
 
   return {
     async read(signal): Promise<DirectoryReadPreferenceSnapshot> {
+      // Each await can resume after an abort that landed past readCandidate's
+      // own checks, so recheck before selecting, falling back or defaulting.
       const primary = await readCandidate(primaryPath, signal);
       signal.throwIfAborted();
       if (primary) {

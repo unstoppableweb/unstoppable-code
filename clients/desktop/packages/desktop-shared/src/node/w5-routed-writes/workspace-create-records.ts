@@ -7,10 +7,7 @@ import { readCoworkMigrationWorkspaceId } from '@canopy/core-runtime/node/worksp
 import { initialWorktreeCheckoutRootIn } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { rememberWorkspaceWorktreeCheckoutRoot } from '../lib/worktree-checkout-roots';
-import {
-  isReservedProjectId,
-  STANDALONE_CHAT_PROJECT_ID,
-} from '@canopy/protocol/chat-targets';
+import { isReservedProjectId } from '@canopy/protocol/chat-targets';
 import { realpath } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { W5CommitLogFileStore } from '@canopy/core-runtime/node/w5/commit-log-file-store';
@@ -151,6 +148,7 @@ export function requireKnownWorkspaceBindings(
     );
 }
 
+/** Unreadable projects reserve their identity and known roots, but cannot supply reusable bindings. */
 export async function readWorkspaceCreationSnapshot(
   store: Pick<W5FileStore, 'read'>,
 ): Promise<WorkspaceCreationSnapshot> {
@@ -271,6 +269,7 @@ async function resolveTrackedRoot(path: string): Promise<string | null> {
   }
 }
 
+/** Missing descendants still inherit their existing ancestors' symlink identity. */
 async function resolveOwnershipPath(value: string): Promise<string> {
   let path = resolve(value);
   const missing: string[] = [];
@@ -310,6 +309,7 @@ export async function resolveWorkspaceBindings(
     try {
       binding.remote = await workspaceRemote(binding.path);
     } catch (error) {
+      // A missing Git executable is not evidence that the checkout disappeared.
       if (
         !isRecord(error) ||
         (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') ||
@@ -332,6 +332,7 @@ export function matchingWorkspaceBinding(
   );
 }
 
+/** A checkout can be tracked by several workspaces; each owner must be clear. */
 export async function assertWorkspaceBindingAvailable(
   store: W5CommitLogFileStore,
   bindings: WorkspaceBinding[],
@@ -426,8 +427,8 @@ export async function allocateWorkspaceIdentity(
     workspaceRecordPaths(candidate);
     if (
       !busy.has(candidate.toLowerCase()) &&
+      // Bots' project IDs and the app's own scopes' are never a project's.
       !isReservedProjectId(candidate) &&
-      candidate !== STANDALONE_CHAT_PROJECT_ID &&
       (await readCoworkMigrationWorkspaceId(getCanopyDataDir(), candidate)) ===
         candidate &&
       !(await workspacePathExists(join(getWorkspacesRootDir(), candidate)))
@@ -455,8 +456,11 @@ function configFor(item: SidebarItem): WorkspaceConfigFile {
   };
 }
 
+// Independent CLI processes can each invalidate a publication; three attempts
+// cannot drain even four simultaneous creates. Provisioning never joins this retry.
 const WORKSPACE_PUBLICATION_ATTEMPTS = 16;
 
+/** Only this decision retries; prepared source/member repositories are immutable inputs. */
 export function publishRoutedWorkspace(options: {
   store: W5CommitLogFileStore;
   binding: W5CommitOptions;
@@ -471,6 +475,7 @@ export function publishRoutedWorkspace(options: {
     signal.throwIfAborted();
     const discovered = await readWorkspaceCreationSnapshot(store);
     if (options.imported) requireKnownWorkspaceBindings(discovered);
+    // Allocate child records afresh, but never reallocate the provisioned parent.
     const children: SidebarItem[] = [];
     const bindings = [...discovered.bindings];
     if (options.imported && item.type === 'multi-repo') {
@@ -579,6 +584,7 @@ export function publishRoutedWorkspace(options: {
             item.type === 'cowork',
           );
         }
+        // Re-read dependencies inside the fence; never publish stale child/reuse bindings.
         if (JSON.stringify(current.roots) !== JSON.stringify(discovered.roots))
           throw new W5FileWriteRefusedError(indexPath);
         if (item.type === 'multi-repo')
@@ -589,14 +595,16 @@ export function publishRoutedWorkspace(options: {
               member.repoPath,
             );
         const repo = repositories(store);
-        const addedItems = additions.map((added, offset): SidebarItem => ({
-          ...added,
-          order: current.entries.length + offset,
-          color:
-            PROJECT_COLORS[
-              (current.entries.length + offset) % PROJECT_COLORS.length
-            ] ?? PROJECT_COLORS[0],
-        }));
+        const addedItems = additions.map(
+          (added, offset): SidebarItem => ({
+            ...added,
+            order: current.entries.length + offset,
+            color:
+              PROJECT_COLORS[
+                (current.entries.length + offset) % PROJECT_COLORS.length
+              ] ?? PROJECT_COLORS[0],
+          }),
+        );
         for (const added of addedItems) {
           if (current.entries.some((entry) => entry.id === added.id))
             throw new Error(
@@ -608,6 +616,8 @@ export function publishRoutedWorkspace(options: {
               'The reserved project manifest is occupied or unreadable.',
             );
           const config = configFor(added);
+          // A new code project records where its checkouts live (macOS:
+          // `worktrees.noindex/`, which Spotlight does not index).
           const worktreeCheckoutRoot =
             added.type === 'cowork'
               ? undefined
@@ -638,14 +648,16 @@ export function publishRoutedWorkspace(options: {
           return {
             entries: [
               ...index.entries,
-              ...addedItems.map((added): WorkspaceIndexEntry => ({
-                id: added.id,
-                name: added.name,
-                type: added.type,
-                color: added.color,
-                collapsed: added.collapsed,
-                order: added.order,
-              })),
+              ...addedItems.map(
+                (added): WorkspaceIndexEntry => ({
+                  id: added.id,
+                  name: added.name,
+                  type: added.type,
+                  color: added.color,
+                  collapsed: added.collapsed,
+                  order: added.order,
+                }),
+              ),
             ],
             result: undefined,
           };
@@ -673,6 +685,7 @@ export function publishRoutedWorkspace(options: {
           identity !== item.id.toLowerCase() &&
           children.some((child) => child.id.toLowerCase() === identity)
         ) {
+          // Children have no Git effects; only their record allocation retries.
           conflictedChildren.add(identity);
           throw new W5FileWriteRefusedError(
             workspaceRecordPaths(identity).manifest,

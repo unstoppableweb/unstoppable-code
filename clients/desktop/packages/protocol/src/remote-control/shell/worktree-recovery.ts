@@ -10,10 +10,13 @@ export type WorktreeRecoveryCode = Extract<
 
 export interface WorktreeRecoveryRequest {
   intent: 'archive' | 'delete';
+  /** Null explicitly means the requesting client cannot attribute an incarnation. */
   expectedCreatedAt: string | null;
+  /** Exact operation, including UUID history; never a client-supplied path. */
   operationId?: string;
 }
 
+/** The retained-removal choice: unlocked removals are Delete, even with retention. */
 export function worktreeRemovalIntent(
   lockAfterArchive: boolean | undefined,
 ): WorktreeRecoveryRequest['intent'] {
@@ -23,6 +26,7 @@ export function worktreeRemovalIntent(
 export interface WorktreeRecoveryAsset {
   presence: 'unknown' | 'absent' | 'present' | 'partial';
   verification: 'unknown' | 'unverified' | 'verified';
+  /** Per-repository facts never imply that every repository was saved. */
   repositories?: {
     repoId: string;
     presence: 'unknown' | 'absent' | 'present';
@@ -41,6 +45,7 @@ export type WorktreeRecoveryAction =
         | 'future-capability';
     };
 
+/** Diagnosis is not execution admission; exact resolution rechecks retention and receipts. */
 export interface StrandedArchiveDiagnosis {
   operationId: string;
   revision: string;
@@ -80,6 +85,7 @@ export interface WorktreeRecoveryDescription {
     phase: string;
     state: 'pending' | 'failed' | 'between' | 'unknown';
   };
+  /** Structured admission check, never the persisted step.error or parsed prose. */
   check: string;
   retained: {
     checkout: WorktreeRecoveryAsset;
@@ -88,11 +94,13 @@ export interface WorktreeRecoveryDescription {
     committedArchive: WorktreeRecoveryAsset;
     chats: WorktreeRecoveryAsset;
   };
+  /** Explanatory only. Execution re-admits under the existing locks. */
   actions: {
     retry: WorktreeRecoveryAction;
     finishArchive: WorktreeRecoveryAction;
     discard: WorktreeRecoveryAction;
     keepWorktree: WorktreeRecoveryAction;
+    /** CAN-7014: moving the readable archive record aside. Absent from older hosts. */
     setAside?: WorktreeRecoveryAction;
   };
   destination:
@@ -156,6 +164,7 @@ export function worktreeRecoveryStoppingPoint(
   };
 }
 
+/** Shared plain stopping-point explanation, including for the narrower CLI. */
 export function formatWorktreeRecoveryReason(
   description: Pick<
     WorktreeRecoveryDescription,
@@ -212,6 +221,7 @@ function formatAdditionalRecoveryReason(
   }
 }
 
+/** Safe even when all secondary inspection fails. Unknown never means absent. */
 export function unavailableWorktreeRecovery(
   subject: WorktreeRecoveryDescription['subject'],
   request: WorktreeRecoveryRequest,
@@ -246,6 +256,7 @@ export function unavailableWorktreeRecovery(
   };
 }
 
+/** A current host's diagnosis chooses the exact resolver; execution re-admits it. */
 export function worktreeRecoveryResolutionAction(
   recovery: WorktreeRecoveryDescription,
 ): 'keep-worktree' | 'release' | 'finish' | null {
@@ -264,6 +275,7 @@ export function worktreeRecoveryResolutionAction(
   }
 }
 
+/** A recovery action the shared dialog offers as a button; "Check again" is not one. */
 export type WorktreeRecoveryOfferedAction =
   | 'keep-worktree'
   | 'release'
@@ -272,6 +284,10 @@ export type WorktreeRecoveryOfferedAction =
   | 'discard'
   | 'set-aside';
 
+/**
+ * CAN-7014: the one derivation of the recovery dialog's action buttons. Set
+ * aside is a fallback, offered only when nothing else is (decision q-26 1a).
+ */
 export function worktreeRecoveryOfferedActions(
   recovery: WorktreeRecoveryDescription,
   host: { readonly canResolve: boolean; readonly canSetAside: boolean },

@@ -1,6 +1,7 @@
 import { toAntigravityModelId } from '@canopy/protocol/models';
 import { THINKING_LEVELS, type ThinkingLevel } from '@canopy/protocol/thinking';
 
+/** Models advertised by the signed-in personal Google account. */
 export interface AntigravityModelEntry {
   id: string;
   rawModelId: string;
@@ -21,11 +22,15 @@ function record(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
+/** A select option's runtime-confirmed value and its declared choices. */
 interface AntigravitySelect {
   currentValue: string | undefined;
   values: string[];
 }
 
+// Strict by design for the pinned runtime's shape (rechecked on 1.5.14): flat
+// select options. ACP also allows grouped options; check this parser when the
+// runtime pin changes.
 function antigravitySelect(
   value: unknown,
   id: string,
@@ -56,6 +61,11 @@ function antigravitySelect(
   };
 }
 
+/**
+ * The live state the runtime reports after a configuration change. Thinking
+ * levels belong to the selected model: `undefined` means the model has no
+ * thinking control, which differs from a control that lacks a level.
+ */
 export interface AntigravityLiveConfig {
   model: string | undefined;
   thinkingLevels: ThinkingLevel[] | undefined;
@@ -80,6 +90,12 @@ export function antigravityLiveConfig(value: unknown): AntigravityLiveConfig {
   };
 }
 
+/**
+ * Lists the session's models. ACP is validated at the boundary; the browser
+ * never imports the SDK. `supportedThinkingLevels` is always empty here,
+ * which does not mean "no thinking control": levels come only from a
+ * per-model probe or `antigravityLiveConfig`.
+ */
 export function antigravityModelsFromConfig(
   value: unknown,
 ): AntigravityModelEntry[] {
@@ -101,6 +117,7 @@ export function antigravityModelsFromConfig(
     const option = record(candidate);
     if (typeof option.value !== 'string' || typeof option.name !== 'string')
       throw new Error('Google returned invalid model metadata.');
+    // This integration initially exposes Google models on personal subscriptions.
     if (!option.value.startsWith('gemini-')) continue;
     const id = toAntigravityModelId(option.value);
     const label = option.name.trim();
@@ -119,6 +136,9 @@ export function antigravityModelsFromConfig(
       id,
       rawModelId: option.value,
       label,
+      // Thinking levels are per model. The session's thought_level option
+      // describes only its current model, so callers fill this from a
+      // per-model probe (`antigravityLiveConfig`) rather than copying it.
       supportedThinkingLevels: [],
     });
   }

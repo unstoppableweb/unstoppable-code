@@ -21,7 +21,6 @@ import {
 import {
   parseLocator,
   UNSUPPORTED_PLAYWRIGHT_LOCATOR_MESSAGE,
-  type ParsedLocator,
 } from '@canopy/desktop-shared/browser/locator-grammar';
 import {
   BrowserReadTargetError,
@@ -34,10 +33,7 @@ import type {
   BrowserInputSnapshotResponse,
   BrowserInspectRequest,
   BrowserLocatorCandidate,
-  BrowserReadElementsRequest,
-  BrowserReadElementsResponse,
 } from '@canopy/execution-engine/types/browser';
-import { BROWSER_PAGE_READ_LIMITS } from '@canopy/execution-engine/types/browser';
 import {
   mapToAncestors,
   releaseActionTarget,
@@ -78,7 +74,7 @@ import {
   readCDPInteger,
   readCDPString,
 } from './cdp-decode';
-import { DomTracking } from './dom-tracking';
+import { DomTracking, type DomTrackingState } from './dom-tracking';
 import { ExecutionContexts } from './execution-contexts';
 import { bounded, HOST_WORLD_NAME, remoteValue } from './host-cdp';
 import {
@@ -95,23 +91,23 @@ import {
 import { evaluateLocator, isStaleLocatorError } from './locators';
 import type {
   BrowserPageModel,
+  ControlHistory,
   PageModelCacheKey,
   PageModelDeps,
   PageModelFrame,
   PageModelStyleRead,
+  TrackerMemory,
+  TrackerScope,
 } from './model-types';
 import {
   MAX_ENRICHMENT_SECRET_CONTROLS,
   projectInputSnapshot,
   projectInspect,
 } from './projections';
-import {
-  projectReadElements,
-  type ReadElementsFieldMatches,
-} from './read-elements';
-import { PageTrackers } from './tracker-host';
+import { PageTrackers, type TrackerStatus } from './tracker-host';
 import { TRACKER_WORLD_NAME } from './trackers';
 
+/** Worlds the host owns; the preload's bridges are never looked up there. */
 const HOST_WORLDS = [TRACKER_WORLD_NAME, HOST_WORLD_NAME];
 
 type InspectionEnrichment = Awaited<
@@ -123,6 +119,7 @@ export type PageModelBuildOptions = {
   listeners?: boolean;
 };
 
+/** Host-only adapter between BrowserService's CDP sessions and the model. */
 export class PageModelHost {
   public readonly registry = new FrameRegistry();
   private readonly cache: PageModelCache;
@@ -141,11 +138,13 @@ export class PageModelHost {
 
   public constructor(
     private readonly deps: Pick<PageModelDeps, 'send' | 'now'>,
+    options: { trackingIdleMs?: number } = {},
   ) {
     this.cache = new PageModelCache(deps.now);
     this.trackers = new PageTrackers(
       {
         send: deps.send,
+        // The top document's main-world tracker is the preload's (E4).
         isTopDocument: (frameId, sessionId): boolean => {
           const frame = this.registry.getFrame(frameId);
           return (
@@ -163,26 +162,50 @@ export class PageModelHost {
       send: deps.send,
       sessions: (): string[] => this.sessions(),
       onReleased: (): void => {
+        // Frontend node ids die with releases and establishment re-pushes.
         this.revision.domEventRevision += 1;
         this.invalidate();
       },
+      ...(options.trackingIdleMs === undefined
+        ? {}
+        : { idleMs: options.trackingIdleMs }),
     });
   }
 
+  /** The root session and every attached child session. */
   private sessions(): string[] {
     return Array.from(
       new Set(['', ...this.registry.frames().map((frame) => frame.sessionId)]),
     );
   }
 
+  /** Whether any session may be streaming DOM events (D11), not establishment. */
+  public get trackingState(): DomTrackingState {
+    return this.tracking.state;
+  }
+
+  public get trackingIdleMs(): number {
+    return this.tracking.idleMs;
+  }
+
+  /**
+   * Marks agent activity (an action) so tracking is not released while it
+   * runs; call the returned function when it ends.
+   */
   public beginActivity(): () => void {
     return this.tracking.begin();
   }
 
+  /** Makes DOM events flow before an action's effect baseline (D11). */
   public establishTracking(): Promise<void> {
     return this.tracking.establish();
   }
 
+  /**
+   * Runs a target API as an activity, after any release in progress
+   * (review R2 question 6): its commands never overlap the DOM domain's
+   * disable and re-enable, and no release starts while it runs.
+   */
   private async whenSettled<T>(work: () => Promise<T>): Promise<T> {
     const end = this.tracking.begin();
     try {
@@ -194,8 +217,42 @@ export class PageModelHost {
     }
   }
 
+  /**
+   * Registers the document-start trackers on a session. Call when a session
+   * attaches and after every `Page.enable` on it: `Page.disable` drops
+   * registered scripts. Documents created before it stay unknown (D4).
+   */
   public installTrackers(sessionId: string): Promise<boolean> {
     return this.trackers.install(sessionId);
+  }
+
+  /** Whether the frame's current document is confirmed to be tracked. */
+  public trackerStatus(frameId: string, sessionId: string): TrackerStatus {
+    return this.trackers.status(frameId, sessionId);
+  }
+
+  /** The host's own resolver key (child documents; diagnostics). */
+  public get trackerKey(): string {
+    return this.trackers.key;
+  }
+
+  /** Whether a tracker of a frame remembers any password (diagnostics). */
+  public trackerSummary(
+    frameId: string,
+    sessionId: string,
+    scope: TrackerScope,
+  ): Promise<TrackerMemory> {
+    return this.trackers.summary(frameId, sessionId, scope);
+  }
+
+  /** Tracker answers for one frame, or undefined on a failed ask (diagnostics). */
+  public trackerHistory(
+    frameId: string,
+    sessionId: string,
+    scope: TrackerScope,
+    backendNodeIds: number[],
+  ): Promise<ControlHistory[] | undefined> {
+    return this.trackers.history(frameId, sessionId, scope, backendNodeIds);
   }
 
   public get key(): PageModelCacheKey {
@@ -233,6 +290,10 @@ export class PageModelHost {
     this.trustedHistoryFrames.clear();
   }
 
+  /**
+   * Whether the top-level frame's committed document is known. Same-process
+   * child frames share the root session, so their presence proves nothing.
+   */
   public hasNavigatedRoot(): boolean {
     return this.registry
       .frames()
@@ -244,6 +305,7 @@ export class PageModelHost {
       );
   }
 
+  /** The frame of a session's execution context, while that context lives. */
   public contextFrame(
     sessionId: string,
     contextId: number,
@@ -251,7 +313,10 @@ export class PageModelHost {
     return this.contexts.get(sessionId, contextId)?.frameId;
   }
 
+  /** Called before BrowserService's child-session early return, even for root ''. */
   public noteEvent(method: string, params: unknown, sessionId = ''): void {
+    // The cache compares this revision when a build completes, so a DOM
+    // event needs no invalidation of its own.
     if (method.startsWith('DOM.')) this.revision.domEventRevision += 1;
     if (method === 'DOM.documentUpdated')
       this.tracking.stopStreaming(sessionId);
@@ -305,6 +370,7 @@ export class PageModelHost {
     }
   }
 
+  /** Fill the Page.enable initial-commit gap without inventing frame identity. */
   public async discoverFrames(sessionId = ''): Promise<void> {
     const response = await bounded(
       this.deps.send('Page.getFrameTree', {}, sessionId),
@@ -332,10 +398,12 @@ export class PageModelHost {
     }
   }
 
+  /** Isolated worlds that can hold the preload's bridges. */
   private contextIds(frameId: string, sessionId: string): number[] {
     return this.contexts.isolated(frameId, sessionId, HOST_WORLDS);
   }
 
+  /** The frame's main-world context in its session; the newest if several. */
   public mainWorldContextId(
     frameId: string,
     sessionId: string,
@@ -351,6 +419,38 @@ export class PageModelHost {
     }
   }
 
+  public async isPasswordEverSeen(
+    frameId: string,
+    sessionId: string,
+    backendNodeIds: number[],
+    purpose: 'scope' | 'remembered' = 'scope',
+  ): Promise<boolean[]> {
+    const group = `canopy-page-model-${randomUUID()}`;
+    const sessions = new Set([sessionId]);
+    try {
+      return await this.passwordHistory(
+        frameId,
+        sessionId,
+        backendNodeIds,
+        group,
+        sessions,
+        purpose,
+      );
+    } finally {
+      this.release(group, sessions);
+    }
+  }
+
+  /** Whether the preload's history answered for the frame's last build. */
+  public historyTrusted(frameId: string): boolean {
+    return this.trustedHistoryFrames.has(frameId);
+  }
+
+  /**
+   * The preload's password history. Only an ask about its own scope
+   * decides inspect trust; a `remembered` ask (inputs now in shadow roots)
+   * leaves it as it is.
+   */
   private async passwordHistory(
     frameId: string,
     sessionId: string,
@@ -364,6 +464,8 @@ export class PageModelHost {
     const secret = ids.map(() => true);
     if (ids.length === 0) return [];
     sessions.add(sessionId);
+    // The deadline covers context selection, all resolveNode calls and the bridge.
+    // Late CDP resolutions trigger another release so timeout cannot leak handles.
     let expired = false;
     const operation = (async (): Promise<boolean[]> => {
       for (const contextId of this.contextIds(frameId, sessionId)) {
@@ -413,7 +515,9 @@ export class PageModelHost {
           }
           if (!expired && decidesTrust) this.trustedHistoryFrames.add(frameId);
           return result;
-        } catch {}
+        } catch {
+          /* Only the preload world owns the private resolver. */
+        }
       }
       return secret;
     })();
@@ -429,6 +533,12 @@ export class PageModelHost {
     }
   }
 
+  /**
+   * The preload's inspection of the exact element. `secretControls` are the
+   * controls the model classified as secret in its subtree; the bridge keeps
+   * them redacted. If any of them cannot be resolved in the target's
+   * context, there is no enrichment.
+   */
   public async enrich(
     identity: NodeIdentity,
     secretControls: NodeIdentity[] = [],
@@ -476,6 +586,7 @@ export class PageModelHost {
               control.backendNodeId,
               executionContextId,
             );
+            // A secret control without a handle could reach the markup.
             if (!handle) throw new Error('Unresolved secret control.');
             secretHandles.push(handle);
           }
@@ -492,7 +603,9 @@ export class PageModelHost {
           );
           const value = decodeEnrichment(remoteValue(response));
           if (value) return value;
-        } catch {}
+        } catch {
+          /* Redaction-safe host description is always available. */
+        }
       }
       return null;
     })();
@@ -529,6 +642,12 @@ export class PageModelHost {
     }
   }
 
+  /**
+   * Reads computed `display`/`visibility` for elements without a layout box:
+   * one `Runtime.callFunctionOn` per at most 200 elements in an isolated
+   * world of that frame (the preload's, else a page-model world created for
+   * the frame). Resolves undefined when no isolated context works.
+   */
   public async readStyles(
     frameId: string,
     sessionId: string,
@@ -537,6 +656,8 @@ export class PageModelHost {
     sessions: Set<string>,
   ): Promise<Array<PageModelStyleRead | undefined> | undefined> {
     sessions.add(sessionId);
+    // Any isolated world can read styles; the tracker's exists in every
+    // frame it ran in, which saves creating one.
     let contextIds = this.contexts.isolated(frameId, sessionId);
     if (contextIds.length === 0) {
       const created = await this.deps
@@ -603,7 +724,9 @@ export class PageModelHost {
           }
         }
         return results;
-      } catch {}
+      } catch {
+        /* Try the frame's next isolated context. */
+      }
     }
     return undefined;
   }
@@ -611,6 +734,8 @@ export class PageModelHost {
   private modelDeps(group: string, sessions: Set<string>): PageModelDeps {
     return {
       ...this.deps,
+      // Capture attempts can start mutation reporting even if snapshots fail.
+      // Mark before sending: success and model membership prove neither fact.
       send: (method, params, sessionId = ''): Promise<unknown> => {
         if (method === 'DOM.getDocument' && params.pierce === true)
           this.tracking.noteStreaming(sessionId);
@@ -685,6 +810,11 @@ export class PageModelHost {
     return { model, cached, durationMs: this.deps.now() - started };
   }
 
+  /**
+   * Rebuilds once when a model went stale between build and use. The stale
+   * model is dropped from the cache and its replacement is cached, so later
+   * calls do not hit the same stale model.
+   */
   private async withFreshModel<T>(
     use: (model: BrowserPageModel) => Promise<T>,
   ): Promise<T> {
@@ -709,6 +839,13 @@ export class PageModelHost {
     };
   }
 
+  /**
+   * Resolves an action target once, before actionability (D7): to its
+   * identity and a retained main-world object in its own session. Locators
+   * run on the model (rebuilt once if its node ids went stale); refs,
+   * coordinates and the focused element need no model. The caller releases
+   * a found target with `releaseActionTarget`.
+   */
   public resolveActionTarget(
     request: ActionTargetRequest,
   ): Promise<ActionTargetResolution> {
@@ -735,6 +872,7 @@ export class PageModelHost {
     });
   }
 
+  /** Resolves a retained action target in its frame's isolated host world. */
   public hostActionTarget(
     target: ResolvedActionTarget,
   ): Promise<ResolvedActionTarget | undefined> {
@@ -748,6 +886,10 @@ export class PageModelHost {
     });
   }
 
+  /**
+   * Reads only the cached/model secrecy markers, never a live page value.
+   * Unknown targets fail closed so post-action readback is redacted.
+   */
   public async isActionTargetSecret(
     target: ResolvedActionTarget,
   ): Promise<boolean> {
@@ -755,6 +897,7 @@ export class PageModelHost {
     return isModelActionTargetSecret(model, target);
   }
 
+  /** Safe executable locator, including a proven iframe chain; closed roots are not replayable. */
   public async recordingLocator(
     target: ResolvedActionTarget,
   ): Promise<string | undefined> {
@@ -770,6 +913,10 @@ export class PageModelHost {
     return locatorCandidatesFor(model, node, { first: true })[0]?.playwright;
   }
 
+  /**
+   * Top-left of the bounds of the element's border box, in top-level
+   * coordinates: where Playwright's `boundingBox()` puts the element.
+   */
   public async boxOrigin(
     target: ResolvedActionTarget,
   ): Promise<{ x: number; y: number } | undefined> {
@@ -828,6 +975,7 @@ export class PageModelHost {
     );
   }
 
+  /** Where the matched words are inside their text node; see textMatchRect. */
   public textMatchRect(
     target: ResolvedActionTarget,
     text: string,
@@ -835,6 +983,7 @@ export class PageModelHost {
     return textMatchRect(this.targetDeps, target, text);
   }
 
+  /** Whether the matched words are in view now; see textMatchShown. */
   public textMatchShown(
     target: ResolvedActionTarget,
     text: string,
@@ -855,6 +1004,8 @@ export class PageModelHost {
       point,
     );
     if (!hit || hit.frameId !== target.identity.frameId) return undefined;
+    // A cross-site frame is its owner element here, inside the container:
+    // the owner walk would pass, and Chromium would wheel the frame.
     if (
       await showsChildDocument(
         this.targetDeps,
@@ -874,6 +1025,7 @@ export class PageModelHost {
       : undefined;
   }
 
+  /** Fresh affine transform above OOPIF boundaries; same-session points stay unchanged. */
   public async topPoint(
     target: Pick<ResolvedActionTarget, 'identity'>,
     point: { x: number; y: number },
@@ -901,6 +1053,11 @@ export class PageModelHost {
     return this.whenSettled(() => releaseActionTarget(this.targetDeps, target));
   }
 
+  /**
+   * The target's `BrowserActionTargetState`, read from its retained node
+   * after the action; names and refs come from the current model (cached
+   * or rebuilt). Undefined when the node left its document.
+   */
   public describeActionTarget(
     target: ResolvedActionTarget,
     options: { secret?: boolean } = {},
@@ -927,6 +1084,7 @@ export class PageModelHost {
     );
   }
 
+  /** The target-session point in each ancestor session above it (D9). */
   public mapToAncestors(
     target: Pick<ResolvedActionTarget, 'identity'>,
     point: { x: number; y: number },
@@ -936,6 +1094,11 @@ export class PageModelHost {
     );
   }
 
+  /**
+   * How the target's document maps to its session's coordinates: identity
+   * at a session top, the owner's content box for a same-process frame;
+   * undefined when the frame is gone or its owner unreadable or transformed.
+   */
   public documentMapping(
     target: Pick<ResolvedActionTarget, 'identity'>,
   ): Promise<DocumentMapping | undefined> {
@@ -944,6 +1107,12 @@ export class PageModelHost {
     );
   }
 
+  /**
+   * Whether the target's frame still shows the document the target was
+   * resolved in (same session, frame and loader). Input by coordinates or
+   * keys goes to whatever document the frame shows, so actions check this
+   * before arming, after, and before every input event (review R2).
+   */
   public isTargetDocumentCurrent(
     target: Pick<ResolvedActionTarget, 'identity'>,
   ): boolean {
@@ -955,6 +1124,10 @@ export class PageModelHost {
     );
   }
 
+  /**
+   * Records trusted input in the target's document (its host world), for
+   * delivery confirmation of targets the main frame's preload cannot see.
+   */
   public armInputRecorder(
     target: Pick<ResolvedActionTarget, 'identity'>,
   ): Promise<InputRecorder | undefined> {
@@ -963,6 +1136,7 @@ export class PageModelHost {
     );
   }
 
+  /** The D9 hit test in every document above the target's own. */
   public outerHitTest(
     target: Pick<ResolvedActionTarget, 'identity'>,
     point: { x: number; y: number },
@@ -972,6 +1146,13 @@ export class PageModelHost {
     );
   }
 
+  /**
+   * The deleted preload `wait-for-probe`, on the model: matches and visible
+   * matches of a locator or text in every frame, and the top document's
+   * `readyState`. Without a locator or text it reads only `readyState`, so
+   * load-state waits build no model. Invalid or unsupported locators throw
+   * an error whose message names them.
+   */
   public waitProbe(request: WaitProbeRequest): Promise<{
     matchCount: number;
     visibleCount: number;
@@ -989,6 +1170,7 @@ export class PageModelHost {
     });
   }
 
+  /** The frames a `frame` field selects, or a `frame_unavailable` error. */
   private async frameScope(
     model: BrowserPageModel,
     frame: string | undefined,
@@ -999,6 +1181,10 @@ export class PageModelHost {
     return frames;
   }
 
+  /**
+   * `input_snapshot` on the model; `frame` keeps only that frame's rows and
+   * rejects with a `frame_unavailable` read failure when it selects none.
+   */
   public async snapshot(
     request: BrowserInputSnapshotRequest,
     page: () => Promise<BrowserPageModel['page']>,
@@ -1024,6 +1210,7 @@ export class PageModelHost {
     );
   }
 
+  /** `inspect` on the model; `frame` narrows a locator as in actions. */
   public async inspect(
     request: BrowserInspectRequest,
     page: () => Promise<BrowserPageModel['page']>,
@@ -1036,67 +1223,11 @@ export class PageModelHost {
     );
   }
 
-  public async readElements(
-    request: BrowserReadElementsRequest,
-    page: () => Promise<BrowserPageModel['page']>,
-    options: { frame?: string } = {},
-  ): Promise<BrowserReadElementsResponse> {
-    return typedRead(() =>
-      this.withFreshModel(async (model) => {
-        const frames = await this.frameScope(model, options.frame);
-        model.page = await page();
-        const scope = frames === undefined ? undefined : { frames };
-        const parse = (locator: string): ParsedLocator => {
-          const parsed = parseLocator(locator);
-          if (parsed.kind === 'invalid')
-            throw readFailure('invalid_locator', parsed.message);
-          return parsed;
-        };
-        const itemLocator = parse(request.locator);
-        const fieldLocators = Object.entries(request.fields ?? {}).map(
-          ([name, field]) => ({ name, field, parsed: parse(field.locator) }),
-        );
-        const matches = await evaluateLocator(
-          model,
-          this.deps,
-          itemLocator,
-          scope,
-        );
-        const fields: ReadElementsFieldMatches[] = [];
-        for (const { name, field, parsed } of fieldLocators) {
-          fields.push({
-            name,
-            attributes: field.attributes ?? [],
-            matches:
-              matches.length === 0
-                ? []
-                : await evaluateLocator(model, this.deps, parsed, scope),
-          });
-        }
-        const offset = request.offset ?? 0;
-        const limit = request.limit ?? BROWSER_PAGE_READ_LIMITS.defaultItems;
-        const projection = projectReadElements(
-          model,
-          { offset, limit, attributes: request.attributes ?? [] },
-          matches,
-          fields,
-        );
-        return {
-          browserId: model.page.browserId,
-          ...(model.page.runtimeGeneration === undefined
-            ? {}
-            : { runtimeGeneration: model.page.runtimeGeneration }),
-          url: model.page.url,
-          title: model.page.title,
-          capturedAt: model.capturedAt,
-          offset,
-          limit,
-          ...projection,
-        };
-      }),
-    );
-  }
-
+  /**
+   * The element at a top-level point (as for a coordinate action), through
+   * same-process frames, shadow roots and out-of-process frames. Only its
+   * identity is kept; the object resolution retained is released.
+   */
   private async identityAtPoint(
     x: number,
     y: number,
@@ -1114,6 +1245,7 @@ export class PageModelHost {
       case 'target_stale':
         throw readFailure('target_stale');
       case 'target_ambiguous':
+        // A point names one element; kept for the union's sake.
         throw new BrowserReadTargetError(
           'target_ambiguous',
           resolution.message,
@@ -1167,6 +1299,8 @@ export class PageModelHost {
     if (!identity) throw readFailure('target_not_found');
     await this.assertLive(identity);
     const inspected = await projectInspect(model, identity, {
+      // The isolated bridge is redaction-safe when password history is known.
+      // Missing/timeout history must not reintroduce values via enriched markup.
       allowSensitiveEnrichment: this.trustedHistoryFrames.has(identity.frameId),
       enrich: (target, secretControls) => this.enrich(target, secretControls),
     });
@@ -1175,6 +1309,7 @@ export class PageModelHost {
   }
 }
 
+/** Agent-facing messages of read failures (docs/ux-writing.md). */
 const READ_FAILURE_MESSAGES: Record<
   Exclude<BrowserReadTargetCode, 'target_ambiguous' | 'invalid_locator'>,
   string
@@ -1187,6 +1322,7 @@ const READ_FAILURE_MESSAGES: Record<
     'No element matches the target. Run browser.input_snapshot for current references.',
 };
 
+/** A point whose element is in a frame the model cannot map or read. */
 const POINT_FRAME_UNAVAILABLE_MESSAGE =
   "The element at that point is in a frame that can't be read. Run browser.input_snapshot for current references.";
 
@@ -1203,6 +1339,10 @@ function readFailure(
   );
 }
 
+/**
+ * A read whose model went stale twice in a row, or whose frame detached
+ * while it ran, fails as a stale target, like any other read failure.
+ */
 async function typedRead<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read();

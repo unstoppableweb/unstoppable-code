@@ -1,29 +1,20 @@
 'use client';
 
-import { Button, ControlButton, type ButtonInk } from '../../primitives/Button';
+import { ControlButton } from '../../primitives/Button';
 import {
   forwardRef,
   type ButtonHTMLAttributes,
   type JSX,
   type ReactNode,
 } from 'react';
+import type { ComposerIconButtonTone } from '../../primitives/control-button-shared';
+export type { ComposerIconButtonTone } from '../../primitives/control-button-shared';
 
-export type ComposerIconButtonTone =
-  | 'default'
-  | 'strong'
-  | 'pending'
-  | 'warning'
-  | 'destructive';
-
-const TONE_INKS: Record<
-  Exclude<ComposerIconButtonTone, 'destructive'>,
-  ButtonInk
-> = {
-  default: 'default',
-  strong: 'primary',
-  pending: 'static',
-  warning: 'warning',
-};
+/**
+ * The pressed state of a tone: the wash stays on and the ink at full
+ * strength. The + menu holding an attention item is an active `warning`; the
+ * microphone listening is an active `destructive`.
+ */
 
 interface ComposerIconButtonProps extends Omit<
   ButtonHTMLAttributes<HTMLButtonElement>,
@@ -31,70 +22,51 @@ interface ComposerIconButtonProps extends Omit<
 > {
   constrainLabel?: boolean;
   children: ReactNode;
+  /** Uses the 32px circular geometry from the Home composer toolbar. */
+  capsule?: boolean;
+  /**
+   * Gives room for a primary icon and a trailing disclosure icon, with 2px
+   * between them.
+   */
   wide?: boolean;
+  /**
+   * A labeled capsule: intrinsic width above the wide minimum, the 12px label
+   * type, and 4px between icon, label, and disclosure.
+   */
   autoWidth?: boolean;
   tone?: ComposerIconButtonTone;
   active?: boolean;
 }
 
+/** Canonical icon-only action used by composer-adjacent controls. */
 export const ComposerIconButton = forwardRef<
   HTMLButtonElement,
   ComposerIconButtonProps
 >(function ComposerIconButton(
   {
     children,
+    capsule = false,
     wide = false,
     autoWidth = false,
     tone = 'default',
     active = false,
+    type = 'button',
     constrainLabel = false,
-    'aria-label': ariaLabel,
     ...props
   },
   ref,
 ): JSX.Element {
-  if (wide || autoWidth) {
-    return (
-      <ControlButton
-        ref={ref}
-        aria-label={ariaLabel}
-        data-composer-icon-button="true"
-        presentation="composer-toolbar-chip"
-        appearance={{
-          variant: 'capsule',
-          tight: wide,
-          active,
-          activeTone: tone === 'warning' ? 'warning' : 'accent',
-          ink:
-            tone === 'strong'
-              ? 'primary'
-              : tone === 'warning'
-                ? 'warning'
-                : 'secondary',
-        }}
-        className={constrainLabel ? 'max-w-48' : undefined}
-        {...props}
-      >
-        {children}
-      </ControlButton>
-    );
-  }
   return (
-    <Button
+    <ControlButton
       ref={ref}
-      size="md"
-      iconOnly
-      {...(tone === 'destructive'
-        ? { variant: 'ghost-destructive' }
-        : { variant: 'ghost', ink: TONE_INKS[tone] })}
-      on={active}
-      aria-label={ariaLabel ?? ''}
+      type={type}
       data-composer-icon-button="true"
-      touchArea="grown-with-icon"
+      presentation="composer-icon"
+      appearance={{ tone, active, capsule, wide, autoWidth, constrainLabel }}
       {...props}
     >
       {children}
-    </Button>
+    </ControlButton>
   );
 });
 

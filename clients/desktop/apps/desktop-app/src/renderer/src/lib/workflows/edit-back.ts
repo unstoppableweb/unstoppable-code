@@ -6,11 +6,13 @@ import type {
 } from '@/stores/navigationStore';
 import type { WorkflowEditTarget } from './edit-target';
 
+/** Where the edit shell's Back goes from one target. */
 export type WorkflowEditBackResolution =
   | { kind: 'edit'; target: WorkflowEditTarget }
   | { kind: 'library' }
   | { kind: 'plugins'; intent: PluginsNavigationIntent };
 
+/** The pipeline a "Similar pipelines" recommendation was opened from. */
 function pipelineTargetFromReturn(
   origin: PipelineReturnTarget,
 ): WorkflowEditTarget {
@@ -38,6 +40,14 @@ function pipelineTargetFromReturn(
   };
 }
 
+/**
+ * Resolves Back for the shell (CAN-4072), one level at a time. An explicit
+ * `returnTo` wins. A pipeline then falls back to the cross-page origins the
+ * pipeline editor's Back restored before the shell (CAN-2382): the source
+ * pipeline with its own origin, the capability detail with its stack, a
+ * single capability detail, or Customize search. Everything else returns
+ * to the Library.
+ */
 export function resolveWorkflowEditBack(
   target: WorkflowEditTarget,
 ): WorkflowEditBackResolution {
@@ -86,6 +96,7 @@ export function resolveWorkflowEditBack(
   return { kind: 'library' };
 }
 
+/** Short label for the shell's Back, naming where it goes. */
 export function workflowEditBackLabel(target: WorkflowEditTarget): string {
   const back = resolveWorkflowEditBack(target);
   switch (back.kind) {

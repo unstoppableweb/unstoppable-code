@@ -12,28 +12,62 @@ import {
   SplitView as SplitViewEngine,
 } from '../../panels/splitview';
 
+/**
+ * Orientation of the pane axis:
+ * - `'vertical'`   — panes are stacked top-to-bottom (sashes are horizontal).
+ * - `'horizontal'` — panes sit side by side (sashes are vertical).
+ */
 export type SplitViewOrientation = 'horizontal' | 'vertical';
 
 export type SplitViewPanePriority = 'normal' | 'low' | 'high';
 
+/**
+ * Descriptor for a single pane hosted by {@link SplitView}.
+ */
 export interface SplitViewPane {
+  /** Stable identity for diffing. Panes are added/removed/matched by id. */
   id: string;
+  /** React content rendered into the pane container via a portal. */
   content: ReactNode;
+  /** Minimum size along the split axis, in pixels. @defaultValue `0` */
   minSize?: number;
+  /**
+   * Maximum size along the split axis, in pixels.
+   * @defaultValue `Number.POSITIVE_INFINITY`
+   */
   maxSize?: number;
+  /** Whether the pane snaps closed at its minimum size. */
   snap?: boolean;
+  /** Layout priority used when the split view itself is resized. */
   priority?: SplitViewPanePriority;
+  /**
+   * Controlled size in pixels. Applied when the pane is added and again
+   * whenever the prop value changes. Live sash drags do not write this back;
+   * commit the sizes reported by `onResizeEnd` to keep it in sync.
+   */
   size?: number;
 }
 
 export interface SplitViewProps {
   orientation: SplitViewOrientation;
   panes: SplitViewPane[];
+  /**
+   * Resize panes proportionally when the split view itself resizes.
+   * @defaultValue `true`
+   */
   proportionalLayout?: boolean;
+  /** CSS color for the separator border between panes. */
   separatorBorder?: string;
+  /** Fired when the user starts dragging a sash. */
   onResizeStart?: () => void;
+  /** Fired with live pane sizes (keyed by pane id) during a sash drag. */
   onResize?: (sizes: Record<string, number>) => void;
+  /**
+   * Fired with committed pane sizes (keyed by pane id) when a drag ends, a
+   * keyboard resize is applied, or a sash reset redistributes the panes.
+   */
   onResizeEnd?: (sizes: Record<string, number>) => void;
+  /** Accessible label applied to every sash. @defaultValue `'Resize panes'` */
   sashAriaLabel?: string;
   className?: string;
 }
@@ -55,6 +89,12 @@ function toLayoutPriority(
   }
 }
 
+/**
+ * IView adapter around a React-owned pane container element. The element is
+ * created once per pane id and keeps its identity for the lifetime of the
+ * component, so pane content rendered into it via `createPortal` never
+ * remounts when sizes change or when sibling panes are added/removed.
+ */
 class PaneView implements IView {
   readonly element: HTMLElement;
 
@@ -90,8 +130,12 @@ class PaneView implements IView {
     return this._priority;
   }
 
-  layout(): void {}
+  layout(): void {
+    // The engine sizes the wrapper container imperatively; the pane element
+    // fills it via width/height 100%, so nothing to do here.
+  }
 
+  /** Applies changed constraints and notifies the engine so it relayouts. */
   updateFrom(pane: SplitViewPane): void {
     const minimumSize = pane.minSize ?? 0;
     const maximumSize = pane.maxSize ?? Number.POSITIVE_INFINITY;
@@ -142,6 +186,14 @@ interface LatestCallbacks {
   onResizeEnd?: (sizes: Record<string, number>) => void;
 }
 
+/**
+ * Controlled React wrapper around the imperative panels SplitView engine.
+ *
+ * The engine owns all drag-time geometry: live sash drags write styles
+ * imperatively and never pass through React state. React owns pane content
+ * only, rendered through portals into stable per-pane container elements so
+ * pane subtrees never remount across relayouts or sibling add/remove.
+ */
 export function SplitView({
   orientation,
   panes,
@@ -187,6 +239,10 @@ export function SplitView({
       return existing;
     }
 
+    // Opener-realm rule (doc 13): pane containers are created via the
+    // component realm's global `document` — even when they are later adopted
+    // into another window's DOM — so `instanceof HTMLElement` checks keep
+    // resolving against this realm.
     const element = document.createElement('div');
     element.classList.add('canopy-split-view-pane');
     element.style.width = '100%';
@@ -234,6 +290,9 @@ export function SplitView({
 
       const element = record.element;
       element.setAttribute('role', 'separator');
+      // aria-orientation describes the separator line itself: a horizontal
+      // line between stacked panes, a vertical line between side-by-side
+      // panes.
       element.setAttribute(
         'aria-orientation',
         stacked ? 'horizontal' : 'vertical',
@@ -303,6 +362,13 @@ export function SplitView({
     callbacksRef.current.onResizeEnd?.(collectSizes());
   };
 
+  /**
+   * Reconciles the engine's sash instances with locally tracked records.
+   * The engine owns the sash DOM, so ARIA decoration, keyboard handling, and
+   * live drag subscriptions are attached here after each add/remove. Called
+   * after every single engine mutation so element pairing stays unambiguous
+   * (each addView creates at most one new sash, appended last).
+   */
   const syncSashRecords = (): void => {
     const engine = engineRef.current;
 
@@ -358,6 +424,9 @@ export function SplitView({
           callbacksRef.current.onResizeStart?.();
         }),
       );
+      // The engine's own drag handler is subscribed first, so sizes are
+      // already updated when this listener reads them. Live drags stay out
+      // of React state entirely.
       disposables.add(
         sash.onDidChange(() => {
           updateSashAria();
@@ -487,6 +556,8 @@ export function SplitView({
         engine.el.remove();
       }),
     );
+    // Commit discipline: the engine fires onDidSashChange exactly once when a
+    // drag ends; live per-frame changes go through each sash's onDidChange.
     store.add(
       engine.onDidSashChange(() => {
         updateSashAria();
@@ -501,6 +572,9 @@ export function SplitView({
       }),
     );
 
+    // Construct the observer from the host element's own realm (window
+    // registry) so measurement works when the split view renders inside an
+    // auxiliary window (doc 05 §7.8).
     const hostWindow = getWindow(host);
 
     if (typeof hostWindow.ResizeObserver !== 'undefined') {
@@ -547,6 +621,7 @@ export function SplitView({
     const desired = latestPropsRef.current.panes;
     const desiredIds = new Set(desired.map((pane) => pane.id));
 
+    // 1. Remove panes whose id is gone (reverse order keeps indexes valid).
     for (let index = mounted.length - 1; index >= 0; index--) {
       const id = mounted[index];
 
@@ -566,6 +641,7 @@ export function SplitView({
       syncSashRecords();
     }
 
+    // 2. Add new panes / reorder existing ones by id.
     for (let target = 0; target < desired.length; target++) {
       const pane = desired[target];
       const currentIndex = mounted.indexOf(pane.id);
@@ -575,6 +651,8 @@ export function SplitView({
       }
 
       if (currentIndex >= 0) {
+        // Reorder: remove and re-add at the target index, preserving size.
+        // The pane container element is stable, so React content survives.
         const size = engine.getViewSize(currentIndex);
         engine.removeView(currentIndex);
         mounted.splice(currentIndex, 1);
@@ -601,6 +679,7 @@ export function SplitView({
       }
     }
 
+    // 3. Push constraint changes and controlled size changes.
     for (let index = 0; index < desired.length; index++) {
       const pane = desired[index];
       paneViewsRef.current.get(pane.id)?.updateFrom(pane);
@@ -617,6 +696,9 @@ export function SplitView({
     }
   };
 
+  // Runs after every render: creates/recreates the engine when construction
+  // options change, then diffs the panes prop into engine mutations. Live
+  // drags never re-enter React, so this only does work when props change.
   useLayoutEffect(() => {
     ensureEngine();
     syncPanes();
@@ -637,6 +719,11 @@ export function SplitView({
     };
   }, []);
 
+  // The no-remount rule: each pane's React content is rendered through a
+  // portal into a stable per-id container element that the engine adopts
+  // into its own `.split-view-view` wrapper. Because the portal target node
+  // never changes identity, pane subtrees keep DOM/state across relayouts,
+  // reorders, and sibling add/remove.
   const paneContent =
     typeof document === 'undefined'
       ? null

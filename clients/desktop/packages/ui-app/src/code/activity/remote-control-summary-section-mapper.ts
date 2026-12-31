@@ -1,6 +1,9 @@
 import type { RemoteControlWorktreeSummaryEntity } from '@canopy/protocol/remote-control/shell';
 import type { SummarySectionBodyProps } from './SummarySectionBody';
 
+/**
+ * Maps the lenient portal projection onto the shared summary card.
+ */
 export function remoteControlSummaryToSectionBodyProps(
   entity: RemoteControlWorktreeSummaryEntity | undefined,
 ): SummarySectionBodyProps {

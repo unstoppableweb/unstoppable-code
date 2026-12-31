@@ -24,6 +24,11 @@ import {
 } from './ai-gateway-copy';
 import { AiGatewayRequirementCard } from './ai-gateway-skeleton';
 
+/**
+ * Policies' one gateway row while AI gateway setup has its own page: whether
+ * members may use only the organization's gateway. It can't be turned on
+ * until the gateway is offered to members.
+ */
 export function TeamAiGatewayRequirementSection({
   detail,
 }: {
@@ -45,6 +50,8 @@ export function TeamAiGatewayRequirementSection({
       (loaded) => {
         if (cancelled) return;
         setConfig(organizationGatewayEditorConfig(loaded));
+        // The latest read wins: a failure kept from an earlier one (a desktop
+        // Settings page reads again each time it is shown) ends with it.
         setError(null);
       },
       (err: unknown) => {

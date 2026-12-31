@@ -10,7 +10,6 @@ import {
   type FeedbackReportTelemetry,
 } from '@canopy/protocol/feedback-report';
 import {
-  crashDumpNamesInFeedbackBundle,
   withFeedbackDiagnostics,
   releaseFeedbackDiagnostics,
 } from './feedback-snapshots';
@@ -19,7 +18,6 @@ import { readFile, rm } from 'node:fs/promises';
 import {
   FEEDBACK_REPORT_TYPES,
   type FeedbackContextSnapshot,
-  type FeedbackPrepareResponse,
   type FeedbackSubmitRequest,
   type FeedbackSubmitResponse,
 } from '@canopy/desktop-shared/types';
@@ -33,9 +31,6 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { worktreePublishedId } from '@canopy/core-runtime/node/w5/worktree-publication';
 import {
   cleanupStaleTemporaryFeedbackBundles,
-  CrashReportIncompleteError,
-  listOwnCrashDumps,
-  planCrashDumpBundle,
   prepareFeedbackBundle,
   releaseTemporaryFeedbackBundle,
 } from './feedback-bundle';
@@ -43,13 +38,26 @@ import {
 const FEEDBACK_REPORTS_PATH = '/api/v1/feedback/reports';
 const FEEDBACK_ATTACHMENT_COMMIT_PATH =
   '/api/v1/feedback/reports/attachment-commit';
+// Matches `MAX_FEEDBACK_UPLOAD_BYTES` in apps/web/src/lib/uploads/gcs-config.ts:
+// the server issues no upload URL for a larger bundle.
 const FEEDBACK_UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
 
+/**
+ * Wire contract for the `POST /api/v1/feedback/reports` request body. Kept in
+ * sync with the web route handler in
+ * `apps/web/src/app/api/v1/feedback/reports/route.ts`.
+ */
 interface FeedbackReportCreatePayload {
   type: FeedbackSubmitRequest['type'];
   title?: string;
   description: string;
   context: FeedbackContextSnapshot;
+  // Wire field intentionally named `attachDiagnostics`, not `includeDiagnostics`:
+  // Unstoppable Domains' Fastly Next-Gen WAF flags the literal JSON key
+  // `"includeDiagnostics":` as an attack signal and blocks the request at the
+  // edge (403) before it reaches this route. The renderer/IPC field is still
+  // `includeDiagnostics`; only the HTTP body key diverges. Keep this in sync
+  // with `validateFeedbackReportBody` in apps/web.
   attachDiagnostics: boolean;
   diagnosticsSizeBytes?: number;
   error?: FeedbackReportErrorWire;
@@ -58,6 +66,10 @@ interface FeedbackReportCreatePayload {
 }
 
 interface FeedbackReportCreateResponse {
+  // `reportId` (the internal issue id) stays inside the main process: it is only
+  // used to commit the diagnostics attachment and is never surfaced to the
+  // renderer/user. The backend also returns an issue identifier/URL, but we
+  // deliberately do not read or forward them to avoid leaking internal details.
   reportId: string;
   referenceId?: string;
   diagnosticsStatus?: FeedbackSubmitResponse['diagnosticsStatus'];
@@ -69,6 +81,18 @@ interface FeedbackAttachmentCommitResponse {
   ok: boolean;
 }
 
+/**
+ * Orchestrates a first-class feedback submission:
+ *   1. Build the diagnostics zip to a temp file (when requested).
+ *   2. Create the Linear issue via the Canopy Cloud backend.
+ *   3. Upload the zip to the GCS signed URL returned by step 2.
+ *   4. Commit the attachment so the backend attaches it to the issue.
+ *   5. Clean up the temp file and return a minimal success marker (no internal
+ *      issue identifier or URL is surfaced to the renderer/user).
+ *
+ * Diagnostics upload/attachment is best-effort: a failure there does not fail
+ * the submission because the issue has already been filed.
+ */
 const inFlight = new Map<
   string,
   { fingerprint: string; promise: Promise<FeedbackSubmitResponse> }
@@ -81,7 +105,6 @@ export function submitFeedback(
     exact?: boolean;
     validateOwner?: () => Promise<void>;
   },
-  recordSentCrashDumps?: (dumpNames: readonly string[]) => Promise<void>,
 ): Promise<FeedbackSubmitResponse> {
   const parsed = FeedbackReportSubmissionSchema.parse(request);
   if (options?.exact && !parsed.submissionId)
@@ -117,7 +140,6 @@ export function submitFeedback(
               parsed,
               { path, sizeBytes: metadata.sizeBytes },
               options?.validateOwner,
-              recordSentCrashDumps,
             );
             if (result.diagnosticsStatus === 'attached')
               await releaseFeedbackDiagnostics(
@@ -129,17 +151,9 @@ export function submitFeedback(
           {
             context: parsed.context,
             ...(parsed.error ? { error: parsed.error } : {}),
-            ...(parsed.includeCrashReport === true
-              ? { includeCrashReport: true }
-              : {}),
           },
         )
-      : submitPreparedFeedback(
-          parsed,
-          undefined,
-          options?.validateOwner,
-          recordSentCrashDumps,
-        );
+      : submitPreparedFeedback(parsed, undefined, options?.validateOwner);
   if (key) {
     inFlight.set(key, { fingerprint, promise });
     void promise.then(
@@ -164,7 +178,6 @@ async function submitPreparedFeedback(
   request: FeedbackSubmitRequest,
   snapshot?: { path: string; sizeBytes: number },
   validateOwner?: () => Promise<void>,
-  recordSentCrashDumps?: (dumpNames: readonly string[]) => Promise<void>,
 ): Promise<FeedbackSubmitResponse> {
   validateSubmitRequest(request);
 
@@ -176,29 +189,30 @@ async function submitPreparedFeedback(
   let bundlePath = snapshot?.path;
   let bundleSizeBytes = snapshot?.sizeBytes;
   if (request.includeDiagnostics && !snapshot) {
+    // The sweep is deliberately best-effort even if a host adapter fails.
     await cleanupStaleTemporaryFeedbackBundles().catch(() => undefined);
     try {
       const prepareRequest = buildFeedbackPrepareRequest(request, description);
-      const includeCrashDumps = request.includeCrashReport === true;
       let bundle = await prepareFeedbackBundle(prepareRequest, {
         destination: 'temp',
-        includeCrashDumps,
       });
-      if (includeCrashDumps && bundle.sizeBytes > FEEDBACK_UPLOAD_MAX_BYTES) {
-        await discardTemporaryBundle(bundle.absolutePath);
-        bundle = await prepareFeedbackBundle(prepareRequest, {
-          destination: 'temp',
-          crashDumpsTooLarge: includeCrashDumps,
-        });
-      }
       if (bundle.sizeBytes > FEEDBACK_UPLOAD_MAX_BYTES) {
+        // Preserve the legacy dump-only retry, including compressible contents
+        // above preview limits that have always attached successfully.
         await discardTemporaryBundle(bundle.absolutePath);
         bundle = await prepareFeedbackBundle(prepareRequest, {
           destination: 'temp',
-          crashDumpsTooLarge: includeCrashDumps,
-          bounded: true,
-          oversizedRetryContext: request.context,
+          includeCrashDumps: false,
         });
+        if (bundle.sizeBytes > FEEDBACK_UPLOAD_MAX_BYTES) {
+          await discardTemporaryBundle(bundle.absolutePath);
+          bundle = await prepareFeedbackBundle(prepareRequest, {
+            destination: 'temp',
+            includeCrashDumps: false,
+            bounded: true,
+            oversizedRetryContext: request.context,
+          });
+        }
       }
       bundlePath = bundle.absolutePath;
       bundleSizeBytes = bundle.sizeBytes;
@@ -246,6 +260,8 @@ async function submitPreparedFeedback(
       },
     ).catch(throwSubmissionFailure);
 
+    // A 2xx without the existing filing acknowledgement may have created the
+    // issue. Keep this intent available for recovery instead of claiming success.
     if (
       !created ||
       typeof created.reportId !== 'string' ||
@@ -270,21 +286,8 @@ async function submitPreparedFeedback(
         reportId: created.reportId,
       });
     }
-    if (
-      diagnosticsStatus === 'attached' &&
-      request.includeCrashReport === true &&
-      bundlePath !== undefined &&
-      recordSentCrashDumps
-    )
-      await crashDumpNamesInFeedbackBundle(bundlePath)
-        .then(recordSentCrashDumps)
-        .catch((error: unknown) => {
-          logMainProcessWarn(
-            'Could not record crash dumps sent with feedback',
-            error,
-          );
-        });
 
+    // The issue is filed; an unreadable reference is simply not shown.
     const referenceId = FeedbackReferenceIdSchema.safeParse(
       created.referenceId,
     );
@@ -300,105 +303,14 @@ async function submitPreparedFeedback(
   }
 }
 
-const CRASH_REPORT_TITLE = 'Crash report';
-
-export interface CrashReportSubmission {
-  readonly response: FeedbackSubmitResponse | null;
-  readonly sentDumpNames: readonly string[];
-  readonly tooLargeDumpNames: readonly string[];
-}
-
-export async function submitCrashReport(
-  dumpNames: readonly string[],
-  context: FeedbackContextSnapshot,
-): Promise<CrashReportSubmission> {
-  await cleanupStaleTemporaryFeedbackBundles().catch(() => undefined);
-  const requested = new Set(dumpNames);
-  const plan = planCrashDumpBundle(
-    (await listOwnCrashDumps()).filter((dump) => requested.has(dump.name)),
-  );
-  const fitting = plan.selected.map((dump) => dump.name);
-  const tooLargeDumpNames = plan.skipped
-    .filter((skip) => skip.reason === 'too-large')
-    .map((skip) => skip.name);
-  if (fitting.length === 0)
-    return { response: null, sentDumpNames: [], tooLargeDumpNames };
-  const attempts =
-    fitting.length > 1 ? [fitting, fitting.slice(0, 1)] : [fitting];
-  const unsendable: string[] = [];
-  for (const names of attempts) {
-    const description = `Crash report sent from the prompt shown after ${names.length === 1 ? 'a crash' : `${names.length} crashes`}.`;
-    let bundle: FeedbackPrepareResponse;
-    try {
-      bundle = await prepareFeedbackBundle(
-        { description, area: 'overview' },
-        { destination: 'temp', crashReport: { dumpNames: names } },
-      );
-    } catch (error: unknown) {
-      if (!(error instanceof CrashReportIncompleteError)) throw error;
-      if (names.length === 1) unsendable.push(...names);
-      continue;
-    }
-    try {
-      if (bundle.sizeBytes > FEEDBACK_UPLOAD_MAX_BYTES) {
-        if (names.length === 1) unsendable.push(...names);
-        continue;
-      }
-      const prepared = {
-        path: bundle.absolutePath,
-        sizeBytes: bundle.sizeBytes,
-      };
-      const submit = (submissionId: string): Promise<FeedbackSubmitResponse> =>
-        submitPreparedFeedback(
-          {
-            type: 'bug',
-            title: CRASH_REPORT_TITLE,
-            description,
-            context,
-            includeDiagnostics: true,
-            submissionId,
-          },
-          prepared,
-        );
-      const response = await submit(
-        crashReportSubmissionId(names, context),
-      ).catch((error: unknown) => {
-        if (error instanceof FeedbackSubmissionConflictError)
-          return submit(randomUUID());
-        throw error;
-      });
-      return { response, sentDumpNames: names, tooLargeDumpNames };
-    } finally {
-      await discardTemporaryBundle(bundle.absolutePath);
-    }
-  }
-  return {
-    response: null,
-    sentDumpNames: [],
-    tooLargeDumpNames: [...tooLargeDumpNames, ...unsendable],
-  };
-}
-
-function crashReportSubmissionId(
-  dumpNames: readonly string[],
-  context: FeedbackContextSnapshot,
-): string {
-  const hex = createHash('sha256')
-    .update(
-      JSON.stringify([
-        'crash-report',
-        context.appVersion ?? null,
-        context.platform ?? null,
-        [...dumpNames].sort(),
-      ]),
-    )
-    .digest('hex');
-  const variant = ((Number.parseInt(hex[16] ?? '0', 16) & 3) | 8).toString(16);
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
-
+/**
+ * Names the two failures the form acts on, matching the web adapter. They cross
+ * IPC and the remote tunnel as `name: message` strings; the server's prose does
+ * not identify them.
+ */
 function throwSubmissionFailure(error: unknown): never {
   if (error instanceof CanopyCloudClientError) {
+    // A lost response may still have filed the report.
     if (
       error.serverCode === FEEDBACK_OUTCOME_UNKNOWN_CODE ||
       error.code === 'network-error' ||

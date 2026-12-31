@@ -28,6 +28,7 @@ export type GlobalStartRefusalReason =
 export interface GlobalStartRefusal {
   reason: GlobalStartRefusalReason;
   message: string;
+  /** Set when the pipeline gained a saved owner after the dialog read it. */
   code?: typeof PIPELINE_NOW_OWNED_ERROR_CODE;
 }
 
@@ -66,12 +67,17 @@ export const GLOBAL_RUN_SCOPE_MESSAGE =
 export const GLOBAL_RUN_OWNER_CHECK_FAILED_MESSAGE =
   "Couldn't check who owns this run. Try again.";
 
+/** Whether the request asks for a run with no project. */
 export function isGlobalStartRequest(
   options: Pick<ExecutePipelineRequestOptions, 'scope' | 'target'>,
 ): boolean {
   return options.scope === 'global' || options.target?.scope === 'global';
 }
 
+/**
+ * A person's start: the renderer, tunneled Portal EXECUTE, or a direct Portal
+ * command. Hooks, automations, agents, and App Advisor bind owners themselves.
+ */
 export function isPersonStart(
   options: Pick<
     ExecutePipelineRequestOptions,
@@ -89,6 +95,7 @@ export function isPersonStart(
   );
 }
 
+/** The local user pipeline a run starts, when its definition is one. */
 export function localUserPipelineIdForRequest(
   options: Pick<
     ExecutePipelineRequestOptions,
@@ -117,6 +124,10 @@ function hasEventTargetData(
   );
 }
 
+/**
+ * Request shape and scope support of a global start, checked before any
+ * reservation, owner binding, scratch folder, or watcher exists.
+ */
 export function validateGlobalStartShape(
   pipeline: Pipeline,
   options: GlobalStartRequest,
@@ -164,6 +175,12 @@ export function validateGlobalStartShape(
   return null;
 }
 
+/**
+ * The owner checks a person's global start must pass before side effects:
+ * a valid choice, no conflict with a saved owner, and current membership.
+ * The start re-resolves the owner and authorizes resources afterward. A check
+ * that can't read refuses the run instead of throwing.
+ */
 async function preflightPersonGlobalOwner(
   options: GlobalStartRequest,
 ): Promise<GlobalStartRefusal | null> {
@@ -215,6 +232,11 @@ async function checkPersonGlobalOwner(
   return null;
 }
 
+/**
+ * Every refusal a person's or agent's global start gets before side effects,
+ * in order: request shape, scope support, then a person's owner choice.
+ * Hooks and automations are trusted callers and are not checked here.
+ */
 export async function preflightGlobalStart(
   pipeline: Pipeline,
   options: GlobalStartRequest,
@@ -227,6 +249,8 @@ export async function preflightGlobalStart(
   const shape = validateGlobalStartShape(pipeline, options);
   if (shape !== null) return shape;
   if (!isGlobalStartRequest(options) || !isPersonStart(options)) return null;
+  // A trusted main-process caller that binds the owner itself is not a
+  // person choosing one.
   if (options.executionContext !== undefined) return null;
   return preflightPersonGlobalOwner(options);
 }

@@ -1,3 +1,7 @@
+// Catalog entry ids (CAN-4123): one scheme for the web and desktop cores, so a
+// client reads one closed catalog whichever core serves it.
+
+/** The selection refs a catalog entry id names (the persisted selection shape, without extras). */
 export interface CatalogSelectionRefs {
   collectionIds: string[];
   skillRefs: { sourceId: string; skillName: string }[];
@@ -5,8 +9,13 @@ export interface CatalogSelectionRefs {
   mcpServerRefs: { serverId: string; configId: string }[];
 }
 
+/** The web core's source of the account's own and shared custom skills. */
 export const CLOUD_CUSTOM_SKILL_SOURCE_ID = 'cloud-custom';
 
+/**
+ * The web core's source of curated skills. A curated skill is a member of a
+ * curated plugin, which its catalog lists as well.
+ */
 export const CLOUD_CURATED_SKILL_SOURCE_ID = 'cloud-curated';
 
 export const modelEntryId = (id: string): string => `model:${id}`;
@@ -24,6 +33,7 @@ export const mcpServerEntryId = (ref: {
 }): string => `mcp_server:${ref.serverId}/${ref.configId}`;
 export const collectionEntryId = (id: string): string => `collection:${id}`;
 
+/** Empty refs. */
 export function emptyCatalogSelectionRefs(): CatalogSelectionRefs {
   return {
     collectionIds: [],
@@ -33,6 +43,7 @@ export function emptyCatalogSelectionRefs(): CatalogSelectionRefs {
   };
 }
 
+/** The four ref lists of a selection-shaped value, each defaulting to []. */
 export function catalogSelectionRefsOf(
   value: Partial<CatalogSelectionRefs> | null | undefined,
 ): CatalogSelectionRefs {
@@ -44,6 +55,7 @@ export function catalogSelectionRefsOf(
   };
 }
 
+/** The entry ids a selection names: collections, skills, plugins, MCP servers, each in its order. */
 export function selectionEntryIds(
   selections: Partial<CatalogSelectionRefs> | null | undefined,
 ): string[] {
@@ -65,6 +77,12 @@ type CatalogRefTarget =
   | { kind: 'plugin'; ref: { marketplaceId: string; pluginName: string } }
   | { kind: 'mcp_server'; ref: { serverId: string; configId: string } };
 
+/**
+ * The refs `ids` name, in their order, looked up among the refs of `known`
+ * (later sources never replace an id an earlier one defined). An id is never
+ * split: a ref part may hold `/`. A repeated id is kept once, at its first
+ * position. The first id no source names fails the resolution.
+ */
 export function resolveCatalogEntryIds(
   ids: readonly string[],
   known: readonly (Partial<CatalogSelectionRefs> | null | undefined)[],

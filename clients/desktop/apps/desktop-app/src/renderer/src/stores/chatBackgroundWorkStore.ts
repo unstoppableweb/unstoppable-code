@@ -22,26 +22,53 @@ export type ChatBackgroundRunReceipt =
 
 type RunsByKey = Readonly<Record<string, ChatBackgroundRunReceipt>>;
 
+/**
+ * Each chat's background work for the composer's background drawer,
+ * published by its transcript from what it already computes, so the drawer
+ * need not project the messages again: the runs it follows (background
+ * drawer Phase 05) and the live background subagents (Phase 04). Also keeps
+ * which finished runs the drawer may show: only runs it saw running in this
+ * session, until the user dismisses them.
+ */
+/** A watched pull request as its watcher last observed it. */
 export interface ChatBackgroundPullRequest {
   readonly watcherId: string;
   readonly pr: GitHubPullRequestWatchProgress;
 }
 
+/** What a listed delegate's own transcript adds to its drawer row. */
 export interface ChatBackgroundAgentLive {
   readonly steps: readonly BackgroundTrayAgentStep[];
   readonly status: BackgroundTrayAgent['status'];
 }
 
 interface ChatBackgroundWorkState {
+  /**
+   * Every pipeline and GitHub run receipt the chat published as live this
+   * session, by dedupe key, the newest kept. A run stays after it leaves
+   * the live set, so the drawer can show how it finished.
+   */
   readonly byChat: Readonly<Record<string, RunsByKey>>;
   readonly agentsByChat: Readonly<
     Record<string, readonly BackgroundTrayAgent[]>
   >;
+  /**
+   * A listed delegate's steps and live status, read from its own transcript
+   * (its log and live snapshot), by `${chatKey}\0${agentId}`; the parent's
+   * transcript has no steps, and its saved card no pending approval.
+   */
   readonly agentLive: Readonly<Record<string, ChatBackgroundAgentLive>>;
+  /**
+   * Every pull request the chat's watchers followed this session, by row
+   * key, the newest observation kept: a finished one outlives its watcher's
+   * summaries (the fire history is capped) until it is dismissed.
+   */
   readonly pullRequestsByChat: Readonly<
     Record<string, Readonly<Record<string, ChatBackgroundPullRequest>>>
   >;
+  /** `${chatKey}\0${dedupeKey}` → true for runs seen running. */
   readonly seenLive: Readonly<Record<string, true>>;
+  /** `${chatKey}\0${dedupeKey}` → true for dismissed finished runs. */
   readonly dismissed: Readonly<Record<string, true>>;
 }
 
@@ -76,6 +103,12 @@ function isRunReceipt(
   );
 }
 
+/**
+ * Merges a chat's run receipts into what the drawer knows, by dedupe key; a
+ * receipt the drawer already holds, or an equal one, changes nothing. A
+ * GitHub snapshot older than the held one never replaces it: the transcript
+ * carries a run's last in-progress snapshot after the drawer saw it finish.
+ */
 export function publishChatBackgroundRuns(
   chatKey: string,
   receipts: readonly AgentArtifactReceiptV1[],
@@ -144,6 +177,11 @@ function sameAgent(a: BackgroundTrayAgent, b: BackgroundTrayAgent): boolean {
   );
 }
 
+/**
+ * Publishes a chat's live background subagents. The transcript maps them on
+ * every render; the store changes only when a row does, so streaming that
+ * leaves the agents alone never re-renders the drawer.
+ */
 export function publishChatBackgroundAgents(
   chatKey: string,
   agents: readonly BackgroundTrayAgent[],
@@ -164,6 +202,10 @@ export function publishChatBackgroundAgents(
   });
 }
 
+/**
+ * Publishes a listed delegate's steps and live status, or clears them
+ * (`null`) once its row goes; changes the store only when one does.
+ */
 export function publishChatBackgroundAgentLive(
   chatKey: string,
   agentId: string,
@@ -188,6 +230,10 @@ export function publishChatBackgroundAgentLive(
   });
 }
 
+/**
+ * Merges the pull requests the chat's watchers report into what the drawer
+ * holds, by row key; an older observation never replaces a newer one.
+ */
 export function publishChatBackgroundPullRequests(
   chatKey: string,
   pullRequests: ReadonlyMap<string, ChatBackgroundPullRequest>,
@@ -216,6 +262,10 @@ export function publishChatBackgroundPullRequests(
   });
 }
 
+/**
+ * Marks runs the drawer saw live. A run live again (a reopened pull request
+ * under a new watch) also loses an earlier dismissal, so its new result shows.
+ */
 export function markChatBackgroundRunsSeenLive(
   chatKey: string,
   runKeys: readonly string[],
@@ -248,6 +298,15 @@ export function dismissChatBackgroundRun(
 
 const NO_RUN_KEYS: ReadonlySet<string> = new Set();
 
+/**
+ * The dedupe keys of the runs the chat's drawer holds: published runs it saw
+ * live and the user has not dismissed. With the live keys they keep turn
+ * records from listing a run the drawer lists (background drawer D3). A
+ * GitHub run still in progress is held by neither: its watcher makes it
+ * live, and with no watcher the drawer drops it, so it goes back to its
+ * turn. A chat without a drawer (`null`) holds none. Subscribes through a
+ * string, so other chats' changes never re-render the caller.
+ */
 export function useChatHeldRunKeys(
   chatKey: string | null,
 ): ReadonlySet<string> {

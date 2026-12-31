@@ -1,5 +1,7 @@
 import { useId, type JSX } from 'react';
 
+// The back is adapted from Central IconFolder1. The paper and the
+// raised front lip belong only to the drag illustration.
 export function FolderDropIllustration(): JSX.Element {
   const id = useId();
   return (

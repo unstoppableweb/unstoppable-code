@@ -1,5 +1,10 @@
 export const MCP_MAX_RESPONSE_BYTES = 1024 * 1024;
 
+/**
+ * Streamable-HTTP MCP servers require clients to accept both JSON and SSE
+ * responses on POST; spec-compliant servers reject a JSON-only Accept header
+ * with 406 Not Acceptable.
+ */
 export const MCP_ACCEPT_HEADER = 'application/json, text/event-stream';
 
 export interface McpJsonRpcMessage {
@@ -37,7 +42,9 @@ function parseSseEventJsonRpc(
     if (isRecord(parsed) && ('result' in parsed || 'error' in parsed)) {
       return parsed;
     }
-  } catch {}
+  } catch {
+    // Non-JSON keepalive/event payloads are ignored.
+  }
   return null;
 }
 

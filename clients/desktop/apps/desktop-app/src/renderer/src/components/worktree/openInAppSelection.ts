@@ -5,6 +5,7 @@ interface OpenInAppPreferences {
   disabledOpenApps: readonly string[];
 }
 
+/** Keep every direct "Open in" affordance aligned with the top-bar choice. */
 export function selectPreferredOpenApp(
   apps: readonly DetectedApp[],
   preferences: OpenInAppPreferences,

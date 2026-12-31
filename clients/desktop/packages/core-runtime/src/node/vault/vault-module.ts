@@ -31,16 +31,21 @@ function cursorAfter(
       decoded[1].length > 0
     )
       return decoded[1];
-  } catch {}
+  } catch {
+    // Reject foreign and malformed cursors alike.
+  }
   throw canopyInvalidArgumentError('Invalid operation parameters.');
 }
 
+// No domain instruction writer is installed in V6-a. Grant possession alone
+// cannot mint a family capability; CAN-4415 / CAN-4513 supply those writers.
 function writerRefused(): never {
   throw new CanopyOperationError(
     vaultError('core.vault.entry.writerRefused', { reason: 'managed_family' }),
   );
 }
 
+/** Metadata reads and registered, custody-gated instructions; never secret reads. */
 export function createVaultModule(vault: DaemonVault): RuntimeModule {
   return defineRuntimeModule({
     name: 'core.vault',

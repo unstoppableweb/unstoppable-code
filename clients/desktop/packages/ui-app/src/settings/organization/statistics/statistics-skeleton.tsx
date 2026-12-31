@@ -25,10 +25,16 @@ import {
 
 const noop = (): void => undefined;
 
+/** A time-series chart's height once drawn: its `h-72`. */
 const TIME_SERIES_HEIGHT_PX = 288;
 
+/** Tool categories a sample bar chart reserves room for. */
 const SAMPLE_TOOL_CATEGORIES = 6;
 
+/**
+ * A chart's reserved height while its data loads. A chart is drawn on a
+ * canvas, so there is nothing to measure: the space stays empty.
+ */
 function ChartReserve({ height }: { readonly height: number }): JSX.Element {
   return (
     <Skeleton loading label="Loading statistics" className="w-full">
@@ -37,6 +43,10 @@ function ChartReserve({ height }: { readonly height: number }): JSX.Element {
   );
 }
 
+/**
+ * The Group by toggle as it first shows. Inert, so the sample never acts;
+ * only the control, so the charts' status regions still announce.
+ */
 function SampleDimToggle(): JSX.Element {
   return (
     <div className="contents" inert>
@@ -124,6 +134,11 @@ function TabSkeletonBody({ tab }: { readonly tab: MetricTab }): JSX.Element {
   }
 }
 
+/**
+ * A Statistics tab while its usage loads: the tab's own headings and panels
+ * as themselves, its figures and tables measured from sample data, and each
+ * chart's height reserved.
+ */
 export function StatisticsTabSkeleton({
   tab,
 }: {
@@ -151,6 +166,11 @@ const SAMPLE_FILTERS: StatisticsToolbarProps['filters'] = {
   blockClassName: '',
 };
 
+/**
+ * The tab and range come from the URL, as the section reads them. Whether
+ * the organization is personal comes from the cached detail or bootstrap
+ * membership, as the page's header reads it; unknown, it is not.
+ */
 function StatisticsLoadingBody({
   orgId,
 }: {
@@ -159,6 +179,7 @@ function StatisticsLoadingBody({
   const searchParams = useSettingsSearchParams();
   const personal = useOrganizationHeaderModel(orgId)?.isPersonal === true;
   const parsedTab = parseMetricTab(searchParams.get('tab'));
+  // A personal organization has no People tab, as in the section.
   const tab = personal && parsedTab === 'people' ? DEFAULT_TAB : parsedTab;
   return (
     <section className="flex flex-col gap-5">
@@ -177,6 +198,11 @@ function StatisticsLoadingBody({
   );
 }
 
+/**
+ * The `organization.statistics` route's loading body: the Statistics
+ * section as it first renders, its toolbar (inert) above the active tab's
+ * skeleton, so the section replaces it in place.
+ */
 export function OrganizationStatisticsLoadingBody(
   route: SettingsRoute,
 ): JSX.Element {

@@ -30,7 +30,12 @@ import { resolveProjectReferenceRepoPath } from './project-reference-repo';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 
+// CAN-9912 (Ruling 08:09): the readiness audit runs on core-daemon; main
+// sends the CLAUDE.md backend fact, binds organization hooks when the daemon
+// asks, and enqueues the memory import after an answer. No fallback.
+
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
+// A field added to either issue shape must be added to both.
 const issueShapesMatch: Same<
   CoreWorkspaceReadinessIssue,
   WorkspaceReadinessIssue
@@ -48,6 +53,12 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * Main, the only W5 writer, binds where develop's audit read the hooks, and
+ * only there: as the audit (and the daemon now), it skips a worktree checkout
+ * that is missing. A missing multi-repo member would still bind the root
+ * canopy.json's hooks for it, which develop never wrote.
+ */
 async function bindReadinessHooks(
   workspaceId: string,
   worktreeId: string | undefined,
@@ -112,6 +123,7 @@ async function bindReadinessHooks(
   ]);
 }
 
+/** One `core.workspace.readiness.get` on main's shared daemon session. */
 export async function readReadinessInDaemon(
   params: CoreWorkspaceReadinessGetParams,
 ): Promise<CoreWorkspaceReadinessGetResult> {
@@ -123,6 +135,10 @@ export async function readReadinessInDaemon(
   return answer;
 }
 
+/**
+ * The v1 Code workspace readiness audit, answered by core-daemon
+ * (`core.workspace.readiness.get`); an unavailable daemon refuses.
+ */
 export async function computeWorkspaceReadinessAudit(
   workspaceId: string,
   worktreeId?: string,
@@ -140,6 +156,7 @@ export async function computeWorkspaceReadinessAudit(
         .toLowerCase();
       return value !== '' && !['0', 'false', 'off', 'no'].includes(value);
     }),
+    // As effective.get: with the flag off main's binder writes nothing.
     bindOrganizationHooks: organizationProjectsAvailable(),
   };
   const answer = await askBindingOnce(params, query, () =>

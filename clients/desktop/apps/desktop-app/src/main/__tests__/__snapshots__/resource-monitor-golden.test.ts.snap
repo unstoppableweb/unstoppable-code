@@ -1,0 +1,177 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`execution status projections (CAN-8161) answers resource-monitor:get-snapshot through core.execution.status.get 1`] = `
+{
+  "appPid": "<app>",
+  "cpuPercent": 14.5,
+  "groups": [
+    {
+      "cpuPercent": 5,
+      "id": "app",
+      "items": [
+        {
+          "cpuPercent": 5,
+          "groupId": "app",
+          "id": "electron:<app>",
+          "kind": "electron-main",
+          "label": "Electron main",
+          "memoryRssBytes": 268435456,
+          "pid": "<app>",
+          "processCount": 1,
+          "status": "running",
+        },
+      ],
+      "label": "Canopy",
+      "memoryRssBytes": 268435456,
+      "processCount": 1,
+    },
+    {
+      "cpuPercent": 3,
+      "id": "scripts",
+      "items": [
+        {
+          "cpuPercent": 3,
+          "groupId": "scripts",
+          "id": "script:test",
+          "kind": "script",
+          "label": "test",
+          "memoryRssBytes": 4194304,
+          "metadata": {
+            "type": "generic",
+          },
+          "pid": 300,
+          "ppid": "<app>",
+          "processCount": 1,
+          "processGroupId": undefined,
+          "startedAt": "<time>",
+          "status": "running",
+        },
+      ],
+      "label": "Script",
+      "memoryRssBytes": 4194304,
+      "processCount": 1,
+    },
+    {
+      "cpuPercent": 0.5,
+      "id": "terminal",
+      "items": [
+        {
+          "cpuPercent": 0.5,
+          "groupId": "terminal",
+          "id": "terminal:one",
+          "kind": "terminal",
+          "label": "zsh",
+          "memoryRssBytes": 2097152,
+          "metadata": undefined,
+          "pid": 400,
+          "ppid": "<app>",
+          "processCount": 1,
+          "processGroupId": undefined,
+          "startedAt": "<time>",
+          "status": "running",
+        },
+      ],
+      "label": "Terminals",
+      "memoryRssBytes": 2097152,
+      "processCount": 1,
+    },
+    {
+      "cpuPercent": 6,
+      "id": "pipelines",
+      "items": [
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "cpuPercent": 2,
+                  "groupId": "other",
+                  "id": "process:201",
+                  "kind": "other",
+                  "label": "sh",
+                  "memoryRssBytes": 20971520,
+                  "metadata": {
+                    "type": "generic",
+                  },
+                  "pid": 201,
+                  "ppid": 200,
+                  "processCount": 1,
+                  "processGroupId": 200,
+                  "status": "running",
+                },
+              ],
+              "cpuPercent": 6,
+              "groupId": "pipelines",
+              "id": "pipeline-step:exec-1:build",
+              "kind": "pipeline-step",
+              "label": "build / compile",
+              "memoryRssBytes": 31457280,
+              "metadata": {
+                "pipeline": {
+                  "executionId": "exec-1",
+                  "jobId": "build",
+                  "stepId": "compile",
+                },
+                "type": "pipeline",
+              },
+              "pid": 200,
+              "ppid": "<app>",
+              "processCount": 2,
+              "processGroupId": 200,
+              "startedAt": "<time>",
+              "status": "running",
+            },
+          ],
+          "cpuPercent": 6,
+          "groupId": "pipelines",
+          "id": "pipeline-execution:exec-1",
+          "kind": "pipeline-execution",
+          "label": "Release",
+          "memoryRssBytes": 31457280,
+          "metadata": {
+            "pipeline": {
+              "executionId": "exec-1",
+              "pipelineName": "Release",
+            },
+            "type": "pipeline",
+          },
+          "processCount": 2,
+          "startedAt": "<time>",
+          "status": "running",
+        },
+      ],
+      "label": "Pipelines",
+      "memoryRssBytes": 31457280,
+      "processCount": 2,
+    },
+  ],
+  "guards": {
+    "chatTurns": {
+      "activeTurns": 0,
+      "blocked": false,
+      "maxConcurrentTurns": 10,
+      "pendingMessages": 0,
+    },
+    "codexPools": {
+      "activeConnections": 0,
+      "activeTurns": 0,
+      "liveProcesses": 0,
+    },
+    "pipelines": {
+      "activeExecutions": 0,
+      "blocked": false,
+      "maxConcurrentExecutions": 5,
+    },
+  },
+  "memoryRssBytes": 306184192,
+  "pressure": {
+    "criticalMemoryBytes": 4294967296,
+    "level": "ok",
+    "reasons": [],
+    "warningMemoryBytes": 2147483648,
+  },
+  "processCount": 5,
+  "sampledAt": "<time>",
+  "version": 1,
+}
+`;

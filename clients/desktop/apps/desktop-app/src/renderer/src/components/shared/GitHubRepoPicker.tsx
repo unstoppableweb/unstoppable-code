@@ -28,6 +28,11 @@ interface GitHubRepoPickerProps {
   testId?: string;
 }
 
+/**
+ * Desktop mount of the shared repository picker. The desktop listing has no
+ * stable repository id, so a row's identity is its full name, and the picker
+ * reports a selection as that name.
+ */
 export function GitHubRepoPicker({
   repos,
   totalCount,
@@ -42,13 +47,15 @@ export function GitHubRepoPicker({
 }: GitHubRepoPickerProps): JSX.Element {
   const repositories = useMemo(
     (): GitHubRepositoryPickerRow[] =>
-      repos.map((repo): GitHubRepositoryPickerRow => ({
-        id: repo.fullName,
-        fullName: repo.fullName,
-        description: repo.description,
-        private: repo.isPrivate,
-        archived: repo.isArchived,
-      })),
+      repos.map(
+        (repo): GitHubRepositoryPickerRow => ({
+          id: repo.fullName,
+          fullName: repo.fullName,
+          description: repo.description,
+          private: repo.isPrivate,
+          archived: repo.isArchived,
+        }),
+      ),
     [repos],
   );
 

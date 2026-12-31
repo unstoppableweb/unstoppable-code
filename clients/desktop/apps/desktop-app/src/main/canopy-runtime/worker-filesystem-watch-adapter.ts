@@ -1,10 +1,13 @@
 import { watch } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import {
+  allocateAttachmentsRootId,
   createFilesystemWatchRegistry,
   createWorkerFilesystemWatchHandler,
   filesystemWatchError,
   type FilesystemNativeWatch,
+  type FilesystemWatchDiagnostic,
+  type FilesystemWatchRegistry,
   type FilesystemWatchResolutionPort,
   type FilesystemWatchTarget,
   type FilesystemWatchUnavailablePolicy,
@@ -15,6 +18,7 @@ import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/desktop-shared/types';
 import {
   getFileBrowserRoots,
+  getFileBrowserSupplementalWatchPaths,
   type FileBrowserRoot,
   type FileBrowserRootsResult,
 } from '../lib/file-browser-roots';
@@ -36,8 +40,15 @@ export interface WorkerFilesystemWatchServices {
     projectId: string,
     worktreeId: string,
   ): Promise<FileBrowserRootsResult>;
+  getSupplementalWatchPaths(projectId: string, worktreeId: string): string[];
+  /** The checkout's `HEAD` file, resolved through a `.git` file or directory. */
   getGitHeadPath(repoPath: string): Promise<string>;
+  /** `git rev-parse --git-dir` succeeds in the directory. */
   isGitCheckout(path: string): Promise<boolean>;
+  /**
+   * The checkout of a multi-repo worktree's `repos/<name>` directory when
+   * the worktree's repo entries list it, else null.
+   */
   findRepositoryCheckoutPath(
     projectId: string,
     worktreeId: string,
@@ -46,17 +57,25 @@ export interface WorkerFilesystemWatchServices {
 }
 
 export interface WorkerFilesystemWatchAdapterOptions {
-  onAttached: (context: CanopyHandlerContext) => void;
-  onAttachFailed: (context: CanopyHandlerContext, error: unknown) => void;
+  services?: WorkerFilesystemWatchServices;
+  watch?: FilesystemNativeWatch;
+  lstat?: (path: string) => Promise<unknown>;
+  onAttached?: (context: CanopyHandlerContext) => void;
+  onAttachFailed?: (context: CanopyHandlerContext, error: unknown) => void;
+  onDiagnostic?: (diagnostic: FilesystemWatchDiagnostic) => void;
+  unavailable?: FilesystemWatchUnavailablePolicy;
 }
 
 export interface WorkerFilesystemWatchAdapter {
   handlers: { 'worker.filesystem.watch': WorkerFilesystemWatchHandler };
+  registry: FilesystemWatchRegistry;
 }
 
-const services: WorkerFilesystemWatchServices = {
+const DEFAULT_SERVICES: WorkerFilesystemWatchServices = {
   getFileBrowserRoots,
+  getSupplementalWatchPaths: getFileBrowserSupplementalWatchPaths,
   getGitHeadPath: async (repoPath) => {
+    // Loaded on first HEAD watch so the file tree never pays for Git helpers.
     const git = await import('../lib/git');
     return (await git.getGitHeadWatchState(repoPath)).headPath;
   },
@@ -65,6 +84,7 @@ const services: WorkerFilesystemWatchServices = {
     if (name === WORKSPACE_ROOT_REPO_ID) return null;
     const { listWorkspaceWorktreeRepoEntries } =
       await import('../lib/worktree-repo-entries');
+    // The path comes from the listing, never from the caller's id.
     const entries = await listWorkspaceWorktreeRepoEntries(
       projectId,
       getWorkspaceWorktreeDir(projectId, worktreeId),
@@ -85,7 +105,14 @@ function toOperationError(error: unknown): unknown {
   );
 }
 
-function createWorkerFilesystemWatchPort(): FilesystemWatchResolutionPort {
+/**
+ * Resolves watch targets from the desktop's file-browser roots. Concurrent
+ * opens for one scope (the file-tree projection opens one per root) share a
+ * single roots read.
+ */
+export function createWorkerFilesystemWatchPort(
+  services: WorkerFilesystemWatchServices = DEFAULT_SERVICES,
+): FilesystemWatchResolutionPort {
   const inflightRoots = new Map<string, Promise<FileBrowserRootsResult>>();
   const readRoots = (
     projectId: string,
@@ -103,11 +130,21 @@ function createWorkerFilesystemWatchPort(): FilesystemWatchResolutionPort {
     return read;
   };
 
+  /**
+   * A Git-aware root's checkout. Multi-repo worktrees also serve the two
+   * checkouts the branch watcher always observed but the catalog does not
+   * mark Git-aware (CAN-4899): a workspace root that is a Git checkout
+   * without `sourceRepoPath`, and a `repos/` checkout the catalog does not
+   * list (one left after `workspace:remove-repo`, or a hand-made directory),
+   * matched by its directory name. That name may also be the attachments
+   * root's id, which reserves only catalog ids.
+   */
   const resolveGitHeadCheckout = async (
     projectId: string,
     worktreeId: string,
     roots: readonly FileBrowserRoot[],
     visible: FileBrowserRoot | undefined,
+    unresolved: boolean,
     fileRootId: string,
   ): Promise<string> => {
     if (visible?.gitAware) return visible.absolutePath;
@@ -124,7 +161,7 @@ function createWorkerFilesystemWatchPort(): FilesystemWatchResolutionPort {
           : null;
     if (candidate !== null && (await services.isGitCheckout(candidate)))
       return candidate;
-    if (!visible) throw filesystemWatchError('notFound');
+    if (unresolved) throw filesystemWatchError('notFound');
     throw filesystemWatchError(
       'invalidState',
       'Only a Git-aware root has a HEAD to watch.',
@@ -134,36 +171,61 @@ function createWorkerFilesystemWatchPort(): FilesystemWatchResolutionPort {
   const resolveTarget = async (
     request: Parameters<FilesystemWatchResolutionPort['resolveWatchTarget']>[0],
   ): Promise<FilesystemWatchTarget> => {
-    if (request.subject !== 'gitHead')
-      throw new CanopyOperationError({
-        kind: 'capability_unavailable',
-        message: 'Only core-daemon watches project files.',
-        retry: { kind: 'never' },
-      });
     const { projectId, worktreeId } = requireDesktopScope(request.scope);
     validateId(projectId, 'projectId');
     validateId(worktreeId, 'worktreeId');
     const { roots } = await readRoots(projectId, worktreeId);
-    const visible = roots.find((root) => root.repoId === request.fileRootId);
-    const checkoutPath = await resolveGitHeadCheckout(
+    const supplemental = services.getSupplementalWatchPaths(
       projectId,
       worktreeId,
-      roots,
-      visible,
-      request.fileRootId,
     );
-    try {
-      return {
-        kind: 'gitHead',
-        headPath: await services.getGitHeadPath(checkoutPath),
-      };
-    } catch (error) {
-      throw filesystemWatchError(
-        'invalidState',
-        'The root has no readable Git HEAD.',
-        error,
+    const visible = roots.find((root) => root.repoId === request.fileRootId);
+    const hiddenAttachmentsPath =
+      !visible &&
+      supplemental.length > 0 &&
+      !roots.some((root) => root.rootKind === 'attachments') &&
+      request.fileRootId ===
+        allocateAttachmentsRootId(new Set(roots.map((root) => root.repoId)))
+        ? supplemental[0]
+        : undefined;
+    const rootPath = visible?.absolutePath ?? hiddenAttachmentsPath;
+    if (request.subject === 'gitHead') {
+      const checkoutPath = await resolveGitHeadCheckout(
+        projectId,
+        worktreeId,
+        roots,
+        visible,
+        rootPath === undefined,
+        request.fileRootId,
       );
+      try {
+        return {
+          kind: 'gitHead',
+          headPath: await services.getGitHeadPath(checkoutPath),
+        };
+      } catch (error) {
+        throw filesystemWatchError(
+          'invalidState',
+          'The root has no readable Git HEAD.',
+          error,
+        );
+      }
     }
+    if (rootPath === undefined) throw filesystemWatchError('notFound');
+    return {
+      kind: 'tree',
+      rootPath,
+      rootMayBeAbsent:
+        hiddenAttachmentsPath !== undefined ||
+        visible?.rootKind === 'attachments',
+      scopePaths: [
+        ...roots.map((root) => ({
+          path: root.absolutePath,
+          mayBeAbsent: false,
+        })),
+        ...supplemental.map((path) => ({ path, mayBeAbsent: true })),
+      ],
+    };
   };
 
   return {
@@ -180,29 +242,39 @@ function createWorkerFilesystemWatchPort(): FilesystemWatchResolutionPort {
 const nodeWatch: FilesystemNativeWatch = (path, options, listener) =>
   watch(path, options, listener);
 
+// CAN-3190's codes and session warning. The tree does not poll: the
+// registry's retry and `overflow` already make each subscriber rescan. Only
+// `gitHead` streams attach shallow anchors; the branch observer polls those.
 const WORKTREE_WATCH_UNAVAILABLE: FilesystemWatchUnavailablePolicy = {
   matches: isWatchFallbackError,
-  report: (error) => {
-    logMainProcessWarn('Worktree branch watch unavailable', {
-      error: String(error),
-    });
-    warnWatchUnavailableOnce(error);
+  report: (error, anchor) => {
+    logMainProcessWarn(
+      anchor.recursive
+        ? 'File-tree watch unavailable'
+        : 'Worktree branch watch unavailable',
+      { error: String(error) },
+    );
+    warnWatchUnavailableOnce(
+      error,
+      anchor.recursive ? 'file-tree' : 'worktree',
+    );
   },
 };
 
 export function createWorkerFilesystemWatchAdapter(
-  options: WorkerFilesystemWatchAdapterOptions,
+  options: WorkerFilesystemWatchAdapterOptions = {},
 ): WorkerFilesystemWatchAdapter {
   const registry = createFilesystemWatchRegistry({
-    watch: nodeWatch,
-    lstat,
-    unavailable: WORKTREE_WATCH_UNAVAILABLE,
+    watch: options.watch ?? nodeWatch,
+    lstat: options.lstat ?? lstat,
+    unavailable: options.unavailable ?? WORKTREE_WATCH_UNAVAILABLE,
+    ...(options.onDiagnostic && { onDiagnostic: options.onDiagnostic }),
   });
   const handler = createWorkerFilesystemWatchHandler({
     registry,
-    port: createWorkerFilesystemWatchPort(),
-    onAttached: options.onAttached,
-    onAttachFailed: options.onAttachFailed,
+    port: createWorkerFilesystemWatchPort(options.services),
+    ...(options.onAttached && { onAttached: options.onAttached }),
+    ...(options.onAttachFailed && { onAttachFailed: options.onAttachFailed }),
   });
-  return { handlers: { 'worker.filesystem.watch': handler } };
+  return { handlers: { 'worker.filesystem.watch': handler }, registry };
 }

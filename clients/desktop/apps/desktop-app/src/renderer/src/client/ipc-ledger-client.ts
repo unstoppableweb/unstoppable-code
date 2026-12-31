@@ -5,6 +5,11 @@ import type {
   LedgerViewResult,
 } from '@canopy/protocol/ledger-view';
 
+/**
+ * The desktop Ledger client: the preload's Ledger API, which reads and writes
+ * through main's dispatcher. Every call resolves with a result; a transport
+ * failure (an IPC rejection) still rejects, and the view store reports it.
+ */
 export function createIpcLedgerClient(
   api: () => LedgerApi = (): LedgerApi => window.api.ledger,
 ): LedgerClient {
@@ -18,6 +23,7 @@ export function createIpcLedgerClient(
   };
 }
 
+/** The desktop Feed client: main's Feed service, over the preload API. */
 export function createIpcLedgerFeedClient(
   api: () => Pick<
     LedgerApi,

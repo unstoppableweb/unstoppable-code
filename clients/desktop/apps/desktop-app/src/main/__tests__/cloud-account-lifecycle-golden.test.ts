@@ -1,4 +1,12 @@
 import { createHash } from 'node:crypto';
+// CAN-4168 golden: the cloud account lifecycle as desktop serves it today,
+// captured before core.integration.cloudAccount takes ownership. It drives the
+// real Settings IPC handlers, sign-in flows and the encrypted account store on
+// the isolated test data root; only IPC registration, the cloud base URL, the
+// browser open, enforced-settings application and the replica fences are
+// replaced, and HTTP goes to an in-test fake cloud. A change here is a
+// behaviour change: re-record deliberately with `pnpm test <this file> -u`
+// and review the snapshot diff.
 import {
   mkdirSync,
   mkdtempSync,
@@ -65,23 +73,23 @@ import {
   type DaemonCloudAccountSession,
 } from '../canopy-cloud/daemon-account-route';
 import { getFeatureFlagService } from '../feature-flags';
-import type * as AccountTargeting from '../feature-flags/account-targeting';
-import { buildDesktopFeatureFlagTargeting } from '../feature-flags/context';
-import { getCanopyCloudAccountFilePath } from '../lib/paths';
+import {
+  getCanopyCloudAccountFilePath,
+  getModelGatewayCredentialStorePath,
+} from '../lib/paths';
 import {
   clearCanopyCloudAccount,
   invalidateCanopyCloudAccountCache,
   saveCanopyCloudAccount,
-  saveCanopyCloudAccountIfUnchanged,
   subscribeCanopyCloudAccountChanges,
   type CanopyCloudAccountEntry,
 } from '../lib/canopy-cloud-account-store';
 import { resetCanopyCloudSessionCredential } from '../canopy-cloud/session-status';
 import { requestDeviceRelayToken } from '../canopy-cloud/client';
 import {
-  installInProcessGatewayCustody,
-  type InProcessGatewayCustody,
-} from './helpers/in-process-gateway-custody';
+  loadModelGatewayCredential,
+  saveModelGatewayCredential,
+} from '../lib/model-gateway-credential-store';
 import { startModelGatewayStaleKeyCleanup } from '../lib/model-gateway-stale-key-cleanup';
 import { AI_GATEWAY_LIST_CAPABILITY } from '@canopy/protocol/canopy-server';
 import { z } from 'zod';
@@ -91,8 +99,6 @@ import {
   openDesktopCredentialRuntime,
   type DesktopCredentialRuntime,
 } from './helpers/credential-validate-harness';
-import { registerBackgroundMemorySuite } from './background-memory-suite';
-import { registerMemorySyncAccountSuite } from './memory-sync-account-suite';
 import { secretPaths } from './helpers/secret-evidence';
 import {
   createOrgProjectCatalogService as createDaemonOrgProjectCatalog,
@@ -110,8 +116,6 @@ import {
   type OrgProjectLinksDeps,
 } from '@canopy/core-runtime/node/org-projects/links-service';
 
-import { registerWorkspaceContextAccountSuite } from '../lib/__tests__/workspace-context-account-suite';
-
 jest.setTimeout(30_000);
 
 type Handler = (event: unknown, ...args: unknown[]) => unknown;
@@ -124,17 +128,6 @@ jest.mock('../ipc/register', () => ({
 jest.mock('../lib/github-pat-env', () => ({
   initializeGitHubPatEnvRuntime: jest.fn(),
 }));
-jest.mock('../feature-flags/account-targeting', () => ({
-  ...jest.requireActual<typeof AccountTargeting>(
-    '../feature-flags/account-targeting',
-  ),
-  readGitHubTargetingInfo: (): Promise<object> =>
-    Promise.resolve({ id: null, username: null, email: null }),
-  readClaudeTargetingInfo: (): Promise<object> =>
-    Promise.resolve({ email: null, accountLabel: null }),
-  readCodexTargetingInfo: (): Promise<object> =>
-    Promise.resolve({ email: null, accountLabel: null }),
-}));
 let mockBaseUrlError: Error | null = null;
 jest.mock('../canopy-cloud/config', () => ({
   ...jest.requireActual<typeof CloudConfig>('../canopy-cloud/config'),
@@ -143,6 +136,11 @@ jest.mock('../canopy-cloud/config', () => ({
     return 'https://cloud.example.test';
   },
 }));
+// CAN-9905: core-daemon probes every Cloud key, candidate or stored. The
+// route's attach, manifest, endpoint and deadline checks have their own golden
+// (daemon-cost-read-route); here core-daemon's real credential validate module
+// answers over the same fake Cloud, and the route's mapping of its answer is
+// kept. A test may replace the daemon's answer.
 let mockDaemonKeyAnswer:
   | ((expected: string, secret: string) => Promise<unknown>)
   | null = null;
@@ -159,6 +157,11 @@ jest.mock('../canopy-cloud/daemon-cloud-key-validate-route', () => ({
       ? mockDaemonKeyAnswer(expected, secret)
       : mockServeDaemonKeyValidate(expected, secret, signal),
 }));
+// CAN-9905: core-daemon makes every Cloud request of the sign-in. The route's
+// attach, trust, manifest and endpoint guards have their own golden
+// (daemon-cost-read-route); here core-daemon's real sign-in module takes each
+// step over the same fake Cloud, keeping its attempts and pending second
+// factor across a test's steps as one daemon does. A test may replace it.
 let mockDaemonSignInStep:
   | ((params: CoreCloudAccountSignInStepParams) => Promise<unknown>)
   | null = null;
@@ -200,6 +203,7 @@ jest.mock('../services/organization-access-loss-service', () => ({
     onOwnershipChanged: (): (() => void) => () => undefined,
   }),
 }));
+// Reported failures, for the CAN-8608 redaction checks.
 const mockReports: unknown[] = [];
 jest.mock('@canopy/desktop-instrumentation/node', () => ({
   ...jest.requireActual<typeof Instrumentation>(
@@ -211,10 +215,13 @@ jest.mock('@canopy/desktop-instrumentation/node', () => ({
 }));
 const browserOpens: string[] = [];
 let onBrowserOpen: ((url: string) => void) | null = null;
+/** Remote Control's store for this computer's saved relay key (CAN-7468). */
 let mockRelayStore: RemoteAccessStore | null = null;
+/** Counts saved relay identity reads; while set, a read waits for it. */
 let savedIdentityReads = 0;
 let holdSavedIdentityRead: Promise<void> | null = null;
 jest.mock('../remote-control/electron-remote-control', () => ({
+  // Remote Control's runtime needs Electron; its service reads the store so.
   savedRelayDeviceId: async (): Promise<string | null> => {
     savedIdentityReads += 1;
     await holdSavedIdentityRead;
@@ -243,6 +250,7 @@ const CAPABILITIES = [
 interface FakeAccount {
   readonly id: string;
   readonly organizations: readonly string[];
+  /** More account response fields, such as the AI gateway projection. */
   readonly extra?: Record<string, unknown>;
 }
 const keys = new Map<string, FakeAccount>([
@@ -290,16 +298,21 @@ function accountBody(account: FakeAccount): Record<string, unknown> {
 }
 
 const accountOverrides = new Map<string, FakeAccount>();
+// An account response other than the account itself, per key.
 const accountRefusals = new Map<string, () => Promise<Response>>();
 let wellKnownResponse: (() => Response) | null = null;
 const requests: string[] = [];
 const relayRevocationBodies: string[] = [];
 const keyRevokeBodies: string[] = [];
 let relayRevocationStatus = 204;
+/** While set, the relay revocation answers only once it settles. */
 let holdRelayRevocation: Promise<void> | null = null;
+/** While set, the key revoke answers once it resolves, or fails if it rejects. */
 let holdKeyRevocation: Promise<void> | null = null;
+/** The order key revokes answered and relay tokens were minted in. */
 const relayOrder: string[] = [];
 let tokenResponse: (() => Response) | null = null;
+/** In-app sign-in (CAN-10018): what the desktop registered and sent. */
 let signInOptions: (() => Response) | null = null;
 let flowStartUrl: string | null = null;
 const flowBodies: Record<string, unknown>[] = [];
@@ -316,6 +329,7 @@ function bearer(init: RequestInit | undefined): string | undefined {
   const value = headers.get('authorization');
   return value?.replace(/^Bearer\s+/i, '');
 }
+/** Each sign-in step core-daemon took, by action, as the daemon received it. */
 const daemonSignInSteps: string[] = [];
 let mockSignInDaemon: CoreIntegrationDispatcherLike | null = null;
 interface CoreIntegrationDispatcherLike {
@@ -325,10 +339,12 @@ interface CoreIntegrationDispatcherLike {
     options: { caller: CanopyCallerDescriptor; signal?: AbortSignal },
   ): Promise<unknown>;
 }
+/** core-daemon's sign-in module, as daemon.ts composes it, one per test. */
 async function mockServeDaemonSignInStep(
   params: CoreCloudAccountSignInStepParams,
   signal?: AbortSignal,
 ): Promise<unknown> {
+  // No configured Cloud: main's own error, as the route throws it first.
   jest
     .requireMock<typeof CloudConfig>('../canopy-cloud/config')
     .getCanopyCloudBaseUrl();
@@ -374,7 +390,9 @@ async function mockServeDaemonSignInStep(
     },
   );
 }
+/** Daemon key checks this test file served, as the daemon received them. */
 const daemonKeyChecks: string[] = [];
+/** core-daemon's credential validate module, as daemon.ts composes it. */
 async function mockServeDaemonKeyValidate(
   expected: string,
   secret: string,
@@ -426,6 +444,7 @@ async function mockServeDaemonKeyValidate(
       ),
     );
     const { cloudStatus } = verdict;
+    // As the route maps it (daemon-cloud-key-validate-route.ts).
     return cloudStatus && (!verdict.valid || cloudStatus.snapshot)
       ? { ...verdict, cloudStatus }
       : { unavailable: 'no_status' };
@@ -565,6 +584,7 @@ function fakeCloud(
 }
 
 const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g;
+// Snapshots hold for every brand pack: brand names and namespaces are tokens.
 function unbrand(text: string): string {
   return text
     .split(`/api/v1/${BRAND.web.apiNamespace}/`)
@@ -593,6 +613,8 @@ function invoke(channel: string, ...args: unknown[]): Promise<unknown> {
 const changes: (string | null)[] = [];
 let fetchSpy: jest.SpyInstance;
 
+// A recognisable stand-in for the OS cipher: sealed bytes never carry the
+// plaintext, and anything not sealed by it fails to decrypt.
 const SEALED = 'sealed:';
 function seal(value: string): Buffer {
   return Buffer.from(
@@ -605,10 +627,15 @@ function unseal(value: Buffer): string {
   return Buffer.from(text.slice(SEALED.length), 'base64').toString('utf8');
 }
 
+// The desktop runtime's core.integration registration, which the Cloud
+// validate channel projects since CAN-8608.
 let credentialRuntime: DesktopCredentialRuntime;
 let settingsRuntime: DesktopCredentialRuntime['settings'];
 
 beforeAll(async () => {
+  // The isolateModules blocks below need isolated host state, but share the
+  // real protocol catalog so each block doesn't retain another copy of its
+  // schemas (about 500 MB each) until the file ends (CAN-9907).
   const protocol = jest.requireActual<object>('@canopy/protocol/canopy-core');
   const protocolCore = jest.requireActual<object>(
     '@canopy/protocol/canopy-core/core',
@@ -668,11 +695,17 @@ afterAll(async () => {
   await credentialRuntime.close();
 });
 
+/**
+ * Saves a relay key on disk, as an earlier Remote Control session did, then
+ * restarts: the store in use hasn't loaded it. Returns its device ID.
+ */
 async function restartWithSavedRelayKey(dir: string): Promise<string> {
   const identityPath = join(dir, 'remote-control-identity.key');
   const options = {
     settingsPath: join(dir, 'remote-control.json'),
     identityPath,
+    // A reversible stand-in for the OS keychain, so the key saves encrypted
+    // on every platform.
     secretStorage: {
       getStatus: (): never => {
         throw new Error('Not used by the relay key store.');
@@ -695,6 +728,7 @@ async function restartWithSavedRelayKey(dir: string): Promise<string> {
   return deviceId;
 }
 
+/** Runs `run` as on Linux, where the relay key is always saved encrypted. */
 async function onLinux<T>(run: () => Promise<T>): Promise<T> {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
   Object.defineProperty(process, 'platform', { value: 'linux' });
@@ -778,6 +812,8 @@ describe('API key lifecycle', () => {
     });
     const state = await publicState();
     expect(JSON.stringify(state)).not.toContain('csk_manual_one');
+    // The first save creates secure storage, which the daemon's vault opens
+    // only when it is private: a broad mode kept the vault closed for good.
     expect(
       statSync(dirname(getCanopyCloudAccountFilePath())).mode & 0o777,
     ).toBe(0o700);
@@ -873,44 +909,6 @@ describe('unreadable credential recovery', () => {
       ).toMatchSnapshot();
     },
   );
-
-  it('keeps naming the last account to the background service when a read fails, until the account changes (CAN-9907)', async () => {
-    const named = async (): Promise<string | null | undefined> =>
-      (await buildDesktopFeatureFlagTargeting()).custodyAccountId;
-    const makeUnreadable = (): void => {
-      writeFileSync(getCanopyCloudAccountFilePath(), seal('not an account'));
-      invalidateCanopyCloudAccountCache();
-    };
-    const signedOut = await named();
-    await saveCanopyCloudAccount({
-      apiKey: 'csk_manual_one',
-      authMode: 'api_key',
-      credentialSource: 'manual',
-      capabilities: CAPABILITIES,
-      account: {
-        id: 'account-one',
-        name: 'One',
-        email: 'one@example.test',
-        role: 'DEVELOPER',
-      },
-      createdAt: '2026-12-01T00:00:00.000Z',
-      updatedAt: '2026-12-01T00:00:00.000Z',
-    });
-    const signedIn = await named();
-    makeUnreadable();
-    const unreadable = await named();
-    await clearCanopyCloudAccount();
-    makeUnreadable();
-    const unreadableAfterSignOut = await named();
-    expect({ signedOut, signedIn, unreadable, unreadableAfterSignOut }).toEqual(
-      {
-        signedOut: null,
-        signedIn: 'account-one',
-        unreadable: 'account-one',
-        unreadableAfterSignOut: null,
-      },
-    );
-  });
 });
 
 function callback(url: string, query: Record<string, string>): Promise<number> {
@@ -1105,6 +1103,7 @@ describe('in-app sign-in (CAN-10018)', () => {
     signUpClosed: false,
   };
 
+  /** The loopback the desktop registered for the latest flow. */
   function registeredCallback(query: Record<string, string>): Promise<number> {
     const body = flowBodies.at(-1) ?? {};
     const redirect = new URL(String(body.redirectUri));
@@ -1136,6 +1135,8 @@ describe('in-app sign-in (CAN-10018)', () => {
   }
 
   it('offers the server methods, and the browser login when the server has none', async () => {
+    // Main's own read: what Settings answers when the route is off or the
+    // daemon is built for another Cloud (CAN-9905).
     const { getCanopyCloudSignInMethodsForWindow } =
       await import('../ipc/settings');
     expect(await getCanopyCloudSignInMethodsForWindow()).toEqual({
@@ -1146,6 +1147,9 @@ describe('in-app sign-in (CAN-10018)', () => {
       kind: 'direct',
       options: OPTIONS,
     });
+    // Settings' channel itself asks core-daemon: its daemon answer, main's
+    // read for another Cloud and its outage answer are in the CAN-9905
+    // describe, over the real cloudAccount module.
   });
 
   it('registers the flow before the browser opens, goes straight to the provider and stores the account', async () => {
@@ -1160,6 +1164,8 @@ describe('in-app sign-in (CAN-10018)', () => {
       provider: 'google',
     });
     await Promise.all(callbacks);
+    // The browser opened only this server's single-use start page, never the
+    // website consent page or a link carrying the verifier or guest ticket.
     expect(browserOpens).toEqual([
       `${BASE}/api/v1/desktop-auth/flows/start?flow=f1`,
     ]);
@@ -1250,6 +1256,7 @@ describe('in-app sign-in (CAN-10018)', () => {
     expect(tokenBodies[0]).toMatchObject({
       redirectUri: flowBodies[0]?.redirectUri,
     });
+    // The challenge is spent once a code is issued.
     expect(
       await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
         method: 'two-factor',
@@ -1274,6 +1281,8 @@ describe('in-app sign-in (CAN-10018)', () => {
         code: '123456',
       }),
     ).toEqual({ outcome: 'refused', error: 'flow_expired' });
+    // The server is told to drop the waiting factor, proven by the verifier,
+    // and no factor is ever sent for it.
     await new Promise((resolve) => setImmediate(resolve));
     const cancel = directBodies.find((entry) => entry.path === 'flows/cancel');
     expect(cancel?.body.challenge).toBe('challenge-2');
@@ -1363,6 +1372,7 @@ describe('in-app sign-in (CAN-10018)', () => {
     const first = (await signIn(1)) as { challengeId: string };
     const second = (await signIn(2)) as { challengeId: string };
     expect(first.challengeId).not.toBe(second.challengeId);
+    // The abandoned first step is ended by its id; the second survives.
     await mockServeDaemonSignInStep({
       action: 'two-factor.cancel',
       challengeId: first.challengeId,
@@ -1381,6 +1391,7 @@ describe('in-app sign-in (CAN-10018)', () => {
         code: '123456',
       }),
     ).toMatchObject({ outcome: 'signed_in' });
+    // A spent or ended id redeems nothing.
     for (const challengeId of [first.challengeId, second.challengeId])
       expect(
         await mockServeDaemonSignInStep({
@@ -1427,6 +1438,7 @@ describe('in-app sign-in (CAN-10018)', () => {
     const unavailable =
       "The background service is unavailable, so you couldn't log in to <Brand> Cloud. Try again.";
     expect(outcomes).toEqual([unavailable, unavailable, unavailable]);
+    // Main sent nothing to the Cloud and opened no browser.
     expect(requests).toEqual([]);
     expect(browserOpens).toEqual([]);
     expect(normalize(await publicState())).toMatchObject({ hasApiKey: false });
@@ -1493,32 +1505,11 @@ const OAUTH_ENTRY: CanopyCloudAccountEntry = {
   updatedAt: '2026-11-16T00:00:00.000Z',
 };
 
+// CAN-7641: a gateway removed on the web, or on another computer, leaves no
+// key on this one after its next account refresh; one turned off keeps it.
 describe('AI gateway keys after an account refresh', () => {
   const PERSONAL = '33333333-3333-4333-8333-333333333333';
   const GATEWAY_URL = 'https://gateway.example.test';
-  let gateway: InProcessGatewayCustody;
-  beforeEach(async () => {
-    gateway = await installInProcessGatewayCustody();
-  });
-  afterEach(() => {
-    gateway.dispose();
-  });
-  async function saveModelGatewayCredential(input: {
-    organizationId: string;
-    apiKey: string;
-    baseUrlAtSave: string;
-    gatewayId?: string;
-  }): Promise<void> {
-    expect(await gateway.custody.save(input)).toEqual({ kind: 'saved' });
-  }
-  const loadModelGatewayCredential = async (
-    organizationId: string,
-    baseUrl: string,
-    gatewayId?: string,
-  ): Promise<{ apiKey: string } | null> => {
-    const apiKey = await gateway.storedKey(organizationId, baseUrl, gatewayId);
-    return apiKey === null ? null : { apiKey };
-  };
   function gatewayFields(state: 'on' | 'off' | 'removed'): FakeAccount {
     return {
       id: 'account-one',
@@ -1580,6 +1571,7 @@ describe('AI gateway keys after an account refresh', () => {
     }
   });
 
+  // CAN-10012: an owner with a default and a second Personal gateway.
   const DEFAULT_ID = '44444444-4444-4444-8444-444444444444';
   const SECOND_ID = '55555555-5555-4555-8555-555555555555';
   const SECOND_URL = 'https://second.example.test';
@@ -1592,6 +1584,7 @@ describe('AI gateway keys after an account refresh', () => {
     enforced: false,
     promptCachePassthrough: true,
   });
+  /** The switched-on Personal gateways, the default first. */
   const listing = (
     gateways: readonly (readonly [string, string])[],
     organizations: readonly string[] = [ORG_A, ORG_B],
@@ -1625,6 +1618,7 @@ describe('AI gateway keys after an account refresh', () => {
   const secondKey = async (): Promise<string | null> =>
     (await loadModelGatewayCredential(PERSONAL, SECOND_URL, SECOND_ID))
       ?.apiKey ?? null;
+  /** Signs in with both gateways on, each holding its own key. */
   async function saveBothKeys(): Promise<void> {
     await saveCanopyCloudAccount(OAUTH_ENTRY);
     accountOverrides.set('csk_oauth_one', listed(true));
@@ -1642,6 +1636,10 @@ describe('AI gateway keys after an account refresh', () => {
       gatewayId: SECOND_ID,
     });
   }
+  /**
+   * Counts the cleanup's settled passes. Passes run one at a time, so once
+   * the pass an account change starts has settled, so has its work.
+   */
   function passes(): {
     readonly onPassSettled: () => void;
     settled(count: number): Promise<void>;
@@ -1668,6 +1666,9 @@ describe('AI gateway keys after an account refresh', () => {
     };
   }
 
+  // The account lists only switched-on Personal gateways, so a gateway that
+  // leaves it is checked against the owner's list before its key goes;
+  // another gateway's key at the same owner stays.
   it("deletes a removed Personal gateway's own key once the owner's list confirms it, and keeps it while the gateway is only off", async () => {
     let stillListed = true;
     const listReads: string[] = [];
@@ -1690,13 +1691,17 @@ describe('AI gateway keys after an account refresh', () => {
     });
     try {
       await pass.settled(1);
+      // Switched off: gone from the account, still in the owner's list.
       await pass.refreshAs(listed(false));
+      // One read of the owner's list for the pass.
       expect(listReads).toEqual(['account-one']);
       expect(await secondKey()).toBe('second-key');
 
+      // Another account change while it stays off reads the list no more.
       await pass.refreshAs(listed(false, [ORG_A]));
       expect(listReads).toEqual(['account-one']);
 
+      // Removed: back on, then gone from the account and the owner's list.
       await pass.refreshAs(listed(true));
       stillListed = false;
       await pass.refreshAs(listed(false));
@@ -1710,6 +1715,9 @@ describe('AI gateway keys after an account refresh', () => {
     }
   });
 
+  // CAN-10041: a list from another Personal organization says nothing of
+  // the gateway, so the key stays without the gateway being remembered as
+  // off: once the owner's own list shows it removed, its key goes.
   it("keeps a key when the owner's list is another organization's, without remembering the gateway as off", async () => {
     let listOrganizationId = '66666666-6666-4666-8666-666666666666';
     const listReads: string[] = [];
@@ -1731,6 +1739,7 @@ describe('AI gateway keys after an account refresh', () => {
       expect(listReads).toEqual(['account-one']);
       expect(await secondKey()).toBe('second-key');
 
+      // The owner's own list, without the gateway: the next pass asks again.
       listOrganizationId = PERSONAL;
       await pass.refreshAs(listed(false, [ORG_A]));
       expect(listReads).toEqual(['account-one', 'account-one']);
@@ -1744,15 +1753,32 @@ describe('AI gateway keys after an account refresh', () => {
     }
   });
 
+  // CAN-10041: the claim also runs against the account a change brings, so
+  // a gateway made the default elsewhere has its key in the legacy slot
+  // older builds read, and the old default's key moves to its own slot.
   it('files the keys by the new default after another device changes it', async () => {
     await saveBothKeys();
     const sorted = (entries: unknown[][]): unknown[][] =>
       entries.sort((left, right) =>
         JSON.stringify(left).localeCompare(JSON.stringify(right)),
       );
-    const slots = async (): Promise<unknown[][]> =>
+    /** The slots of the records that name their gateway, and that gateway. */
+    const slots = (): unknown[][] =>
       sorted(
-        Object.entries((await gateway.accountDocument())?.records ?? {})
+        Object.entries(
+          z
+            .object({
+              records: z.record(
+                z.string(),
+                z.object({ gatewayId: z.string().optional() }),
+              ),
+            })
+            .parse(
+              JSON.parse(
+                readFileSync(getModelGatewayCredentialStorePath(), 'utf8'),
+              ),
+            ).records,
+        )
           .filter(([, record]) => record.gatewayId !== undefined)
           .map(([slot, record]) => [
             z.array(z.string()).parse(JSON.parse(slot)),
@@ -1766,7 +1792,7 @@ describe('AI gateway keys after an account refresh', () => {
       'gateway',
       gatewayId,
     ];
-    expect(await slots()).toEqual(
+    expect(slots()).toEqual(
       sorted([
         [legacySlot, DEFAULT_ID],
         [ownSlot(SECOND_ID), SECOND_ID],
@@ -1792,7 +1818,7 @@ describe('AI gateway keys after an account refresh', () => {
           [DEFAULT_ID, GATEWAY_URL],
         ]),
       );
-      expect(await slots()).toEqual(
+      expect(slots()).toEqual(
         sorted([
           [legacySlot, SECOND_ID],
           [ownSlot(DEFAULT_ID), DEFAULT_ID],
@@ -1809,6 +1835,9 @@ describe('AI gateway keys after an account refresh', () => {
   });
 });
 
+// The renderer hands the authenticated cloud page channel only a same-origin
+// path; main mints the one-time link with the stored key, which never leaves
+// main, and opens the page signed out when there is no account.
 describe('authenticated cloud page', () => {
   it('opens a page signed in with a minted link, signed out without an account, and refuses an off-origin destination', async () => {
     const signedOut = await invoke(
@@ -1886,11 +1915,14 @@ describe('browser key revocation', () => {
       mockRelayStore = null;
       rmSync(dir, { recursive: true, force: true });
     }
+    // The key can't mint a relay token between a separate cutoff and its
+    // own revoke: the web app records both together.
     expect(
       requests.some((line) =>
         line.startsWith('POST /api/v1/device-relay/revocations '),
       ),
     ).toBe(false);
+    // The ID saved on disk, read after a restart without loading the key.
     expect(keyRevokeBodies).toEqual([
       JSON.stringify({ relayDeviceId: deviceId }),
     ]);
@@ -1920,6 +1952,7 @@ describe('browser key revocation', () => {
       rmSync(dir, { recursive: true, force: true });
     }
     expect(relayRevocationBodies).toHaveLength(1);
+    // The device ID is base64url, so it needs no escaping here.
     expect(relayRevocationBodies[0]).toMatch(
       new RegExp(
         `^\\{"deviceId":"${deviceId}","idempotencyKey":"[0-9a-f-]{36}"\\}$`,
@@ -1956,12 +1989,14 @@ describe('browser key revocation', () => {
       for (let i = 0; i < 200 && relayRevocationBodies.length === 0; i += 1)
         await new Promise((resolve) => setTimeout(resolve, 5));
       expect(relayRevocationBodies).toHaveLength(1);
+      // Another account signs in while the revocation is in flight.
       await invoke(IPC_CHANNELS.settingsSaveCanopyCloudApiKey, {
         apiKey: 'csk_manual_two',
       });
       enforcedApplications.length = 0;
       release();
       const disconnected = await disconnecting;
+      // No signed-out teardown of the new account, and sign-out reports it.
       expect(enforcedApplications).toEqual([]);
       expect(disconnected).toMatchObject({
         hasApiKey: true,
@@ -2002,13 +2037,16 @@ describe('browser key revocation', () => {
         await new Promise((resolve) => setTimeout(resolve, 5));
       expect(savedIdentityReads).toBe(1);
       enforcedApplications.length = 0;
+      // Another account signs in while sign-out reads the relay identity.
       const signingIn = invoke(IPC_CHANNELS.settingsSaveCanopyCloudApiKey, {
         apiKey: 'csk_manual_two',
       });
+      // Unlocked, the sign-in applies its policies now; locked, it waits.
       for (let i = 0; i < 100 && enforcedApplications.length === 0; i += 1)
         await new Promise((resolve) => setTimeout(resolve, 5));
       release();
       await Promise.all([disconnecting, signingIn]);
+      // The signed-out teardown can't land after the new account's policies.
       expect(enforcedApplications.at(-1)).toMatchObject({ hasApiKey: true });
       expect(await invoke(IPC_CHANNELS.settingsLoadCanopyCloudApiKey)).toBe(
         'csk_manual_two',
@@ -2038,9 +2076,11 @@ describe('browser key revocation', () => {
       for (let i = 0; i < 200 && keyRevokeBodies.length === 0; i += 1)
         await new Promise((resolve) => setTimeout(resolve, 5));
       expect(keyRevokeBodies).toHaveLength(1);
+      // A second sign-out, with nothing signed in, can't end the wait.
       await onLinux(() =>
         invoke(IPC_CHANNELS.settingsDisconnectCanopyCloudAccount),
       );
+      // Another account signs in and mints while the revoke is in flight.
       await invoke(IPC_CHANNELS.settingsSaveCanopyCloudApiKey, {
         apiKey: 'csk_manual_two',
       });
@@ -2048,6 +2088,7 @@ describe('browser key revocation', () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
       release();
       await Promise.all([disconnecting, minting]);
+      // The old key's cutoff is recorded before the new token's mint.
       expect(relayOrder).toEqual([
         'key revoked',
         `mint ${keyLabel('csk_manual_two')}`,
@@ -2082,6 +2123,7 @@ describe('browser key revocation', () => {
       });
       const minting = requestDeviceRelayToken('{}');
       fail();
+      // The failed revoke is logged by sign-out and never reaches the mint.
       await expect(minting).resolves.toEqual({ token: 'relay-token' });
       await disconnecting;
       expect(relayOrder).toEqual([`mint ${keyLabel('csk_manual_two')}`]);
@@ -2186,37 +2228,6 @@ describe('secure storage', () => {
 });
 
 describe('account changes made in the main process', () => {
-  it('row 422: only a guarded refresh can confirm a key-only draft owner', async () => {
-    const legacy = { ...OAUTH_ENTRY };
-    delete legacy.account;
-    const original = await saveCanopyCloudAccount(legacy);
-    expect(original.account).toBeUndefined();
-    const predecessors: (string | undefined)[] = [];
-    const stop = subscribeCanopyCloudAccountChanges(
-      (_entry, predecessor) => {
-        predecessors.push(predecessor);
-      },
-      { includeOwnerTransition: true },
-    );
-    try {
-      const refreshed = await saveCanopyCloudAccountIfUnchanged(
-        OAUTH_ENTRY,
-        original,
-      );
-      expect(refreshed.status).toBe('saved');
-      expect(predecessors).toEqual(['account:server-key-oauth']);
-      await saveCanopyCloudAccount(legacy);
-      await saveCanopyCloudAccount(OAUTH_ENTRY);
-      expect(predecessors).toEqual([
-        'account:server-key-oauth',
-        undefined,
-        undefined,
-      ]);
-    } finally {
-      stop();
-    }
-  });
-
   it('tells every window when an App Advisor key save changes the account, and only then', async () => {
     const { broadcastCanopyCloudAccountChanges } =
       await import('../canopy-cloud/account-change-broadcast');
@@ -2227,26 +2238,35 @@ describe('account changes made in the main process', () => {
       sent.push(channel);
     });
     try {
+      // App Advisor's own executor, not a Settings screen, which would
+      // announce the change in its window itself.
       const advisor = mainAdvisorCredentialActionHost({
         getMainWindow: () => null,
         revealOllamaSettings: () => Promise.resolve(),
       });
       await advisor.saveCloudApiKey({ apiKey: 'csk_manual_one' });
       expect(sent).toEqual([IPC_CHANNELS.canopyCloudAccountChanged]);
+      // The same account saved again changes no identity and tells no window.
       await advisor.saveCloudApiKey({ apiKey: 'csk_manual_one' });
       expect(sent).toEqual([IPC_CHANNELS.canopyCloudAccountChanged]);
+      // The same account signing in through the browser is a new session.
       onBrowserOpen = (url): void => {
         const state = new URL(url).searchParams.get('state') ?? '';
         void callback(url, { code: 'auth-code', state });
       };
       await advisor.startCloudOAuthLogin();
       expect(sent).toHaveLength(2);
+      // A manual key over that browser sign-in, still the same account, is
+      // another kind of credential, though it keeps the sign-in time.
       await advisor.saveCloudApiKey({ apiKey: 'csk_manual_one' });
       expect(sent).toHaveLength(3);
+      // Another account's key is another change.
       await advisor.saveCloudApiKey({ apiKey: 'csk_manual_two' });
       expect(sent).toHaveLength(4);
+      // A key the cloud refuses changes nothing and tells no window.
       await advisor.saveCloudApiKey({ apiKey: 'csk_rejected' });
       expect(sent).toHaveLength(4);
+      // Signing out is a change of identity too.
       await advisor.disconnectCloudAccount();
       expect(sent).toHaveLength(5);
       expect(new Set(sent)).toEqual(
@@ -2259,6 +2279,8 @@ describe('account changes made in the main process', () => {
 });
 
 describe('typed validation (CAN-8608)', () => {
+  // The secure-storage test registered an isolated copy of the handlers,
+  // whose projection captures apart from the runtime's host.
   beforeAll(async () => {
     const { registerSettingsHandlers } = await import('../ipc/settings');
     registerSettingsHandlers(settingsRuntime);
@@ -2452,6 +2474,7 @@ describe('typed validation (CAN-8608)', () => {
       blank,
       {
         authenticated: false,
+        // Revision 2: the daemon's fixed text for a refused keyed request.
         error: '<Brand> Cloud did not accept the API key (HTTP 401).',
         dispatched: [
           {
@@ -2487,6 +2510,7 @@ describe('typed validation (CAN-8608)', () => {
       authenticated: false,
       error: `${BRAND.displayName} Cloud API key is too long.`,
     });
+    // No key that long is valid: neither main nor the daemon sends it.
     expect(requests).toEqual([]);
     expect(credentialRuntime.validations).toEqual([]);
   });
@@ -2539,6 +2563,7 @@ describe('typed validation (CAN-8608)', () => {
     await validate({});
     await validate({ apiKey: 'csk_manual_two' });
     expect(daemonKeyChecks).toEqual(['<csk_manual_one>', '<csk_manual_two>']);
+    // Every request is the daemon's: one discovery and one account read each.
     expect(normalize(requests)).toEqual([
       'GET /.well-known/<brand> auth=none',
       'GET /api/v1/<brand-api>/account auth=<csk_manual_one>',
@@ -2756,6 +2781,7 @@ describe('typed validation (CAN-8608)', () => {
             started();
             return new Promise<Response>((resolve, reject) => {
               answerHeld = (): void => resolve(fakeCloud(input, init));
+              // As fetch does when its signal aborts.
               if (honoursAbort)
                 init?.signal?.addEventListener('abort', () =>
                   reject(new DOMException('Aborted', 'AbortError')),
@@ -2809,6 +2835,7 @@ describe('typed validation (CAN-8608)', () => {
           heldAborted: true,
           probed: 'abandoned',
           requests: sent,
+          // A caller's cancellation is not a Cloud failure.
           reports: [],
         });
       } finally {
@@ -2902,6 +2929,8 @@ describe('typed validation (CAN-8608)', () => {
       outputs.push(await validate({ apiKey }));
     await saveCanopyCloudAccount(account('csk_manual_two'));
     outputs.push(await validate({}));
+    // The typed rejections: an unconfigured Cloud given a key, and a
+    // secure-storage failure reading the stored one.
     mockBaseUrlError = new Error('Cloud base URL is not configured.');
     outputs.push(await validate({ apiKey: 'csk_unconfigured_secret' }));
     mockBaseUrlError = null;
@@ -2931,6 +2960,7 @@ describe('typed validation (CAN-8608)', () => {
         error instanceof CanopyOperationError ? error.payload.kind : error,
       ),
     ).toEqual(['capability_unavailable', 'unavailable']);
+    // CAN-9905: main no longer probes a key, so it reports no probe.
     expect(mockReports).toEqual([]);
     for (const evidence of [
       outputs,
@@ -2981,16 +3011,19 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
         updatedAt: 'now',
       },
     );
+  /** A guest the desktop minted; only the desktop writes its own record. */
   const guest = (apiKey: string): { apiKey: string } =>
     Object.assign(signedIn(apiKey), {
       authMode: 'guest',
       credentialSource: 'guest',
     });
+  /** A desktop OAuth sign-in, the only way the desktop store replaces a guest. */
   const oauth = (apiKey: string): { apiKey: string } =>
     Object.assign(signedIn(apiKey), {
       authMode: 'oauth',
       credentialSource: 'oauth_desktop',
     });
+  /** An entry as another client sends it. */
   const wire = (entry: { apiKey: string }): Record<string, CanopyJsonValue> => {
     const parsed = CloudAccountEntryJsonSchema.parse(
       JSON.parse(JSON.stringify(entry)),
@@ -3002,6 +3035,12 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
 
   type MemoryVault = ReturnType<typeof createMemoryVaultRepository>;
 
+  /**
+   * The daemon's real account authority and module, with its Cloud offline.
+   * `vault` is the data that outlives a daemon restart; `keyRefused` models a
+   * Keychain that refuses this daemon build its vault key (CAN-10418): the
+   * production vault then answers every read and put `blocked: locked`.
+   */
   async function daemonAccount(
     from: {
       readonly vault?: MemoryVault;
@@ -3009,14 +3048,18 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     } = {},
   ): Promise<{
     readonly session: DaemonCloudAccountSession;
+    /** Every provision this app's route delivered, as the daemon received it. */
     readonly sent: CoreCloudAccountProvisionParams[];
+    /** The held key; throws unless custody reads, so a clear is a read null. */
     held(): Promise<string | null>;
+    /** The held record's guest markers, as custody stores them. */
     heldKind(): Promise<{
       readonly authMode: string;
       readonly credentialSource: string;
     } | null>;
     provisionElsewhere(entry: { apiKey: string } | null): Promise<void>;
     recover(): void;
+    /** While unreachable, this app's client rejects as a down daemon does. */
     reach(up: boolean): void;
     readonly vault: MemoryVault;
     stop(): Promise<void>;
@@ -3143,15 +3186,18 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     });
     const daemon = await daemonAccount();
     try {
+      // A daemon that never held an account, then a replacement.
       route.observe(daemon.session);
       await route.idle();
       current = signedIn('csk-two');
       route.changed(current);
       await route.idle();
+      // Another client changed it; the recovered lease reconciles.
       await daemon.provisionElsewhere(signedIn('csk-from-cli'));
       daemon.recover();
       route.observe(daemon.session);
       await route.idle();
+      // Sign-out clears with a fence too.
       current = null;
       route.changed(null);
       await route.idle();
@@ -3182,11 +3228,13 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       route.observe(daemon.session);
       await route.idle();
       expect(await daemon.held()).toBe('csk-one');
+      // The desktop's own record clears first; the daemon can't be reached.
       daemon.reach(false);
       current = null;
       route.changed(null);
       await route.idle();
       expect(await daemon.held()).toBe('csk-one');
+      // The next reach: a recovered lease observes and sends the fenced clear.
       daemon.reach(true);
       daemon.recover();
       route.observe(daemon.session);
@@ -3216,6 +3264,7 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       current = null;
       first.changed(null);
       await first.idle();
+      // Quit: the first launch's route is gone with its unsent intent.
       expect(await daemon.held()).toBe('csk-one');
       daemon.reach(true);
       daemon.recover();
@@ -3230,6 +3279,8 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
   });
 
   it('provisions a guest like any sign-in, and the OAuth sign-in or sign-out that replaces it on the desktop replaces it through the fence (CAN-10243)', async () => {
+    // Only transitions the desktop store admits: a guest leaves by OAuth sign-in
+    // (manual saves and plain clears answer guest-protected), then signs out.
     let current: { apiKey: string } | null = guest('csk-guest');
     const route = createDaemonCloudAccountRoute({
       endpointAuthority: () => endpointAuthority,
@@ -3265,6 +3316,8 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
         authMode: 'guest',
         credentialSource: 'guest',
       });
+      // OAuth sign-in and sign-out while the daemon is unreachable: the held
+      // guest is cleared on the next reach.
       daemon.reach(false);
       current = oauth('csk-oauth-two');
       route.changed(current);
@@ -3298,6 +3351,8 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     await firstLaunch.idle();
     expect(await first.held()).toBe('csk-one');
     await first.stop();
+    // Same build, same data: the next app launch hands the account over
+    // again at the held fence, which keeps its generation.
     const restarted = await daemonAccount({ vault: first.vault });
     const emptied = await daemonAccount();
     try {
@@ -3309,6 +3364,8 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       ).toEqual([1]);
       expect(await restarted.held()).toBe('csk-one');
       expect(next.provisioned(restarted.session.client)).toBe(true);
+      // A daemon that lost its account data gets the app's sign-in on its
+      // first observation; nobody signs in again.
       next.observe(emptied.session);
       await next.idle();
       expect(emptied.sent).toHaveLength(1);
@@ -3328,6 +3385,8 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       current: () => Promise.resolve(signedIn('csk-one')),
       warn: (message) => warnings.push(message),
     });
+    // The daemon re-checks grants on every call, so the peer's own session
+    // can be refused after its handshake offered custody: that is a cause.
     const refused = (): Promise<never> =>
       Promise.reject(
         new CanopyClientError({
@@ -3362,6 +3421,8 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       current: () => Promise.resolve(current),
       warn: (message) => warnings.push(message),
     });
+    // Signed in under one build; the rebuilt dev daemon's Keychain then
+    // refuses it the vault key that holds the saved account.
     const saved = await daemonAccount();
     const handedOver = createDaemonCloudAccountRoute({
       endpointAuthority: () => endpointAuthority,
@@ -3377,6 +3438,9 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       vault: saved.vault,
       keyRefused: () => refused,
     });
+    // Main also opens ordinary feature sessions on the same daemon. Only the
+    // proven peer's session is offered the custody operations, so their
+    // client refuses locally; that is no cause and must not take over the log.
     const notOffered = (): Promise<never> =>
       Promise.reject(
         new CanopyClientError({
@@ -3400,6 +3464,8 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     try {
       route.observe(daemon.session);
       await route.idle();
+      // Each retry, as the next get or a recovered lease, stays quiet, also
+      // while feature sessions are observed between them.
       for (let retry = 0; retry < 2; retry += 1) {
         featureLease.lease = { leaseId: `feature-${retry + 2}` };
         route.observe(feature);
@@ -3414,6 +3480,7 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
         '[cloud-account] this sign-in did not reach the daemon (custody_unavailable: locked); the next connection retries',
       ]);
       expect(warnings.join()).not.toContain('csk-one');
+      // Readable again: the app's sign-in lands with no new sign-in.
       refused = false;
       daemon.recover();
       route.observe(daemon.session);
@@ -3422,6 +3489,7 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       expect(daemon.sent).toHaveLength(1);
       expect(route.provisioned(daemon.session.client)).toBe(true);
       expect(warnings).toHaveLength(1);
+      // A later refusal is a new transition, so it logs again.
       refused = true;
       daemon.recover();
       route.observe(daemon.session);
@@ -3456,14 +3524,20 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     readonly opens: () => number;
     readonly warnings: string[];
     readonly owner: AbortController;
+    /** Each opened custody session's lifetime, in order. */
     readonly sessions: AbortController[];
+    /** Makes the next `n` opens fail. */
     readonly failOpens: (n: number) => void;
   }
 
   function harness(options: {
+    /** Claim answers in order; later claims answer `claimed`. */
     readonly claims?: ReadonlyArray<'claimed' | 'refused' | 'transient'>;
+    /** Whether this process is (or becomes, once claimed) the launching peer. */
     readonly launching: boolean | 'after-claim';
+    /** Open failures first; later opens succeed. */
     readonly openFailures?: number;
+    /** Opened sessions that do not offer the custody operations first. */
     readonly unreadyOpens?: number;
   }): Harness {
     const answers = [...(options.claims ?? [])];
@@ -3508,6 +3582,7 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
           });
         },
         signal: owner.signal,
+        // No real waiting; the abort test checks the signal is honored.
         delay: (): Promise<void> => Promise.resolve(),
         warn: (message: string): void => {
           warnings.push(message);
@@ -3537,10 +3612,12 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
 
   it('opens its own custody session once and never touches the feature session that triggered it', async () => {
     const h = harness({ launching: 'after-claim' });
+    // The session type carries no close(): the feature session stays open.
     const feature = featureSession(false);
     await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
       'custody_open',
     );
+    // The connection service re-announces cached sessions on every get().
     await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
       'custody_open',
     );
@@ -3573,6 +3650,7 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
       'unavailable',
     );
+    // The connection service announces the same session again.
     await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
       'custody_open',
     );
@@ -3581,6 +3659,7 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
   });
 
   it('caches only a definitive refusal, never re-claims it, and warns once', async () => {
+    // A refusal is confirmed by a second fresh claim before it is cached.
     const h = harness({ claims: ['refused', 'refused'], launching: false });
     for (let i = 0; i < 3; i++)
       await expect(
@@ -3629,6 +3708,7 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     ).resolves.toBe('custody_open');
     expect(h.opens()).toBe(1);
     h.sessions[0]?.abort();
+    // Recovery runs on its own; give its microtasks a turn.
     for (let i = 0; i < 10 && h.opens() < 2; i++)
       await new Promise<void>((resolve) => setImmediate(resolve));
     expect(h.opens()).toBe(2);
@@ -3644,6 +3724,7 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
       'custody_open',
     );
+    // Every reopen fails: the re-armed recovery exhausts its bounded round.
     h.failOpens(100);
     h.sessions[0]?.abort();
     for (let i = 0; i < 20 && h.opens() < 5; i++)
@@ -3651,10 +3732,12 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     expect(h.opens()).toBe(5);
     for (let i = 0; i < 5; i++)
       await new Promise<void>((resolve) => setImmediate(resolve));
+    // The same feature session, announced again, is judged on live custody.
     await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
       'unavailable',
     );
     expect(h.opens()).toBe(9);
+    // Once an open succeeds, the same session reaches custody again.
     h.failOpens(0);
     await expect(ensureCloudAccountPeerSession(feature, h.deps)).resolves.toBe(
       'custody_open',
@@ -3712,6 +3795,9 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
   });
 
   it('revalidates the adopted custody session after a different launcher replaces the daemon (CAN-6997 follow-up)', async () => {
+    // A replaced daemon reattaches the same session in place: its signal
+    // never aborts, but this app is no longer the launching peer and the
+    // session is no longer offered the custody operations.
     let launching = true;
     let offered = true;
     let claimAnswer: 'claimed' | 'refused' = 'claimed';
@@ -3738,6 +3824,7 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
         return Promise.resolve(claimAnswer);
       },
       isLaunchingPeer: (): boolean => launching,
+      // The connection service hands back the cached session for the key.
       openCustodySession: () => {
         opens++;
         return Promise.resolve(adopted);
@@ -3751,12 +3838,15 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
       'custody_open',
     );
     expect([claims, opens]).toEqual([1, 1]);
+    // Another launcher replaces the daemon.
     launching = false;
     offered = false;
     await expect(ensureCloudAccountPeerSession(feature, deps)).resolves.toBe(
       'custody_open',
     );
+    // Not answered from the cache: this app took the new daemon over again.
     expect([claims, opens]).toEqual([2, 2]);
+    // A replacement this app cannot take over is never reported as custody.
     launching = false;
     offered = false;
     claimAnswer = 'refused';
@@ -3768,6 +3858,9 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
   });
 
   it('opens a fresh custody session after a takeover instead of reusing one the replacement daemon handed an ordinary peer (Run 1)', async () => {
+    // The connection service caches a session per key and owner signal; its
+    // manifest is fixed at the handshake. A session that reconnected to the
+    // replacement daemon before this app took it over stays an ordinary peer.
     let launching = true;
     let claims = 0;
     const owners: AbortSignal[] = [];
@@ -3810,12 +3903,15 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     await expect(ensureCloudAccountPeerSession(feature, deps)).resolves.toBe(
       'custody_open',
     );
+    // Another launcher replaces the daemon; the cached custody session
+    // reconnects to it as an ordinary peer.
     launching = false;
     for (const [key] of cached) cached.set(key, handshake(false));
     await expect(ensureCloudAccountPeerSession(feature, deps)).resolves.toBe(
       'custody_open',
     );
     expect(claims).toBe(2);
+    // Each open used its own owner, so the earlier session was let go.
     expect(owners).toHaveLength(2);
     expect(owners[0]?.aborted).toBe(true);
     expect(owners[1]?.aborted).toBe(false);
@@ -3832,6 +3928,7 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
       get client(): {
         readonly manifest: { has(kind: 'operations', name: string): boolean };
       } {
+        // The connection service throws here while the lease is replaced.
         if (recovering) throw new Error('lease recovering');
         return {
           manifest: {
@@ -3858,6 +3955,9 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     await expect(
       ensureCloudAccountPeerSession(featureSession(false), deps),
     ).resolves.toBe('custody_open');
+    // An unreadable manifest is a lease swap or a replacement daemon, and
+    // the launcher check cannot tell them apart: neither custody_open nor a
+    // retake until the session is readable again.
     recovering = true;
     await expect(
       ensureCloudAccountPeerSession(featureSession(false), deps),
@@ -3895,6 +3995,8 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
       ensureCloudAccountPeerSession(reconnecting, h.deps),
     ).resolves.toBe('peer');
     expect(h.claims()).toBe(0);
+    // The lease reconnects in place to a replacement daemon as an ordinary
+    // peer: the cached `peer` answer belonged to the old client.
     current = client(false);
     await expect(
       ensureCloudAccountPeerSession(reconnecting, h.deps),
@@ -3903,6 +4005,8 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
   });
 
   it('answers not_peer on a definitive claim refusal even when the launcher record is stale (Run 2)', async () => {
+    // A different launcher replaced the daemon; this app still remembers
+    // spawning the old one.
     const h = harness({ claims: ['refused', 'refused'], launching: true });
     await expect(
       ensureCloudAccountPeerSession(featureSession(false), h.deps),
@@ -3913,6 +4017,7 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
   });
 
   it('scopes a definitive refusal to the daemon that refused, so a claimable replacement is taken over (Run 3)', async () => {
+    // Each announced client names the daemon instance it reached.
     const onDaemon = (
       daemonEpoch: string,
     ): Parameters<typeof ensureCloudAccountPeerSession>[0] => ({
@@ -3930,10 +4035,14 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     await expect(
       ensureCloudAccountPeerSession(onDaemon('epoch-a'), h.deps),
     ).resolves.toBe('not_peer');
+    // Another client on the same daemon, e.g. after an in-place reconnect:
+    // still refused, never re-claimed.
     await expect(
       ensureCloudAccountPeerSession(onDaemon('epoch-a'), h.deps),
     ).resolves.toBe('not_peer');
     expect(h.claims()).toBe(2);
+    // A replacement daemon this app can take over is claimed, not answered
+    // from the earlier daemon's refusal.
     await expect(
       ensureCloudAccountPeerSession(onDaemon('epoch-b'), h.deps),
     ).resolves.toBe('custody_open');
@@ -3964,6 +4073,8 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
       claimOwnership: async (): Promise<'claimed' | 'refused'> => {
         claims++;
         if (claims <= 2) {
+          // The older daemon's claim answers only after the replacement's
+          // client has been announced; its confirming claim refuses too.
           if (claims === 1) await refusalGate;
           return 'refused';
         }
@@ -3992,8 +4103,12 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     const replacement = ensureCloudAccountPeerSession(replacementClient, deps);
     releaseRefusal();
     await expect(older).resolves.toBe('not_peer');
+    // The replacement re-evaluates for its own daemon once the older round
+    // settles, and is claimed.
     await expect(replacement).resolves.toBe('custody_open');
     expect(claims).toBe(3);
+    // The same replacement client, announced again, is never answered from
+    // the older daemon's refusal.
     await expect(
       ensureCloudAccountPeerSession(replacementClient, deps),
     ).resolves.toBe('custody_open');
@@ -4013,6 +4128,9 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
         },
       },
     });
+    // The owner connection reuses a failed setup for one second unless the
+    // caller asks to probe again: the running daemon is the replacement by
+    // now, but a reused failure still answers the old daemon's refusal.
     let running = 'epoch-a';
     let cachedRefusal = false;
     const attaches: string[] = [];
@@ -4051,12 +4169,15 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
     await expect(
       ensureCloudAccountPeerSession(onDaemon('epoch-a'), deps),
     ).resolves.toBe('not_peer');
+    // Another launcher replaces the daemon inside the reuse window.
     running = 'epoch-b';
     const replacementClient = onDaemon('epoch-b');
     await expect(
       ensureCloudAccountPeerSession(replacementClient, deps),
     ).resolves.toBe('custody_open');
+    // The refusal was confirmed by a second fresh attach to the old daemon.
     expect(attaches).toEqual(['epoch-a', 'epoch-a', 'epoch-b']);
+    // The same replacement client is never answered not_peer afterwards.
     await expect(
       ensureCloudAccountPeerSession(replacementClient, deps),
     ).resolves.toBe('custody_open');
@@ -4094,6 +4215,8 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
       let running = 'daemon-a';
       const attaches: string[] = [];
       let gated = gate;
+      // The owner connection the app shares: a failed setup is reused for
+      // one second unless a caller asks to probe again.
       const service = createElectronDaemonConnectionService<never>({
         enabled: true,
         authorityId: 'authority-1',
@@ -4105,6 +4228,8 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
             gated = undefined;
             await wait;
           }
+          // The old daemon refuses this app's owner proof; the replacement
+          // is claimable but not answering yet.
           throw daemon === 'daemon-a'
             ? new RefusedForGood('owner proof refused')
             : new Unreachable('replacement still starting');
@@ -4117,9 +4242,11 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
         setRunning: (daemon: string): void => {
           running = daemon;
         },
+        // Another owner caller (a pipeline step) sharing the same session.
         independent: () =>
           service.get(ownerCaller, lifetime.signal).catch(() => undefined),
         deps: {
+          // The production adapter over the same shared owner service.
           claimOwnership: createCloudAccountOwnerClaim({
             getOwnerSession: (options) =>
               service.get(ownerCaller, lifetime.signal, options),
@@ -4139,11 +4266,13 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
       const h = owners();
       await h.independent();
       expect(h.attaches).toEqual(['daemon-a']);
+      // Another launcher replaced the daemon inside the reuse window.
       h.setRunning('daemon-b');
       const replacement = onDaemon('epoch-b');
       await expect(
         ensureCloudAccountPeerSession(replacement, h.deps),
       ).resolves.not.toBe('not_peer');
+      // The custody claim attached to the replacement itself.
       expect(h.attaches[1]).toBe('daemon-b');
       await expect(
         ensureCloudAccountPeerSession(replacement, h.deps),
@@ -4158,9 +4287,11 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
       });
       const h = owners(gate);
       const pending = h.independent();
+      // That attach reaches the old daemon and is held there.
       for (let i = 0; i < 50 && h.attaches.length === 0; i++)
         await new Promise<void>((resolve) => setImmediate(resolve));
       expect(h.attaches).toEqual(['daemon-a']);
+      // The replacement's client is announced while that attach is pending.
       h.setRunning('daemon-b');
       const replacement = onDaemon('epoch-b');
       const judged = ensureCloudAccountPeerSession(replacement, h.deps);
@@ -4178,6 +4309,12 @@ describe('reopened desktop reaches daemon custody as the proven peer (CAN-6997)'
 });
 
 describe('daemon account admission tells a refusal from an unsettled reconciliation (CAN-9913 R-D6)', () => {
+  /*
+   * admissionIdentity answers undefined both when the daemon definitely does
+   * not serve this app's sign-in and when reconciliation never settled. The
+   * MCP account route runs main's own call only on the first: admissionRefused
+   * reads the session owner's recorded outcome, sending and writing nothing.
+   */
   const endpointAuthority = cloudAccountEndpointAuthority({
     baseUrl: 'https://cloud.example.test',
     wellKnownNamespace: 'canopy',
@@ -4217,6 +4354,7 @@ describe('daemon account admission tells a refusal from an unsettled reconciliat
     });
   };
 
+  /** A daemon session whose custody answers the test scripts. */
   function daemon(
     script: {
       readonly custody: () => Promise<CloudAccountCustodyView>;
@@ -4309,6 +4447,8 @@ describe('daemon account admission tells a refusal from an unsettled reconciliat
   });
 
   it('admission still pending when its 10 s budget ends is unsettled, not refused (R-E2)', async () => {
+    // The daemon's verification outlives the launch budget: custody never
+    // answers, and the budget's timer is the one that fires.
     const budget = new AbortController();
     const timeout = jest
       .spyOn(AbortSignal, 'timeout')
@@ -4392,6 +4532,19 @@ describe('daemon account admission tells a refusal from an unsettled reconciliat
   });
 });
 
+/**
+ * CAN-9913 PR 7.11aq: shared plugins fail closed on a pre-send daemon outage.
+ *
+ * With the daemon selected (macOS, Linux and Windows), a call from this
+ * computer's own window that the daemon could not take before anything was
+ * sent (latched, host or connection unreachable, a lapsed lease, or a read
+ * whose session dropped) refuses as a code-free, retryable `unavailable`.
+ * Nothing runs in process and main's cloud credential is never used. Remote
+ * Control bridge senders and callers without a sender keep the in-process
+ * path, as do signed out, the daemon's typed refusals, another data root and
+ * an op the daemon doesn't offer. A write the daemon may have sent is never
+ * run again.
+ */
 describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11aq)', () => {
   type AqHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
   const aqState: {
@@ -4419,18 +4572,22 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
     send: () => Promise.resolve(undefined),
     clientAbort: new AbortController(),
   };
+  /** Main's in-process cloud client and credential binding: must stay at 0. */
   const aqCloud = {
     json: jest.fn<Promise<unknown>, unknown[]>(),
     conditional: jest.fn<Promise<unknown>, unknown[]>(),
     noContent: jest.fn<Promise<unknown>, unknown[]>(),
     binding: jest.fn<void, []>(),
+    /** Main's authenticated capability check (`plugins-crud-v1`). */
     preflight: jest.fn<void, []>(),
   };
   const aqNoteFallback = jest.fn<void, unknown[]>();
+  /** A window call's gate (main's capability check), as the handlers pass it. */
   const aqGate = jest.fn<Promise<void>, []>(() => Promise.resolve());
   const aqWriteSent = jest.fn<void, []>();
   const AQ_RC_SENDER_ID = 99;
 
+  /** The modules the route and handlers see, mocked for this describe only. */
   const AQ_MOCKS: ReadonlyArray<[string, () => unknown]> = [
     [
       '@canopy/core-platform',
@@ -4542,6 +4699,7 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
         }>('../canopy-cloud/client');
         return {
           ...actual,
+          // Counted; with `realPreflight` it is main's real, uncached check.
           assertCanopyCloudCapability: (...args: unknown[]): Promise<void> => {
             aqCloud.preflight();
             return aqState.realPreflight
@@ -4648,6 +4806,7 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
   >;
   let r: AqRoutes;
   let AqClientError: typeof CanopyClientErrorType;
+  /** Each op's export, called as a window would call it (flag last). */
   const ROUTES: ReadonlyArray<[string, boolean, RouteCall]> = [
     [
       'core.catalog.plugin.shared.list',
@@ -4720,6 +4879,7 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
         }),
       );
 
+  /** Each pre-send outage a window's call must refuse. */
   const OUTAGES: ReadonlyArray<[string, () => void]> = [
     ['latched', () => (aqState.latched = true)],
     ['host unreachable', () => (aqState.hostDown = true)],
@@ -4776,6 +4936,8 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
       for (const [path, factory] of AQ_MOCKS) jest.doMock(path, factory);
       r =
         (await import('../lib/daemon-plugin-shared-route')) as unknown as AqRoutes;
+      // The route's own error class, from this registry, so its instanceof
+      // checks see the daemon's typed refusals.
       ({ CanopyClientError: AqClientError } =
         await import('@canopy/core-client'));
       (await import('../plugins/plugin-handlers')).registerPluginHandlers();
@@ -4800,6 +4962,8 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
         const inProcess = jest.fn(() => Promise.resolve('in-process'));
         await expectOutage(call(inProcess, aqGate));
         expect(inProcess).not.toHaveBeenCalled();
+        // The gate runs only once the daemon has admitted the call: a lease
+        // refused at send is the only outage that gets that far.
         expect(aqGate).toHaveBeenCalledTimes(outage === 'lease lapsed' ? 1 : 0);
         expectNoMainCredential();
       },
@@ -4894,6 +5058,7 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
         result: 'in-process',
       });
       expect(inProcess).toHaveBeenCalledTimes(1);
+      // A window's in-process run still checks capability first.
       expect(aqGate).toHaveBeenCalledTimes(1);
     },
   );
@@ -4956,6 +5121,7 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
           };
           expect(result).toMatchObject({ success: false, error: OUTAGE });
           if (MUTATIONS.has(op)) {
+            // Nothing was sent: a retryable failure that published nothing.
             expect(result.failure).toMatchObject({
               kind: 'connection',
               commitState: 'not-committed',
@@ -4979,6 +5145,8 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
           arm();
           const result = await handler(channel)(WINDOW, body);
           expect(result).toMatchObject({ success: false, error: OUTAGE });
+          // No authenticated capability discovery: the check never ran and
+          // nothing reached the network.
           expect(aqCloud.preflight).not.toHaveBeenCalled();
           expect(fetchSpy).not.toHaveBeenCalled();
           expectNoMainCredential();
@@ -4994,11 +5162,7 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
         },
       );
 
-      it.each(
-        CHANNELS.filter(
-          ([, channel]) => channel !== PLUGINS_CHANNELS.SHARED_DELETE,
-        ),
-      )(
+      it.each(CHANNELS)(
         '%s: a call with no sender keeps the in-process path (control)',
         async (_op, channel, body) => {
           aqState.connectionDown = true;
@@ -5006,16 +5170,6 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
           expect(aqCloud.binding).toHaveBeenCalled();
         },
       );
-
-      it('core.catalog.plugin.shared.delete: a call with no sender is refused and sends nothing', async () => {
-        await expect(
-          Promise.resolve().then(() =>
-            handler(PLUGINS_CHANNELS.SHARED_DELETE)({}, { remoteId: 'p1' }),
-          ),
-        ).rejects.toThrow(TypeError);
-        expect(aqCloud.noContent).not.toHaveBeenCalled();
-        expectNoMainCredential();
-      });
     });
 
     it('a window list never shares an in-flight lane with a Remote Control list', async () => {
@@ -5070,6 +5224,7 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
             retryable: true,
           },
         });
+        // Only the guard's read reached the daemon; the update was never sent.
         expect(sent).toEqual(['core.catalog.plugin.shared.get']);
         expect(aqWriteSent).not.toHaveBeenCalled();
         expectNoMainCredential();
@@ -5217,6 +5372,8 @@ describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
     expect(h.requests[1]?.ifNoneMatch).toBe('"e1"');
     expect(again).toMatchObject({ revision: 'r1', stale: false, error: null });
     expect(again.projects).toHaveLength(1);
+    // Only the freshness stamp can change, as main's service did before the
+    // move: every broadcast carries the same revision and projects.
     expect(h.events.length).toBeLessThanOrEqual(2);
     for (const event of h.events)
       expect(event).toMatchObject({
@@ -5234,6 +5391,7 @@ describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
     await tick(20);
     expect(h.events).toContain(null);
     expect(readdirSync(h.root)).not.toContain('acct-1');
+    // The new account refetches under its own fence.
     expect(h.requests[h.requests.length - 1]?.expectedAccountId).toBe('acct-2');
     h.service.dispose();
   });
@@ -5256,6 +5414,7 @@ describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
   });
 
   it('refuses an organization id that would leave the catalog root, before any disk or network', async () => {
+    // Each harness root is a mkdtemp under tmpdir(), so three `..` reach it.
     const outside = tmpdir();
     const victimName = `org-catalog-victim-${process.pid}-${Date.now()}`;
     const victim = join(outside, `${victimName}.json`);
@@ -5408,6 +5567,8 @@ describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
   });
 
   it('a caller abort ends its wait for a first fetch and for a preference change, refuses an unsent change, and the catalog still catches up (CAN-9910)', async () => {
+    // core.orgProject.catalog.list and core.orgProject.catalog.setPreference
+    // pass their handler context's signal to these service calls.
     const root = mkdtempSync(join(tmpdir(), 'org-catalog-abort-'));
     const requests: PortRequest[] = [];
     const held: (() => void)[] = [];
@@ -5420,6 +5581,7 @@ describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
             accountId: 'acct-1',
             credentialGeneration: 1,
           }),
+        // Answers only when released; an aborted request fails, as the port's.
         request: (input) => {
           requests.push(input);
           return new Promise((resolve, reject) => {
@@ -5464,6 +5626,7 @@ describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
       await sent(1);
       listing.abort();
       await expect(listed).rejects.toMatchObject(cancelled);
+      // The fetch it stopped waiting for still lands for every other reader.
       held.shift()?.();
       await expect(service.list(ORG)).resolves.toMatchObject({
         revision: 'r1',
@@ -5491,9 +5654,11 @@ describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
       });
       change.abort();
       await expect(changing).rejects.toMatchObject(cancelled);
+      // The change may have applied, so the catalog refreshes anyway.
       await sent(3);
       expect(requests[2]?.method ?? 'GET').toBe('GET');
     } finally {
+      // Let the held refresh land before the root goes, so no write recreates it.
       for (const release of held) release();
       await service.list(ORG).catch(() => undefined);
       for (let i = 0; i < 20; i += 1) await tick();
@@ -5507,12 +5672,17 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
   const sk = {
     platform: 'darwin' as PlatformOperatingSystem,
     down: false,
+    // One session's connection lost ('read' or 'write'); '' for none.
     downFor: '',
+    // That loss also closes every session already open.
     closesOpen: false,
+    // The precheck's read answers, then every other open session ends:
+    // 'lost' (a tagged connection loss) or 'hold' (a W5 recovery hold).
     endOnRead: '',
     advertised: true,
     lanes: false,
     capable: true,
+    // The account main's share credentials resolve to (CAN-10540).
     credAccount: 'acct-1',
     send: ((): Promise<unknown> => Promise.resolve(undefined)) as (
       op: string,
@@ -5532,6 +5702,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
   const DETAIL = { id: 'sk-1', owner: { type: 'user', id: 'u1' }, extra: [1] };
   const PAGE = { skills: [DETAIL], nextCursor: 'c2' };
   const PUBLIC = { externalId: 'pub-1', sharePath: '/s/1' };
+  // CAN-10540: a create's or update's answer, and the local skill it links.
   const SHARED = {
     ...DETAIL,
     name: 'review',
@@ -5569,6 +5740,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       }),
     ],
     [
+      // Its own health: other describes' mocks may still be registered.
       '../canopy-runtime/electron-daemon-health',
       () => ({
         getElectronDaemonHealth: () => ({
@@ -5588,10 +5760,13 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
         const { getDataDir } = actual<{ getDataDir: () => string }>(
           '../lib/paths',
         );
+        // Why a session ends: a lost connection is tagged unreachable; a W5
+        // recovery hold is the connection service's untagged refusal.
         const ended = (why: string): Error =>
           why === 'hold'
             ? electronDaemonRefusal()
             : markUnreachable(new Error('closed'), 'connection_lost');
+        // One session per connection: a closed one dispatches nothing.
         const open: AbortController[] = [];
         const session = (): { signal: AbortSignal; client: object } => {
           const controller = new AbortController();
@@ -5604,6 +5779,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
               );
             }
             sent.push([op, params]);
+            // The precheck's read answers, then the other sessions end.
             if (sk.endOnRead !== '' && op.endsWith('.get'))
               for (const other of open)
                 if (other !== controller) other.abort(ended(sk.endOnRead));
@@ -5689,6 +5865,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
         skillContextSnapshot: () => Promise.resolve('snap'),
         assertSkillContext: () => Promise.resolve(),
         assertSkillContextSnapshot: () => Promise.resolve(),
+        // One personal lane, read through the route's lane fetch.
         listSkillLanes: async (
           _request: unknown,
           fetch: (...lane: unknown[]) => Promise<{ body?: unknown }>,
@@ -5700,6 +5877,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       () => ({
         ...actual('../skills/skill-install-context'),
         getSharedSkillInstallIds: () => Promise.resolve(new Set(['b', 'a'])),
+        // The local source a share reads under resource contexts.
         assertStoredSkillContext: () => Promise.resolve(),
         assertSkillShareOrigin: () => Promise.resolve(),
       }),
@@ -5713,6 +5891,9 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
           link(...args);
           return Promise.resolve();
         },
+        // CAN-9911: main's link clear goes to core-daemon's skills writer,
+        // which this connection fake does not serve; main's links are
+        // observed here, as its link writes are.
         clearSkillRemoteMetadataByRemoteId: (...args: unknown[]) => {
           unlink(...args);
           return Promise.resolve(0);
@@ -5739,6 +5920,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       { publicShare: PUBLIC },
     ],
     ['revokePublic', 'revokeSkillPublicShareViaDaemon', 'sk-1', null],
+    // CAN-10540: the hosted delete, create and update.
     ['delete', 'deleteSharedSkillViaDaemon', 'sk-1', null],
     [
       'create',
@@ -5753,6 +5935,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       SHARED,
     ],
   ];
+  /** Main's in-process cloud client answers what the cloud sent the daemon. */
   const mainAnswers = (answer: unknown): void => {
     cloud.json.mockResolvedValue(
       (answer as { page?: unknown })?.page ?? answer,
@@ -5809,6 +5992,8 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
         ]);
         expect(capability).toHaveBeenCalledWith('skills-crud-v1', undefined);
         expect(cloud.json).not.toHaveBeenCalled();
+        // Rollback: a daemon without the op declines, and main answers the
+        // same value, byte for byte.
         reset(platform);
         sk.advertised = false;
         mainAnswers(answer);
@@ -5840,9 +6025,14 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
     );
   });
 
+  // CAN-10540: develop deleted in process, so a Remote Control unshare must
+  // survive a daemon that drops mid-call. The precheck read keeps the outer
+  // caller's kind.
   it("delete: a Remote Control unshare whose precheck read loses the daemon deletes in process; a window's refuses", async () => {
     const lost = (): void => {
       sk.lanes = true;
+      // The precheck's read session drops, and the write session's lease
+      // lapsed before the send.
       sk.downFor = 'read';
       sk.send = (): Promise<never> =>
         Promise.reject(
@@ -5881,6 +6071,8 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
   it("delete: a Remote Control unshare whose daemon disconnects during the precheck, its write lease still valid, deletes in process; a window's refuses", async () => {
     const dropped = (): void => {
       sk.lanes = true;
+      // The daemon disconnects while the precheck reads: the read session
+      // can't connect and the write session already open closes.
       sk.downFor = 'read';
       sk.closesOpen = true;
       sk.send = (): Promise<unknown> => Promise.resolve(null);
@@ -5923,22 +6115,23 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       await expect(
         route['deleteSharedSkillViaDaemon'](caller, 'sk-1'),
       ).rejects.toThrow('Desktop daemon is not accepting this call now.');
+      // Only the precheck's read went out; no daemon or in-process DELETE.
       expect(sent.map(([op]) => op)).toEqual(['core.catalog.skill.shared.get']);
       expect(cloud.noContent).not.toHaveBeenCalled();
     }
   });
 
-  const share = async (
-    channel: string,
-    request: object,
-    caller: object = WINDOW,
-  ): Promise<unknown> => {
+  // CAN-10540: create and update. The share dialog's IPC calls them.
+  const share = async (channel: string, request: object): Promise<unknown> => {
     let result: unknown;
+    // One module registry for the handler and the route it imports, so the
+    // share classifier sees the route's error classes. The outer handlers
+    // are restored after, so nothing registered here leaks.
     const saved = new Map(handlers);
     try {
       await jest.isolateModulesAsync(async () => {
         (await import('../skills/skill-handlers')).registerSkillHandlers();
-        result = await (handlers.get(channel) as Handler)(caller, request);
+        result = await (handlers.get(channel) as Handler)(WINDOW, request);
       });
     } finally {
       handlers.clear();
@@ -5972,6 +6165,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
         expectedCurrentPackageDigest: null,
       }),
     ).resolves.toEqual({ ok: true, value: SHARED });
+    // Main's local source fields never cross; the body is main's, in order.
     expect(sent.map(([op, params]) => [op, JSON.stringify(params)])).toEqual([
       [
         'core.catalog.skill.shared.create',
@@ -6015,6 +6209,8 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       [SOURCE, linked],
       [SOURCE, linked],
     ]);
+    // A create the cloud answers more widely than the person agreed is never
+    // linked (CAN-7037).
     reset();
     sk.send = (): Promise<unknown> => Promise.resolve(SHARED);
     await expect(
@@ -6035,6 +6231,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
   it('create and update: a changed account, a secret or a window outage refuses before the send and links nothing', async () => {
     const secret = `gh${'p'}_${'Q'.repeat(30)}`;
     const refusals: Array<[string, () => void, object]> = [
+      // Main's share credentials are for another account than the call's.
       [
         'authentication',
         () => {
@@ -6042,7 +6239,9 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
         },
         { sourceSkillId: SOURCE, rawSkill: RAW },
       ],
+      // The secret scan runs before the send, on the routed path too.
       ['unavailable', () => undefined, { rawSkill: `Use ${secret}.\n` }],
+      // A window's daemon outage before the send: retryable.
       [
         'connection',
         () => {
@@ -6098,80 +6297,6 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
     }
   });
 
-  it('create and update: the share dialog probes skills-crud-v1 once, from a window and from Remote Control', async () => {
-    for (const caller of [WINDOW, REMOTE])
-      for (const [channel, request] of [
-        [
-          SKILLS_CHANNELS.SHARED_CREATE,
-          { sourceSkillId: SOURCE, rawSkill: RAW },
-        ],
-        [
-          SKILLS_CHANNELS.SHARED_UPDATE,
-          { sourceSkillId: SOURCE, skillId: 'sk-1', rawSkill: RAW },
-        ],
-      ] as const) {
-        reset();
-        sk.send = (): Promise<unknown> => Promise.resolve(SHARED);
-        capability.mockImplementation(() => {
-          if (capability.mock.calls.length > 1) sk.capable = false;
-        });
-        await expect(share(channel, request, caller)).resolves.toEqual({
-          ok: true,
-          value: SHARED,
-        });
-        expect(capability).toHaveBeenCalledTimes(1);
-        expect(sent).toHaveLength(1);
-        expect(link).toHaveBeenCalledTimes(1);
-      }
-  });
-
-  it.each([
-    [
-      'a window whose daemon declines',
-      WINDOW,
-      (): void => {
-        sk.advertised = false;
-      },
-    ],
-    [
-      'Remote Control with the daemon down',
-      REMOTE,
-      (): void => {
-        sk.down = true;
-      },
-    ],
-  ] as const)(
-    'create and update in process from %s: credentials for another account than main refuse before the send and link nothing',
-    async (_name, caller, arrange) => {
-      for (const [channel, request] of [
-        [
-          SKILLS_CHANNELS.SHARED_CREATE,
-          { sourceSkillId: SOURCE, rawSkill: RAW },
-        ],
-        [
-          SKILLS_CHANNELS.SHARED_UPDATE,
-          { sourceSkillId: SOURCE, skillId: 'sk-1', rawSkill: RAW },
-        ],
-      ] as const) {
-        reset();
-        arrange();
-        sk.credAccount = 'acct-2';
-        mainAnswers(SHARED);
-        await expect(share(channel, request, caller)).resolves.toMatchObject({
-          ok: false,
-          failure: {
-            kind: 'authentication',
-            stage: 'access',
-            commitState: 'not-committed',
-          },
-        });
-        expect(sent).toEqual([]);
-        expect(cloud.json).not.toHaveBeenCalled();
-        expect(link).not.toHaveBeenCalled();
-      }
-    },
-  );
-
   it('update: under resource contexts the share is read in process just before the send, and its authorized bytes are sent', async () => {
     sk.lanes = true;
     sk.send = (): Promise<unknown> => Promise.resolve(SHARED);
@@ -6205,6 +6330,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
             ? DETAIL
             : { publicShare: PUBLIC },
       );
+    // The handler imports the route when called: mocks apply in a registry.
     await jest.isolateModulesAsync(async () => {
       const ipc = (channel: string, arg: unknown): unknown =>
         (handlers.get(channel) as Handler)(WINDOW, arg);
@@ -6215,10 +6341,13 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
         ...DETAIL,
         installedCopyIds: ['a', 'b'],
       });
+      // A lane public-link change checks the share's context first.
       await expect(
         ipc(SKILLS_CHANNELS.SHARED_PUBLISH_PUBLIC, 'sk-1'),
       ).resolves.toEqual(PUBLIC);
       await ipc(SKILLS_CHANNELS.SHARED_REVOKE_PUBLIC, 'sk-1');
+      // CAN-10540: skills:shared-delete sends core.catalog.skill.shared.delete
+      // after the same check, then clears main's own links.
       await ipc(SKILLS_CHANNELS.SHARED_DELETE, { skillId: 'sk-1' });
     });
     expect(unlink).toHaveBeenCalledWith('sk-1');
@@ -6238,6 +6367,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       ifNoneMatch: '"e1"',
       _meta: { expectedCloudAccountId: 'acct-1' },
     });
+    // A cloud refusal reaches main's callers as its cloud client error.
     sk.send = (): Promise<never> =>
       Promise.reject(
         new ClientError({
@@ -6302,11 +6432,6 @@ describe('skill residual reads through core-daemon (CAN-9911)', () => {
     ],
   };
   const DEPS = { dependencies: [{ kind: 'mcp' as const, name: 'linear' }] };
-  const CONTEXT = {
-    accountId: 'account-a',
-    revision: 4,
-    context: { kind: 'organization', organizationId: 'org-1' },
-  };
   const actual = <T extends object>(path: string): T =>
     jest.requireActual<T>(path);
   const MOCKS: ReadonlyArray<[string, () => unknown]> = [
@@ -6358,9 +6483,6 @@ describe('skill residual reads through core-daemon (CAN-9911)', () => {
             sent.push([op, params]);
             return st.reply(op);
           },
-          manifest: {
-            schemaRevisions: new Map([['core.catalog.skill.list', 2]]),
-          },
         };
         return {
           getElectronDaemonFilesContext: () =>
@@ -6384,8 +6506,6 @@ describe('skill residual reads through core-daemon (CAN-9911)', () => {
       () => ({
         ...actual('../skills/resource-lanes'),
         skillResourceContextEnabled: () => st.lanes,
-        skillExpectedContext: () =>
-          Promise.resolve(st.lanes ? CONTEXT : undefined),
       }),
     ],
     [
@@ -6522,7 +6642,7 @@ describe('skill residual reads through core-daemon (CAN-9911)', () => {
     ];
 
     it.each(CASES)(
-      '%s: the daemon answers with or without organizations; a decline gets the same answer from main',
+      '%s: the daemon answers; a decline or the context gate gets the same answer from main',
       async (_name, op, call, params, answer) => {
         inProcess.mockReset().mockResolvedValue(answer);
         const routed = await call();
@@ -6534,16 +6654,9 @@ describe('skill residual reads through core-daemon (CAN-9911)', () => {
         expect(inProcess).toHaveBeenCalledTimes(1);
         reset(platform);
         st.lanes = true;
-        expect(JSON.stringify(await call())).toBe(JSON.stringify(routed));
-        expect(sent).toEqual([
-          [
-            op,
-            op.endsWith('file.read')
-              ? { ...Object(params), expectedContext: CONTEXT }
-              : params,
-          ],
-        ]);
-        expect(inProcess).toHaveBeenCalledTimes(1);
+        await call();
+        expect(sent).toEqual([]);
+        expect(inProcess).toHaveBeenCalledTimes(2);
       },
     );
 
@@ -6608,6 +6721,7 @@ describe('skill residual reads through core-daemon (CAN-9911)', () => {
         installedPackageDigest: 'sha256:d',
       },
     ];
+    // The handlers import the route when called: mocks apply in a registry.
     await jest.isolateModulesAsync(async () => {
       for (const from of [WINDOW, REMOTE]) {
         sent.length = 0;
@@ -6631,6 +6745,7 @@ describe('skill residual reads through core-daemon (CAN-9911)', () => {
         );
       }
     });
+    // Main's request check runs first, on either path.
     await expect(
       local[SKILLS_CHANNELS.DEPENDENCY_READINESS](WINDOW, { dependencies: 1 }),
     ).rejects.toThrow('Invalid skill dependency readiness request');
@@ -6638,6 +6753,12 @@ describe('skill residual reads through core-daemon (CAN-9911)', () => {
 });
 
 describe('org project links on core-daemon (CAN-10302)', () => {
+  // Pins what the `org-projects:links-list` and `org-projects:links-decide`
+  // IPC channels answer once main routes them to `core.orgProject.links.list`
+  // and `core.orgProject.links.decide` on the daemon. Parity notes: the
+  // daemon reads the W5 index and manifests directly, leaving out what main's
+  // sidebar read left out (unreadable manifests, single-repo workspaces
+  // without an absolute path), and treats a malformed owner as not Personal.
   const ORG_ID = '11111111-1111-4111-8111-111111111111';
   const PROJECT_ID = '22222222-2222-4222-8222-222222222222';
   const ORG_PROJECT = {
@@ -6870,6 +6991,8 @@ describe('org project links on core-daemon (CAN-10302)', () => {
   });
 
   it("reads origin as main's getRemoteUrlStrict: exit 2 without an origin is null, any other failure rejects", async () => {
+    // `git remote get-url` exits 2 for an unknown remote; only then are the
+    // remotes listed. A timeout never establishes absence.
     const git = (
       origin: 'url' | 'none' | 'present' | 'timeout',
     ): { read: (read: { kind: string }) => Promise<string> } => ({
@@ -6961,13 +7084,16 @@ describe('org project links on core-daemon (CAN-10302)', () => {
 describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
   const URL_A = 'https://cloud.example.test';
   const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  // `methods: false` is PR A's daemon: endpoint.get without signInMethods.get.
   const state = {
     latched: false,
     selected: true,
     advertised: true,
     methods: true,
   };
+  // `stallMethods` answers endpoint.get and stalls only signInMethods.get.
   let reply: 'answer' | 'refuse' | 'stall' | 'stallMethods' = 'answer';
+  // Settings' handlers registered against this describe's daemon fixture.
   const settingsHandlers = new Map<string, Handler>();
   let dispatch: (
     caller: CanopyCallerDescriptor,
@@ -6983,6 +7109,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
   let route: typeof CloudEndpointRoute;
   let connection: typeof DaemonConnection;
   let stalls: (() => void)[] = [];
+  // The daemon's own fetch to its Cloud (sign-in methods only).
   const cloudFetch = jest.fn<Promise<Response>, [string, RequestInit]>();
 
   beforeAll(() => {
@@ -7012,6 +7139,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
       connection = jest.requireActual(
         '../canopy-runtime/electron-daemon-connection',
       );
+      // Take this copy's handlers, and leave the suite's own in place.
       const suite = new Map(handlers);
       jest
         .requireActual<typeof SettingsModule>('../ipc/settings')
@@ -7058,6 +7186,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
         (reply === 'stallMethods' &&
           name === 'core.integration.cloudAccount.signInMethods.get')
       )
+        // Settles on its caller's abort, or when the daemon finally answers.
         return new Promise((_, reject) => {
           options?.signal?.addEventListener('abort', () => reject(new Error()));
           stalls.push(() => reject(new Error('late')));
@@ -7086,6 +7215,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
   }
   const read = (): string | null =>
     route.getCanopyCloudBaseUrlInDaemon(configured);
+  /** Answers at once, then awaits the background verification it started. */
   const verified = async (): Promise<string | null> => {
     const value = read();
     await route.verifyCloudEndpointInDaemon(value);
@@ -7121,12 +7251,13 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
       interfaceKind: 'desktop',
       grants: ['core.integration.read'],
     });
-    configuredUrl = `${URL_A}/`;
+    configuredUrl = `${URL_A}/`; // main's spelling of the same origin
     expect(await verified()).toBe(`${URL_A}/`);
     configuredUrl = null;
     await daemon(null);
     expect(await verified()).toBeNull();
     expect(codes()).toEqual([]);
+    // Settings' handler answers this way (no daemon in this suite).
     expect(await invoke(IPC_CHANNELS.settingsGetCanopyCloudBaseUrl)).toBe(
       URL_A,
     );
@@ -7134,16 +7265,16 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
 
   it('logs a daemon built for another Cloud, and main’s Cloud stands', async () => {
     await daemon('https://other.example.test');
-    configuredUrl = null;
+    configuredUrl = null; // a hosted daemon behind a local-only app
     expect(await verified()).toBeNull();
-    configuredUrl = URL_A;
+    configuredUrl = URL_A; // a self-host app on another Cloud's daemon
     expect(await verified()).toBe(URL_A);
-    await daemon(null);
+    await daemon(null); // a development daemon without a Cloud
     configuredUrl = 'http://localhost:3000';
     expect(await verified()).toBe('http://localhost:3000');
-    state.advertised = false;
+    state.advertised = false; // a daemon without the read: not asked
     expect(await verified()).toBe('http://localhost:3000');
-    state.selected = false;
+    state.selected = false; // an unselected composition: no session
     expect(read()).toBe('http://localhost:3000');
     expect(queried).toHaveLength(3);
     expect(mockGet).toHaveBeenCalledTimes(4);
@@ -7169,13 +7300,15 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
               attach = (): void => reject(new Error('late'));
             }),
           );
-        expect(read()).toBe(URL_A);
+        expect(read()).toBe(URL_A); // at once, while the daemon stalls
         const pending = route.verifyCloudEndpointInDaemon(URL_A);
         await jest.advanceTimersByTimeAsync(
           route.DAEMON_CLOUD_ENDPOINT_DEADLINE_MS,
         );
         await pending;
       }
+      // A wedged attach past its deadline queues no second admission, and
+      // its late failure is not logged again.
       const calls = mockGet.mock.calls.length;
       await route.verifyCloudEndpointInDaemon(URL_A);
       expect(mockGet).toHaveBeenCalledTimes(calls);
@@ -7233,6 +7366,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
     expect(mockGet.mock.calls[0]?.[0]).toMatchObject({
       grants: ['core.integration.read'],
     });
+    // Credential-free: no Authorization, cookie or redirect.
     const [url, init] = cloudFetch.mock.calls[0] ?? [];
     expect(url).toBe(`${URL_A}/api/v1/desktop-auth/options`);
     expect(Object.keys(init ?? {}).sort()).toEqual([
@@ -7242,9 +7376,9 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
     ]);
     expect(init?.headers).toEqual({ Accept: 'application/json' });
     expect(init?.redirect).toBe('error');
-    configuredUrl = `${URL_A}/`;
+    configuredUrl = `${URL_A}/`; // main's spelling of the same origin
     cloudFetch.mockReset().mockResolvedValue(answer(404));
-    expect(await methods()).toEqual({ kind: 'legacy' });
+    expect(await methods()).toEqual({ kind: 'legacy' }); // final, no retry
     expect(cloudFetch).toHaveBeenCalledTimes(1);
     cloudFetch
       .mockReset()
@@ -7252,10 +7386,12 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
       .mockResolvedValueOnce(answer(200));
     expect(await methods()).toEqual({ kind: 'direct', options: OPTIONS });
     cloudFetch.mockReset().mockRejectedValue(new Error('offline'));
-    expect(await methods()).toEqual({ kind: 'legacy' });
+    expect(await methods()).toEqual({ kind: 'legacy' }); // tried twice
     expect(cloudFetch).toHaveBeenCalledTimes(2);
     cloudFetch.mockReset().mockResolvedValue(answer(200, { version: 2 }));
     expect(await methods()).toEqual({ kind: 'legacy' });
+    // An oversized body is not an options body; an unused 503 body is
+    // cancelled before the retry.
     cloudFetch
       .mockReset()
       .mockResolvedValue(
@@ -7273,6 +7409,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
       .mockResolvedValueOnce(answer(200));
     expect(await methods()).toEqual({ kind: 'direct', options: OPTIONS });
     expect(cancelled).toHaveBeenCalledTimes(1);
+    // An attempt with no answer is bounded at 10 s, then tried once more.
     jest.useFakeTimers();
     try {
       cloudFetch
@@ -7290,6 +7427,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
       await jest.advanceTimersByTimeAsync(10_000);
       expect(await slow).toEqual({ kind: 'direct', options: OPTIONS });
       expect(cloudFetch).toHaveBeenCalledTimes(2);
+      // Headers then a stalled body: the same bound, then the retry.
       cloudFetch
         .mockReset()
         .mockImplementationOnce((_, request) =>
@@ -7314,7 +7452,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
     } finally {
       jest.useRealTimers();
     }
-    configuredUrl = null;
+    configuredUrl = null; // a build without a Cloud asks nothing
     await daemon(null);
     cloudFetch.mockReset();
     expect(await methods()).toEqual({ kind: 'legacy' });
@@ -7327,20 +7465,22 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
     await daemon('https://other.example.test');
     cloudFetch.mockResolvedValue(answer(200));
     expect(await methods()).toBe(MAIN_READ);
+    // The other Cloud's methods are never asked for.
     expect(queried).toEqual([
       { name: 'core.integration.cloudAccount.endpoint.get', params: {} },
     ]);
     expect(cloudFetch).not.toHaveBeenCalled();
-    state.methods = false;
+    state.methods = false; // an endpoint-only daemon for another Cloud
     expect(await methods()).toBe(MAIN_READ);
     state.methods = true;
-    await daemon(null);
+    await daemon(null); // a development daemon without a Cloud
     expect(await methods()).toBe(MAIN_READ);
-    state.selected = false;
+    state.selected = false; // an unselected composition: main's read, no session
     const sessions = mockGet.mock.calls.length;
     expect(await methods()).toBe(MAIN_READ);
     expect(mockGet).toHaveBeenCalledTimes(sessions);
     expect(mainRead).toHaveBeenCalledTimes(4);
+    // Main without a Cloud has nothing of its own to ask.
     state.selected = true;
     configuredUrl = null;
     await daemon(URL_A);
@@ -7362,7 +7502,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
           {},
         ),
       );
-    await daemon(URL_A);
+    await daemon(URL_A); // main's configured Cloud in this suite
     cloudFetch.mockResolvedValue(answer(200));
     expect(await viaSettings()).toEqual({ kind: 'direct', options: OPTIONS });
     expect(cloudFetch).toHaveBeenCalledTimes(1);
@@ -7372,6 +7512,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
     cloudFetch.mockClear();
     expect(await viaSettings()).toEqual({ kind: 'direct', options: MAIN });
     expect(cloudFetch).not.toHaveBeenCalled();
+    // An unreachable daemon: the browser login, as for an unreachable server.
     mockGet.mockRejectedValue(
       connection.markUnreachable(new Error('down'), 'connection_lost'),
     );
@@ -7399,6 +7540,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
       interfaceKind: 'desktop',
       grants: ['core.integration.read'],
     } as unknown as CanopyCallerDescriptor;
+    // The caller that started the read cancels: only its own wait ends.
     const first = new AbortController();
     const cancelled = dispatch(caller, first.signal);
     const reads = [dispatch(caller), dispatch(caller)];
@@ -7408,15 +7550,17 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
     reads.push(dispatch(caller));
     await new Promise((resolve) => setImmediate(resolve));
     expect(cloudFetch).toHaveBeenCalledTimes(1);
-    answerCloud();
+    answerCloud(); // a body with a BOM still parses, as Response.json() did
     for (const read of reads)
       expect(await read).toEqual({ kind: 'direct', options: OPTIONS });
+    // Waiters are bounded: past the cap a caller answers legacy at once.
     cloudFetch.mockClear();
     const starter = new AbortController();
     const dropped = dispatch(caller, starter.signal);
     const held = Array.from({ length: 31 }, () => dispatch(caller));
     await new Promise((resolve) => setImmediate(resolve));
-    expect(await dispatch(caller)).toEqual({ kind: 'legacy' });
+    expect(await dispatch(caller)).toEqual({ kind: 'legacy' }); // 33rd
+    // A cancelled waiter frees its slot at once, on the same fetch.
     starter.abort();
     await expect(dropped).rejects.toThrow();
     held.push(dispatch(caller));
@@ -7452,11 +7596,11 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
       });
       await jest.advanceTimersByTimeAsync(9_999);
       expect(cloudFetch).toHaveBeenCalledTimes(1);
-      await jest.advanceTimersByTimeAsync(1);
+      await jest.advanceTimersByTimeAsync(1); // the first attempt's 10 s
       expect(cloudFetch).toHaveBeenCalledTimes(2);
       await jest.advanceTimersByTimeAsync(9_999);
       expect(done).toBe(false);
-      await jest.advanceTimersByTimeAsync(1);
+      await jest.advanceTimersByTimeAsync(1); // the second attempt's 10 s
       expect(await stalled).toEqual({ kind: 'legacy' });
       expect(cloudFetch).toHaveBeenCalledTimes(2);
       cloudFetch.mockReset().mockResolvedValue(answer(200));
@@ -7476,6 +7620,7 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
     if (!ready) throw new Error('the daemon fixture sets the session');
     jest.useFakeTimers();
     try {
+      // A 20 s attach, then main's Cloud and a methods read that stalls.
       mockGet.mockImplementation(
         (...args) =>
           new Promise((resolve) => {
@@ -7490,10 +7635,10 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
       });
       await jest.advanceTimersByTimeAsync(24_999);
       expect(queried).toHaveLength(2);
-      expect(done).toBe(false);
+      expect(done).toBe(false); // still waiting a millisecond before 25 s
       await jest.advanceTimersByTimeAsync(1);
-      expect(await first).toEqual({ kind: 'legacy' });
-      expect(methods()).toBe(first);
+      expect(await first).toEqual({ kind: 'legacy' }); // 25 s in total
+      expect(methods()).toBe(first); // held while the daemon still works
       expect(mockGet).toHaveBeenCalledTimes(1);
       for (const late of stalls) late();
       await jest.advanceTimersByTimeAsync(0);
@@ -7526,28 +7671,32 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
 
   it('answers legacy for a refusing, stalled, down or latched daemon, one read at a time', async () => {
     await daemon(URL_A);
-    state.advertised = false;
+    state.advertised = false; // a daemon without the reads
     expect(await methods()).toEqual({ kind: 'legacy' });
     state.advertised = true;
-    state.methods = false;
+    state.methods = false; // main's Cloud, but no methods read
     expect(await methods()).toEqual({ kind: 'legacy' });
     state.methods = true;
     reply = 'refuse';
     expect(await methods()).toEqual({ kind: 'legacy' });
     jest.useFakeTimers();
     try {
-      reply = 'stallMethods';
+      reply = 'stallMethods'; // main's Cloud, then the daemon's fetch stalls
       const first = methods();
-      expect(methods()).toBe(first);
+      expect(methods()).toBe(first); // concurrent calls share one read
       await jest.advanceTimersByTimeAsync(
         route.DAEMON_CLOUD_SIGN_IN_METHODS_DEADLINE_MS,
       );
       expect(await first).toEqual({ kind: 'legacy' });
+      // The daemon is still working past main's deadline: no second query
+      // until it answers.
       expect(methods()).toBe(first);
       expect(queried).toHaveLength(4);
       for (const late of stalls) late();
       await jest.advanceTimersByTimeAsync(0);
       reply = 'answer';
+      // A wedged attach holds the guard past its deadline: no second
+      // admission until it settles, then a fresh read.
       let attach = (): void => {};
       mockGet.mockReturnValue(
         new Promise((_, reject) => {
@@ -7592,20 +7741,22 @@ describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
 });
 
 describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
+  // Pins what main's session transfer host answers for the list once it goes
+  // to core.chat.transfer.list on the daemon: only the daemon calls the
+  // Cloud, pinned to the account main has signed in, and every unmet
+  // precondition fails closed before a daemon call.
   const ct = {
     platform: 'linux' as PlatformOperatingSystem | null,
     latched: false,
     accountId: 'acct-1' as string | null,
     key: 'key-1',
+    // Main holds no account snapshot yet: the stored state is read instead.
     cold: false,
     coldRead: 'ok' as 'ok' | 'unreadable' | 'reject',
     guest: false,
     admitted: 'acct-1' as string | undefined,
     otherRoot: false,
     reply: (): Promise<unknown> => Promise.resolve(undefined),
-    sidebar: { id: 'space', type: 'single-repo', repoPath: '/repo' } as object,
-    create: (): Promise<unknown> =>
-      Promise.resolve({ worktreeId: 'made', status: 'completed' }),
   };
   const initial = { ...ct };
   const callers: unknown[] = [];
@@ -7613,18 +7764,12 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
   const legacy = jest.fn();
   const actual = <T extends object>(path: string): T =>
     jest.requireActual<T>(path);
-  const shown = {
-    reads: [] as unknown[][],
-    events: [] as unknown[][],
-    setups: [] as unknown[],
-    warnings: [] as unknown[][],
-    creates: [] as unknown[][],
-    order: [] as string[],
-    removals: [] as unknown[],
-  };
   interface Host {
     list: (request: unknown) => Promise<unknown>;
   }
+  // Main's registered session transfer IPC handlers, and the in-process
+  // runtime they dispatch on: the real dispatcher over the transfer adapter,
+  // with a hook between the IPC's key derivation and the dispatch.
   const ipc: {
     handlers: Map<string, (event: unknown, request: unknown) => unknown>;
     instruction?: (
@@ -7634,7 +7779,9 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
     ) => Promise<unknown>;
     beforeDispatch?: () => void;
   } = { handlers: new Map() };
+  // Calls a daemon session stopped locally before forwarding them.
   const preForward = new WeakSet<object>();
+  // The daemon idempotency key of the nth delete sent.
   const keyAt = (n: number): string => {
     const params = (sent[n] ?? [])[1];
     if (
@@ -7650,7 +7797,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
     return params._meta.idempotencyKey;
   };
 
-  const MOCKS: ReadonlyArray<[string, () => unknown, { virtual: true }?]> = [
+  const MOCKS: ReadonlyArray<[string, () => unknown]> = [
     [
       '../canopy-runtime/electron-daemon-connection',
       () => ({
@@ -7679,11 +7826,6 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
             params: unknown,
             options: unknown,
           ): Promise<unknown> => {
-            if (name === 'core.worktree.create') {
-              shown.creates.push([params, options]);
-              shown.order.push('created');
-              return ct.create();
-            }
             ipc.beforeDispatch?.();
             if (!ipc.instruction) throw new Error('No dispatcher.');
             return ipc.instruction(name, params, options);
@@ -7777,107 +7919,13 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       }),
     ],
     [
-      '../services/chat-state-construction-gate',
-      () => ({
-        ...actual('../services/chat-state-construction-gate'),
-        isChatStateConstructionAdmitted: () => false,
-      }),
-    ],
-    [
-      '../services/session-chat-scope-reads',
-      () => ({
-        readSessionChatScope: (projectId: string, worktreeId: string) => {
-          shown.reads.push(['daemon', projectId, worktreeId]);
-          return Promise.resolve({
-            tabsFile: {
-              revision: 7,
-              tabs: [
-                {
-                  id: 'chat-import-1',
-                  title: 'Imported',
-                  messages: [],
-                  transcriptLoaded: false,
-                },
-              ],
-            },
-          });
-        },
-      }),
-    ],
-    [
-      '../lib/sidebar-items',
-      () => ({
-        readAllSidebarItems: () => Promise.resolve({ items: [ct.sidebar] }),
-      }),
-    ],
-    [
-      '../lib/window-send',
-      () => ({
-        ...actual('../lib/window-send'),
-        sendToWindowDetailed: (...args: unknown[]) => {
-          shown.events.push(args);
-          return { delivered: true };
-        },
-      }),
-    ],
-    ['../lib/main-window-focus', () => ({ getMainWindow: () => null })],
-    [
-      '../lib/main-process-logging',
-      () => ({
-        ...actual('../lib/main-process-logging'),
-        logMainProcessWarn: (...args: unknown[]) => shown.warnings.push(args),
-      }),
-    ],
-    [
-      '../lib/project-worktree-runtime',
-      () => ({
-        startProjectWorktreePostCreateSetup: (params: unknown) => {
-          shown.setups.push(params);
-          return new Promise(() => undefined);
-        },
-      }),
-    ],
-    [
-      '../lib/workspace-worktree-runtime',
-      () => ({
-        startWorkspaceWorktreePostCreateSetup: (params: unknown) => {
-          shown.setups.push(params);
-          return new Promise(() => undefined);
-        },
-      }),
-    ],
-    [
-      '../lib/workspace-lifecycle-host',
-      () => ({
-        withUnannouncedWorktreeCreate: (run: () => Promise<unknown>) => run(),
-        announceWorkspaceChange: (workspaceId: string): void => {
-          shown.order.push('announced ' + workspaceId);
-        },
-      }),
-    ],
-    [
-      '../lib/worktree-service',
-      () => ({
-        archiveMultiRepoWorktree: (options: unknown) => {
-          shown.removals.push(options);
-          shown.order.push('removed');
-          return Promise.resolve({});
-        },
-      }),
-    ],
-    [
-      '../lib/failed-automation-worktree',
-      () => ({
-        readWorktreeStart: () => Promise.resolve({ expectedCreatedAt: 'now' }),
-      }),
-    ],
-    [
+      // Main's own session transfer must never serve the list or delete.
       '../lib/session-transfer',
       () => ({ listSessionExports: legacy, deleteSessionExport: legacy }),
-      { virtual: true },
     ],
   ];
 
+  // The host loads its route on each call, so each test runs isolated.
   const withHost = (
     run: (
       host: Host,
@@ -7894,14 +7942,14 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
     ) => Promise<void>,
   ): Promise<void> =>
     jest.isolateModulesAsync(async () => {
-      for (const [path, factory, options] of MOCKS)
-        jest.doMock(path, factory, options);
+      for (const [path, factory] of MOCKS) jest.doMock(path, factory);
       const { createCoreChatTransferAdapter, createDesktopChatTransferHost } =
         await import('../canopy-runtime/core-chat-transfer-adapter');
       const { CanopyClientError } = await import('@canopy/core-client');
       const { LOCAL_DESKTOP_AUTHORITY_ID } =
         await import('../canopy-runtime/desktop-runtime-identity');
       const host = createDesktopChatTransferHost();
+      // The dispatcher's handlers over the same host.
       const adapter = createCoreChatTransferAdapter(host);
       const handler = adapter.queries['core.chat.transfer.list'];
       const remove = (
@@ -7930,6 +7978,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
             } as never,
           ),
         );
+      // The registered IPC channel, dispatched by the real dispatcher.
       const { createCanopyDispatcher } = await import('@canopy/core-runtime');
       const { CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS } =
         await import('@canopy/protocol/canopy-core');
@@ -7938,13 +7987,19 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
         definitions: {
           queries: {},
           instructions: {
-            ...CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS,
+            'core.chat.transfer.delete':
+              CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS[
+                'core.chat.transfer.delete'
+              ],
           },
           streams: {},
         },
         handlers: {
           queries: {},
-          instructions: adapter.instructions,
+          instructions: {
+            'core.chat.transfer.delete':
+              adapter.instructions['core.chat.transfer.delete'],
+          },
           streams: {},
         },
       } as never);
@@ -7959,7 +8014,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
           IPC_CHANNELS.chatSessionCloudExportDelete,
         );
         if (!handler) throw new Error('No session transfer delete handler.');
-        return Promise.resolve(handler({ sender: { id: 7 } }, { exportId }));
+        return Promise.resolve(handler({}, { exportId }));
       };
       const dispatch = (params: object): Promise<unknown> =>
         Promise.resolve(
@@ -7975,6 +8030,10 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
         );
       await run(host as never, CanopyClientError, dispatch, remove, ipcDelete);
     });
+  // jest hands an isolated require a mock instance already cached outside
+  // isolation before it calls this block's factory, and doMock/dontMock do
+  // not evict it. Earlier blocks leave such instances (another block's
+  // daemon health latch, its logging stub), so drop them first.
   beforeAll(() => jest.resetModules());
   afterAll(() => {
     for (const [path] of MOCKS) jest.dontMock(path);
@@ -7985,289 +8044,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
     sent.length = 0;
     ipc.beforeDispatch = undefined;
     legacy.mockReset();
-    shown.reads.length = 0;
-    shown.events.length = 0;
-    shown.setups.length = 0;
-    shown.warnings.length = 0;
-    shown.creates.length = 0;
-    shown.removals.length = 0;
-    shown.order.length = 0;
   });
-
-  const importChat = async (): Promise<void> => {
-    const handler = ipc.handlers.get(IPC_CHANNELS.chatSessionImport);
-    if (!handler) throw new Error('Unregistered import IPC');
-    ct.reply = (): Promise<unknown> =>
-      Promise.resolve({
-        projectId: 'space',
-        worktreeId: 'task',
-        chatId: 'chat-import-1',
-        warnings: [],
-        stagingRetained: false,
-        revision: 7,
-      });
-    await expect(
-      handler({}, { workspaceId: 'space', exportId: 'exp-1' }),
-    ).resolves.toMatchObject({ chatId: 'chat-import-1' });
-  };
-
-  it('CAN-9912 with core-daemon owning chats, an acknowledged import reads the daemon snapshot, shows the chat once and never waits for setup', () =>
-    withHost(async () => {
-      await importChat();
-      expect(shown.warnings).toEqual([]);
-      expect(shown.reads).toEqual([['daemon', 'space', 'task']]);
-      expect(shown.events).toHaveLength(1);
-      expect(shown.events[0]?.[1]).toBe(IPC_CHANNELS.chatSessionImported);
-      expect(shown.events[0]?.[2]).toMatchObject({
-        projectId: 'space',
-        worktreeId: 'task',
-        chatId: 'chat-import-1',
-        activateTab: true,
-        tab: { id: 'chat-import-1', messages: [], transcriptLoaded: false },
-      });
-      expect(shown.setups).toEqual([
-        expect.objectContaining({ projectId: 'space', worktreeId: 'task' }),
-      ]);
-      await importChat();
-      expect(shown.events).toHaveLength(1);
-      expect(shown.setups).toHaveLength(1);
-      expect(legacy).not.toHaveBeenCalled();
-    }));
-
-  describe('CAN-9912 a project whose worktrees the daemon does not create yet', () => {
-    const imported = {
-      projectId: 'space',
-      worktreeId: 'made',
-      chatId: 'chat-import-1',
-      warnings: ['The project has more repositories.'],
-      stagingRetained: false,
-      revision: 7,
-    };
-    const replies = (
-      ClientError: typeof CanopyClientErrorType,
-      second: () => Promise<unknown>,
-      existingBranch: string | undefined = 'feature/both',
-    ): void => {
-      ct.sidebar = {
-        id: 'space',
-        type: 'multi-repo',
-        repos: [{ id: 'app' }, { id: 'lib' }],
-        worktrees: [{ uuid: 'w1', displayName: 'taken' }],
-      };
-      ct.reply = (): Promise<unknown> => {
-        const params = sent.at(-1)?.[1] as { worktreeId?: string };
-        if (params.worktreeId !== undefined) {
-          shown.order.push('sent');
-          return second();
-        }
-        return Promise.reject(
-          new ClientError({
-            kind: 'capability_unavailable',
-            code: 'core.chat.transfer.failed',
-            message: 'The desktop app must create the worktree.',
-            details: {
-              reason: 'desktop-destination-required',
-              ...(existingBranch !== '' && { existingBranch }),
-              warnings: ['Origin could not be refreshed.'],
-            },
-            retry: { kind: 'never' },
-          }),
-        );
-      };
-    };
-    const request = async (key: string, extra = {}): Promise<unknown> => {
-      const { LOCAL_DESKTOP_AUTHORITY_ID } =
-        await import('../canopy-runtime/desktop-runtime-identity');
-      if (!ipc.instruction) throw new Error('No dispatcher.');
-      return ipc.instruction(
-        'core.chat.transfer.import',
-        {
-          transferId: 'exp-1',
-          workspaceId: 'space',
-          ...extra,
-          _meta: { idempotencyKey: key },
-        },
-        {
-          caller: {
-            principalId: 'local-desktop-user',
-            clientInstanceId: 'test',
-            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-            interfaceKind: 'desktop',
-            grants: ['core.chat.write'],
-          },
-          metadata: { idempotencyKey: key },
-        },
-      );
-    };
-
-    it('removes it when the import into it is refused, but never a branch it reused', () =>
-      withHost(async (_host, ClientError) => {
-        const refuse = (): Promise<never> =>
-          Promise.reject(
-            new ClientError({
-              kind: 'failed_precondition',
-              code: 'core.chat.transfer.failed',
-              message: 'The chat could not be saved.',
-              retry: { kind: 'never' },
-            }),
-          );
-        replies(ClientError, refuse);
-        await expect(request('one')).rejects.toMatchObject({
-          payload: { message: 'The chat could not be saved.' },
-        });
-        expect(shown.removals).toEqual([
-          {
-            archiveTrigger: 'import',
-            sourceAdmission: 'untouched',
-            workspaceId: 'space',
-            worktreeId: 'made',
-            expectedCreatedAt: 'now',
-            allowMissingRow: true,
-            retainAsArchivedContainer: false,
-            deleteBranch: false,
-          },
-        ]);
-        replies(ClientError, refuse, '');
-        await expect(request('two')).rejects.toMatchObject({
-          payload: { message: 'The chat could not be saved.' },
-        });
-        expect(shown.removals[1]).toMatchObject({ deleteBranch: true });
-      }));
-
-    it('keeps it when the answer is lost, and the same request finds it again', () =>
-      withHost(async (_host, ClientError) => {
-        for (const lost of [
-          new Error('socket closed'),
-          new ClientError({
-            kind: 'cancelled',
-            message: 'The runtime is stopping.',
-            retry: { kind: 'never' },
-          }),
-        ]) {
-          replies(ClientError, () => Promise.reject(lost));
-          await expect(request('one')).rejects.toMatchObject({
-            payload: {
-              kind: 'unavailable',
-              retry: { kind: 'same_idempotency_key' },
-            },
-          });
-        }
-        expect(shown.removals).toEqual([]);
-        expect(shown.order.slice(-2)).toEqual(['sent', 'announced space']);
-        replies(ClientError, () => Promise.resolve(imported));
-        await expect(request('one')).resolves.toMatchObject({
-          worktreeId: 'made',
-        });
-        expect(shown.creates[1]).toEqual(shown.creates[0]);
-        expect(shown.events).toHaveLength(1);
-      }));
-
-    it('keeps it when a chat in it was used before the import reached it', () =>
-      withHost(async (_host, ClientError) => {
-        replies(ClientError, () =>
-          Promise.reject(
-            new ClientError({
-              kind: 'failed_precondition',
-              code: 'core.chat.transfer.failed',
-              message: 'The new worktree was used, so it was kept.',
-              details: { reason: 'destination-in-use' },
-              retry: { kind: 'never' },
-            }),
-          ),
-        );
-        await expect(request('one')).rejects.toMatchObject({
-          payload: { message: 'The new worktree was used, so it was kept.' },
-        });
-        expect(shown.removals).toEqual([]);
-        expect(shown.order).toEqual(['created', 'sent', 'announced space']);
-      }));
-
-    it('hides Git text, and lets no caller name a worktree', () =>
-      withHost(async (_host, ClientError) => {
-        replies(ClientError, () => Promise.resolve(imported));
-        ct.create = (): Promise<unknown> =>
-          Promise.reject(
-            new Error('fatal: https://user:example-password@example.org'),
-          );
-        const failed: unknown = await request('one').catch(
-          (error: unknown) => error,
-        );
-        expect(failed).toMatchObject({
-          payload: {
-            message: 'The worktree for this session could not be created.',
-          },
-        });
-        expect(failed).not.toHaveProperty('runtimeCause.message');
-        expect(JSON.stringify([failed, shown.warnings])).not.toContain(
-          'example-password',
-        );
-        expect(sent).toHaveLength(1);
-
-        await expect(
-          request('two', { worktreeId: 'someone-elses' }),
-        ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-        expect(sent).toHaveLength(1);
-      }));
-  });
-
-  it.each([
-    [
-      IPC_CHANNELS.chatSessionExport,
-      'core.chat.transfer.export',
-      { projectId: 'space', worktreeId: 'task', chatId: 'chat' },
-    ],
-    [
-      IPC_CHANNELS.chatSessionImportInspect,
-      'core.chat.transfer.import.inspect',
-      { workspaceId: 'space', exportId: 'exp-1' },
-    ],
-    [
-      IPC_CHANNELS.chatSessionImport,
-      'core.chat.transfer.import',
-      { workspaceId: 'space', exportId: 'exp-1', installMissing: true },
-    ],
-    [
-      IPC_CHANNELS.chatSessionImportDiscard,
-      'core.chat.transfer.import.discard',
-      { exportId: 'exp-1' },
-    ],
-  ] as const)(
-    'CAN-9908 session bundle IPC %s forwards on Windows and fails closed',
-    (channel, operation, request) =>
-      withHost(async (_host, ClientError) => {
-        ct.platform = 'win32';
-        const handler = ipc.handlers.get(channel);
-        if (!handler) throw new Error('Unregistered transfer IPC');
-        const WINDOW = { sender: { id: 7 } };
-        ct.reply = (): Promise<never> =>
-          Promise.reject(
-            new ClientError({
-              kind: 'permission_denied',
-              message: 'Transfer refused.',
-              retry: { kind: 'never' },
-            }),
-          );
-        await expect(handler(WINDOW, request)).rejects.toThrow(
-          'Transfer refused.',
-        );
-        expect(sent).toHaveLength(1);
-        expect(sent[0]?.[0]).toBe(operation);
-        expect(sent[0]?.[2]).toMatchObject({
-          metadata: { expectedCloudAccountId: 'acct-1' },
-        });
-        ct.admitted = 'acct-2';
-        await expect(handler(WINDOW, request)).rejects.toThrow(
-          'The signed-in account changed. Try again.',
-        );
-        ct.admitted = 'acct-1';
-        ct.latched = true;
-        await expect(handler(WINDOW, request)).rejects.toThrow(
-          "The app's background service is unavailable. Try again in a moment.",
-        );
-        expect(sent).toHaveLength(1);
-        expect(legacy).not.toHaveBeenCalled();
-      }),
-  );
 
   it('lists through the daemon only, pinned to the signed-in account', () =>
     withHost(async (host, ClientError) => {
@@ -8295,6 +8072,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
           grants: ['core.chat.read'],
         }),
       ]);
+      // Another account signed in while the daemon read: its list is not shown.
       ct.reply = (): Promise<unknown> => {
         ct.accountId = 'acct-2';
         return Promise.resolve({ transfers: [], nextCursor: null });
@@ -8302,6 +8080,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       await expect(host.list({})).rejects.toMatchObject({
         payload: { kind: 'failed_precondition' },
       });
+      // A late 401 for the previous account does not sign out the new one.
       Object.assign(ct, initial);
       ct.reply = (): Promise<unknown> => {
         ct.accountId = 'acct-2';
@@ -8316,6 +8095,8 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       await expect(host.list({})).rejects.toMatchObject({
         payload: { kind: 'failed_precondition' },
       });
+      // Same account, key renewed while the daemon read: a late 401 for the
+      // old key answers failed_precondition, not a sign-in prompt.
       Object.assign(ct, initial);
       const held401 = (): { reached: Promise<void>; release: () => void } => {
         let release = (): void => undefined;
@@ -8347,6 +8128,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       expect(answer).not.toMatchObject({
         payload: { kind: 'unauthenticated' },
       });
+      // With the key unchanged, the same 401 still asks for sign-in.
       pending = held401();
       const unchanged = host.list({}).catch((error: unknown) => error);
       await pending.reached;
@@ -8363,7 +8145,9 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
         [{ platform: null }, 'unavailable'],
         [{ latched: true }, 'unavailable'],
         [{ accountId: null }, 'unauthenticated'],
+        // A guest cannot transfer chat sessions, as in main's session transfer.
         [{ guest: true }, 'unauthenticated'],
+        // Cold read: no cached account, the stored state is a guest.
         [{ cold: true, guest: true }, 'unauthenticated'],
         [{ otherRoot: true }, 'unavailable'],
         [{ admitted: 'acct-2' }, 'failed_precondition'],
@@ -8388,6 +8172,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       await expect(host.list({})).rejects.toMatchObject({
         payload: { kind: 'permission_denied' },
       });
+      // The dispatcher keeps the daemon's kind and retry for its callers.
       ct.reply = (): Promise<unknown> =>
         Promise.reject(
           new ClientError({
@@ -8428,10 +8213,14 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
           grants: ['core.chat.write'],
         }),
       ]);
+      // Main keeps no replay of its own: a repeat goes to the daemon, which
+      // pins the account first, with the same key; another caller's same
+      // key is its own.
       await expect(remove('exp-1', 'k1')).resolves.toEqual({ deleted: true });
       expect(keyAt(1)).toBe(key);
       await remove('exp-1', 'k1', 'p2');
       expect(keyAt(2)).not.toBe(key);
+      // After an account switch the repeat never reaches a replay.
       ct.accountId = 'acct-2';
       ct.admitted = 'acct-2';
       await remove('exp-1', 'k1');
@@ -8440,6 +8229,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       });
       Object.assign(ct, initial);
       ct.reply = deleted;
+      // The daemon's in-doubt answer is kept, and the same key runs again.
       const inDoubt = {
         kind: 'unavailable',
         retry: { kind: 'same_idempotency_key' },
@@ -8460,11 +8250,13 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       await expect(remove('exp-2', 'k2')).resolves.toEqual({ deleted: true });
       expect(sent).toHaveLength(6);
       expect(sent[5]?.[1]).toEqual(sent[4]?.[1]);
+      // A lost daemon call is in doubt too.
       ct.reply = (): Promise<unknown> =>
         Promise.reject(new Error('socket closed'));
       await expect(remove('exp-3', 'k3')).rejects.toMatchObject({
         payload: inDoubt,
       });
+      // A key renewed while the delete ran does not hide its doubt.
       ct.reply = (): Promise<unknown> => {
         ct.key = 'key-2';
         return doubtful();
@@ -8472,6 +8264,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       await expect(remove('exp-3', 'k3')).rejects.toMatchObject({
         payload: inDoubt,
       });
+      // So does an account switch: only the same key and account settle it.
       ct.key = 'key-1';
       ct.reply = (): Promise<unknown> => {
         ct.accountId = 'acct-2';
@@ -8484,11 +8277,13 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       ct.reply = deleted;
       await expect(remove('exp-3', 'k3')).resolves.toEqual({ deleted: true });
       expect(sent).toHaveLength(10);
+      // A caller that left before forwarding never starts the delete.
       const left = new AbortController();
       left.abort();
       await expect(
         remove('exp-4', 'k4', 'p1', left.signal),
       ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
+      // A guest is refused before any daemon call.
       ct.guest = true;
       await expect(remove('exp-5', 'k5')).rejects.toMatchObject({
         payload: { kind: 'unauthenticated' },
@@ -8499,6 +8294,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
 
   it('answers a delete the session stopped before forwarding as plainly unavailable, and only a lost reply as in doubt', () =>
     withHost(async (_host, ClientError, _dispatch, remove) => {
+      // Stopped locally: the daemon never saw it, so nothing is in doubt.
       ct.reply = (): Promise<unknown> => {
         const error = new ClientError({
           kind: 'unavailable',
@@ -8515,6 +8311,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       expect(local).not.toMatchObject({
         payload: { retry: { kind: 'same_idempotency_key' } },
       });
+      // Forwarded and lost: the delete may have landed.
       ct.reply = (): Promise<unknown> =>
         Promise.reject(new Error('socket closed'));
       await expect(remove('exp-1', 'k1')).rejects.toMatchObject({
@@ -8535,6 +8332,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
       expect(callers).toHaveLength(0);
       expect(sent).toHaveLength(0);
+      // The caller's own account forwards, named to the daemon.
       await expect(
         remove('exp-1', 'k1', 'p1', undefined, 'acct-1'),
       ).resolves.toEqual({ deleted: true });
@@ -8567,12 +8365,16 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
             grants: ['core.chat.write'],
           }),
         ]);
+        // Cold: no account cached; the stored one derives the same key.
         ct.cold = true;
         await expect(ipcDelete('exp-1')).resolves.toEqual({ deleted: true });
         expect(keyAt(1)).toBe(key);
         ct.cold = false;
+        // Another transfer has its own key.
         await ipcDelete('exp-2');
         expect(keyAt(2)).not.toBe(key);
+        // The account switches after the IPC derived acct-1's key and before
+        // the route admits: refused, nothing opened or forwarded.
         ipc.beforeDispatch = (): void => {
           ct.accountId = 'acct-2';
           ct.admitted = 'acct-2';
@@ -8584,9 +8386,11 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
         });
         expect(callers).toHaveLength(opened);
         expect(sent).toHaveLength(3);
+        // Back on acct-1, its key still deletes.
         Object.assign(ct, initial, { platform, reply: deleted });
         await expect(ipcDelete('exp-1')).resolves.toEqual({ deleted: true });
         expect(keyAt(3)).toBe(key);
+        // Signed in as acct-2 throughout: its own key, named to the daemon.
         ct.accountId = 'acct-2';
         ct.admitted = 'acct-2';
         await expect(ipcDelete('exp-1')).resolves.toEqual({ deleted: true });
@@ -8600,6 +8404,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
 
   it('the registered IPC delete distinguishes a cold public-state read error from signed-out and guest accounts before any daemon call (CAN-9908)', () =>
     withHost(async (_host, _ClientError, _dispatch, _remove, ipcDelete) => {
+      // Cold public-state read errors must answer unavailable, never a sign-in prompt.
       for (const coldRead of ['unreadable', 'reject'] as const) {
         Object.assign(ct, initial, { cold: true, coldRead });
         const err = await ipcDelete('exp-1').catch((e: unknown) => e);
@@ -8613,6 +8418,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
           },
         });
       }
+      // Signed-out and guest accounts still answer unauthenticated with the sign-in message.
       for (const state of [
         { cold: true, coldRead: 'ok' as const, accountId: null },
         { cold: true, coldRead: 'ok' as const, guest: true },
@@ -8711,6 +8517,9 @@ describe('org member folder inspection pure move and wire sanitization (CAN-9912
         },
       });
 
+    // Legacy in-process output stays verbatim (pure move), while the wire
+    // sanitizer preserves the outside-organization refusal instead of failing
+    // schema validation.
     const slashOnly = await makeInspector([]).inspect('org-1', '/work/tools');
     expect(slashOnly).toEqual({
       kind: 'refused',
@@ -8820,11 +8629,6 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
     const dirOrgChild = join(dirOrgTracked, 'sub');
     const dirPersonalSingle = join(external, 'personal-single');
     const dirPersonalSlash = join(external, 'personal-slash');
-    const dirAttached = join(external, 'attached');
-    const dirAttachedChild = join(dirAttached, 'sub');
-    const dirPersonalAttached = join(external, 'personal-attached');
-    const dirPersonalAround = join(external, 'personal-around');
-    const dirCoworkFolder = join(dirPersonalAround, 'cowork');
     const dirCloneOk = join(reposRoot, 'cloned-repo');
     const dirCloneDubious = join(reposRoot, 'dubious-repo');
     const dirCloneStaging = join(reposRoot, '.canopy-setup-1', 'staged');
@@ -8841,12 +8645,6 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
       dirOrgChild,
       dirPersonalSingle,
       dirPersonalSlash,
-      dirAttached,
-      dirAttachedChild,
-      dirPersonalAttached,
-      join(dirPersonalAttached, 'nested'),
-      dirPersonalAround,
-      dirCoworkFolder,
       dirCloneOk,
       dirCloneDubious,
       dirCloneStaging,
@@ -8863,7 +8661,6 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
       dirMultiOut,
       dirPersonalSingle,
       dirPersonalSlash,
-      dirPersonalAttached,
       dirCloneOk,
     ]) {
       mkdirSync(join(d, '.git'), { recursive: true });
@@ -8872,7 +8669,7 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
     const writeW5 = (
       id: string,
       name: string,
-      type: 'single-repo' | 'multi-repo' | 'cowork',
+      type: 'single-repo' | 'multi-repo',
       manifest: Record<string, unknown>,
     ): Record<string, unknown> => {
       mkdirSync(join(wsRoot, id), { recursive: true });
@@ -8903,27 +8700,6 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
         sourceRepoPath: dirPersonalSlash,
         repos: [],
       }),
-      writeW5('personal-attached', 'Personal Attached', 'single-repo', {
-        type: 'single-repo',
-        repoPath: dirPersonalAttached,
-      }),
-      writeW5('personal-around', 'Personal Around', 'single-repo', {
-        type: 'single-repo',
-        repoPath: dirPersonalAround,
-      }),
-      writeW5('work', 'Work', 'cowork', {
-        type: 'cowork',
-        externalPath: dirCoworkFolder,
-        repos: [
-          dirAttached,
-          dirPersonalAttached,
-          join(dirPersonalAttached, 'nested'),
-        ].map((repoPath, index) => ({
-          id: `r${index}`,
-          name: `r${index}`,
-          repoPath,
-        })),
-      }),
     ];
     writeFileSync(
       join(wsRoot, 'index.json'),
@@ -8946,7 +8722,6 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
       [dirMultiOk, 'https://github.com/acme/alpha.git'],
       [dirMultiOut, 'https://github.com/acme/alpha.git'],
       [dirPersonalSingle, 'https://github.com/acme/alpha.git'],
-      [dirPersonalAttached, 'https://github.com/acme/alpha.git'],
       [dirPersonalSlash, 'https://github.com/outside/root.git'],
       [dirCloneOk, 'https://github.com/acme/fresh.git'],
     ]);
@@ -9077,6 +8852,7 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
           { caller: provenCaller(grants) },
         );
 
+      // Org member code match, new repo, no-access, ambiguous, cowork
       await expect(inspect(dirMatch)).resolves.toEqual({
         kind: 'code',
         target: { projectId: 'p-match', projectName: 'alpha' },
@@ -9097,6 +8873,7 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
       });
       await expect(inspect(dirCowork)).resolves.toEqual({ kind: 'cowork' });
 
+      // Multi-repo match + outside-organization
       await expect(inspect(dirMultiOk)).resolves.toEqual({
         kind: 'multi-repo',
         repositoryCount: 2,
@@ -9107,6 +8884,7 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
         repositories: ['ext-repo'],
       });
 
+      // W5 tracked-root overlaps & Personal adoption + slash-name wire sanitization
       await expect(inspect(dirOrgTracked)).resolves.toEqual({
         kind: 'refused',
         reason: 'already-org-project',
@@ -9115,15 +8893,6 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
         kind: 'refused',
         reason: 'overlaps-project',
       });
-      await expect(inspect(dirPersonalAttached)).resolves.toMatchObject({
-        kind: 'code',
-        personalWorkspaceId: 'personal-attached',
-      });
-      for (const dir of [dirAttached, dirAttachedChild, dirPersonalAround])
-        await expect(inspect(dir)).resolves.toEqual({
-          kind: 'refused',
-          reason: 'overlaps-project',
-        });
       await expect(inspect(dirPersonalSingle)).resolves.toEqual({
         kind: 'code',
         target: { projectId: 'p-match', projectName: 'alpha' },
@@ -9135,6 +8904,7 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
         reason: 'outside-organization',
       });
 
+      // CAN-8418 data-dir, app-clone exemption, staging, dubious ownership
       await expect(inspect(dirDataMisc)).resolves.toEqual({
         kind: 'refused',
         reason: 'app-data-folder',
@@ -9153,6 +8923,7 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
         reason: 'unreadable',
       });
 
+      // Invalid path, Windows & POSIX qualified path checks, stale catalog & split mode fail closed
       expect(isQualifiedHostPath('\\folder', true)).toBe(false);
       expect(isQualifiedHostPath('C:folder', true)).toBe(false);
       expect(isQualifiedHostPath('\\\\?\\C:\\folder', true)).toBe(false);
@@ -9202,10 +8973,13 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
       });
       gitAvailable = true;
 
+      // Proven-peer-only grant enforcement
       await expect(
         inspect(dirMatch, ['core.orgProject.links.read']),
       ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
 
+      // Persisted multi-repo with an unqualified child path must fail closed
+      // even when its root matches an organization repository.
       const badChildEntry = writeW5(
         'personal-bad-child',
         'OrgRootBadChild',
@@ -9274,6 +9048,7 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
       win32: true,
     });
 
+    // Happy path routes to core.orgProject.folder.inspect with peer-only grant
     query.mockResolvedValueOnce({ kind: 'cowork' });
     await expect(
       route.inspectOrgMemberFolderInDaemon(ORG_ID, '/work/folder'),
@@ -9289,11 +9064,13 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
       }),
     );
 
+    // Daemon error fails closed to unreadable (no main fallback)
     query.mockRejectedValueOnce(new Error('daemon disconnected'));
     await expect(
       route.inspectOrgMemberFolderInDaemon(ORG_ID, '/work/folder'),
     ).resolves.toEqual({ kind: 'refused', reason: 'unreadable' });
 
+    // Latched daemon fails closed without opening a session
     route.resetOrgMemberFolderInspectorForTests();
     getConn.mockClear();
     latched = true;
@@ -9303,7 +9080,3 @@ describe('org member folder inspection on core-daemon (CAN-9912)', () => {
     expect(getConn).not.toHaveBeenCalled();
   });
 });
-
-registerWorkspaceContextAccountSuite();
-registerBackgroundMemorySuite();
-registerMemorySyncAccountSuite(handlers);

@@ -23,6 +23,10 @@ interface PluginHarnessStatusProps {
   installed: boolean;
 }
 
+/**
+ * The harnesses the app reaches right now: signed-in Claude and Codex, and an
+ * enabled Cursor. A Claude or Codex status still loading reads `null`.
+ */
 function useLiveHarnesses(): {
   claude: boolean | null;
   codex: boolean | null;
@@ -38,6 +42,7 @@ function useLiveHarnesses(): {
   };
 }
 
+/** Rows describe availability inside the app; the app itself is not a row. */
 export function PluginHarnessStatus({
   installed,
 }: PluginHarnessStatusProps): JSX.Element | null {
@@ -58,12 +63,20 @@ export function PluginHarnessStatus({
   );
 }
 
+/**
+ * New Customize's one Works with table for an MCP server, fed the harnesses
+ * set up on this device, the same reading One Add records from (CAN-9843): a
+ * harness not set up reads Not installed, and a server without compatibility
+ * metadata that the app reaches in Cursor reads as working there.
+ */
 export function PluginLiveWorksWith({
   entry,
 }: {
   readonly entry: ComponentProps<typeof CustomizeEntryWorksWith>['entry'];
 }): JSX.Element | null {
   const setUp = useSetUpHarnesses(true);
+  // A read still unanswered after Add's own wait reads not set up, as Add
+  // would record it, instead of checking for ever.
   const [waited, setWaited] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setWaited(true), HARNESS_DISCOVERY_WAIT_MS);

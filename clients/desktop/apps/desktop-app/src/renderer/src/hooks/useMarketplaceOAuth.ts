@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { StartMcpOAuthLoginRequest } from '@canopy/execution-engine/types/mcp-servers';
 
+/** An explicit marketplace connection. Passive status reads never start auth. */
 export function useMarketplaceOAuth(): {
   start: (request: StartMcpOAuthLoginRequest) => Promise<void>;
   finish: (error?: string) => void;
@@ -65,6 +66,8 @@ export function useMarketplaceOAuth(): {
           finish();
         } else {
           setWaiting(true);
+          // The main-process attempt outlives this wait, so a timeout must
+          // cancel it or a late callback could still save credentials.
           timer.current = setTimeout(
             () => cancel('Login did not finish. Connect again to retry.'),
             120_000,

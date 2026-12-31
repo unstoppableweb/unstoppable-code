@@ -1,5 +1,12 @@
+/**
+ * Compatibility shim for Electron main callers (including untouchable
+ * `bots/share/*` and `ipc/bot-share.ts` during Slice B1, CAN-9910). All
+ * settings parsing, validation, and atomic persistence now live in
+ * `@canopy/core-runtime/node/bots` and execute in `core-daemon`.
+ */
 import { BRAND } from '@canopy/brand/current';
 import {
+  BOT_DEFINITION_VERSION,
   BotDefinitionVersionError,
   botSettingsForWrite,
   BotSettingsUnreadableError,
@@ -7,14 +14,19 @@ import {
   dismissedInstalledFrom,
   normalizeBotSettings,
   parseBotShareForCleanup,
+  type BotCopyBaseline,
   type BotInstalledFrom,
   type BotPendingUpdate,
   type BotSettingsFile,
   type BotSettingsPatch,
   type BotSettingsStore,
   type BotSettingsWriteOptions,
+  type BotShareAudience,
   type BotShareCleanupRead,
+  type BotSharePendingCreate,
+  type BotSharePendingInclude,
   type BotShareRecord,
+  type BotSharedSource,
 } from '@canopy/core-runtime/node/bots/bot-home';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import type {
@@ -32,18 +44,25 @@ import {
 } from './bot-home';
 
 export {
+  BOT_DEFINITION_VERSION,
   BotDefinitionVersionError,
   botSettingsForWrite,
   BotSettingsUnreadableError,
   dismissedInstalledFrom,
   normalizeBotSettings,
   parseBotShareForCleanup,
+  type BotCopyBaseline,
   type BotInstalledFrom,
   type BotPendingUpdate,
   type BotSettingsFile,
   type BotSettingsPatch,
+  type BotSettingsWriteOptions,
+  type BotShareAudience,
   type BotShareCleanupRead,
+  type BotSharePendingCreate,
+  type BotSharePendingInclude,
   type BotShareRecord,
+  type BotSharedSource,
 };
 
 export function getBotSettingsStore(): BotSettingsStore {

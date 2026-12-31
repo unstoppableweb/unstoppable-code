@@ -12,9 +12,14 @@ export type OfficeParseFailureReason =
   | 'timeout'
   | 'worker-error'
   | 'parse-error'
+  /** The parser threw a programming error, not a refusal of the file. */
   | 'worker-defect'
   | 'aborted';
 
+/**
+ * Classes the parsers throw when they refuse a file: a damaged, unsupported or
+ * over-budget document, never a defect. Any other class is a defect.
+ */
 const FILE_REFUSAL_CLASSES: ReadonlySet<string> = new Set([
   'Error',
   'DocxElementBudgetError',
@@ -24,6 +29,7 @@ export class OfficeParseError extends Error {
   constructor(
     readonly reason: OfficeParseFailureReason,
     message: string,
+    /** A defect's class and code as the worker posted them, unvalidated. */
     readonly failure?: OfficeParseFailure,
   ) {
     super(message);
@@ -31,6 +37,7 @@ export class OfficeParseError extends Error {
   }
 }
 
+/** The worker's failure as posted; anything malformed reads as no facts. */
 function readParseFailure(value: unknown): OfficeParseFailure {
   if (typeof value !== 'object' || value === null) return {};
   const name: unknown = Reflect.get(value, 'name');
@@ -41,6 +48,11 @@ function readParseFailure(value: unknown): OfficeParseFailure {
   };
 }
 
+/**
+ * How a preview reports a failed parse: a worker crash or parser defect is a
+ * `worker-defect` its host records; a refused file, a timeout and anything
+ * else keep the `parse-failed` outcome and are not recorded.
+ */
 export function officePreviewRenderFailure(
   error: unknown,
 ): OfficePreviewRenderFailure {

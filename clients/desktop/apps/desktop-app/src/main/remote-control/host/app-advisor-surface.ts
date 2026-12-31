@@ -16,22 +16,29 @@ import type {
 import type { HostBridge } from './bridge-window';
 
 export interface RemoteAppAdvisorSurfaceDeps {
+  /** The controlling computer's device ID. */
   controllerDeviceId: string;
   bridgeFor: (surface: RemoteSurface) => Promise<HostBridge>;
+  /** A started bridge's hidden window, which reaches that controller window. */
   bridgeWindow: (surface: RemoteSurface) => BrowserWindow | null;
   requestWindow: (
     params: AppAdvisorWindowParams,
   ) => Promise<AppAdvisorWindowStateParams>;
+  /**
+   * Turns an open request into window commands (select a chat, send a quick
+   * prompt), resolving them against this computer's data as its own App
+   * Advisor window does.
+   */
   sendRequestCommands: (
     request: AppAdvisorWindowOpenRequest | undefined,
     send: (command: AppAdvisorWindowCommand) => void,
-    pairedSender: true,
   ) => Promise<unknown>;
   sendToWindow: (
     window: BrowserWindow | null,
     channel: string,
     payload: unknown,
   ) => void;
+  /** Sends ask-user questions routed here again once the window loaded. */
   redeliverQuestions: (surface: RemoteAppAdvisorSurface) => void;
 }
 
@@ -41,8 +48,18 @@ const CLOSED_STATE: AppAdvisorWindowState = {
   layout: 'full',
 };
 
+/**
+ * One controlling computer's App Advisor window, as this computer's main
+ * process sees it. Its calls arrive through the controller's App Advisor
+ * bridge; commands, renderer tool requests and state go back through the
+ * bridges, and showing or hiding the window is the controller's job.
+ */
 export class RemoteAppAdvisorSurface implements RemoteAppAdvisorWindowHost {
   private state: AppAdvisorWindowState = CLOSED_STATE;
+  /**
+   * Counts opens and closes: an open that a newer open or a close replaced
+   * while it prepared never asks the controller to show (CAN-9542).
+   */
   private presentation = 0;
 
   readonly routeKey: string;
@@ -119,9 +136,11 @@ export class RemoteAppAdvisorSurface implements RemoteAppAdvisorWindowHost {
     );
   };
 
+  /** The controller reported its App Advisor window's state. */
   applyState(next: AppAdvisorWindowStateParams): void {
     this.state = { open: next.open, focused: next.focused, layout: 'full' };
     const state = this.state;
+    // One push object for both windows: the session forwards it once each.
     for (const window of [this.getMainWindow(), this.getAppAdvisorWindow()]) {
       this.deps.sendToWindow(
         window,
@@ -131,26 +150,28 @@ export class RemoteAppAdvisorSurface implements RemoteAppAdvisorWindowHost {
     }
   }
 
+  /**
+   * Has the controller create its window before any command is sent: a
+   * command for a window it does not have yet would be dropped. Created
+   * windows hold commands until their page is ready.
+   */
   private async prepare(
     request: AppAdvisorWindowOpenRequest | undefined,
     stillWanted?: () => boolean,
   ): Promise<void> {
     await this.deps.bridgeFor('app-advisor');
     this.applyState(await this.deps.requestWindow({ action: 'ensure' }));
-    await this.deps.sendRequestCommands(
-      request,
-      (command) => {
-        if (
-          stillWanted !== undefined &&
-          !stillWanted() &&
-          APP_ADVISOR_SELECTION_COMMAND_TYPES.has(command.type)
-        ) {
-          return;
-        }
-        this.sendCommand(command);
-      },
-      true,
-    );
+    await this.deps.sendRequestCommands(request, (command) => {
+      // A replaced open sends no selection, as on this computer (CAN-9542).
+      if (
+        stillWanted !== undefined &&
+        !stillWanted() &&
+        APP_ADVISOR_SELECTION_COMMAND_TYPES.has(command.type)
+      ) {
+        return;
+      }
+      this.sendCommand(command);
+    });
   }
 
   private sendCommand(command: AppAdvisorWindowCommand): void {

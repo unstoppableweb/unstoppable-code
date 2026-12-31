@@ -25,6 +25,8 @@ const CLI_LINK_PATH = path.join(CLI_LINK_DIR, BRAND.cliName);
 const WINDOWS_ENV_KEY = 'HKCU\\Environment';
 const WINDOWS_PATH_VALUE = 'Path';
 
+// Only the E2E bundle may substitute a tiny packaged distribution and an
+// isolated home. Status, actions and persistence still use the real installer.
 function getE2eLinuxCliRoot(): string | null {
   return typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__
     ? process.env.CANOPY_E2E_LINUX_CLI_ROOT || null
@@ -302,7 +304,9 @@ async function broadcastWindowsEnvironmentChange(
         windowsHide: true,
       },
     );
-  } catch {}
+  } catch {
+    // PATH writes already succeeded; broadcasting is a best-effort refresh.
+  }
 }
 
 async function readWindowsUserPath(): Promise<string> {

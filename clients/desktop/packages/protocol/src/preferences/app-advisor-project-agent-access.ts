@@ -4,6 +4,7 @@ import type {
   ProjectOwnerContext,
 } from './types';
 
+/** Default when the preference is absent or invalid: every owner is allowed. */
 export const DEFAULT_APP_ADVISOR_PROJECT_AGENT_ACCESS: AppAdvisorProjectAgentAccess =
   Object.freeze({ mode: 'enabled', selectedOwners: [] });
 
@@ -33,6 +34,10 @@ function ownerKey(owner: ProjectOwnerContext): string {
     : `organization:${owner.organizationId}`;
 }
 
+/**
+ * Normalize a stored or submitted access preference. Missing or invalid input
+ * yields the Enabled default; invalid and duplicate owners are dropped.
+ */
 export function normalizeAppAdvisorProjectAgentAccess(
   value: unknown,
 ): AppAdvisorProjectAgentAccess {
@@ -63,6 +68,12 @@ export function normalizeAppAdvisorProjectAgentAccess(
   return { mode, selectedOwners };
 }
 
+/**
+ * Whether the saved setting allows code and cowork agents of a project with
+ * this saved owner to use App Advisor tools and App Advisor prompt
+ * automations. Selected organizations match by exact ID; callers also require
+ * that the signed-in account is still a member of a selected organization.
+ */
 export function isProjectOwnerAllowedAppAdvisorAccess(
   access: AppAdvisorProjectAgentAccess,
   owner: ProjectOwnerContext,
@@ -73,6 +84,7 @@ export function isProjectOwnerAllowedAppAdvisorAccess(
   return access.selectedOwners.some((selected) => ownerKey(selected) === key);
 }
 
+/** One owner choice shown by the project-agent access setting. */
 export interface AppAdvisorProjectAgentAccessOwnerOption {
   readonly owner: ProjectOwnerContext;
   readonly label: string;
@@ -102,6 +114,11 @@ function compareOrganizationOptions(
   return 0;
 }
 
+/**
+ * Build the stable owner choices for the project-agent access setting:
+ * Personal first, then the account's organizations by name. Desktop Settings
+ * and the Portal's App Advisor settings both render this list.
+ */
 export function buildAppAdvisorProjectAgentAccessOwnerOptions(
   organizations: readonly WorkspaceContextOrganization[],
 ): AppAdvisorProjectAgentAccessOwnerOption[] {

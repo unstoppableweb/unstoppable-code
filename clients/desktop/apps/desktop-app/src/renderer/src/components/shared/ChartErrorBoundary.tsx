@@ -5,6 +5,7 @@ import { RenderFaultProbe } from '@/lib/e2e-render-fault';
 
 interface ChartErrorBoundaryProps {
   children: ReactNode;
+  /** Diagnostic only: it reaches the console log, never the fallback. */
   label: string;
   minHeight?: number;
 }

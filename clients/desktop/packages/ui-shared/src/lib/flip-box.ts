@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 
+/** An element's layout box within its parent, untouched by transforms. */
 interface LayoutBox {
   readonly left: number;
   readonly top: number;
@@ -10,15 +11,26 @@ interface LayoutBox {
 export interface FlipBoxOptions {
   readonly durationMs: number;
   readonly easing: string;
+  /**
+   * Take this render's box at once, without motion, stopping any slide in
+   * flight: a box that moved because its container resized, not because the
+   * user picked a new place for it.
+   */
   readonly snap?: boolean;
 }
 
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
 
+/** Realm-neutral, for an element rendered into an auxiliary window. */
 function isHtmlElement(node: Element): node is HTMLElement {
   return 'offsetLeft' in node && 'offsetParent' in node;
 }
 
+/**
+ * The box relative to the element's parent rather than its offset parent, so
+ * a fill whose whole row moves (a list re-sorting) is not mistaken for a fill
+ * that moved within its track.
+ */
 function layoutBoxOf(element: HTMLElement): LayoutBox {
   const parent = element.parentElement;
   const shared =
@@ -43,6 +55,11 @@ function sameBox(a: LayoutBox, b: LayoutBox): boolean {
   );
 }
 
+/**
+ * Where the element is drawn right now: its last layout box moved and
+ * stretched by whatever part of a previous slide is still running, so a new
+ * slide picks up mid-flight instead of jumping back to where that one began.
+ */
 function drawnBoxOf(element: HTMLElement, laidOut: LayoutBox): LayoutBox {
   const view = element.ownerDocument.defaultView;
   const transform = view?.getComputedStyle(element).transform;
@@ -64,6 +81,19 @@ function reducedMotion(element: HTMLElement): boolean {
   );
 }
 
+/**
+ * Moves or resizes a box on the compositor rather than by animating
+ * `left`/`width`: the element is laid out at its new box at once, then drawn
+ * from its old box back to rest with a translate and scale, so the motion
+ * stays smooth while the main thread is busy and the element is exact once it
+ * lands. The element must rest without a transform of its own and set its
+ * `transform-origin` to its top-left corner (`origin-top-left`).
+ *
+ * Runs after every render and animates only when the layout box changed; the
+ * first box an element is drawn in never animates, and neither does a resize
+ * of its container between renders, which the box simply follows, or a
+ * render that asks to `snap`.
+ */
 export function useFlipBox(
   ref: RefObject<HTMLElement | null>,
   { durationMs, easing, snap = false }: FlipBoxOptions,
@@ -93,6 +123,8 @@ export function useFlipBox(
       observerRef.current = null;
       const Observer = element?.ownerDocument.defaultView?.ResizeObserver;
       if (element && typeof Observer === 'function') {
+        // A container resize moves the box without a render; take that box
+        // as the next starting point instead of sliding from a stale one.
         const observer = new Observer(() => {
           if (previousRef.current?.element === element) {
             previousRef.current = { element, box: layoutBoxOf(element) };

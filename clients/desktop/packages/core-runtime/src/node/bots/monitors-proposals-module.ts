@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isBotLive } from '@canopy/protocol/bot-liveness';
@@ -13,7 +13,6 @@ import {
   type BotHeldTasksListResult,
   type BotMonitorNotifyParams,
   CORE_BOTS_PROPOSALS_SCHEMA_REVISION,
-  CoreChatMessageSendHostSendSchema,
   botProposalSetUpRegistryKey,
   type BotMonitorNotifyResult,
   type BotMonitorStartParams,
@@ -32,7 +31,6 @@ import {
   type BotRoutineUndo,
   type BotRoutineUndoEntry,
   type BotRoutineUndoView,
-  type BotBrowserProfileSetting,
 } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
@@ -46,16 +44,7 @@ import {
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
-import {
-  assertBotBrowserProfileSavable,
-  type BotBrowserProfileHost,
-} from './browser-profile-setting';
-import {
-  BotDefinitionVersionError,
-  BotHomeUnavailableError,
-  BotSettingsUnreadableError,
-  toCoreBotOperationError,
-} from './bot-home';
+import { BotHomeUnavailableError, toCoreBotOperationError } from './bot-home';
 import { createCoworkProjectMatcher } from './cowork-migration-map';
 import type { BotInstructionsIo } from './instructions-change';
 import type { CoreBotsModuleResult } from './module';
@@ -67,7 +56,6 @@ import {
 } from './monitor-store';
 import {
   botMonitorBatchMessage,
-  botMonitorHiddenContextText,
   createBotMonitorService,
   type BotMonitorDestination,
   type BotMonitorService,
@@ -102,7 +90,6 @@ import {
   botArchiveLifecycle,
   BotRegistryError,
   botRegistryReceiptScope,
-  isBotProvisionable,
   LOCAL_DESKTOP_RECEIPT_PRINCIPAL,
   withBotRegistryFileLock,
   writeBotFileAtomically,
@@ -124,6 +111,7 @@ import type {
   BotWakeCheckWriteOutcome,
 } from './wake-check';
 
+/** What the daemon serves for Slice B2 (CAN-9910). */
 export const CORE_BOTS_B2_QUERY_DEFINITIONS = {
   'core.bots.monitors.list': BOT_QUERY_DEFINITIONS['core.bots.monitors.list'],
   'core.bots.heldTasks.list': BOT_QUERY_DEFINITIONS['core.bots.heldTasks.list'],
@@ -143,10 +131,12 @@ export const CORE_BOTS_B2_INSTRUCTION_DEFINITIONS = {
     BOT_INSTRUCTION_DEFINITIONS['core.bots.proposals.answer'],
 } as const;
 
+/** Extra peer grant for B2 (`core.bots.monitors.stop`). */
 export const CORE_BOTS_B2_PEER_CALLER_GRANTS = [
   BOT_GRANTS.monitorsWrite,
 ] as const;
 
+/** Extra owner grant for B2 (`core.bots.monitors.stop`). */
 export const CORE_BOTS_B2_OWNER_GRANTS = [BOT_GRANTS.monitorsWrite] as const;
 
 function sha256(value: string): string {
@@ -158,10 +148,6 @@ function errorCode(error: unknown): unknown {
     ? error.code
     : undefined;
 }
-
-const BOT_MONITOR_HIDDEN_CONTEXT_MAX =
-  CoreChatMessageSendHostSendSchema.shape.hiddenContext.unwrap().shape.text
-    .maxLength;
 
 export interface CoreBotsWakeCheckHost {
   read(automationId: string, botId: BotId): Promise<BotWakeCheckRoutine | null>;
@@ -197,8 +183,6 @@ export interface CoreBotsTaskResultHost {
     readonly text: string;
     readonly timestamp: number;
   }): Promise<AppendOutcome>;
-  keepsUndelivered?(): boolean;
-  readonly readBotsEnabled?: () => Promise<boolean>;
 }
 
 export interface CoreBotsRoutineUndoHost {
@@ -219,7 +203,7 @@ export interface CoreBotsMonitorsProposalsModuleOptions {
   readonly refreshEnabled?: () => Promise<boolean>;
   readonly botsCore: Pick<
     CoreBotsModuleResult,
-    'store' | 'visibility' | 'home' | 'emitEvent' | 'settings'
+    'store' | 'visibility' | 'home' | 'emitEvent'
   >;
   readonly provisionPrimary?: (
     bot: BotRecord,
@@ -247,7 +231,6 @@ export interface CoreBotsMonitorsProposalsModuleOptions {
   readonly whileNoElevatedRoutine?: BotProposalServiceDependencies['whileNoElevatedRoutine'];
   readonly onInstructionsChanged?: (botId: BotId) => Promise<void>;
   readonly wakeChecks?: CoreBotsWakeCheckHost;
-  readonly browserProfiles?: BotBrowserProfileHost;
   readonly taskResultHost?: CoreBotsTaskResultHost;
   readonly readHeldTasks?: () => Promise<BotHeldTasksListResult['tasks']>;
   readonly routineUndo?: CoreBotsRoutineUndoHost;
@@ -317,7 +300,13 @@ function createInProcessBotsProposalRuntime(
             receipt(options.caller.principalId, key, parsed),
           );
           try {
-            if (isBotProvisionable(botsCore.store, record.botId)) {
+            const tombstoned = botsCore.store
+              .snapshot()
+              .some(
+                (stored) =>
+                  stored.botId === record.botId && stored.deletedAt !== null,
+              );
+            if (!tombstoned) {
               await botsCore.home.scaffoldNewCustomBotHome(record.botId);
               if (provisionPrimary) {
                 await provisionPrimary(record, new AbortController().signal);
@@ -406,21 +395,15 @@ export function createCoreBotsMonitorsProposalsModule(
     isEnabled: options.isEnabled,
     readLivePrimary,
     sameProject: (left, right) => coworkMatcher.sameProject(left, right),
-    deliver: async (batch, deliveryId) => {
+    deliver: async (batch) => {
       await options.deliverWatcherMessage(
         botMonitorBatchMessage(
           batch,
           options.brand,
-          `bot-monitor-${deliveryId}`,
+          `bot-monitor-${randomUUID()}`,
         ),
       );
     },
-    now: () => now().getTime(),
-    messageSize: (updates) =>
-      botMonitorHiddenContextText(updates, options.brand).length,
-    ...(BOT_MONITOR_HIDDEN_CONTEXT_MAX !== null && {
-      maxMessageSize: BOT_MONITOR_HIDDEN_CONTEXT_MAX,
-    }),
     schedule:
       options.scheduleMonitorBatch ??
       ((run: () => void, ms: number): { cancel(): void } => {
@@ -449,7 +432,6 @@ export function createCoreBotsMonitorsProposalsModule(
   );
 
   const wakeChecksPort = options.wakeChecks;
-  const browserProfilesPort = options.browserProfiles;
   const wakeChecksIo: BotWakeCheckIo | undefined = wakeChecksPort
     ? {
         read: (automationId, botId) =>
@@ -523,34 +505,6 @@ export function createCoreBotsMonitorsProposalsModule(
       ? { whileNoElevatedRoutine: options.whileNoElevatedRoutine }
       : {}),
     ...(wakeChecksIo ? { wakeChecks: wakeChecksIo } : {}),
-    ...(browserProfilesPort
-      ? {
-          browserProfiles: {
-            host: browserProfilesPort,
-            save: async (botId, setting): Promise<BotBrowserProfileSetting> => {
-              await assertBotBrowserProfileSavable(
-                browserProfilesPort,
-                setting,
-              );
-              try {
-                const saved = await options.botsCore.settings.update(
-                  botId,
-                  { browserProfile: setting },
-                  { durable: true },
-                );
-                return saved.browserProfile;
-              } catch (error) {
-                if (
-                  error instanceof BotSettingsUnreadableError ||
-                  error instanceof BotDefinitionVersionError
-                )
-                  throw new BotProposalError('storage_failed');
-                throw error;
-              }
-            },
-          },
-        }
-      : {}),
   });
 
   const unavailableBriefs: BotProposalBriefPort = {
@@ -594,13 +548,8 @@ export function createCoreBotsMonitorsProposalsModule(
       return restored.length > 0 ? restored : inlineText;
     },
     botAvailable: async (botProjectId) => {
-      const readBotsEnabled = options.taskResultHost?.readBotsEnabled;
-      if (readBotsEnabled) {
-        if (!(await readBotsEnabled())) return false;
-      } else {
-        await options.refreshEnabled?.();
-        if (!options.isEnabled()) return false;
-      }
+      await options.refreshEnabled?.();
+      if (!options.isEnabled()) return false;
       if (botProjectId === APP_ADVISOR_PROJECT_ID) return true;
       const botId = botIdForProjectId(botProjectId);
       if (!botId) return false;
@@ -608,12 +557,6 @@ export function createCoreBotsMonitorsProposalsModule(
         await options.botsCore.home.assertCustomBotHomeAvailable(botId);
         return true;
       } catch (error) {
-        if (
-          readBotsEnabled &&
-          error instanceof BotHomeUnavailableError &&
-          error.reason === 'experiment_off'
-        )
-          throw error;
         if (error instanceof BotHomeUnavailableError) return false;
         throw error;
       }
@@ -622,8 +565,6 @@ export function createCoreBotsMonitorsProposalsModule(
       if (!options.taskResultHost) return 'missing';
       return options.taskResultHost.appendPayload(input);
     },
-    keepsUndelivered: () =>
-      options.taskResultHost?.keepsUndelivered?.() === true,
     loadLedger: async () => {
       try {
         return await readFile(taskResultsFilePath, 'utf8');
@@ -709,13 +650,6 @@ export function createCoreBotsMonitorsProposalsModule(
               wakeChecksPort.readCard(automationId),
           }
         : {}),
-      ...(browserProfilesPort
-        ? {
-            browserProfileName: async (profileId: string) =>
-              (await browserProfilesPort.readNamed(profileId))?.displayName ??
-              null,
-          }
-        : {}),
       undoState: (id) => proposals.undoState(id),
       offersAlwaysAllow: (id) => proposals.offersAlwaysAllow(id),
     });
@@ -754,7 +688,6 @@ export function createCoreBotsMonitorsProposalsModule(
         stop: {
           3: async (): Promise<void> => {
             stopped = true;
-            notices.dispose();
             let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
             try {
               await Promise.race([
@@ -914,11 +847,7 @@ export function createCoreBotsMonitorsProposalsModule(
             switch (params.kind) {
               case 'chat_terminal':
                 await monitors.noteChatTerminal(params.event);
-                if (
-                  !options.isEnabled() ||
-                  !(await taskResults.oweTerminal(params.event))
-                )
-                  taskResults.noteTerminal(params.event);
+                taskResults.noteTerminal(params.event);
                 return { accepted: true };
               case 'scope_ended':
                 await coworkMatcher.refresh();
@@ -1061,6 +990,8 @@ export function createCoreBotsMonitorsProposalsModule(
             }
             const answerError = await runBotProposalAnswer(proposals, params);
             const flushed = notices.flush();
+            // CAN-9952: an accepted new Bot's card shows where its brief is,
+            // so the answer waits briefly for the flush that sends it.
             if (
               params.answer === 'accept' &&
               answerError === null &&
@@ -1099,6 +1030,7 @@ export function createCoreBotsMonitorsProposalsModule(
       },
       streams: {},
     },
+    // CAN-9953: the app never lets a build with other rules answer.
     schemaRevisions: {
       'core.bots.proposals.get': CORE_BOTS_PROPOSALS_SCHEMA_REVISION,
     },

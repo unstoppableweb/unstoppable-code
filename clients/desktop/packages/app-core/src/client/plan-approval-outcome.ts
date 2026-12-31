@@ -1,9 +1,14 @@
 import type { ChatResolvePlanExitOutcome } from './chat-recovery-client';
 
+/** A plan approval that didn't start the work, or never reached the computer. */
 export type PlanApprovalFailure =
   | Exclude<ChatResolvePlanExitOutcome, 'started'>
   | 'disconnected';
 
+/**
+ * What the composer says for each failure, the same in web Remote Control
+ * and a paired chat in the desktop main window.
+ */
 const PLAN_APPROVAL_ERRORS: Record<PlanApprovalFailure, string> = {
   conflict:
     'This plan was already answered, changed, or the chat is still running. Check the latest plan and try again.',
@@ -13,6 +18,11 @@ const PLAN_APPROVAL_ERRORS: Record<PlanApprovalFailure, string> = {
   disconnected: 'Reconnect to approve this plan.',
 };
 
+/**
+ * A plan approval that didn't start the work, carrying the copy the
+ * composer shows. `approved_not_started` clears the review on the computer,
+ * so its message must stay visible after the prompt goes away.
+ */
 export class PlanApprovalOutcomeError extends Error {
   readonly persistsAfterReview: boolean;
   constructor(outcome: PlanApprovalFailure) {

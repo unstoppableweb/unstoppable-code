@@ -11,10 +11,12 @@ function utf8Size(point: number): number {
 }
 
 function withinInlineBudget(text: string): boolean {
+  // A UTF-16 unit takes at most three UTF-8 bytes; a pair takes four, not six.
+  // Huge growing fields are rejected by length alone, so only the edges are scanned.
   if (text.length * 3 <= TOOL_OUTPUT_INLINE_BYTES) return true;
   if (text.length > TOOL_OUTPUT_INLINE_BYTES) return false;
   let bytes = 0;
-  for (let index = 0; index < text.length;) {
+  for (let index = 0; index < text.length; ) {
     const point = text.codePointAt(index);
     if (point === undefined) break;
     bytes += utf8Size(point);
@@ -57,9 +59,11 @@ function utf8Suffix(text: string, budget: number): string {
   return text.slice(start);
 }
 
+/** Bounded, code-point-safe live field preview; completed items retain their full text. */
 export function delegationLivePreview(text: string): string {
   if (withinInlineBudget(text)) return text;
   const head = utf8Prefix(text, TOOL_OUTPUT_PREVIEW_HEAD_BYTES);
+  // The marker is ASCII, so its code-unit count is also its UTF-8 byte count.
   const tailBudget =
     TOOL_OUTPUT_INLINE_BYTES - head.bytes - LIVE_PREVIEW_MARKER.length;
   return head.text + LIVE_PREVIEW_MARKER + utf8Suffix(text, tailBudget);

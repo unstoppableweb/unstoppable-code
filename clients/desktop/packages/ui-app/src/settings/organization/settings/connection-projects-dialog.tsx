@@ -38,8 +38,14 @@ import {
 const ERROR_SCOPE = 'settings.organization.connectors.projects';
 
 const PROJECT_PAGE_LIMIT = 500;
+/**
+ * A guard against a cursor that never ends, far above any organization's
+ * projects. Reaching it fails the load rather than offer a partial list,
+ * since saving from one would change projects the person never saw.
+ */
 const PROJECT_PAGES_MAX = 200;
 
+/** The organization's active projects, every page of them. */
 async function activeProjects(
   client: ReturnType<typeof useSettingsClient>,
   organizationId: string,
@@ -70,6 +76,11 @@ async function activeProjects(
   return projects.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/**
+ * A refused save the dialog answers by reading where it is used again: the
+ * default or a changed project moved since it opened, or the connection was
+ * deleted. Each says what is shown now, since the reload replaces it.
+ */
 const SAVE_KNOWN: readonly KnownSettingsError[] = [
   {
     status: 409,
@@ -87,6 +98,7 @@ const SAVE_KNOWN: readonly KnownSettingsError[] = [
   },
 ];
 
+/** Past this many projects the list is long enough to search. */
 const PROJECT_SEARCH_MIN = 8;
 
 function matchesProjectSearch(
@@ -97,6 +109,7 @@ function matchesProjectSearch(
   return needle === '' || project.name.toLocaleLowerCase().includes(needle);
 }
 
+/** Projects using the connection that the dialog doesn't list. */
 function unlistedUsing(
   connection: OrganizationConnection,
   listed: readonly ConnectionProject[],
@@ -115,9 +128,16 @@ export interface ConnectionProjectsDialogProps {
   readonly organizationId: string;
   readonly connection: OrganizationConnection;
   readonly onClose: () => void;
+  /** Something was saved; the page reads its connections again. */
   readonly onSaved: () => void;
 }
 
+/**
+ * Where one of the organization's connections is used: every project (the
+ * organization default, which new projects get too) or only the projects
+ * chosen here. It saves in one update the server applies in one
+ * transaction, sending only the projects changed here.
+ */
 export function ConnectionProjectsDialog({
   organizationId,
   connection,
@@ -127,6 +147,12 @@ export function ConnectionProjectsDialog({
   const client = useSettingsClient();
   const loadFailure = useSettingsLoadFailure(ERROR_SCOPE);
   const errorCopy = useSettingsErrorCopy(ERROR_SCOPE);
+  /**
+   * What the dialog opened from, read fresh from the server: the listed
+   * projects, the connection, and the projects that used it. Read again
+   * only on a retry or after a refused save, never when the page behind
+   * reloads, so unsaved choices survive a background refresh.
+   */
   const [baseline, setBaseline] = useState<{
     readonly connection: OrganizationConnection;
     readonly projects: readonly ConnectionProject[];
@@ -176,19 +202,29 @@ export function ConnectionProjectsDialog({
     baseline !== null &&
     (mode !== (baseline.connection.organizationDefault ? 'every' : 'chosen') ||
       !sameSet(chosen, baseline.initial));
+  // One update carries a bounded number of project changes. Select all in a
+  // very large organization can build more; saving that would be refused
+  // and reload away every pending choice, so it is held back here instead.
   const tooManyChanges =
     baseline !== null &&
     connectionProjectChanges(baseline.projects, chosen, baseline.initial)
       .length > SHARED_CONNECTION_PROJECT_CHANGES_MAX;
+  // The server also caps the active projects that use it, counting ones
+  // this list doesn't show; those keep their use, so they count here too.
+  // A floor, as `projects` is itself capped, but enough to hold back a save
+  // the server would refuse for the ticks made here.
   const tooManyUses =
     baseline !== null &&
     chosen.size + unlistedUsing(baseline.connection, baseline.projects) >
       SHARED_CONNECTION_PROJECT_USES_MAX;
 
   const chooseMode = (next: ConnectionProjectsMode): void => {
+    // The selected option again changes nothing, so clearings stand.
     if (next === mode) return;
     setSaveError(null);
     setMode(next);
+    // Every project starts with all of them ticked; the person clears the
+    // ones to leave out. Choosing projects keeps what is ticked.
     if (next === 'every' && projects !== null)
       setChosen(new Set(projects.map((project) => project.id)));
   };
@@ -203,6 +239,9 @@ export function ConnectionProjectsDialog({
     });
   };
 
+  // A query only filters while the field that shows it is offered: a
+  // reload to a shorter list hides the field, and must not leave rows
+  // hidden behind a search nobody can see or clear.
   const searchable = projects !== null && projects.length > PROJECT_SEARCH_MIN;
   const activeQuery = searchable ? query : '';
   const searching = activeQuery.trim() !== '';
@@ -211,6 +250,10 @@ export function ConnectionProjectsDialog({
     [];
   const shownChosen = shown.filter((project) => chosen.has(project.id)).length;
 
+  /**
+   * Ticks or clears every project the list shows: all of them, or the
+   * matches of a search. Projects the search hides keep their ticks.
+   */
   const setShown = (use: boolean): void => {
     setSaveError(null);
     setChosen((current) => {
@@ -240,12 +283,16 @@ export function ConnectionProjectsDialog({
       onSaved();
       onClose();
     } catch (error) {
+      // Project names stay out of the logged action.
       setSaveError(
         errorCopy.actionFailure(error, {
           action: 'update project access',
           known: SAVE_KNOWN,
         }),
       );
+      // A refused or unconfirmed save: show where it is used now. The old
+      // state goes first, so nothing can be edited or saved over it until
+      // the fresh read lands (or fails, and offers to try again).
       setBaseline(null);
       onSaved();
       setLoadAttempt((attempt) => attempt + 1);

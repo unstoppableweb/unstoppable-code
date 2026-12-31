@@ -30,10 +30,15 @@ import {
 } from '@canopy/ui-shared/lib/worktree-discard-copy';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
+/**
+ * Temporary copies and Git snapshots are the archive's own working material:
+ * their absence tells the person nothing, so only their presence is listed.
+ */
 const INTERNAL_ASSETS: ReadonlySet<
   keyof WorktreeRecoveryDescription['retained']
 > = new Set(['stagedCopy', 'gitSnapshot']);
 
+/** Existence alone never promises a restorable copy. */
 export function WorktreeRecoveryDialog({
   name,
   recovery,
@@ -76,11 +81,16 @@ export function WorktreeRecoveryDialog({
     | 'finish'
     | 'finish-cleanup'
     | 'set-aside';
+  /**
+   * An older computer refused the last action or check, so nothing ran
+   * (CAN-7444): its update message, shown instead of the unconfirmed copy.
+   */
   readonly hostOutdated?: string;
   readonly onAction: (
     action: 'retry' | 'finishArchive' | 'keepWorktree' | 'release',
   ) => void;
   readonly onDiscard: () => void;
+  /** Runs after this dialog's own confirmation. */
   readonly onSetAside?: (target: WorktreeRecoverySetAsideParams) => void;
   readonly onRefresh: () => void;
   readonly onClose: () => void;
@@ -109,6 +119,8 @@ export function WorktreeRecoveryDialog({
     canResolve,
     canSetAside: canSetAside && onSetAside !== undefined,
   });
+  // A submitted Set aside stays until its result; an unsubmitted one closes
+  // once the offer is withdrawn (for example, a relay disconnect).
   const setAsideLive = offered.includes('set-aside') || busy === 'setAside';
   useEffect(() => {
     if (!setAsideLive) setConfirmingSetAside(null);
@@ -149,6 +161,7 @@ export function WorktreeRecoveryDialog({
         confirmLabel="Set aside record"
         busyLabel="Setting aside…"
         busy={busy === 'setAside'}
+        // Lifts this worktree's archive fence: Enter must not confirm by accident.
         focusCancel
         onConfirm={() => onSetAside(confirmingSetAside.target)}
         onCancel={() => {
@@ -351,6 +364,7 @@ export function WorktreeRecoveryDialog({
             : formatWorktreeRecoveryReason(recovery)}
         </p>
       ) : null}
+      {/* In completed cleanup the reason already says only cleanup remains. */}
       {!outcome && resolution && !completedCleanup ? (
         <p
           className="text-pretty text-s fg-secondary"
@@ -360,7 +374,8 @@ export function WorktreeRecoveryDialog({
             ? "Keep worktree cancels this archive and leaves the worktree where it is. Scripts that already ran and sessions that stopped aren't undone."
             : resolution === 'release'
               ? 'The worktree and its folder are already gone. Release withdraws this archive attempt; saved recovery material stays until you delete it.'
-              : recovery.diagnosis?.verdict === 'cleanup-debt'
+              : // Cleanup debt: the archive completed and its row is gone.
+                recovery.diagnosis?.verdict === 'cleanup-debt'
                 ? 'The worktree is already removed. Finish archive completes the remaining cleanup.'
                 : 'Finish archive removes the worktree using the saved archive.'}
         </p>
@@ -370,6 +385,7 @@ export function WorktreeRecoveryDialog({
           className="text-pretty text-s fg-secondary"
           data-testid="worktree-recovery-set-aside-help"
         >
+          {/* CAN-7284: the button beside it finishes the move, so this names only the consequence. */}
           {recovery.diagnosis?.check === 'set-aside-unfinished'
             ? 'Setting this record aside stopped partway. Other actions wait until it finishes. Nothing else is moved or deleted.'
             : "This archive can't continue from here. Set its record aside so it stops blocking this worktree. Nothing else is moved or deleted."}

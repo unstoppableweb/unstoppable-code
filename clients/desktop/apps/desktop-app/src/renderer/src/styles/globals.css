@@ -1,15 +1,30 @@
+/* Tailwind's automatic source detection starts from the directory the build
+ * runs in, which for the desktop app is the repository root. Left there it
+ * scans every file Git does not ignore, so docs, the web and mobile apps, and
+ * E2E specs all add rules to this stylesheet. Limit detection to the
+ * renderer's own tree; the shared packages are registered below. */
 @import 'tailwindcss' source('../..');
 @import '@canopy/ui-shared/styles/canopy-tokens.css';
 @import '@canopy/ui-shared/styles/panels.css';
 @import '@canopy/ui-shared/styles/toast-stack.css';
 @import '@canopy/ui-shared/styles/streaming-text.css';
 @plugin "@tailwindcss/typography";
+
+/* Every top-level page reserves the same scrollbar width, whether or not its
+ * current tab overflows, so shared centered containers never change geometry. */
 :is(.page-scroll-gutter, [data-page-scroll-gutter]) {
   scrollbar-gutter: stable;
 }
+
+/* A scrolling list inside a page keeps its rows' trailing edge in place
+ * when its rows start or stop overflowing (the first-run Projects list). */
 .list-scroll-gutter {
   scrollbar-gutter: stable;
 }
+
+/* At high UI scale the first-run column can be narrower than an action's
+ * label. Let those labels wrap and grow their buttons; choice controls and
+ * inline text links (a provider row's signup link) keep their own geometry. */
 .first-run-import-page button:not([role]):not([data-settings-control='link']) {
   max-width: 100%;
   height: auto;
@@ -17,9 +32,21 @@
   max-height: none;
 }
 
+/* Keep the Marketplace scrollbar below the pinned titlebar without
+ * introducing another scroll container or a fixed page element: the shared
+ * 40px bar, or 46px when a breadcrumb adds its bottom clearance. */
+.marketplace-page-scroll::-webkit-scrollbar-track {
+  margin-top: 40px;
+}
 .marketplace-page-scroll[data-tall-titlebar='true']::-webkit-scrollbar-track {
   margin-top: 46px;
 }
+
+/* Both app surfaces use the same self-hosted Inter 4.001 and JetBrains Mono
+ * 2.304 variable fonts from @canopy/ui-shared (DESIGN.md: Inter for product
+ * UI, JetBrains Mono for code, commands, paths, and identifiers). Keep these
+ * declarations in the app entry stylesheet so Vite resolves and fingerprints
+ * the font assets before Tailwind flattens the imported shared token CSS. */
 @font-face {
   font-family: 'Inter';
   font-style: normal;
@@ -55,17 +82,39 @@
   src: url('../../../../../../packages/ui-shared/src/assets/fonts/jetbrains-mono/JetBrainsMonoVariable-Italic.woff2')
     format('woff2');
 }
+
+/* Tailwind only auto-detects utility classes inside this app's own source
+ * tree (see the note on the import above, and the matching one in
+ * canopy-tokens.css, which registers the ui-shared package the same way).
+ * The renderer imports from most workspace packages, and they ship their own
+ * class strings. Those mostly overlap with desktop-authored classes because
+ * the code was extracted from this tree, but that overlap is a coincidence,
+ * not a guarantee (CAN-1485: the web portal hit exactly this with the shared
+ * worktree top bar). Register the packages explicitly. */
 @source '../../../../../../packages';
+
+/* Tests and fixtures are not UI, but Tailwind would still compile their
+ * strings into this stylesheet: redaction placeholders such as
+ * `[secret:API_KEY]` became arbitrary-property rules that session replay's
+ * credential check flags (CAN-7593). */
 @source not '../../../../../../packages/**/{__tests__,__mocks__,fixtures,test-utils,tests}/**';
 @source not '../../../../../../packages/**/*.{test,spec}.*';
 @source not '../../**/{__tests__,__mocks__,fixtures,test-utils,tests}/**';
 @source not '../../**/*.{test,spec}.*';
+/* The redaction placeholder in production docs and tool text, not a credential. */
 @source not inline('[secret:NAME]');
-@source not inline('[secret:SECRET]');
+
+/* Desktop renderer-specific styles. All shared design tokens (themes, color
+ * modes, animation keyframes, base element styles, scrollbar, ui-scale,
+ * reduced-motion) live in @canopy/ui-shared/styles/canopy-tokens.css. */
+
+/* Editor prose keeps fenced code closer to the surrounding paragraphs. */
 .prose.canopy-editor-prose
   :where(pre):not(:where([class~='not-prose'], [class~='not-prose'] *)) {
   margin-block: calc(var(--spacing) * 1.5);
 }
+
+/* Override prose typography defaults to use theme-aware text color */
 .prose {
   --tw-prose-body: var(--fg-primary);
   --tw-prose-headings: var(--fg-primary);
@@ -86,6 +135,8 @@
     transparent
   );
 }
+
+/* Electron window dragging area */
 .electron-drag {
   -webkit-app-region: drag;
 }
@@ -94,25 +145,52 @@
 [data-sidebar-projects-pin-bottom] {
   -webkit-app-region: no-drag;
 }
+
+/* The Header States page renders REAL worktree top bars, which mark
+   themselves as OS window-drag regions. Inside a scrollable page that breaks
+   scrolling outright: the window manager consumes wheel events over a drag
+   region, and those bars covered ~43% of the visible page, so the wheel did
+   nothing unless the pointer happened to sit in a gap between rows. The
+   attribute+class selector outranks `.electron-drag` without `!important`. */
 [data-testid='header-states-page'] .electron-drag {
   -webkit-app-region: no-drag;
 }
+
+/* The worktree header is app chrome, not a document, so everything in it keeps
+   the arrow cursor — including links. Scoped to the bar rather than repeated
+   as a `cursor-default` class on each control, because the pointer cursor
+   arrives from UA/preflight defaults on whole ELEMENT TYPES (`a[href]`, and
+   Tailwind preflight's `button`), so any control added later would reintroduce
+   it one component at a time. Text inputs keep their caret. */
 [data-testid='worktree-top-bar'],
 [data-testid='worktree-top-bar'] *:not(input):not(textarea),
 [data-testid='pr-status-bar'],
 [data-testid='pr-status-bar'] *:not(input):not(textarea) {
   cursor: default;
 }
+
+/* The app window and sidebar share one opaque surface. The main content shell
+ * paints its own base surface; the sidebar stays transparent so this surface
+ * shows through without painting it twice. Nothing in the window uses a
+ * backdrop blur or a native material, so a live resize has nothing to
+ * re-blur. */
 .app-window-material {
   background-color: var(--bg-sidebar);
+  /* The design-system foreground tokens used by the persistent titlebar
+   * controls. */
   --app-titlebar-control-fg: var(--fg-secondary);
   --app-titlebar-control-hover-fg: var(--fg-primary);
 }
-.titlebar-control-fg:not(:disabled, [aria-pressed='true']) {
+
+/*
+ * Intentionally unlayered: this shared app-window token must outrank local
+ * layered foreground utilities inherited from the sidebar.
+ */
+.titlebar-control-fg {
   color: var(--app-titlebar-control-fg, var(--fg-secondary));
 }
 
-.titlebar-control-fg:hover:not(:disabled, [aria-pressed='true']) {
+.titlebar-control-fg:hover:not(:disabled) {
   color: var(--app-titlebar-control-hover-fg, var(--fg-primary));
 }
 
@@ -124,16 +202,46 @@
 .app-sidebar-material {
   --sidebar-selected-pin-surface: var(--bg-sidebar);
 }
+
+/* CAN-2415: the hover preview floats ABOVE page content, so it needs an opaque
+ * surface of its own rather than the transparent window material. It keeps
+ * `.app-sidebar-material` so every child rule below still applies — notably the
+ * `.bg-sidebar` neutralization for workspace headers, which would otherwise
+ * paint `--bg-depth` blocks on top of this surface. */
 .app-sidebar-material.app-sidebar-preview-surface {
   background-color: var(--bg-tertiary);
   --sidebar-selected-pin-surface: var(--bg-tertiary);
 }
+
+/* The `.bg-sidebar` neutralization further down is macOS-only, because only
+ * there does the sidebar sit on the window material. The preview surface is
+ * opaque on EVERY platform, so workspace headers must inherit it everywhere or
+ * they read as `--bg-depth` blocks floating on the panel. */
 .app-sidebar-material.app-sidebar-preview-surface .bg-sidebar {
   background-color: transparent;
 }
+
+/* Sticky section headers keep painting the preview surface itself. The Bots
+ * header stays seated under the Chats header (CAN-10098), and a transparent
+ * Chats header would show its label through. */
 .app-sidebar-material.app-sidebar-preview-surface .bg-sidebar.sticky {
   background-color: var(--bg-tertiary);
 }
+
+/* The revealed sidebar slides in as a whole panel rather than growing its
+ * width, so nothing in the flex row ever changes size.
+ *
+ * The class is doubled for specificity (0,2,0) on purpose: it has to outrank
+ * BOTH `.sidebar-instant-interactions *`, which forces `0ms !important` on
+ * every descendant, and `.sidebar-layout-transition`'s blanket `200ms
+ * !important` — otherwise the slide is flattened to a jump cut or pinned to a
+ * duration this element cannot control.
+ *
+ * The shipped motion is easing.dev's "Snappy Out" at 250ms. The values read
+ * from custom properties whose fallbacks are what ships, so the motion can be
+ * retuned live by setting those properties on the document root — no rebuild.
+ * See docs/planning/2026-08-20-can-2415-sidebar-preview/slide-tuner.md for the
+ * development-only panel used to tune them (deliberately not shipped). */
 .sidebar-preview-slide.sidebar-preview-slide {
   transition-property: transform, opacity;
   transition-duration: var(--sidebar-preview-duration, 250ms) !important;
@@ -143,6 +251,13 @@
   );
   transition-delay: 0ms !important;
 }
+
+/*
+ * Chrome inside the revealed panel that should not ride the slide in: it waits
+ * for the panel to land, then fades in on its own, and drops out immediately
+ * when the preview closes rather than lingering as the panel travels away.
+ * Doubled specificity for the same reason as the slide above.
+ */
 .sidebar-preview-delayed-fade.sidebar-preview-delayed-fade {
   opacity: 0;
   transition-property: opacity;
@@ -153,14 +268,28 @@
 
 .sidebar-preview-delayed-fade.sidebar-preview-delayed-fade[data-preview-visible='true'] {
   opacity: 1;
+  /* No delay: the chrome fades in together with the panel. Any wait at all
+   * read as lag against the reveal. The variable stays so a delay can be
+   * reintroduced without a rebuild. */
   transition-delay: var(--sidebar-preview-fade-delay, 0ms) !important;
 }
+
+/*
+ * Pins an element's ENTRY state with transitions off, so the browser has a
+ * static origin to animate from on the next frame. Applied for the opening
+ * frame only. Without it the panel would transition `none` ->
+ * `translateX(-100%)` (sliding out before it slides in) and the delayed-fade
+ * chrome below would animate 1 -> 0 instead of simply starting hidden.
+ *
+ * Declared after both rules above so it wins at equal specificity.
+ */
 .sidebar-preview-instant.sidebar-preview-instant {
   transition-duration: 0ms !important;
   transition-delay: 0ms !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* Matches the doubled specificity above so reduced motion still wins. */
   .sidebar-preview-slide.sidebar-preview-slide,
   .sidebar-preview-delayed-fade.sidebar-preview-delayed-fade,
   .sidebar-preview-delayed-fade.sidebar-preview-delayed-fade[data-preview-visible='true'] {
@@ -168,6 +297,10 @@
     transition-delay: 0ms !important;
   }
 }
+
+/* The resize handle is only a wider hit target. Hovering or dragging it
+ * changes the existing 0.5px sidebar divider color instead of painting a
+ * second line over the edge. */
 .sidebar-resizable-divider.sidebar-resizable-surface:has(
     > .sidebar-resize-handle:hover
   ),
@@ -182,11 +315,22 @@
   > .sidebar-resizable-divider {
   border-right-color: var(--line-selected);
 }
+
+/* The floating App Advisor panel's page sits in a transparent native view
+ * and rounds its own corners (FloatingChatWindow), and the docked page draws
+ * only its panel cards over the main window, so the body paints nothing
+ * behind either. */
 body[data-app-advisor-floating],
 body[data-app-advisor-docked] {
   background-color: transparent;
 }
 
+/* Inset layout (`data-window-layout='inset'` on the app window, set from
+ * App.tsx). The sidebar and the worktree/chat top bar sit on the window
+ * material; the work area below them is cards inset from the window's right
+ * and bottom edges by `--inset-card-gap`. Inside a card the base surface
+ * resolves to the card surface, so panel groups and pages need no
+ * per-surface rules. */
 [data-window-layout='inset'] [data-testid='app-main-shell'],
 [data-window-layout='inset'] [data-testid='worktree-part'],
 [data-window-layout='inset'] [data-testid='page-chat'] > section,
@@ -194,19 +338,42 @@ body[data-app-advisor-docked] {
 [data-window-layout='inset'] [data-testid='worktree-top-bar'] {
   background-color: transparent;
 }
-[data-window-layout='inset'] [data-testid='pr-status-bar'].pl-1 {
+
+[data-window-layout='inset'] [data-testid='cowork-top-bar'],
+[data-window-layout='inset'] [data-testid='app-advisor-top-bar'] {
+  border-bottom-color: transparent;
+  background-color: transparent;
+}
+
+/* The top bar's leading breadcrumb sits 4px in, level with the first tab of
+ * the card below (`useTopBarLeadingInsetClassName`, `pl-1`). The cards start
+ * one hairline in for their edge (`--inset-card-edge-room`), so the
+ * breadcrumb takes that hairline too and the two stay on one line. With the
+ * sidebar hidden the hook keeps the bar's 9px and this does not apply. */
+[data-window-layout='inset'] [data-testid='pr-status-bar'].pl-1,
+[data-window-layout='inset'] [data-testid='cowork-top-bar'] > .pl-1 {
   padding-left: calc(var(--inset-card-edge-room) + 4px);
 }
 
 [data-window-layout='inset'] [data-testid='worktree-top-bar']::after {
   display: none;
 }
+
+/* The sidebar has no edge line of its own here, even while it is resized:
+ * the cards beside it light their edge instead (below). Matches the resize
+ * hover rule's specificity and comes after it. */
 [data-window-layout='inset']
   .sidebar-resizable-surface
   > .sidebar-resizable-clip
   > .sidebar-resizable-divider[data-testid='sidebar-panel'] {
   border-right-color: transparent;
 }
+
+/* Revealed on hover with the sidebar hidden, the panel floats over the cards
+ * and runs the window's full height against its left edge, so only its right
+ * side is a real edge. It draws one hairline there plus a soft shadow cast to
+ * the right, instead of the floating-surface ring (`shadow-xl`) that outlined
+ * the top, left and bottom as well. */
 [data-window-layout='inset'] .app-sidebar-material.app-sidebar-preview-surface {
   --sidebar-preview-shadow-color: rgb(0 0 0 / 0.12);
   box-shadow:
@@ -219,6 +386,15 @@ body[data-app-advisor-docked] {
   .app-sidebar-material.app-sidebar-preview-surface {
   --sidebar-preview-shadow-color: rgb(0 0 0 / 0.4);
 }
+
+/* The account footer's divider spans the sidebar's content column instead of
+ * its full width: 16px in from each edge, where the rows' icons and labels
+ * start (the footer's 8px inset plus the rows' own 8px).
+ *
+ * The footer is named by its own attribute. Written as `+ div`, the rule had
+ * to be tried on every div in the app, and Chromium then restyled a whole
+ * list whenever a div was inserted before its siblings: each part of a
+ * transcript that mounted restyled all the parts already there. */
 [data-window-layout='inset']
   [data-sidebar-footer-banners]
   + [data-sidebar-account-footer] {
@@ -238,6 +414,17 @@ body[data-app-advisor-docked] {
   background-color: var(--line-base);
   pointer-events: none;
 }
+
+/* The one gap of the inset layout: between the cards and the window's right
+ * and bottom edges, between neighbouring cards, and on the left with the
+ * sidebar hidden. Every margin and offset in the layout derives from it.
+ * Settings (which carries its own flag) shares it.
+ *
+ * The card radius is concentric with the OS window corner: its radius
+ * (window points, from lib/windowCornerRadius.ts, divided by the interface
+ * zoom) minus that gap. 10px when the OS radius is unknown; never below the
+ * 6px floor every nested pane corner shares (panels.css
+ * `--canopy-panel-corner-floor`). */
 [data-window-layout='inset'],
 .settings-page-overlay[data-settings-layout='inset'] {
   --inset-card-gap: 6px;
@@ -249,9 +436,36 @@ body[data-app-advisor-docked] {
     6px
   );
 }
+
+/* Every card's edge. Dark mode lights it with a neutral line around the
+ * card: the cards are one step off the near-black window, and the default
+ * ring disappears there. The line sits outside the card (the gaps between
+ * cards have room for it), never inset: a page fills its card with its own
+ * background, which paints over anything drawn on the card's inside edge.
+ * It replaces the 2xs shadow there rather than joining it: that shadow's own
+ * dark ring is inset, so it showed only where a card's content left it bare
+ * (a panel's tab row, Settings) and doubled the edge on those cards alone.
+ *
+ * One frame for every card in the window (a page, Settings, a loading grid,
+ * each panel group): `--inset-card-radius`, `--bg-primary`, and this edge.
+ * A new card takes all three; none sets its own radius, fill or shadow.
+ * `InsetWindowCards.styles.test.ts` holds every card rule to that. */
 [data-window-layout='inset'] {
   --inset-card-shadow: var(--shadow-2xs);
 }
+
+/* Room for that outside line on the one side with no gap: a card's left
+ * edge meets the sidebar, and on a worktree page it is also the edge of
+ * the scrolling area the cards sit in, which clipped the line there. Every
+ * card starts one hairline in, so its edge is whole on all four sides and
+ * sits at the same place on every page.
+ *
+ * Not inherited, and set on the elements that use it instead of on the
+ * window. It changes when the sidebar is hidden or shown; as an inherited
+ * property on the window, that restyled every element in the app (about
+ * 5,000 on a worktree page) in the frame the sidebar starts to move. A new
+ * user of the value joins the first list below, and the next three when the
+ * hidden sidebar changes it. */
 @property --inset-card-edge-room {
   syntax: '<length>';
   inherits: false;
@@ -263,10 +477,18 @@ body[data-app-advisor-docked] {
     main[data-main-frame],
     [data-panel-grid-loading],
     [data-testid='panel-grid-root'],
-    [data-testid='pr-status-bar'].pl-1
+    [data-testid='pr-status-bar'].pl-1,
+    [data-testid='cowork-top-bar'] > .pl-1
   ) {
   --inset-card-edge-room: var(--border-hairline);
 }
+
+/* With the sidebar hidden nothing sits beside the cards, so their left edge
+ * keeps the window's gap, as the right and bottom edges do. (The sidebar's
+ * hover preview floats over the page and changes nothing here.) The top
+ * bars are not listed: their `pl-1` exists only while the sidebar shows.
+ * The grid is named by its class so that toggling the sidebar restyles
+ * these few elements, not every element with a test id. */
 [data-window-layout='inset'][data-sidebar-hidden='true']
   :is(
     main[data-main-frame],
@@ -275,6 +497,10 @@ body[data-app-advisor-docked] {
   ) {
   --inset-card-edge-room: var(--inset-card-gap);
 }
+
+/* A layout nested in the window (the docked Orchestrator page) follows its
+ * own sidebar, as it did while the value was inherited from the nearest
+ * layout element. */
 [data-window-layout='inset']
   [data-window-layout='inset']:not([data-sidebar-hidden='true'])
   :is(
@@ -284,6 +510,9 @@ body[data-app-advisor-docked] {
   ) {
   --inset-card-edge-room: var(--border-hairline);
 }
+
+/* Settings brings its own sidebar, which is never hidden: its card always
+ * sits against it. */
 [data-window-layout='inset'][data-sidebar-hidden='true']
   .settings-page-overlay
   :is(
@@ -293,6 +522,9 @@ body[data-app-advisor-docked] {
   ) {
   --inset-card-edge-room: var(--border-hairline);
 }
+
+/* The inset eases in step with the sidebar's own 200ms open and close, so
+ * the cards do not hop sideways the moment it is toggled. */
 @media (prefers-reduced-motion: no-preference) {
   [data-window-layout='inset'] main[data-main-frame],
   [data-window-layout='inset']
@@ -306,15 +538,33 @@ body[data-app-advisor-docked] {
   --inset-card-edge-color: var(--line-tertiary);
   --inset-card-shadow: 0 0 0 var(--border-hairline) var(--inset-card-edge-color);
 }
+
+/* Dark mode: the divider under a card's tab row is the same line as the
+ * card's edge, in the same color, so the two read as one frame. Only where
+ * the divider shows: at the top of its content the tab row hides it. */
 .dark
   [data-window-layout='inset']
   .canopy-panel-group:not([data-title-edge='top'])
   > .canopy-panel-group-title {
   border-bottom-color: var(--inset-card-edge-color);
 }
+
+/* Resizing between cards: hovering or dragging the gap shows an 8px white
+ * handle (white in every theme: `--fg-emphasis`), 48px long and centered in
+ * the gap (not a line along the whole edge). It shows the moment the pointer
+ * is over the gap (`:hover`, not the engine's delayed `.hover`), with no fade.
+ * Its shadow is `shadow-xl`, the largest token, laid twice: on a handle this
+ * narrow the token's wide layers shrink to nothing, so one coat reads faint.
+ * The 4px hit target still spans the full edge; the handle overhangs it onto
+ * the cards, so the sash rises above them (and every other sash) while shown,
+ * staying under the drag-and-drop targets. */
 [data-window-layout='inset'] .canopy-sash {
   --canopy-sash-hover-size: 8px;
 }
+
+/* Over an in-app browser page the handle is drawn by its copy in the
+ * above-browser layer (`data-canopy-above-browser`), which cannot be hovered:
+ * `[data-above-browser-hover]` stands in for `:hover` there. */
 
 [data-window-layout='inset'] .canopy-sash::before {
   transition: none;
@@ -324,7 +574,7 @@ body[data-app-advisor-docked] {
 [data-window-layout='inset'] .canopy-sash.hover,
 [data-window-layout='inset'] .canopy-sash.active,
 [data-window-layout='inset'] .canopy-sash[data-above-browser-hover] {
-  z-index: 50;
+  z-index: 50; /* z-exception: a shown resize handle overhangs the cards */
 }
 
 [data-window-layout='inset'] .canopy-sash:hover::before,
@@ -346,6 +596,16 @@ body[data-app-advisor-docked] {
   width: 48px;
   border-radius: 9999px;
 }
+
+/* The worktree, Cowork and Orchestrator pages clip their panel grid at the
+ * sidebar edge and under the top bar, which the grid reaches half a gap past:
+ * clip with a margin instead, so the cards' edge lines and shadows show on
+ * their left and top like on their other sides. Nothing scrolls here;
+ * the panels lay out inside the grid.
+ *
+ * Each `:has()` here is on the element the rule styles: a `:has()` on `main`
+ * that styles something inside it made Chromium restyle the page on every
+ * element added or removed under `main`, on each screen update. */
 [data-window-layout='inset']
   main[data-main-frame='split']:has([data-testid='panel-grid-root']),
 [data-window-layout='inset']
@@ -361,8 +621,14 @@ body[data-app-advisor-docked] {
   overflow-clip-margin: 4px;
 }
 
+/* Settings and project settings (outside the app window element, so they
+ * carry their own flag): the page is one card like the main window's, under
+ * the window's empty 46px top row and one gap from the window's right and
+ * bottom edges. The nav beside it has no edge line, like the main sidebar. */
 .settings-page-overlay[data-settings-layout='inset'] [data-settings-card] {
   --bg-base: var(--bg-primary);
+  /* One hairline of room on the left so the card's edge is not clipped
+   * against the nav. */
   margin: 0 var(--inset-card-gap) var(--inset-card-gap) var(--border-hairline);
   overflow: hidden;
   border-radius: var(--inset-card-radius);
@@ -370,11 +636,60 @@ body[data-app-advisor-docked] {
   box-shadow: var(--inset-card-shadow, var(--shadow-2xs));
 }
 
+/* Pages without a panel grid are one card. A top bar on the worktree page,
+ * kept mounted but hidden while another page shows, does not count. The
+ * docked Orchestrator page sits under a top bar its host (the main window)
+ * draws, so it is split like a page with its own. */
 [data-window-layout='inset'] main[data-main-frame='card'],
+[data-window-layout='inset'] main[data-main-frame='card-below-bar'],
 [data-window-layout='inset']
-  main[data-main-frame='split']:not(
-    :has([data-worktree-grid]:not([data-main-page-hidden] *))
-  ),
+  main[data-main-frame='split']:not([data-main-frame-under-host-bar]):not(
+    :has(
+      :is(
+        [data-testid='worktree-top-bar'],
+        [data-testid='cowork-top-bar'],
+        [data-testid='app-advisor-top-bar']
+      ):not([data-main-page-hidden] *)
+    )
+  ) {
+  --bg-base: var(--bg-primary);
+  margin: 0 var(--inset-card-gap) var(--inset-card-gap)
+    var(--inset-card-edge-room);
+  border-radius: var(--inset-card-radius);
+  background-color: var(--bg-primary);
+  box-shadow: var(--inset-card-shadow);
+}
+
+/* A worktree or chat page whose top bar gives way to a page over it (a More
+ * page, an archived chat) is one card that still holds its panel grid,
+ * mounted and covered. The grid's rule above lets its cards' shadows reach
+ * 4px past the page, which left the page over it with square corners. The
+ * card clips at its own rounded edge. */
+[data-window-layout='inset']
+  main[data-main-frame='split']:not([data-main-frame-under-host-bar]):not(
+    :has(
+      :is(
+        [data-testid='worktree-top-bar'],
+        [data-testid='cowork-top-bar'],
+        [data-testid='app-advisor-top-bar']
+      ):not([data-main-page-hidden] *)
+    )
+  ) {
+  overflow-clip-margin: 0px;
+}
+
+/* Settings pages bring 32px above their heading; 24px more seats it 56px
+ * under the card's top edge. The card itself is the rule above
+ * (`[data-settings-layout='inset']`). */
+.settings-page-overlay[data-settings-layout='inset']
+  [data-settings-card]
+  > :is(.page-scroll-gutter, [data-page-scroll-gutter]) {
+  padding-top: 24px;
+}
+
+/* While a worktree's panel layout loads, the space under the top bar is one
+ * card with the loading state inside it, the same frame the panels land in.
+ * An empty grid (no group yet) shows the same card. */
 [data-window-layout='inset']
   main[data-main-frame='split']
   [data-panel-grid-loading],
@@ -384,21 +699,29 @@ body[data-app-advisor-docked] {
     :has(.canopy-panel-group, .canopy-panel-collapsed-bar)
   ) {
   --bg-base: var(--bg-primary);
-  margin: var(--inset-card-gap);
-  margin-left: var(--inset-card-edge-room);
-  overflow-clip-margin: 0px;
+  margin: 0 var(--inset-card-gap) var(--inset-card-gap)
+    var(--inset-card-edge-room);
   border-radius: var(--inset-card-radius);
   background-color: var(--bg-primary);
   box-shadow: var(--inset-card-shadow);
 }
 
+/* Under a top bar, every panel group (chat, Side Panel, bottom panel) is its
+ * own card, one gap apart. Each group keeps half the gap as a margin inside
+ * its grid cell, so neighbours sit one gap apart; the grid itself reaches half
+ * a gap past the sidebar and the top bar and stops half a gap short of the
+ * window's right and bottom edges, so the outer cards line up with them
+ * exactly and sit one gap from the window. */
 [data-window-layout='inset']
   main[data-main-frame='split']
   [data-testid='panel-grid-root'] {
   --bg-base: var(--bg-primary);
+  /* The grid host is `width: 100%`; as a stretched flex item it fills the
+   * width minus its margins instead. */
   width: auto;
-  margin: calc(var(--inset-card-gap) / 2);
-  margin-left: calc(var(--inset-card-edge-room) - var(--inset-card-gap) / 2);
+  margin: calc(var(--inset-card-gap) / -2) calc(var(--inset-card-gap) / 2)
+    calc(var(--inset-card-gap) / 2)
+    calc(var(--inset-card-edge-room) - var(--inset-card-gap) / 2);
 }
 
 [data-window-layout='inset']
@@ -416,31 +739,14 @@ body[data-app-advisor-docked] {
   box-shadow: var(--inset-card-shadow);
 }
 
-[data-worktree-grid]
-  .canopy-panel-group-title:not([data-panel-movable]):has(
-    [data-testid='page-titlebar-spacer']
-  ) {
-  -webkit-app-region: drag;
-}
-.canopy-panel-group-title[data-panel-movable],
-[data-worktree-grid]
-  .canopy-panel-group-title
-  :is(
-    .canopy-panel-tab,
-    .canopy-panel-add-tab-root,
-    .canopy-panel-chrome,
-    .canopy-scroll-thumb,
-    button,
-    input,
-    [role='button']
-  ) {
-  -webkit-app-region: no-drag;
-}
+/* The group itself does not clip (its menus open past its edges), so its
+ * title row and body round their own corners. */
 [data-window-layout='inset']
   main[data-main-frame='split']
   [data-testid='panel-grid-root']
   .canopy-panel-group-title {
   border-radius: var(--inset-card-radius) var(--inset-card-radius) 0 0;
+  /* One surface per card: the tab row takes the card's color. */
   background: transparent;
 }
 
@@ -450,6 +756,12 @@ body[data-app-advisor-docked] {
   .canopy-panel-group-body {
   border-radius: 0 0 var(--inset-card-radius) var(--inset-card-radius);
 }
+
+/* The Browser's page is a native view, which no CSS clip reaches: it would
+ * paint square over the card's rounded corners. The page fills the card's
+ * body edge to edge, square under the toolbar, and rounds only the corners
+ * it shares with the card. The pane hands these radii to the native view
+ * (BrowserPane `sendBounds`). An open inspector takes the bottom-right. */
 [data-window-layout='inset']
   main[data-main-frame='split']
   [data-testid='panel-grid-root']
@@ -479,6 +791,8 @@ body[data-app-advisor-docked] {
   .canopy-panel-collapsed-bar {
   background: var(--bg-primary);
 }
+
+/* The gaps between cards replace the split view's hairline separators. */
 [data-window-layout='inset']
   main[data-main-frame='split']
   [data-testid='panel-grid-root']
@@ -487,15 +801,47 @@ body[data-app-advisor-docked] {
   > .split-view-view::before {
   display: none;
 }
+
+/* A page's card keeps the same strip on both sides as the scrollbar's
+ * reserved one, so content centered in the card (the New Task composer) has
+ * equal insets. */
 [data-window-layout='inset']
   :is(.page-scroll-gutter, [data-page-scroll-gutter]) {
   scrollbar-gutter: stable both-edges;
 }
 
+/* A page's header keeps 16px under the page's own 40px bar instead of 48px:
+ * its card already starts below the window's empty 46px top row, so the full
+ * gap left the title floating far below the card's top edge. Category and
+ * detail headings under a breadcrumb bar move up by the same amount. */
 [data-window-layout='inset'] [data-testid='page-header'][data-inset='page'] {
-  padding-top: 32px;
+  padding-top: 16px;
 }
 
+/* Every page without a top bar of its own (New Task, Automations, and the
+ * rest, plus a worktree page with nothing selected) keeps the 46px top bar
+ * row empty, so its card starts exactly where a worktree's panel grid does.
+ * The docked Orchestrator page already sits under its host's top bar. */
+[data-window-layout='inset'] main[data-main-frame='card'],
+[data-window-layout='inset'] main[data-main-frame='card-below-bar'],
+[data-window-layout='inset']
+  main[data-main-frame='split']:not([data-main-frame-under-host-bar]):not(
+    :has(
+      :is(
+        [data-testid='worktree-top-bar'],
+        [data-testid='cowork-top-bar'],
+        [data-testid='app-advisor-top-bar']
+      ):not([data-main-page-hidden] *)
+    )
+  ) {
+  margin-top: 46px;
+}
+
+/* An open workflow (CAN-4319) is laid out like a worktree page: its bar sits
+ * on the window in the top bar row, and the assistant and the editor below it
+ * are two cards, one gap apart, so the assistant reads as its own panel. The
+ * page's card gives way while the bar shows. Suspense keeps the old bar in
+ * the DOM while the next route loads. */
 [data-window-layout='inset']
   main[data-main-frame='card']:has(
     [data-testid='workflow-edit-toolbar']:not([data-main-page-hidden] *)
@@ -506,14 +852,17 @@ body[data-app-advisor-docked] {
   background-color: transparent;
   box-shadow: none;
 }
+
+/* The cards take over the page's left edge, so they take its edge room.
+ * `--inset-card-edge-room` is not inherited; the page hands its own down. */
 [data-window-layout='inset'] main[data-main-frame='card'] {
   --inset-workflow-edge-room: var(--inset-card-edge-room);
 }
 
 [data-window-layout='inset'] [data-testid='workflow-edit-cards'] {
   gap: var(--inset-card-gap);
-  margin: var(--inset-card-gap);
-  margin-left: var(--inset-workflow-edge-room, var(--border-hairline));
+  margin: 0 var(--inset-card-gap) var(--inset-card-gap)
+    var(--inset-workflow-edge-room, var(--border-hairline));
 }
 
 [data-window-layout='inset'] [data-workflow-edit-card] {
@@ -523,11 +872,19 @@ body[data-app-advisor-docked] {
   background-color: var(--bg-primary);
   box-shadow: var(--inset-card-shadow);
 }
+
+/* Hovering or dragging a sidebar's resize handle draws a line on the edge
+ * beside the sidebar. It does not follow the pointer: it runs the whole edge,
+ * solid through its middle 70% and fading out over the last 15% at each end.
+ * It is the handle's own `::after` (the handle sits over the
+ * sidebar edge, above the page), so it shows on every page with a sidebar
+ * whatever that page paints. The edge runs from below the top bar row's card
+ * corner to above the bottom corner. */
 [data-window-layout='inset']
   .sidebar-resize-handle:is(:hover, [data-resizing='true'])::after {
   content: '';
   position: absolute;
-  top: calc(var(--inset-card-gap) + var(--inset-card-radius));
+  top: calc(46px + var(--inset-card-radius));
   bottom: calc(var(--inset-card-gap) + var(--inset-card-radius));
   left: 50%;
   width: var(--border-hairline);
@@ -540,14 +897,22 @@ body[data-app-advisor-docked] {
   );
   pointer-events: none;
 }
+
+/* Dark mode: the selected line is a light grey that glares on the near-black
+ * window, so the same line shows at half strength. */
 .dark
   [data-window-layout='inset']
   .sidebar-resize-handle:is(:hover, [data-resizing='true'])::after {
   opacity: 0.5;
 }
+
+/* Workspace headers should read as ordinary sidebar items at rest, inheriting
+ * the sidebar surface without adding one of their own. */
 html[data-platform='darwin'] .app-sidebar-material .bg-sidebar:not(.sticky) {
   background-color: transparent;
 }
+
+/* Content search highlighting */
 .search-match {
   background-color: color-mix(in srgb, var(--fg-warning) 35%, transparent);
   color: inherit;
@@ -610,6 +975,10 @@ html[data-platform='darwin'] .app-sidebar-material .bg-sidebar:not(.sticky) {
 .browser-bar-actions::-webkit-scrollbar {
   display: none;
 }
+
+/* Horizontally scrollable strips (terminal/browser nested session tabs) that
+   must not surrender vertical space to a native scrollbar — a visible
+   horizontal scrollbar shrinks the content box and clips the tab tops. */
 .canopy-hide-scrollbar {
   scrollbar-width: none;
 }
@@ -650,6 +1019,8 @@ html[data-platform='darwin'] .app-sidebar-material .bg-sidebar:not(.sticky) {
     display: none;
   }
 }
+
+/* Compact diff popover — remove the library's 1000px min-width, shrink font, wrap lines */
 .diff-popover-compact .diff-content-view {
   overflow-x: hidden !important;
 }
@@ -666,6 +1037,9 @@ html[data-platform='darwin'] .app-sidebar-material .bg-sidebar:not(.sticky) {
 .diff-popover-compact .diff-content-view td {
   font-size: 11px !important;
 }
+
+/* A diff of prose (a Bot's instructions): wrap at words, no sideways scroll.
+   The library sets a 1000px min-width on its table. */
 .diff-wrap-prose .diff-content-view table {
   min-width: unset !important;
   table-layout: fixed !important;
@@ -675,9 +1049,22 @@ html[data-platform='darwin'] .app-sidebar-material .bg-sidebar:not(.sticky) {
   white-space: pre-wrap !important;
   overflow-wrap: anywhere !important;
 }
+
+/* Reveal the gutter "+" comment affordance on row hover. `group-hover` can't
+   drive this because react-diff-viewer-continued renders its own <tr> rows
+   with no row-class prop to attach the Tailwind `group` marker to. */
 tr:hover .review-line-plus {
   opacity: 1;
 }
+
+/* GitHub-style selection band for the current review line range. The gutter
+   cell carries `data-review-selected` (see `ReviewDiffContentView.tsx`) for
+   every row inside `highlightRange`; a `:has()` rule then paints a translucent
+   primary band across that whole row (layered over the diff's own
+   added/removed cell backgrounds) plus a solid left
+   accent on the row's first cell. This is the always-visible highlight used
+   while dragging the gutter "+", after a line/shift click, on search reveal,
+   and on a bottom-tray jump. */
 tr:has(td[data-review-selected]) td {
   background-image: linear-gradient(
     color-mix(in srgb, var(--fg-accent) 12%, transparent),
@@ -692,6 +1079,8 @@ tr:has(td[data-review-selected]) td:first-child {
       color-mix(in srgb, var(--fg-accent) 12%, transparent)
     );
 }
+
+/* Match the live pane's height through the skeleton's content-sized wrappers. */
 .home-loading-frame {
   container-type: size;
 }
@@ -699,6 +1088,9 @@ tr:has(td[data-review-selected]) td:first-child {
 .home-loading-layout {
   height: 100cqh;
 }
+
+/* One alpha mask for both paints. The solid U knocks out the ray, so
+   their resting opacities are 56% and 24%, with peaks of 100% and 43%. */
 .app-loading-mark {
   display: block;
   position: relative;
@@ -845,6 +1237,11 @@ tr:has(td[data-review-selected]) td:first-child {
     outline-color: var(--line-focus);
   }
 }
+
+/* React Flow diagram controls (Explore plan visualizer). The library ships
+ * hard-coded light styling for the zoom/fit controls, which is unreadable in
+ * dark mode. Map them onto theme tokens so they track light/dark. !important is
+ * required to win over the library stylesheet regardless of import order. */
 .react-flow__controls {
   box-shadow: var(--shadow-md) !important;
   border-radius: 6px;
@@ -862,8 +1259,21 @@ tr:has(td[data-review-selected]) td:first-child {
 .react-flow__controls-button svg {
   fill: var(--fg-primary) !important;
 }
+
+/* VS Code-style sticky scroll for the file explorer (FilesTreeTab). Folder
+ * headers are `position: sticky` (set inline, offset by depth) and stack at the
+ * top of the scroll container as you scroll into a subtree. The scroll
+ * container toggles `data-stuck` on the headers that are currently pinned and
+ * `data-stuck-edge` on the single bottom-most one.
+ *
+ * The pinned stack reads as ONE block: every pinned row is opaque and squared
+ * off (overriding the row's default `rounded-md`) with no inner borders, and
+ * `z-index: 1` lifts the pinned stack above sibling folders that are merely
+ * scrolling past (those keep the auto z-index and slide behind). Only the
+ * bottom-most pinned row carries the block's rounded bottom corners plus its
+ * UI Kit surface shadow. box-shadow keeps toggling free of layout reflow. */
 [data-file-tree-folder][data-stuck='true'] {
-  z-index: 1;
+  z-index: 1; /* z-exception: pinned rows only stack within the file tree */
   background-color: var(--bg-card);
   border-radius: 0;
 }
@@ -872,15 +1282,45 @@ tr:has(td[data-review-selected]) td:first-child {
   border-bottom-right-radius: 0.375rem;
   box-shadow: var(--shadow-sm);
 }
+
+/* Plan Explore inline comment highlights (CSS Custom Highlight API). The draft
+ * highlight marks the text being commented on while the popover is open; the
+ * anchor highlight marks text that already has committed comment thread(s). */
 ::highlight(plan-comment-draft) {
   background-color: color-mix(in srgb, var(--fg-accent) 30%, transparent);
 }
 ::highlight(plan-comment-anchor) {
   background-color: color-mix(in srgb, var(--fg-warning) 26%, transparent);
 }
+
+/* Editor selection reveal flash (CAN-1250). Applied as a temporary Monaco
+ * decoration when a composer context chip reveals its captured range, then
+ * cleared shortly after so it reads as a flash, not a persistent highlight. */
 .canopy-editor-reveal-flash {
   background-color: color-mix(in srgb, var(--fg-accent) 28%, transparent);
 }
+
+/* Monaco file-editor find-widget tooltips.
+ *
+ * Monaco's find widget shows delayed hover tooltips (case-sensitive, whole
+ * word, regex, prev/next, close) via its hover service. The overlay is a stack
+ * of `.context-view` > `.workbench-hover-container` > `.monaco-hover`, appended
+ * to the editor's container node (the element carrying our
+ * `canopy-monaco-file-editor` class), and Monaco positions it with inline
+ * coordinates anchored to the hovered button. In a narrow editor panel it lands
+ * directly on top of the toolbar: it captures the pointer (flicker loop +
+ * swallowed clicks) and, even made click-through, it still visually covers the
+ * controls. Because the position is written inline per-button (and the widget
+ * grows to two rows in replace mode), there is no static offset that reliably
+ * moves it clear.
+ *
+ * So we hide the hover overlay while the pointer is over the find widget and
+ * instead mirror each control's `aria-label` onto a native `title` in
+ * MonacoFileEditor — the browser then renders a standard tooltip positioned by
+ * the cursor that never overlaps or blocks the buttons.
+ * `:has(.workbench-hover-container)` restricts this to hover tooltips, leaving
+ * the editor's right-click context menu (a sibling `.context-view` holding a
+ * `.monaco-menu`) untouched. */
 .canopy-monaco-file-editor:has(.find-widget:hover)
   .context-view:has(.workbench-hover-container) {
   display: none;
@@ -917,16 +1357,27 @@ tr:has(td[data-review-selected]) td:first-child {
 .canopy-monaco-file-editor .canopy-file-comment-glyph::before {
   box-shadow: var(--shadow-xs);
 }
+
+/* While a sidebar dropdown/context menu is open, the background sidebar has
+ * NO hover states at all — no row highlights, no hover-revealed actions, no
+ * tooltips, no cursor changes; the pointer belongs to the menu. Disabling
+ * pointer events on the surface suppresses every hover effect at once. The
+ * menus themselves are body portals, so they stay interactive, and dismissal
+ * presses still reach the document listeners. Keyed on `data-menu-open`,
+ * which the menu-open flag sets on each surface together with the body
+ * attribute: under the body attribute this rule made every menu open and
+ * close restyle the whole document, not only the sidebar. */
 .sidebar-resizable-surface[data-menu-open],
 .sidebar-resizable-surface[data-menu-open] * {
+  /* !important + `*`: row internals opt back in with `pointer-events-auto`
+   * utilities (diff spans, dot hover targets, drag overlays), which would
+   * re-enable hit-testing and light the hover chain straight through the
+   * inert surface. */
   pointer-events: none !important;
 }
 
-.sidebar-resizable-surface[data-menu-open]
-  [data-sidebar-account-controls-open]
-  button[aria-haspopup='menu'] {
-  pointer-events: auto !important;
-}
+/* The sidebar is a high-frequency navigation surface, so its interaction
+ * feedback must be immediate. Portaled sidebar menus opt into this scope too. */
 .sidebar-instant-interactions,
 .sidebar-instant-interactions::before,
 .sidebar-instant-interactions::after,
@@ -936,6 +1387,16 @@ tr:has(td[data-review-selected]) td:first-child {
   transition-duration: 0ms !important;
   transition-delay: 0ms !important;
 }
+
+/* The expandable footer banner (the mobile-app prompt) is another intentional
+ * exception: opening and folding its card is a rare, deliberate action, and
+ * the card's height, its crossfade and its corner glyph's close-to-minus morph
+ * carry that change. Only the elements marked `data-banner-motion` opt out;
+ * hovers inside the banner stay instant. Each keeps its own Tailwind duration
+ * (`--tw-duration`); the arriving layer keeps the wait its `delay-75`
+ * (opening) or `delay-50` (folding) class sets elsewhere. The doubled attribute (0,2,0) outranks
+ * `.sidebar-instant-interactions *`, and the media query leaves reduced motion
+ * to the global rule. */
 @media (prefers-reduced-motion: no-preference) {
   [data-banner-motion][data-banner-motion] {
     transition-duration: var(--tw-duration, 0ms) !important;
@@ -952,10 +1413,18 @@ tr:has(td[data-review-selected]) td:first-child {
     transition-delay: 50ms !important;
   }
 }
+
+/* Scrollbar motion is the one intentional exception to the sidebar's instant
+ * interaction rule. The rail owns hover so the full 10px hit area animates the
+ * 6px thumb, not only the visible thumb pixels. */
 [data-sidebar-scrollbar],
 [data-overlay-scrollbar] {
   transition: opacity 200ms ease-out !important;
 }
+
+/* The 6px thumb grows to 8px from its right edge by `scale`, not `width`, so
+ * the motion runs on the compositor; its hovered corner is narrowed to 3px
+ * across first, so the scaled thumb lands on a true 4px round end. */
 [data-sidebar-scrollbar-thumb],
 [data-overlay-scrollbar-thumb] {
   transform-origin: right center;
@@ -970,6 +1439,9 @@ tr:has(td[data-review-selected]) td:first-child {
   border-radius: 3px / 4px;
   background-color: var(--fg-quaternary);
 }
+
+/* Always-visible mode keeps the native fixed width — macOS's permanent
+   scrollbar deepens in colour on hover but does not grow. */
 :root[data-scrollbars='always']
   [data-sidebar-scrollbar]:hover
   [data-sidebar-scrollbar-thumb],
@@ -979,12 +1451,37 @@ tr:has(td[data-review-selected]) td:first-child {
   scale: none;
   border-radius: var(--radius-full);
 }
+
+/* The workspace rows' icon→chevron disclosure swap is the other intentional
+ * exception: toggling a hovered row animates the chevron's rotation between
+ * the expanded (down) and collapsed (right) orientations. Only `rotate`
+ * transitions — the hover swap's opacity stays instant like every other
+ * sidebar interaction. Must follow the instant-interaction rule so its
+ * equally-specific !important declaration wins by source order. */
 [data-workspace-disclosure-chevron] {
   transition: rotate 150ms cubic-bezier(0.4, 0, 0.2, 1) !important;
 }
+
+/* Keep sidebar hover feedback immediate without suppressing the coordinated
+ * shell movement when the sidebar itself expands or collapses. */
 .sidebar-layout-transition {
   transition-duration: 200ms !important;
 }
+
+/* The collapsed titlebar's New Task seat. Docked, the sidebar's titlebar row
+ * covers it, and at a narrow sidebar the row's last control sits right on it.
+ * That control is only ever cut by the sidebar's moving edge, so New Task is
+ * cut by the same edge from the other side and the seat changes hands in the
+ * frame the edge crosses it. The edge position is a typed length animated on
+ * the aside's own lengths, duration and curve (`sidebarDockedEdgeCss`,
+ * `.sidebar-layout-transition`, Tailwind's `ease-in-out`), so the clip and the
+ * sidebar never disagree. Transitioning `clip-path` itself would not: the
+ * seat is offset from the window edge, so its inset is not proportional to
+ * the sidebar's width. Opacity still fades for the hover preview, whose
+ * floating panel brings the sidebar's own New Task back over the seat.
+ * Uncovered, the clip reaches 4px past the box on every side so the shared
+ * outside focus ring (2px outline at a 2px offset) stays visible.
+ * Doubled for specificity over `.sidebar-instant-interactions *`. */
 @property --titlebar-seat-edge {
   syntax: '<length>';
   inherits: false;
@@ -1008,6 +1505,15 @@ tr:has(td[data-review-selected]) td:first-child {
   transition-duration:
     0ms, var(--sidebar-preview-fade-duration, 120ms) !important;
 }
+
+/* `.sidebar-icon-skeleton` and `.sidebar-account-avatar-attention-mask`
+ * moved to @canopy/ui-shared/styles/canopy-tokens.css: the shared account
+ * row paints them on the web portal too. */
+
+/* Early access (the inset layout): the account avatar's cutout sits on its
+ * attention dot. The 6px dot is centered 1px in from the avatar's top-right
+ * corner (it overhangs by 2px), so the hole is centered there too, the dot's
+ * radius plus a 1px gap, and the sidebar shows through it. */
 [data-window-layout='inset'] .sidebar-account-avatar-attention-mask {
   -webkit-mask-image: radial-gradient(
     circle 4.5px at calc(100% - 1px) 1px,
@@ -1020,15 +1526,41 @@ tr:has(td[data-review-selected]) td:first-child {
     black 4.5px
   );
 }
+
+/* Page-nav row scroll mask lives in @canopy/ui-shared/styles/canopy-tokens.css. */
+
+/* Settings pages scroll up beneath the floating 40px window drag strip
+ * instead of being cut off by an empty band. The drag strip swallows pointer
+ * input, so content fades across its whole height and only reads as solid,
+ * clickable content once it has cleared the strip. */
 .settings-content-scroll-mask {
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 2.5rem);
   mask-image: linear-gradient(to bottom, transparent 0, black 2.5rem);
 }
+
+/* Scroll-written mask stops, registered so they do NOT inherit.
+ *
+ * `AppSidebar` rewrites these three on every wheel event. Custom properties
+ * inherit by default, so setting one on a container invalidates style for its
+ * whole subtree — and the Chats section holds every chat row, so an expanded
+ * list meant hundreds of elements re-resolving style per event. Each is read
+ * only by the `mask-image` on the element it is set on, so `inherits: false`
+ * is safe and confines the invalidation to that element.
+ *
+ * `syntax` also type-checks the value, so a malformed write falls back to the
+ * initial value instead of silently dropping the mask. */
+/* `--sidebar-new-task-mask-start` and `-end` are registered beside
+ * `.sidebar-new-task-scroll-mask` in @canopy/ui-shared's canopy-tokens-core.css. */
 @property --sidebar-chats-bottom-cut {
   syntax: '<length>';
   inherits: false;
   initial-value: 0px;
 }
+
+/* The project list's occlusion edges, animated by the scroll-driven keyframes
+ * below. Registering them as lengths is what lets the keyframes interpolate
+ * them; composing the clip AND the fade ramp from the same value is what
+ * keeps the two from ever disagreeing. */
 @property --sidebar-workspaces-occlusion-top {
   syntax: '<length>';
   inherits: false;
@@ -1040,6 +1572,11 @@ tr:has(td[data-review-selected]) td:first-child {
   inherits: false;
   initial-value: -100000px;
 }
+
+/* Sticky-band and flow-clip inputs read only by the element they are written
+ * on (.sidebar-sticky-workspace-controls or .sidebar-workspaces-rows-clip).
+ * Registering them with `inherits: false` keeps updates from cascading a
+ * style recalculation through every project and task row (CAN-7892). */
 @property --sidebar-sticky-stack-height {
   syntax: '<length>';
   inherits: false;
@@ -1093,6 +1630,16 @@ tr:has(td[data-review-selected]) td:first-child {
   inherits: false;
   initial-value: 0px;
 }
+
+/* `.sidebar-new-task-scroll-mask` (the top menu's scroll fade) lives in
+ * @canopy/ui-shared/styles/canopy-tokens-core.css, shared with the portal. */
+
+/* The Chats section (CAN-2363) sits above the project list and scrolls under
+ * the sticky Projects controls like the nav rows do, so it shares that top
+ * fade — but a long list can also reach the selected-item bottom pin, whose
+ * surface is transparent on the macOS translucent sidebar. AppSidebar
+ * publishes how much of the section overlaps that band as
+ * `--sidebar-chats-bottom-cut`, and the mask drops it. */
 .sidebar-chats-scroll-mask {
   --sidebar-new-task-mask-start: -12px;
   --sidebar-new-task-mask-end: 0px;
@@ -1111,10 +1658,45 @@ tr:has(td[data-review-selected]) td:first-child {
     transparent calc(100% - var(--sidebar-chats-bottom-cut, 0px))
   );
 }
+
+/* Include the group rail's existing gutter in the fade mask while retaining
+ * row alignment and the same vertical occlusion boundaries. */
 .sidebar-chats-scroll-mask:has([data-sidebar-item-group-id]) {
   margin-left: -0.5rem;
   padding-left: 0.5rem;
 }
+
+/* Interpolating from `40px - clip-start` at scroll 0 to
+ * `40px + clip-distance` at max scroll keeps the clip line at a constant
+ * viewport position (the bottom of the transparent sticky controls plus the
+ * 40px slot band) for EVERY scroll offset: negative (inert) before the
+ * sticky threshold, the former inset(40px) exactly at it, and tracking 1:1
+ * beyond it. The var fallbacks make both ends equal (deeply negative) so the
+ * animation clips nothing until AppSidebar publishes real geometry.
+ *
+ * The selected-item pin vars deepen both clip lines while a pinned copy of
+ * the selected worktree / work entry occupies the band: the top band grows by
+ * the pinned row (plus a later stuck workspace header) and the bottom band
+ * covers the bottom-pinned group. They are 0px whenever nothing is pinned,
+ * which keeps both bands byte-identical to the pre-pin behavior. The bottom
+ * inset interpolates from `bottom-clip-start` at scroll 0 to
+ * `bottom-clip-start - clip-total` at max scroll, holding the bottom clip
+ * line exactly at the viewport's bottom edge (minus the active pin band) at
+ * every offset — with no pin the line coincides with the viewport bottom and
+ * clips nothing visible. */
+/* `--sidebar-external-projects-header-height` IS part of this sum, and has to
+ * be: the expression computes the band's ABSOLUTE bottom from the controls'
+ * seat, and on the shared surface that seat is followed by a host-rendered
+ * Projects header before the slot. Subtracting `--sidebar-workspaces-flow-top`
+ * is what converts that absolute line into the flow layer's own coordinates,
+ * so the header is counted once rather than twice.
+ *
+ * It was once excluded, back when this was written as a flow-relative offset
+ * with no `flow-top` term — in that form the header WAS already accounted for
+ * by the flow layer's position and adding it double-counted. Dropping it from
+ * the absolute form instead puts the clip one header above the band, which is
+ * the orphaned-subtitle defect (CAN-3126); `SidebarTransition.styles` asserts
+ * the term is present for exactly that reason. */
 @keyframes sidebar-workspace-flow-clip {
   from {
     --sidebar-workspaces-occlusion-top: calc(
@@ -1164,10 +1746,48 @@ tr:has(td[data-review-selected]) td:first-child {
     );
   }
 }
+
+/* The real workspace DOM lives entirely in this moving flow layer, occluded
+ * beneath the transparent sticky controls by the scroll-driven clip above.
+ * The clip must remain a pure function of the scroll offset — always
+ * animating, never gated on a per-scroll JS write — because composited
+ * scrolling (trackpad flings deliver non-cancelable wheel events) presents
+ * frames before main-thread scroll handlers run; any JS-synced activation
+ * lets fast flings paint workspace rows through the transparent sticky
+ * band for several frames (see the fast-scroll capture spec). */
+
+/* Each row fades AS A UNIT as it passes under the band (CAN-3126).
+ *
+ * The gradient below is the right shape for the Chats list, whose rows are a
+ * single line: the line dissolves and the row reads as scrolling away. A
+ * project row is two lines, and a horizontal fade cannot help it — anything
+ * above the band's bottom edge is gone whether a clip removes it or the
+ * opaque band covers it, so a row mid-transit shows its branch name with no
+ * title above it. That is the reported defect, and it is inherent to a
+ * two-line row passing under any band.
+ *
+ * So the row carries its own view-progress timeline, inset by the band's
+ * depth, and its contents fade together across the span where it leaves at
+ * that edge. Title and branch name always share one opacity, so neither can
+ * outlive the other. Still a pure function of scroll position — a view
+ * timeline is resolved by the compositor, not by a per-scroll JS write.
+ *
+ * The fade is applied to the row's CONTENTS, not the row: the row's own
+ * `opacity: 0` is how a pinned copy hides its in-flow original, and an
+ * animation on the row itself would override it and paint the duplicate. */
 @keyframes sidebar-workspace-row-band-fade {
   from {
     opacity: 1;
   }
+  /* Gone by the time the row is half-way under.
+   *
+   * A row's title ends ~56% of the way down it, so a row more than half
+   * covered is the first state that can show a branch name with no title
+   * above it. Reaching zero at 50% keeps that state unreachable, with a
+   * little margin, while staying fully painted until the row actually
+   * starts going under. Fading BEFORE it goes under instead — over the
+   * row-height of travel leading up to the band — made a row that was still
+   * completely on screen disappear, which is worse than the defect. */
   50% {
     opacity: 0;
   }
@@ -1179,6 +1799,8 @@ tr:has(td[data-review-selected]) td:first-child {
 .sidebar-workspaces-rows-clip [data-worktree-id] {
   view-timeline-name: --sidebar-workspace-row;
   view-timeline-axis: block;
+  /* Shrink the scrollport's start edge down to the band's bottom, from the
+   * same terms the clip and the divider use. */
   view-timeline-inset: calc(
       var(--sidebar-workspace-header-top, 0px) +
         var(--sidebar-external-projects-header-height, 0px) +
@@ -1187,6 +1809,36 @@ tr:has(td[data-review-selected]) td:first-child {
     )
     auto;
 }
+
+/* The row's two absolutely positioned overlays are deliberately exempt: the
+ * action chip and the right-hand status rail. Both are siblings of the row's
+ * content wrapper, and both hide themselves with their OWN `opacity` — the
+ * chip so a row can drop its hover actions while its ••• menu is open, the
+ * rail so its status indicator yields to those actions on hover and focus
+ * (`group-hover:opacity-0` / `group-focus-within:opacity-0`).
+ *
+ * A CSS animation outranks every normal declaration in the cascade, so
+ * `animation-fill-mode: both` holding this keyframe's `opacity: 1` outside the
+ * fade range pinned both overlays visible and made those declarations inert
+ * (CAN-3126 follow-up). Symptoms were a row keeping its hover actions lit
+ * under an open menu, and a status dot painting underneath the actions that
+ * are supposed to replace it.
+ *
+ * Neither overlay consumes layout width, so exempting them moves nothing else,
+ * and both still disappear under the band through the clip below — hard-cut
+ * rather than dissolved. Title and branch name keep fading together as one
+ * unit, which is what CAN-3126 is for. Any future direct child of a row that
+ * manages its own opacity belongs on this list.
+ *
+ * The chip exemption is load-bearing today and covered by
+ * `sidebar-row-actions-menu-open.spec.mjs`. The status-rail exemption is
+ * PRECAUTIONARY: the sidebar's row currently routes its operational indicator
+ * through `worktree-row-trailing-slot`, so the rail renders zero times under
+ * this clip (measured — a row with a live pending tool approval shows the dot
+ * in the trailing slot and no rail element exists page-wide). It is listed
+ * because `WorktreeRow` does render a rail on its other display path, with the
+ * same self-managed `group-hover:opacity-0`, and that path reaching the
+ * sidebar would silently reintroduce the identical cascade bug. */
 .sidebar-workspaces-rows-clip
   [data-worktree-id]
   > *:not(
@@ -1198,10 +1850,26 @@ tr:has(td[data-review-selected]) td:first-child {
   animation-timing-function: linear;
   animation-fill-mode: both;
   animation-timeline: --sidebar-workspace-row;
+  /* The row's own travel under the band's bottom edge: `exit 0%` is its top
+   * edge reaching that edge, `exit 100%` its bottom edge. The row therefore
+   * stays fully painted until it actually begins to pass under, and the
+   * dissolve happens across that passage — the same thing the Chats list
+   * does, one row at a time. */
   animation-range: exit 0% exit 100%;
 }
 
 .sidebar-workspaces-rows-clip {
+  /* The rows the clip removes are already invisible: each one fades itself
+   * out as a unit before any of it reaches the band (see the row rules
+   * above). This cut is the structural backstop behind that fade — it also
+   * covers the project HEADERS, which have no fade of their own and are
+   * simply covered by the opaque band.
+   *
+   * There used to be a gradient here as well, fading the last 2rem before
+   * the cut. It became redundant once rows faded themselves, and it was not
+   * free: `mask-image` is not a compositor-animated property, so
+   * interpolating it on every scroll frame repainted the whole list and made
+   * scrolling visibly drop frames. */
   clip-path: inset(
     var(--sidebar-workspaces-occlusion-top, -100000px) 0
       var(--sidebar-workspaces-occlusion-bottom, -100000px)
@@ -1215,12 +1883,30 @@ tr:has(td[data-review-selected]) td:first-child {
   animation-timeline: scroll(nearest block);
   will-change: clip-path;
 }
+
+/* Group rails occupy the existing 8px left gutter outside row fills. Preserve
+ * their paint and hit targets through the structural clip without shifting rows. */
 .sidebar-workspaces-rows-clip:has([data-sidebar-item-group-id]) {
   --sidebar-workspaces-flow-inline-start: -0.5rem;
 }
+
+/* While a Chats header is mounted after the project rows, it rides the
+ * viewport's bottom edge whenever its list sits below the fold. Deepen the
+ * bottom clip line by that header's 2rem box so project rows never paint
+ * through its transparent surface. Safe at every offset: once the header is
+ * in flow, the rows' bottom edge is at least the header height (plus its
+ * top margin) above the viewport bottom. */
+/* Real workspace headers always remain in normal flow. The independently
+ * rendered slot below is the only pinned workspace-row surface. */
 :is(.sidebar-workspace-sticky-header, [data-sidebar-workspace-header]) {
   position: relative;
 }
+
+/* While interactive workspace/row chrome is mounted in a sticky or selected
+ * pin copy, the in-flow original stops painting so translucent pin materials
+ * cannot reveal a duplicate underneath. Opacity (not visibility/display)
+ * keeps flow layout intact for sortable and scroll geometry; AppSidebar also
+ * makes only the covered original inert, then restores it with the pin. */
 :is(
   .sidebar-workspace-sticky-header,
   [data-sidebar-workspace-header]
@@ -1233,6 +1919,12 @@ tr:has(td[data-review-selected]) td:first-child {
 [data-sidebar-item-group-header][data-sidebar-selected-pin-flow-hidden='true'] {
   opacity: 0;
 }
+
+/* A group header sticks at the band's bottom edge, under the stuck project
+ * header, while its group scrolls beneath it; the group's end pushes it off.
+ * Native sticky works here, unlike for project headers, because its seat is
+ * the clip line itself (same terms as the clip and the row fade): the header
+ * sits just below the cut until pushed into it. */
 .sidebar-workspaces-rows-clip [data-sidebar-item-group-id] {
   --sidebar-item-group-seat: calc(
     var(--sidebar-workspace-header-top, 0px) +
@@ -1240,6 +1932,7 @@ tr:has(td[data-review-selected]) td:first-child {
       var(--sidebar-selected-pin-top-height, 0px) +
       var(--sidebar-workspaces-slot-height, 2rem)
   );
+  /* SidebarItemGroupHeader's `h-7 pointer-coarse:h-11`. */
   --sidebar-item-group-header-height: 1.75rem;
 }
 
@@ -1248,19 +1941,28 @@ tr:has(td[data-review-selected]) td:first-child {
     --sidebar-item-group-header-height: 2.75rem;
   }
 }
+
+/* A header the selected-row pin is standing in for neither sticks nor cuts
+ * its rows: the pin above already shows it. */
 .sidebar-workspaces-rows-clip
   [data-sidebar-item-group-header]:not(
     [data-sidebar-selected-pin-flow-hidden='true']
   ) {
   position: sticky;
   top: var(--sidebar-item-group-seat);
+  /* Above its content, which the clip below makes one stacking context. */
   z-index: 5;
 }
+
+/* The header stays transparent, so its group's content is cut at the stuck
+ * header's bottom edge instead: no fill has to match the sidebar material,
+ * and no row paints through. `exit-crossing` tracks the content's top edge
+ * crossing that line however tall the group is. */
 .sidebar-workspaces-rows-clip
   [data-sidebar-item-group-id]:has(
     > [data-sidebar-item-group-header]:not(
-      [data-sidebar-selected-pin-flow-hidden='true']
-    )
+        [data-sidebar-selected-pin-flow-hidden='true']
+      )
   )
   > [data-sidebar-item-group-content] {
   view-timeline-name: --sidebar-item-group-content;
@@ -1276,11 +1978,13 @@ tr:has(td[data-review-selected]) td:first-child {
   animation-timeline: --sidebar-item-group-content;
   animation-range: exit-crossing 0% exit-crossing 100%;
 }
+
+/* Its rows dissolve passing under that edge, as other rows do under the band. */
 .sidebar-workspaces-rows-clip
   [data-sidebar-item-group-id]:has(
     > [data-sidebar-item-group-header]:not(
-      [data-sidebar-selected-pin-flow-hidden='true']
-    )
+        [data-sidebar-selected-pin-flow-hidden='true']
+      )
   )
   [data-worktree-id] {
   view-timeline-inset: calc(
@@ -1297,6 +2001,24 @@ tr:has(td[data-review-selected]) td:first-child {
     clip-path: inset(100% -100vw -100vh);
   }
 }
+
+/* A stable, transparent slot immediately below the sticky Workspaces title.
+ * Its copies follow the incoming header's natural scroll position during a
+ * short push-off handoff. Clip the outgoing copy at the top, but allow the
+ * incoming header to extend below the seat while it approaches. The flow copy
+ * is hidden during that approach, including below the structural flow clip.
+ * The slot itself never moves or adds a background/material seam.
+ * When the selected-item top pin group is active it occupies the seat
+ * directly below the controls, and this slot (then showing the current top
+ * workspace for a later workspace) moves below the pinned pair. */
+/* Positioned from the label's LIVE offset below the seat, not its height.
+ * Until a host-rendered Projects label reaches its sticky seat it is still
+ * travelling down the list, and a copy seated at the constant height is
+ * painted above it — the first project jumping out of the list. The rail
+ * publishes the live value on the controls; it falls back to the height so
+ * the legacy rail, which never publishes it, is unchanged. The clip and the
+ * row fade keep reading the height: they describe the band once it is
+ * occluding, and must not move while nothing is stuck. */
 .sidebar-sticky-workspace-slot {
   position: absolute;
   inset-inline: 0;
@@ -1312,6 +2034,16 @@ tr:has(td[data-review-selected]) td:first-child {
   background: var(--sidebar-selected-pin-surface);
   clip-path: inset(0 0 -40px);
 }
+
+/* Pinned selected-item copies (workspace header + selected row) directly
+ * below the sticky controls. The scroll-driven clip remains the primary
+ * occlusion path, while this context-aware fill matches the opaque sidebar,
+ * translucent window material, or hover-preview surface around the pin. */
+/* Seated at the band's bottom edge, plus any Projects header that is NOT a
+ * child of the band. The legacy section renders that header inside the band,
+ * so `100%` already clears it and the var stays 0; a shared surface renders
+ * its own header below the band, and without this the two occupy the same
+ * offset and draw over each other. */
 .sidebar-selected-pin-top {
   position: absolute;
   inset-inline: 0;
@@ -1328,12 +2060,21 @@ tr:has(td[data-review-selected]) td:first-child {
 .sidebar-selected-pin-bottom {
   background-color: var(--sidebar-selected-pin-surface);
 }
+
+/* The selected chat's copy under the sticky Chats header, on the same
+ * context-aware surface as the project pins. Its seat is zero-height; this
+ * part carries the row's box. */
 .sidebar-chats-selected-pin-row {
   background-color: var(--sidebar-selected-pin-surface);
 }
-[data-sidebar-scroll-section]:has(
-    ~ [data-sidebar-footer-items] [data-sidebar-footer-banners]:not(:empty)
-  )
+
+/* Mirror the fixed New task fade at the bottom edge so scrolling workspace
+ * rows dissolve smoothly above the fixed footer banners (update prompt,
+ * guest credits CTA, DEV branch context) instead of clipping hard. Gated on
+ * the banner stack having content: with no banner the list simply meets the
+ * account divider and no fade should render. The stack marker mirrors its
+ * own `empty:hidden` collapse condition. */
+.app-sidebar-material:has([data-sidebar-footer-banners]:not(:empty))
   .sidebar-scroll-mask {
   -webkit-mask-image: linear-gradient(
     to bottom,
@@ -1346,6 +2087,9 @@ tr:has(td[data-review-selected]) td:first-child {
     transparent 100%
   );
 }
+
+/* Main/settings navigation handoff. The sidebar shell (material, width,
+ * divider, and resize edge) stays fixed; only the mounted content pages move. */
 .app-sidebar-content,
 .settings-sidebar-content {
   --page-slide-dur: 250ms;
@@ -1357,10 +2101,16 @@ tr:has(td[data-review-selected]) td:first-child {
   --page-fade-ease: cubic-bezier(0.22, 1, 0.36, 1);
   opacity: 1;
   transform: translate3d(0, 0, 0);
+  /* `content-visibility` switches at the end of the fade out and at the start
+   * of the fade in (a discrete transition), so a page stops rendering only
+   * once it is no longer seen. */
   transition:
     opacity var(--page-fade-dur) var(--page-fade-ease),
     transform var(--page-slide-dur) var(--page-slide-ease),
     content-visibility var(--page-fade-dur) allow-discrete;
+  /* These content layers live inside `.sidebar-instant-interactions`, whose
+   * descendant rule disables transitions for immediate hover feedback. Restore
+   * only this coordinated page handoff without animating sidebar controls. */
   transition-duration:
     var(--page-fade-dur), var(--page-slide-dur), var(--page-fade-dur) !important;
   transition-delay:
@@ -1368,6 +2118,10 @@ tr:has(td[data-review-selected]) td:first-child {
   backface-visibility: hidden;
   will-change: opacity, transform;
 }
+
+/* No `pointer-events: none` here: Settings, the one page that sets this,
+ * covers the whole window from its first frame, and the inherited property
+ * restyled every element of the sidebar (about 9 ms) on open and close. */
 .app-sidebar-content[data-page-active='false'] {
   opacity: 0;
   transform: translate3d(
@@ -1377,25 +2131,19 @@ tr:has(td[data-review-selected]) td:first-child {
   );
 }
 
-.settings-sidebar-content {
-  --settings-slide-offset: translate3d(
+.settings-page-overlay[data-open='false'] .settings-sidebar-content {
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(
     calc(var(--page-slide-distance) * var(--page-exit-enabled)),
     0,
     0
   );
 }
 
-.settings-page-overlay[data-open='false'] .settings-sidebar-content {
-  opacity: 0;
-  pointer-events: none;
-  transform: var(--settings-slide-offset);
-}
-@starting-style {
-  .settings-page-overlay[data-open='true'] .settings-sidebar-content {
-    opacity: 0;
-    transform: var(--settings-slide-offset);
-  }
-}
+/* The Resources pill shares the main sidebar's opacity but belongs to the
+ * stationary titlebar control cluster. Counter the page translation with the
+ * same timing so its window position matches the adjacent toggle and arrows. */
 .sidebar-page-stationary-control {
   transform: translate3d(0, 0, 0);
   transition: transform var(--page-slide-dur) var(--page-slide-ease);
@@ -1413,10 +2161,23 @@ tr:has(td[data-review-selected]) td:first-child {
     0
   );
 }
+
+/* A covering page (Settings, project settings) hides what is under it
+ * without restyling it: `content-visibility: hidden` skips rendering the
+ * subtree, takes it out of focus and the accessibility tree, and leaves every
+ * element's style as it was, so opening and closing restyle one element
+ * instead of thousands. The sidebar's content switches after its fade (see
+ * the transition above); the page behind switches at once. Both boxes are
+ * sized by their containers, so the size containment it brings changes
+ * nothing. */
 .app-sidebar-page[aria-hidden='true'] .app-sidebar-content,
 [data-app-main-shell][aria-hidden='true'] {
   content-visibility: hidden;
 }
+
+/* Settings → Appearance's preview is a copy of the app's window
+ * (`AppWindowMirror`), laid out in a smaller window than the one it was
+ * taken from. It is a picture, so nothing in it shows a scrollbar. */
 [data-app-window-mirror] * {
   scrollbar-width: none;
 }
@@ -1427,10 +2188,30 @@ tr:has(td[data-review-selected]) td:first-child {
   .app-sidebar-content,
   .settings-sidebar-content,
   .sidebar-page-stationary-control,
+  /* The disclosure chevron's rotation is an !important exception to the
+     sidebar's instant-interaction rule, so reduced motion must match its
+     priority to suppress it. */
   [data-workspace-disclosure-chevron] {
     transition-duration: 0ms !important;
   }
 }
+
+/* Work card stack (CAN-9061): work cards a Bot started back to back read as
+ * one stack: one width, one left edge, joined edges, a single hairline
+ * between them, and rounded corners only at the stack's outer ends. Which
+ * cards join is decided once, from the ordered transcript rows, by
+ * `workCardStackSlots` in `work-card-stack.ts`. Each card slot
+ * (`data-chat-work-card`) carries its answer, and these rules read only the
+ * slot's own attributes, so a stack looks the same however its rows are
+ * wrapped:
+ *   data-work-card-stack: single | first | middle | last
+ *   data-work-card-seam: the gap above a joined card, `block` inside one
+ *     row (the column's gap-1) or `row` between rows (the transcript's gap-2)
+ * Every card spans the column, so a stack shares one width. A lone card
+ * keeps its own shape. The cards' inset ring lets the
+ * next card overlap the last by one hairline. The web transcript does not
+ * mount WorkCard yet; move these rules beside the shared component when it
+ * does. */
 [data-chat-work-card][data-work-card-stack='first'] [data-work-card-status],
 [data-chat-work-card][data-work-card-stack='middle'] [data-work-card-status] {
   border-bottom-left-radius: 0;
@@ -1445,6 +2226,7 @@ tr:has(td[data-review-selected]) td:first-child {
 [data-chat-work-card][data-work-card-stack='last'] [data-work-card-item] {
   padding-top: 0;
 }
+/* Pull a joined card up over the gap above it so the two touch. */
 [data-chat-work-card][data-work-card-seam='block'] {
   margin-top: calc(-0.25rem - var(--border-hairline));
 }

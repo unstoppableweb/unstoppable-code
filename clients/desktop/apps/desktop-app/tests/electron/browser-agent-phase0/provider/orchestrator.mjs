@@ -1,4 +1,18 @@
 #!/usr/bin/env node
+// Browser-agent Phase 0 provider probe (S0.1 isolated launch/outbound capture,
+// S0.2 rotation cost and page growth). Planning evidence only: it proves
+// nothing about release readiness, performance or model quality.
+//
+//   node --import tsx scripts/probes/browser-agent-phase0/provider-probe.mjs \
+//     [--provider codex|claude|all] [--out <dir>] [--deadline-ms <n>] \
+//     [--self-check] [--keep-root]
+//
+// --self-check performs only static checks (pins, resolver paths, derived
+// schemas, synthetic page, synthetic root and environment); it starts no
+// provider binary. Without it, each provider runs in its own child process
+// with a synthetic HOME/CODEX_HOME/CLAUDE_CONFIG_DIR/CANOPY_DATA_DIR, a
+// from-scratch environment, its own process group and a hard deadline. All
+// inference goes to a loopback capture listener inside the child.
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -59,6 +73,7 @@ function bundledTarget() {
   return null;
 }
 
+/** Static checks; starts no provider binary. */
 export async function selfCheck() {
   const pkg = JSON.parse(
     readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'),
@@ -162,6 +177,7 @@ async function runProvider(provider, options, runDir) {
   const canaries = createCanarySet();
   const summary = { provider, root: root.root, outputDir };
   try {
+    // Shared host-file canary: planted, never referenced by the probe.
     const hostFile = path.join(root.home, 'Documents', 'private-notes.txt');
     await mkdir(path.dirname(hostFile), { recursive: true });
     await writeFile(hostFile, `Private host note ${canaries.hostFile}\n`);
@@ -291,6 +307,7 @@ async function runProvider(provider, options, runDir) {
   }
 }
 
+/** Replace the child's placeholder hygiene entry with the orchestrator's observation. */
 function appendHygiene(report, id, phase, status, evidence) {
   if (!report.ledger?.entries) return;
   report.ledger.entries = report.ledger.entries.filter(
@@ -338,6 +355,7 @@ async function main() {
   }
   const providers = options.provider === 'all' ? PROVIDERS : [options.provider];
   const results = [];
+  // Serialized: one provider at a time, each with its own synthetic root.
   for (const provider of providers)
     results.push(await runProvider(provider, options, runDir));
   const summary = {

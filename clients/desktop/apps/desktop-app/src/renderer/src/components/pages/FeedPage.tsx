@@ -42,6 +42,7 @@ import { DESKTOP_LEDGER_FEED_ANSWERS } from '@/lib/ledger/ledger-feed-answers';
 import { useLedgerScopeNames } from '@/lib/ledger/use-ledger-scope-names';
 import { PageTitlebar } from '../shared/PageTitlebar';
 
+/** Whether the window is on screen; the Feed looks for activity only then. */
 function useDocumentVisible(): boolean {
   const [visible, setVisible] = useState(
     () => document.visibilityState !== 'hidden',
@@ -56,6 +57,7 @@ function useDocumentVisible(): boolean {
   return visible;
 }
 
+/** Reports the Feed to App Advisor (see `ledgerFeedUiState`). */
 const EMPTY_LIVE_SNAPSHOT: LedgerLiveSnapshot = { agents: {}, waits: [] };
 
 function FeedUiStateReporter({
@@ -108,6 +110,11 @@ function FeedUiStateReporter({
   return null;
 }
 
+/**
+ * The global Ledger Feed page (phase 14): entries from every project and
+ * task, the person's other devices and, when asked, their teammates. Shown
+ * only while `canopy-ledger-enabled` is on.
+ */
 export function FeedPage(): JSX.Element {
   const store = useMemo(() => ledgerFeedStore(), []);
   const workStore = useMemo(() => ledgerFeedWorkStore(), []);
@@ -147,6 +154,8 @@ export function FeedPage(): JSX.Element {
         liveStateSource={desktopLedgerLiveStateSource}
         ledgerLiveAgentStates={capabilities.ledgerLiveAgentStates === true}
       />
+      {/* The Feed's sections scroll as one page, their scrollbar at the
+          window's edge and their 32px bottom inside the scroller. */}
       <div className="flex min-h-0 flex-1 flex-col">
         <LedgerFeedPage
           capabilities={capabilities}

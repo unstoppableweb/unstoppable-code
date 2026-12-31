@@ -22,6 +22,8 @@ export function ReviewCommentsNotice({
           role="none"
           data-testid="code-review-comments-unsaved"
         >
+          {/* The error explains repair; this notice protects unsaved input.
+              IPC may fail after replacement, so do not claim the write failed. */}
           Couldn&apos;t confirm your comments were saved. Copy your changes
           before closing this panel.
         </Notice>

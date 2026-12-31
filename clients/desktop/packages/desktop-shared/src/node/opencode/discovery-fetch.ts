@@ -3,6 +3,7 @@ import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_DISCOVERY_BYTES = 16 * 1024 * 1024;
 
+/** Bound decoded bytes before the SDK's JSON/SSE parsers retain them. */
 export function createOpenCodeDiscoveryFetch(
   signal: AbortSignal,
   fail: (error: Error) => void,
@@ -28,6 +29,8 @@ export function createOpenCodeDiscoveryFetch(
             const error = new Error(
               'OpenCode MCP response exceeds the size limit.',
             );
+            // Abort the whole discovery, including concurrent SSE requests and
+            // reconnections; an SDK transport error alone need not be fatal.
             fail(error);
             throw error;
           }
@@ -37,6 +40,7 @@ export function createOpenCodeDiscoveryFetch(
       { signal: requestSignal },
     );
     const bounded = new Response(body, response);
+    // Preserve fetch metadata used by EventSource when following redirects.
     Object.defineProperties(bounded, {
       url: { value: response.url },
       redirected: { value: response.redirected },

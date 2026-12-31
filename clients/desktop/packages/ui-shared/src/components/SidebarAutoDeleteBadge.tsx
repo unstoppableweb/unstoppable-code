@@ -14,6 +14,7 @@ export interface SidebarAutoDeleteBadgeProps {
   readonly readOnly?: boolean;
 }
 
+/** Persistent removal intent; never competes with the row's live status. */
 export function SidebarAutoDeleteBadge({
   autoDelete,
   onActivate,
@@ -24,6 +25,8 @@ export function SidebarAutoDeleteBadge({
   const Glyph = archive ? ArchiveIcon : TrashIcon;
   const disabled = readOnly || onActivate === undefined;
   const branches = autoDelete.unmergedBranches ?? [];
+  // Branch names and the arming chat's title are user content: mask only them
+  // in session replay, so the explanation stays readable.
   const branchDescription =
     branches.length > 0 ? (
       <>
@@ -81,6 +84,7 @@ export function SidebarAutoDeleteBadge({
         <RailIconButton
           icon={Glyph}
           iconSize={14}
+          tone={attention ? 'warning' : 'armed'}
           tooltipLabel=""
           coarsePointerTarget
           disabled={disabled}

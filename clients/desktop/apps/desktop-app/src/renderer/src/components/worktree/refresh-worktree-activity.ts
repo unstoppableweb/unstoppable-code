@@ -9,7 +9,9 @@ export async function refreshWorktreeActivity(
     await requestChangedFilesRefresh(projectId, worktreeId, {
       kind: 'mutation',
     });
-  } catch {}
+  } catch {
+    // Best-effort reload so the UI does not block on sidebar refresh failures.
+  }
 
   await useGitHubStore.getState().requestFastRefresh(projectId, worktreeId);
 }

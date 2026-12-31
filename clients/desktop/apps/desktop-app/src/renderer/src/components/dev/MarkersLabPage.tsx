@@ -23,6 +23,18 @@ import {
   ScheduleIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
+/**
+ * Localhost lab for checking every shared marker state by hand
+ * (`markers-lab.vite.mts`, port 5187). It mounts only the real shared
+ * markers (Badge, Count, Dot, StatusGlyph) and Chip; nothing here restyles
+ * them.
+ *
+ * `?view=` shows one section: `badge`, `count`, `dot`, `glyph`, `chip` or
+ * `context`; the default shows all of them. `?theme=dark` starts in dark.
+ * Chip hover and press are drawn with its `forcedState`, so every look is
+ * visible at once; the focused cell focuses one chip on load.
+ */
+
 type ColorMode = 'light' | 'dark';
 
 const SECTIONS = ['badge', 'count', 'dot', 'glyph', 'chip', 'context'] as const;
@@ -125,6 +137,8 @@ export function BadgeSection(): JSX.Element {
           <span className="text-xs font-medium fg-secondary">
             {size === 'regular' ? 'Regular, 18px capsule' : 'Compact, 16px tag'}
           </span>
+          {/* Three columns at every width: six would leave about 110px a
+              cell in the lab's 760px sheet, less than a badge with an icon. */}
           <div className="grid grid-cols-3 gap-3">
             {BADGE_TONES.map((tone) => (
               <Cell key={tone} label={tone}>
@@ -253,6 +267,7 @@ export function GlyphSection(): JSX.Element {
 
 const noop = (): void => {};
 
+/** Focuses the chip inside on load so its focus ring is visible. */
 function Focused({ children }: { readonly children: ReactNode }): JSX.Element {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {

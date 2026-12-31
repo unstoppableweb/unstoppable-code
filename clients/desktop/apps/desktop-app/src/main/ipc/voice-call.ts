@@ -69,6 +69,7 @@ import { requestMicrophoneAccess } from '../voice/preload-bridge';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { registerIpcHandler } from './register';
 
+/** URL-safe random IDs for calls and phrases. */
 function newId(): string {
   return randomBytes(16).toString('base64url');
 }
@@ -83,6 +84,11 @@ const timers = {
   now: (): number => Date.now(),
 };
 
+/**
+ * The voice agent model, through normal helper routing (CAN-8468): the
+ * Voice tab's choice, which follows the small tasks model until the person
+ * picks another. Phone calls and voice mode share it (CAN-8781).
+ */
 async function replyModel(): Promise<ReplyModel | null> {
   const choice = await resolveReplyModel();
   if (choice === null) return null;
@@ -92,6 +98,13 @@ async function replyModel(): Promise<ReplyModel | null> {
   };
 }
 
+/**
+ * The managed speech models (CAN-8467): the verified recognition model, and
+ * the verified voices in the chosen voice and speed. Null where one is not
+ * installed; Settings → Voice downloads them. With the paid cloud voice
+ * chosen and available, synthesis speaks with it, the installed voices
+ * standing by for a fallback: calls still need them up front.
+ */
 async function installedModels(): Promise<{
   asr: AsrModelFiles | null;
   tts: TtsModelFiles | null;
@@ -128,6 +141,7 @@ function readConfig(): Promise<VoiceCallConfig> {
   });
 }
 
+/** A refusal the person hears: the voice agent model can't run now. */
 function spokenFailure(error: unknown): unknown {
   return error instanceof CanopyOperationError &&
     error.payload.code === 'core.voice.agentUnavailable'
@@ -143,6 +157,10 @@ function agentTurn(reply: VoiceAgentReply): VoiceAgentTurn {
   };
 }
 
+/**
+ * The voice agent: `core.voice.*` on the desktop dispatcher, as `caller`.
+ * Core sends each handoff as this same caller.
+ */
 function voiceAgent(caller: CanopyCallerDescriptor): VoiceModeAgent {
   const options = { caller };
   const runtime = (): ReturnType<typeof getActiveDesktopRuntime> =>
@@ -197,6 +215,8 @@ function voiceAgent(caller: CanopyCallerDescriptor): VoiceModeAgent {
           options,
         )
         .catch((error: unknown) => {
+          // Core stopped following it (finished, or a long chat it can't
+          // read), and said so if the person needed to hear it.
           if (
             error instanceof CanopyOperationError &&
             error.payload.code === 'core.voice.handoffNotFound'
@@ -207,6 +227,7 @@ function voiceAgent(caller: CanopyCallerDescriptor): VoiceModeAgent {
   };
 }
 
+/** Main's own caller for the speech model downloads a phone's call needs. */
 const PHONE_CALL_MODELS_CALLER: CanopyCallerDescriptor = {
   principalId: 'core',
   clientInstanceId: 'electron-main-phone-call-models',
@@ -215,6 +236,11 @@ const PHONE_CALL_MODELS_CALLER: CanopyCallerDescriptor = {
   grants: [],
 };
 
+/**
+ * The recognition model and the voices, on the desktop dispatcher as
+ * Settings and voice mode install them (`core.dictation.model.*`,
+ * `core.voice.model.*`).
+ */
 function phoneCallModels(): {
   recognition: SpeechModelActions;
   voices: SpeechModelActions;
@@ -242,6 +268,10 @@ function phoneCallModels(): {
   };
 }
 
+/**
+ * How long a phone's capabilities or start waits for TURN credentials before
+ * answering without fresh ones; the issue keeps running for the next ask.
+ */
 const ICE_WAIT_MS = 3_000;
 
 let service: VoiceCallService | null = null;
@@ -257,6 +287,8 @@ function createService(): VoiceCallService {
     now: (): number => Date.now(),
     setTimeout: timers.setTimeout,
   });
+  // Credentials carry the account they were issued to: another account (or
+  // none) never uses them.
   let accountId: string | null | undefined;
   subscribeCanopyCloudAccountChanges((entry) => {
     const next = entry?.account?.id ?? null;
@@ -277,6 +309,9 @@ function createService(): VoiceCallService {
       if (!config.asr || !config.tts) throw new Error('voice_call_unavailable');
       return new VoiceCall(callId, owner, {
         models: { asr: config.asr, tts: config.tts },
+        // The voice agent runs in core and hands work to the call's own
+        // chat (CAN-8468): as this computer's person for voice mode, as the
+        // paired phone for its call (CAN-8781).
         agent: voiceAgent(
           mode === 'local' ? voiceModeCaller() : phoneCallCaller(owner),
         ),
@@ -294,6 +329,7 @@ function createService(): VoiceCallService {
   });
 }
 
+/** Calls `listener` once `sender` is destroyed; returns its removal. */
 function onceDestroyed(sender: WebContents, listener: () => void): () => void {
   if (sender.isDestroyed()) {
     listener();
@@ -305,6 +341,11 @@ function onceDestroyed(sender: WebContents, listener: () => void): () => void {
   };
 }
 
+/**
+ * A paired phone's or browser's call owner: the Remote Control bridge that
+ * placed the call. Exported for the host authorization golden, which pins
+ * that its events take the bridge's push path.
+ */
 export function ownerFor(
   sender: WebContents,
   controllerDeviceId: string,
@@ -315,6 +356,10 @@ export function ownerFor(
     controllerDeviceId,
     greets,
     bridgeId: sender.id,
+    // The bridge forwards what main sends it to its own session only. Only
+    // `sendToWebContents` reaches the bridge's push path: a raw `send` goes to
+    // the hidden bridge page, which listens for none of it, so the phone or
+    // browser would never hear the call's ICE, states or captions.
     push: (event: VoiceCallEvent): void => {
       if (!sender.isDestroyed())
         sendToWebContents(sender, IPC_CHANNELS.voiceCallEvent, event);
@@ -324,10 +369,12 @@ export function ownerFor(
   };
 }
 
+/** Desktop voice mode's owner: the app window that started it. */
 function localOwnerFor(sender: WebContents): CallOwner {
   return {
     controllerDeviceId: 'this-computer',
     bridgeId: sender.id,
+    // Voice mode opens quietly (it starts through `local-started`).
     greets: false,
     push: (event: VoiceCallEvent): void => {
       if (!sender.isDestroyed())
@@ -338,6 +385,15 @@ function localOwnerFor(sender: WebContents): CallOwner {
   };
 }
 
+/**
+ * `voice-call:signal`: a paired phone's or web Remote Control's call
+ * signaling (CAN-8620). Only a Remote Control bridge reaches it (the host
+ * refuses every controller kind but mobile and browser); this computer's own
+ * windows are refused.
+ *
+ * `voice-call:local`: desktop voice mode, for this computer's own windows
+ * only (never tunneled, and refused to a controller's bridge).
+ */
 export function registerVoiceCallHandlers(): void {
   const voiceCalls = (): VoiceCallService => (service ??= createService());
   registerIpcHandler(
@@ -358,6 +414,10 @@ export function registerVoiceCallHandlers(): void {
           event.sender,
           controllerDeviceId,
           isAuthorized,
+          // Web Remote Control's voice mode opens quietly, as this
+          // computer's voice mode does. Every other caller is a phone, which
+          // keeps its greeting even when its pairing predates device kinds
+          // and reads as another kind.
           remoteBridgeControllerKind(event.sender) !== 'browser',
         ),
         request,
@@ -376,6 +436,7 @@ export function registerVoiceCallHandlers(): void {
     },
   );
   setVoiceCallServed(() => voiceCalls().serves());
+  // A call already connected ends when either flag turns phone calls off.
   getFeatureFlagService().onSnapshotChanged(() => service?.endPhoneCallIfOff());
   app.once('will-quit', () => service?.endAll());
 }

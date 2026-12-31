@@ -1,10 +1,10 @@
 import type { AttentionLanding } from './attention-landing';
 
+/** Transient navigation intent. Identity distinguishes A → B → A entries. */
 export interface WorktreeEntryIntent {
   readonly key: string;
   readonly attentionLanding: boolean;
   explicitTabId?: string;
-  layoutChoiceTabId?: string;
   settled: boolean;
   landedTabId?: string;
 }
@@ -12,41 +12,6 @@ export interface WorktreeEntryIntent {
 let currentEntry: WorktreeEntryIntent | null = null;
 let panelTarget: { readonly key: string; readonly chatId: string } | null =
   null;
-
-const layoutChoices = new Map<string, string | undefined>();
-
-export function trackLayoutChoice(key: string): void {
-  layoutChoices.set(key, getWorktreeEntry(key)?.layoutChoiceTabId);
-}
-
-export function stopTrackingLayoutChoice(key: string): void {
-  layoutChoices.delete(key);
-}
-
-export function recordLayoutChoice(key: string, tabId: string): void {
-  setLayoutChoice(key, tabId);
-}
-
-function setLayoutChoice(key: string, tabId: string | undefined): void {
-  if (layoutChoices.has(key)) layoutChoices.set(key, tabId);
-  const entry = getWorktreeEntry(key);
-  if (entry) entry.layoutChoiceTabId = tabId;
-}
-
-export function getLayoutChoice(key: string): string | undefined {
-  return layoutChoices.has(key)
-    ? layoutChoices.get(key)
-    : getWorktreeEntry(key)?.layoutChoiceTabId;
-}
-
-export function forgetClosedLayoutChoice(
-  key: string,
-  closedTabIds: readonly string[],
-): void {
-  const choice = getLayoutChoice(key);
-  if (choice !== undefined && closedTabIds.includes(choice))
-    setLayoutChoice(key, undefined);
-}
 
 export function beginWorktreeEntry(
   key: string,
@@ -81,7 +46,7 @@ export function hasPendingAttentionLanding(key: string): boolean {
   );
 }
 
-export function recordEntryTab(key: string, tabId: string): void {
+export function recordExplicitEntryTab(key: string, tabId: string): void {
   const entry = getWorktreeEntry(key);
   if (entry) {
     entry.explicitTabId = tabId;
@@ -90,11 +55,12 @@ export function recordEntryTab(key: string, tabId: string): void {
   if (panelTarget?.key === key) panelTarget = null;
 }
 
-export function recordExplicitEntryTab(key: string, tabId: string): void {
-  recordEntryTab(key, tabId);
-  if (getWorktreeEntry(key)) recordLayoutChoice(key, tabId);
-}
-
+/**
+ * Settles an entry with its landing. The entry shows the landed tab, else
+ * `activeTabId`. Only a landing with an attention target claims the first
+ * panel sweep to reveal its chat group; a quiet worktree restores its saved
+ * panel selection (a Browser group, say).
+ */
 export function settleWorktreeEntry(
   entry: WorktreeEntryIntent,
   activeTabId: string,
@@ -110,10 +76,12 @@ export function settleWorktreeEntry(
   }
 }
 
+/** Viewing an automatically selected chat acknowledges read state only. */
 export function preservesLandedAttention(key: string, chatId: string): boolean {
   return getWorktreeEntry(key)?.landedTabId === chatId;
 }
 
+/** A first panel sweep must reveal the landed chat's group as well as its tab. */
 export function takeAttentionLandingPanelTarget(
   key: string,
   chatId: string,
@@ -121,8 +89,4 @@ export function takeAttentionLandingPanelTarget(
   if (panelTarget?.key !== key || panelTarget.chatId !== chatId) return false;
   panelTarget = null;
   return true;
-}
-
-export function hasAttentionLandingPanelTarget(key: string): boolean {
-  return panelTarget?.key === key;
 }

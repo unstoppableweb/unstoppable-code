@@ -31,6 +31,7 @@ export interface RailSectionHeaderProps extends RailSectionHeaderFrameProps {
   readonly settingsTestId?: string;
 }
 
+/** Complete production section chrome; hosts supply actions and persistence. */
 export const RailSectionHeader = forwardRef<
   HTMLDivElement,
   RailSectionHeaderProps
@@ -67,7 +68,11 @@ export const RailSectionHeader = forwardRef<
   const createLabel = projects ? 'Add project' : 'New chat';
   const controls =
     renderMenuItems || onCreate || onSettings ? (
-      <span className="-mr-0.5 ml-auto flex shrink-0 items-center">
+      <span
+        // 2px from the edge, as every sidebar row's controls; the header's
+        // 4px side padding still holds its label.
+        className="-mr-0.5 ml-auto flex shrink-0 items-center"
+      >
         {onSettings && (
           <RailIconButton
             icon={SettingsIcon}
@@ -75,6 +80,8 @@ export const RailSectionHeader = forwardRef<
             aria-label={`${label} settings`}
             title="Settings"
             data-testid={settingsTestId}
+            tone="section"
+            hoverSurface
             revealOnItemHover
             coarsePointerTarget
             disabled={actionsDisabled}
@@ -96,6 +103,8 @@ export const RailSectionHeader = forwardRef<
               data-testid={menuTestId}
               data-active={menuFiltered || undefined}
               disabled={actionsDisabled}
+              tone="section"
+              hoverSurface
               revealOnItemHover={!menuFiltered}
               coarsePointerTarget
               onClick={(): void => setMenuOpen(!menuOpen)}
@@ -131,6 +140,8 @@ export const RailSectionHeader = forwardRef<
             title={createLabel}
             data-testid={createTestId}
             {...createDataAttrs}
+            tone="section"
+            hoverSurface
             revealOnItemHover={!createRevealed}
             coarsePointerTarget
           />

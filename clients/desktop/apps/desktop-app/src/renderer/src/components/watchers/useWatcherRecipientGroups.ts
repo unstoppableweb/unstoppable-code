@@ -1,3 +1,12 @@
+// Assembles the grouped recipient options shown by {@link WatcherRecipientPicker}.
+//
+// Both App Advisor chat tabs and worktree chat tabs are persisted in the shared
+// chat store under `worktreeChats[`${projectId}/${worktreeId}`]`; App Advisor
+// tabs are ENTRY-KEYED (`app-advisor/<workEntryId>`). The standalone App
+// Advisor window owns the canonical tab lists, so the main window lazily
+// hydrates every entry's slice (idempotent aggregate) before reading them
+// here.
+
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { useEffect, useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
@@ -13,9 +22,11 @@ import type {
 } from './WatcherRecipientPicker';
 import type { ChatTab, WorktreeChatState } from '@/stores/chatStore';
 
+// Default Bot only: this recipient group belongs to the Orchestrator.
 const APP_ADVISOR_KEY_PREFIX = `${APP_ADVISOR_PROJECT_ID}/`;
 
 export interface UseWatcherRecipientGroupsOptions {
+  /** Include the current worktree's chats as a second recipient group. */
   worktree?: { projectId: string; worktreeId: string } | null;
 }
 
@@ -30,6 +41,7 @@ function isDeliverableChatTab(tab: ChatTab): boolean {
 
 const NO_FIELDS: readonly string[] = [];
 
+/** Entry id, chat id and title of each deliverable App Advisor tab, flat. */
 function appAdvisorRecipientFields(
   worktreeChats: Readonly<Record<string, WorktreeChatState>>,
 ): string[] {
@@ -43,6 +55,7 @@ function appAdvisorRecipientFields(
   return fields;
 }
 
+/** Chat id and title of each deliverable tab, flat. */
 function worktreeRecipientFields(
   tabs: readonly ChatTab[] | undefined,
 ): string[] {
@@ -62,10 +75,15 @@ export function useWatcherRecipientGroups(
       ? null
       : `${projectId}/${worktreeId}`;
 
+  // Ensure every App Advisor entry's tab slice is loaded in this window.
   useEffect(() => {
     void useAppAdvisorStore.getState().hydrateForNavigation();
   }, []);
 
+  // The hook runs in hot chat surfaces (the composer's pipeline run watcher,
+  // the worktree manager), so it selects only the fields the groups show, flat
+  // for a shallow comparison: streamed content and runtime activity, which
+  // replace `worktreeChats` on every update, leave the selection equal.
   const appAdvisorFields = useChatStore(
     useShallow((state) => appAdvisorRecipientFields(state.worktreeChats)),
   );
@@ -76,6 +94,8 @@ export function useWatcherRecipientGroups(
         : worktreeRecipientFields(state.worktreeChats[worktreeKey]?.tabs),
     ),
   );
+  // The worktree's currently-active chat tab, used to mark the preferred
+  // default recipient for the pipeline-run watcher picker.
   const worktreeActiveTabId = useChatStore((state) =>
     worktreeKey === null
       ? undefined

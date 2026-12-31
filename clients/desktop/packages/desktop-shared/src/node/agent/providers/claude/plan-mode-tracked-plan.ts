@@ -22,6 +22,9 @@ export async function upsertPlanModeTrackedPlan(
   input: Record<string, unknown>,
 ): Promise<TrackedPlanData> {
   let existing = sessions.get(sessionKey);
+  // A restored pending review still names the plan being revised. Read through
+  // the canonical chat boundary; a new/approved/dismissed plan must not inherit
+  // that identity or its revision count (CAN-5431).
   if (!existing) {
     const file = await trackedPlanHost().readChatTabsFile(
       projectId,

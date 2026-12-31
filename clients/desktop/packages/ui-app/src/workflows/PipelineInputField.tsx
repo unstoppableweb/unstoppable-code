@@ -1,5 +1,11 @@
 'use client';
 
+/**
+ * One declared pipeline input as a form control (CAN-3019): New Task's
+ * `task_ready` mode and the Plans card's `plan_ready` dispatch dialog in the
+ * Portal, and the web Workflows page's cloud Run dialog (CAN-6341). Each
+ * control keeps its `aria-label`, so `[aria-label="..."]` queries resolve.
+ */
 import { useId, type JSX, type ReactNode } from 'react';
 import type { RemoteControlPipelineInputDefinition } from '@canopy/protocol/remote-control/shell';
 import {
@@ -22,11 +28,18 @@ export interface PipelineInputFieldProps {
   value: string;
   error?: string;
   onChange: (value: string) => void;
+  /** Help text under the control (the Designer's notes about the value). */
   description?: ReactNode;
   disabled?: boolean;
   dataTestId?: string;
+  /**
+   * The label and choices are authored content: replay blocks them, and
+   * choices are chosen by their place, since option values are recorded.
+   */
   protectAuthored?: boolean;
+  /** Text that may hold line breaks: a box of several lines. */
   multiline?: boolean;
+  /** A number typed in a text box, so unfinished text is never read as empty. */
   numberAsText?: boolean;
 }
 
@@ -90,7 +103,10 @@ export function PipelineInputField({
   const invalid = error ? true : undefined;
   const describedBy = error ? errorId : undefined;
   const positional = protectAuthored && type === 'choice';
+  // An authored label is blocked in replay, so the control is named by the
+  // label element rather than a copy of its text.
   const labelId = `${id}-label`;
+  // `null` (no list, or no project fits) keeps the text box.
   const projectEntries = usePipelineProjectEntries(projectInput, {
     value,
     required: definition.required === true,
@@ -110,6 +126,7 @@ export function PipelineInputField({
       id={id}
       labelId={protectAuthored ? labelId : undefined}
       description={description}
+      // A refusal can name the input, which is authored.
       error={
         protectAuthored && error ? (
           <span className={REPLAY_BLOCK_CLASS}>{error}</span>
@@ -188,7 +205,10 @@ export function PipelineInputField({
           aria-labelledby={protectAuthored ? labelId : undefined}
           aria-invalid={invalid}
           aria-describedby={describedBy}
+          // A number box reports unfinished text (`1e`) as empty, which
+          // would read as clearing it: typed as text, the raw text waits.
           type={type === 'number' && !numberAsText ? 'number' : 'text'}
+          // Only the Designer's text box: a number box keeps its own keypad.
           inputMode={type === 'number' && numberAsText ? 'decimal' : undefined}
           min={definition.min}
           max={definition.max}

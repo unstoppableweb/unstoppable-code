@@ -22,8 +22,16 @@ import {
   SidebarFooterBannerIcon,
 } from './SidebarFooterBanner';
 
+/**
+ * How long a finished queue's pill stays before it clears itself when its
+ * modal was not just closed.
+ */
 export const RESUME_QUEUE_AUTO_DISMISS_MS = 30_000;
 
+/**
+ * A healthy one-session queue names its session and opens it; failed,
+ * stopped, and skipped entries keep the queue's own status and route.
+ */
 function singleChipEntry(
   snapshot: ResumeQueueSnapshot | null,
 ): ResumeQueueEntry | null {
@@ -67,6 +75,7 @@ export function ResumeQueuePrompt(): JSX.Element | null {
     };
   }, []);
   const progress = snapshot ? resumeQueueProgress(snapshot) : null;
+  // Failed sessions and queue errors keep the pill until the user reviews them.
   const finishedCleanly = Boolean(
     progress?.total &&
     !progress.active &&
@@ -74,9 +83,17 @@ export function ResumeQueuePrompt(): JSX.Element | null {
     !connectionError &&
     !snapshot?.entries.some((entry) => entry.status === 'failed'),
   );
+  // Dismiss on the user's behalf, as Done does. One request at a time, so the
+  // close transition and the timer never race each other. The queue rejects
+  // the request if new sessions were enqueued meanwhile; a failed request
+  // leaves the pill for the timer to retry.
   const dismiss = useCallback((): void => {
     void dismissQueue().catch((): void => undefined);
   }, [dismissQueue]);
+  // Closing the modal over a cleanly finished queue clears the pill at once:
+  // the user has already seen the result. Starts from the current state, so
+  // a queue that was closed at mount waits for the timer instead. A pending
+  // navigation keeps the queue as its retry route.
   const wasOpen = useRef(isOpen);
   useEffect(() => {
     const closed = wasOpen.current && !isOpen;
@@ -88,6 +105,8 @@ export function ResumeQueuePrompt(): JSX.Element | null {
     )
       dismiss();
   }, [isOpen, finishedCleanly, dismiss]);
+  // A queue that finishes while its modal is closed clears itself after a
+  // delay. Never while the modal is open.
   useEffect(() => {
     if (!finishedCleanly || isOpen || opening || navigationPending) return;
     const timer = setTimeout(() => {
@@ -137,6 +156,8 @@ export function ResumeQueuePrompt(): JSX.Element | null {
       surface="status"
       {...(single
         ? {
+            // The visible label names the button, so the user-authored
+            // title stays in masked text rather than an attribute.
             onClick: (): void => openSingle(single),
             trailingAction: {
               ariaLabel: 'Open resume queue',
@@ -150,6 +171,8 @@ export function ResumeQueuePrompt(): JSX.Element | null {
             ariaLabel: `Open resume queue: ${status}, ${processed} of ${total}`,
           })}
     >
+      {/* The glyph carries the state, as on the update banner; the label
+          stays primary and starts on the same edge as every other banner. */}
       <SidebarFooterBannerIcon
         tone={needsAttention ? 'warning' : running ? 'accent' : 'secondary'}
       >

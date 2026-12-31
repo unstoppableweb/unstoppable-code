@@ -1,3 +1,9 @@
+/**
+ * Runtime guard for the provider contract (turn-state phases 43a, 43b). The update
+ * gate checks the bundled harness, but a user-supplied binary or a
+ * server-side change can still emit frames the lifecycle tables don't know.
+ * The guard reports them, without payload text, and never changes behavior.
+ */
 import type {
   ClaudeContractGuard,
   CodexContractGuard,
@@ -68,7 +74,9 @@ function guardEmitter(
         providerType,
         ...fields,
       });
-    } catch {}
+    } catch {
+      // Diagnostics are best-effort and must never change provider ingestion.
+    }
   };
 }
 

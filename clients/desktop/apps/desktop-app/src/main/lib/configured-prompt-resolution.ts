@@ -29,6 +29,7 @@ type ConfiguredPromptFilesystemDispatcher = Pick<
 
 let filesystemDispatcher: ConfiguredPromptFilesystemDispatcher | null = null;
 
+/** The host supplies the already-running canonical filesystem dispatcher. */
 export function bindConfiguredPromptFilesystemDispatcher(
   dispatcher: ConfiguredPromptFilesystemDispatcher | null,
 ): void {
@@ -57,6 +58,7 @@ async function readExecutionRoots(
   return legacyResult.roots;
 }
 
+/** Bind durable prompt occurrences to the live target immediately before dispatch. */
 export async function resolveConfiguredPrompt(args: {
   projectId: string;
   worktreeId: string;
@@ -104,6 +106,8 @@ export async function resolveConfiguredPrompt(args: {
   const catalog = hasPluginRefs
     ? await loadShareablePluginCatalog()
     : undefined;
+  // Keep the plugin resolver out of file-only sends. Electron bundles this
+  // dynamic import as a main-process chunk; production builds must retain it.
   const pluginAvailability = hasPluginRefs
     ? await import('../plugins/plugin-resolver')
     : undefined;
@@ -198,6 +202,9 @@ export async function resolveConfiguredPrompt(args: {
         }
         selected = match.selection;
       }
+      // Ollama is a model source, not an execution harness. Without the
+      // resolved harness, accepting a Claude facet could silently omit it
+      // from a Codex-backed Ollama turn.
       const pluginProvider =
         args.executionHarness ??
         (args.providerType === 'ollama' ? undefined : args.providerType);

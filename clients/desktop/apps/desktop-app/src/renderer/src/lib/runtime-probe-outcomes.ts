@@ -6,8 +6,11 @@ import { readRemoteControlContext } from '@/stores/remoteControlStore';
 export type ProbedRuntime = 'claude' | 'codex';
 
 export interface RuntimeProbeView {
+  /** Two distinct consecutive retryable probe failures, not yet recovered. */
   readonly unreachable: boolean;
+  /** Raised before going offline; not shown again until a fresh probe fails. */
   readonly revalidating: boolean;
+  /** A retry the user asked for is running. */
   readonly retrying: boolean;
 }
 
@@ -15,6 +18,7 @@ export type RuntimeProbeSnapshot = Readonly<
   Record<ProbedRuntime, RuntimeProbeView>
 >;
 
+/** Fences late and repeated results; taken before the probe is sent. */
 export interface RuntimeProbeToken {
   readonly generation: number;
   readonly sequence: number;
@@ -48,7 +52,13 @@ const CONFIRMATION_DELAY_MS = 5_000;
 const RECOVERY_RETRY_MS = 30_000;
 const RUNTIMES: readonly ProbedRuntime[] = ['claude', 'codex'];
 
-type Phase = 'healthy' | 'awaiting-confirmation' | 'confirming' | 'raised';
+type Phase =
+  | 'healthy'
+  /** One failure; waiting to send the one fresh confirmation. */
+  | 'awaiting-confirmation'
+  /** The confirmation is out; the next qualifying failure raises. */
+  | 'confirming'
+  | 'raised';
 
 interface RuntimeEntry {
   phase: Phase;
@@ -57,9 +67,17 @@ interface RuntimeEntry {
   timer: ReturnType<typeof setTimeout> | null;
   inflight: RuntimeProbeToken | null;
   lastApplied: number;
+  /** A failure seen before the host subscribed, so it still gets confirmed. */
   pendingFailure: boolean;
 }
 
+/**
+ * Whether this status can mean the runtime itself couldn't be reached. This is
+ * a product assumption: it identifies a retryable probe failure, which does not
+ * prove that the bundled binary is defective. A stable unknown (a custom Codex
+ * `model_provider`) is an answer, so it does not qualify, and neither does a
+ * signed-out result.
+ */
 export function isRetryableProbeFailure(
   status: AgentProviderAuthStatus,
 ): boolean {
@@ -151,6 +169,7 @@ export function createRuntimeProbeCoordinator(
     }, RECOVERY_RETRY_MS);
   }
 
+  /** At most one request per runtime, however the triggers overlap. */
   function runProbe(runtime: ProbedRuntime): void {
     const entry = entries[runtime];
     if (holders === 0 || !environment.isLocal() || !environment.isOnline()) {
@@ -174,13 +193,17 @@ export function createRuntimeProbeCoordinator(
       .then((status) => {
         if (status !== undefined) observe(runtime, token, status);
       })
+      // A rejected invoke says nothing about the runtime: no count, no recovery.
       .catch((cause: unknown) => {
         reportClientAppError(cause);
       })
       .finally(() => {
+        // Superseded by a reset: that reset already owns this entry's state.
         if (entry.inflight !== token) return;
         entry.inflight = null;
         entry.retrying = false;
+        // Keep the physical request single-flight across offline/reconnect,
+        // but its old result cannot answer the new connectivity context.
         if (
           token.generation !== generation &&
           entry.revalidating &&
@@ -188,6 +211,7 @@ export function createRuntimeProbeCoordinator(
         ) {
           runProbe(runtime);
         }
+        // Still unanswered, so the single confirmation raised nothing.
         if (entry.phase === 'confirming') entry.phase = 'healthy';
         scheduleRetry(runtime);
         publish();
@@ -284,6 +308,7 @@ export function createRuntimeProbeCoordinator(
     }
   }
 
+  /** Context-bound state ends here: a later holder needs fresh observations. */
   function deactivate(): void {
     disconnect?.();
     disconnect = null;
@@ -333,6 +358,7 @@ export function createRuntimeProbeCoordinator(
 
 const coordinator = createRuntimeProbeCoordinator({
   probe: (runtime) =>
+    // Bypasses main's cache too, so each attempt is a distinct probe.
     runtime === 'claude'
       ? window.api.getClaudeAuthStatus({ forceRefresh: true })
       : window.api.getCodexAuthStatus({ forceRefresh: true }),
@@ -364,12 +390,14 @@ export function retryRuntime(runtime: ProbedRuntime): void {
   coordinator.retry(runtime);
 }
 
+/** Fires once per confirmed recovery; pollers never invalidate auth caches. */
 export function onRuntimeProbeRecovered(
   listener: (runtime: ProbedRuntime) => void,
 ): () => void {
   return coordinator.onRecovered(listener);
 }
 
+/** Holding this is what runs the timers: mount it only in local mode. */
 export function useRuntimeProbeOutcomes(): RuntimeProbeSnapshot {
   return useSyncExternalStore(coordinator.subscribe, coordinator.getSnapshot);
 }

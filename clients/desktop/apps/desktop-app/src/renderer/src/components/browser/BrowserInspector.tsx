@@ -45,6 +45,8 @@ export function BrowserInspector({
   );
   const tabRowRef = useRef<HTMLDivElement | null>(null);
 
+  // The tab row scrolls when the column is too narrow for every label; keep
+  // the selected tab in view, including one opened from the browser bar.
   useEffect(() => {
     const tab = tabRowRef.current?.querySelector('[aria-selected="true"]');
     if (tab && typeof tab.scrollIntoView === 'function') {
@@ -68,6 +70,8 @@ export function BrowserInspector({
   return (
     <BrowserInspectorSurface>
       {
+        // Early access: the tabs and, at the row's end, a way to close the
+        // details.
         <div className="flex min-w-0 items-center pr-1">
           <div ref={tabRowRef} className="min-w-0 flex-1">
             <TabBar

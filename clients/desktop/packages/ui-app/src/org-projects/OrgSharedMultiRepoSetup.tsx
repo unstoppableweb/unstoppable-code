@@ -33,6 +33,7 @@ import {
 import { MultiRepoProjectSetupFields } from '@canopy/ui-shared/components/MultiRepoProjectSetupFields';
 
 export interface OrgSharedMultiRepoSetupProps {
+  /** A host outside the active provider subtree can pin the same shared feature to its selected client. */
   readonly hostClient?: CanopyClient;
   readonly mode: SharedMultiRepoEntryPoint;
   readonly sources: readonly {
@@ -115,6 +116,8 @@ function ConnectedSetup({
   const [includedRepositories, setIncludedRepositories] = useState<
     readonly OrgProjectRepository[]
   >([]);
+  // Keep the source-only expansion while previews of added projects are loading.
+  // Selected additions must remain removable, even though they enter the preview.
   useEffect(() => {
     if (
       !state.preview ||
@@ -154,20 +157,20 @@ function ConnectedSetup({
     () => ({
       mode,
       selections: [
-        ...sources.map(({ kind, id }): SharedMultiRepoSelection => ({
-          kind,
-          id,
-        })),
-        ...selected.map((id): SharedMultiRepoSelection => ({
-          kind: 'project',
-          id,
-        })),
+        ...sources.map(
+          ({ kind, id }): SharedMultiRepoSelection => ({ kind, id }),
+        ),
+        ...selected.map(
+          (id): SharedMultiRepoSelection => ({ kind: 'project', id }),
+        ),
       ],
     }),
+    // Source identities, rather than their presentation names, own preparation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [mode, selectionKey, selected],
   );
   useEffect(() => {
+    // Add repositories requires an addition; resolve the source first with convert.
     void store
       .getState()
       .prepare(
@@ -226,9 +229,12 @@ function ConnectedSetup({
       });
     return (): void => {
       current = false;
+      // Reset from the cleanup so the next read reports its own loading.
       setCatalogSettled(false);
     };
   }, [client, organizationId]);
+  // Separate from the store's `busy`, which also covers submitting. The form
+  // is loading from its first render, before the first prepare has started.
   const preparing = state.selection === null && !submitted;
   const catalogLoading = organizationId !== undefined && !catalogSettled;
   const preparationFailed =
@@ -331,6 +337,8 @@ function ConnectedSetup({
         selected: selected.includes(project.id),
       })),
   ];
+  // Completed attempts survive dialog dismissal; reopening their source is
+  // observation, not another request to navigate away from that source.
   const openedCreation = useRef<string | null>(
     ready ? (attemptKey ?? null) : null,
   );
@@ -392,10 +400,9 @@ function ConnectedSetup({
                   : mode,
               selections: [
                 ...sources.map(({ kind, id }) => ({ kind, id })),
-                ...next.map((id): SharedMultiRepoSelection => ({
-                  kind: 'project',
-                  id,
-                })),
+                ...next.map(
+                  (id): SharedMultiRepoSelection => ({ kind: 'project', id }),
+                ),
               ],
             });
           }}
@@ -448,6 +455,8 @@ function ConnectedSetup({
         </p>
       )}
       {navigationError && (
+        // Opening the new project failed: a failure interrupts, so it keeps
+        // an assertive announcement even in the neutral look.
         <Notice announcement="assertive">
           Your project is ready. Open it from Projects.
         </Notice>

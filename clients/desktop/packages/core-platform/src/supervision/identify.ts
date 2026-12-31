@@ -23,12 +23,14 @@ function validGroup(value: string | undefined): number | null {
   return Number.isSafeInteger(group) ? group : null;
 }
 
+/** `/proc/PID/stat`: comm ends at the last ')'; pgrp is the third field after it. */
 function linuxGroup(stat: string, pid: number): number | null {
   const close = stat.lastIndexOf(')');
   if (!stat.startsWith(`${pid} (`) || close < 0) return null;
   return validGroup(stat.slice(close + 2).split(' ')[2]);
 }
 
+/** `lsof -Fn` lists names as `n<path>`; a process's first text file is its executable. */
 function darwinExecutable(lsof: string): string | null {
   const name = lsof
     .split('\n')
@@ -37,6 +39,13 @@ function darwinExecutable(lsof: string): string | null {
   return name !== undefined && name.startsWith('/') ? name : null;
 }
 
+/**
+ * Reads a process's start identity, process group and executable path for a
+ * reap that must prove the process is the one it recorded (CAN-6482). The
+ * start identity is read before and after the rest, so a PID reused between
+ * the reads is never reported as one process. Windows reports unverifiable
+ * until its observer reports the image path, so nothing is reaped there.
+ */
 export function createProcessIdentifier(
   os: PlatformOperatingSystem,
   ops: SupervisionOperations,
@@ -88,6 +97,10 @@ export function createProcessIdentifier(
     validatePid(pid);
     const before = await inspect({ pid, signal });
     if (before.state !== 'running') return before;
+    // A process that exits between the reads is a zombie until reaped: its
+    // details are gone while kill(pid, 0) still finds it (CAN-7026). The
+    // inspector reads a zombie as absent, so ask it again before reporting
+    // the read as unverifiable.
     const exitedSince = async (): Promise<PlatformProcessIdentity | null> => {
       const now = await inspect({ pid, signal });
       return now.state === 'absent' ? now : null;

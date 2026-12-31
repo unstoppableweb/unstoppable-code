@@ -1,9 +1,11 @@
-import type { RequestPermissionRequest } from '@agentclientprotocol/sdk/unstable';
+import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// The pinned CLI assigns web permission requests a query id, separate from
+// the streamed invocation id. Only use this identity to correlate rejections.
 function webDenialRequestKey(
   request: RequestPermissionRequest,
 ): string | undefined {
@@ -55,6 +57,7 @@ function webDenialCompletionKey(
   return undefined;
 }
 
+/** One per turn. Negative results never enter the driver's approval cache. */
 export class CursorWebDenials {
   private readonly pending = new Map<string, number>();
   private readonly reported = new Map<string, string>();

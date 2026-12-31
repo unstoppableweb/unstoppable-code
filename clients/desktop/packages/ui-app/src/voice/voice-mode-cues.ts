@@ -3,19 +3,41 @@ import type {
   VoiceHandoffStatus,
 } from '@canopy/protocol/remote-control';
 
+/**
+ * The short sounds voice mode plays as it connects, listens, thinks and
+ * ends, on every host that runs it: the desktop's own voice mode and
+ * dictation, web Remote Control's voice calls (CAN-8620), and the phone
+ * (`voice_cues.dart`, which plays the same tones on the same timing).
+ */
 export interface VoiceModeCues {
+  /** Voice mode is connecting: one low, soft note that swells and fades. */
   connecting(): void;
+  /** Voice mode is listening: a soft rising pair of notes. */
   connected(): void;
+  /** Voice mode ended: the same pair, falling. */
   ended(): void;
+  /**
+   * Whether the voice agent is working on a reply. While it is, a soft low
+   * pulse repeats so the caller can hear the other end is still there; a
+   * reply that comes quickly plays none. A pulse already sounding when the
+   * reply starts fades out on its own. Calling it again with the same value
+   * changes nothing.
+   */
   thinking(active: boolean): void;
 }
 
 interface Note {
+  /** Hz at the note's start. */
   readonly from: number;
+  /** Hz it glides to by its end. */
   readonly to: number;
+  /** Seconds after the cue starts. */
   readonly at: number;
+  /** Seconds until it has faded out. */
   readonly length: number;
+  /** Seconds to reach full volume; a short pluck by default. */
   readonly attack?: number;
+  /** Full volume, as a share of the cues' peak. */
   readonly level?: number;
 }
 
@@ -25,8 +47,11 @@ const D5 = 587.33;
 const A5 = 880;
 const PEAK_GAIN = 0.14;
 const ATTACK_S = 0.012;
+/** A quiet octave above each note gives it a little shimmer. */
 const OVERTONE_GAIN = 0.18;
 
+// Below the connected pair and quieter, so the two read as one phrase
+// when connecting is quick.
 const CONNECTING: readonly Note[] = [
   { from: A4, to: A4, at: 0, length: 0.42, attack: 0.09, level: 0.6 },
 ];
@@ -38,12 +63,17 @@ const ENDED: readonly Note[] = [
   { from: A5, to: A5, at: 0, length: 0.16 },
   { from: D5, to: D5 * 0.97, at: 0.08, length: 0.32 },
 ];
+// One slow, quiet swell an octave below the connected pair's root, so its
+// overtone sits on that pair's first note: a breath, not a beep.
 const THINKING: readonly Note[] = [
   { from: D4, to: D4, at: 0, length: 0.8, attack: 0.22, level: 0.45 },
 ];
+/** How long a reply may take before the first pulse: most quick replies play none. */
 const THINKING_PULSE_DELAY_MS = 700;
+/** From one pulse's start to the next. */
 const THINKING_PULSE_PERIOD_MS = 1_500;
 
+/** Schedules one note; returns its fundamental, which stops with it. */
 function playNote(
   context: AudioContext,
   output: AudioNode,
@@ -76,6 +106,15 @@ function playNote(
   return voice(1, 1);
 }
 
+/**
+ * Plays one cue on this computer's default output. Each cue opens its own
+ * short-lived audio context and closes it when its last note ends (however
+ * late the output device started), so it holds no audio device between cues
+ * and never touches voice mode's own microphone or speech graph.
+ *
+ * A cue is decoration: when the audio device can't play it, the failure is
+ * reported and voice mode carries on without the sound.
+ */
 function playCue(
   notes: readonly Note[],
   reportError: (error: unknown) => void,
@@ -106,6 +145,10 @@ function playCue(
       return;
     }
     last.voice.onended = finish;
+    // A browser can hold a context opened outside a gesture suspended (a web
+    // cue follows the call's events, not a click). Its notes then never end,
+    // so it closes once the cue would have finished; the resume may still
+    // let it play, and a refused one leaves it to that close.
     if (open.state === 'suspended') open.resume().catch(() => undefined);
     setTimeout(finish, (last.ends + 1) * 1_000);
   } catch (error) {
@@ -121,6 +164,11 @@ function close(
   context.close().catch(reportError);
 }
 
+/**
+ * Voice mode's connecting, connected, thinking and end sounds, synthesized
+ * with Web Audio. `reportError` hears a cue the audio device couldn't play.
+ * One set serves one voice mode session at a time, as each host runs.
+ */
 export function createVoiceModeCues(
   reportError: (error: unknown) => void,
 ): VoiceModeCues {
@@ -152,12 +200,25 @@ export function createVoiceModeCues(
   };
 }
 
+/** Handed-off work this long running stops the pulse: the call moved on. */
 const WORK_PULSE_MAX_MS = 90_000;
 
+/**
+ * When the thinking pulse plays, from a voice call's events, on every host
+ * that runs voice mode. It plays while the voice agent works on a reply,
+ * and while work it handed to the chat's agent runs and the call is quiet:
+ * not while the person talks, while the call speaks or is muted, or for
+ * work waiting on the person. Each piece of work pulses for a while at
+ * most, so a long task doesn't pulse for its whole run.
+ */
 export interface VoiceModeThinking {
+  /** The call's state. */
   state(state: VoiceCallState): void;
+  /** A caption; the person's partial ones mean they are talking. */
   caption(role: 'user' | 'assistant', final: boolean): void;
+  /** A handoff's progress. */
   handoff(handoffId: string, status: VoiceHandoffStatus): void;
+  /** The call ended: forgets its work and stops the pulse. */
   reset(): void;
 }
 

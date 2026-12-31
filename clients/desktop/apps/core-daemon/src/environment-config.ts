@@ -13,6 +13,15 @@ import {
 } from '@canopy/core-runtime/node/user-environment';
 import { CONFIG_GRANTS } from '@canopy/protocol/canopy-core';
 
+/*
+ * `core.config.environment.save` on core-daemon (CAN-9905): the sole writer of
+ * `<secure>/environments.json` (and best-effort cleanup of the legacy
+ * `<data>/environments.json` file after a legacy migration commits).
+ *
+ * Restricted to the launching desktop's proven peer holding `core.config.write`
+ * (checked by the dispatcher grant gate and again inside the module handler).
+ */
+
 export function createDaemonEnvironmentConfigModule(options: {
   readonly secureDataRoot: string;
   readonly dataRoot: string;

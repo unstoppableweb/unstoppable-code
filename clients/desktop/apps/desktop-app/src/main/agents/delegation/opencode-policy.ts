@@ -2,6 +2,7 @@ import { capabilityInstructionIdentity } from '@canopy/desktop-shared/node/capab
 import { openCodeCapabilityFiles } from '@canopy/desktop-shared/node/opencode/capability-snapshot';
 import type { DelegationNativePolicy } from './native-policy';
 
+/** Only host-declared private copies may exchange a path for a content identity. */
 export async function openCodeDelegationPolicyIdentity(
   tools: DelegationNativePolicy,
   retainedRoots: readonly string[],

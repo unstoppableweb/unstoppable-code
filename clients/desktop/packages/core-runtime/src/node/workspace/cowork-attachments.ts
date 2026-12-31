@@ -59,6 +59,26 @@ import {
   type CoreWorkspaceAttachmentEntry,
 } from './workspace-items';
 
+/*
+ * CAN-4735 / CAN-9912 (Cowork S1): Core-daemon's Cowork attachment store
+ * foundation and promoted-attachment rollback handler
+ * (`<coworkRoot>/.{brand}/attachments/`).
+ *
+ * Resolves each workspace strictly through the read-only migration lookup,
+ * confined W5 `workspaces/index.json` (`authority === 'ok'`, globally unique
+ * IDs), and confined W5 `workspaces/<workspaceId>/workspace.json` (explicit
+ * `type === 'cowork'`, qualified absolute root paths), re-verifies that W5
+ * binding inside the acquired cross-process store lock, enforces canonical
+ * realpath containment and link-free directory traversal, serializes store
+ * mutations across both Electron main and core-daemon via a shared
+ * cross-process canonical store lock with AbortSignal cancellation support,
+ * moves matched files into private same-filesystem staging via handle-relative
+ * no-follow `folderEntryCommit('rename')` and verifies the captured entry
+ * before unlinking (restoring mismatches without overwriting replacements),
+ * verifies external-root filesystem identity (`dev:ino`) across operations,
+ * and propagates `CoworkFolderMissingError` over the daemon wire.
+ */
+
 export const COWORK_MANAGED_DIR_NAME_PATTERN = /^\.[a-z0-9][a-z0-9-]*$/;
 export const COWORK_DRAFT_ATTACHMENT_SCOPE_PREFIX = 'draft-';
 export const COWORK_ATTACHMENT_EXTENSION_TOO_LONG_MESSAGE =
@@ -92,7 +112,9 @@ const CROSS_PROCESS_LOCK_RETRY_MS = 15;
 const TRANSIENT_LOCK_ERRORS = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const NO_LINK_ERRORS = new Set(['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV']);
 
+/** Per-store in-process async mutex queue keyed by canonical store path. */
 const coworkStoreWriteLocks = new Map<string, Promise<void>>();
+/** Locks of this process whose release failed transiently and can be reclaimed. */
 const unreleasedStoreLocks = new Map<string, string>();
 
 export class UnsafeCoworkAttachmentDirectoryError extends Error {
@@ -156,6 +178,13 @@ export interface CoworkAttachmentCommitEntry {
   readonly entry: string;
 }
 
+/**
+ * The daemon's handle-relative commit helper (`loadFolderEntryCommit`):
+ * `rename` (never replacing an `absent` target) and `unlink` of a checked
+ * entry, plus `mkdir` (entry `absent`, private to the current user) and
+ * `rmdir` (entry the empty directory's identity) relative to a checked
+ * parent folder.
+ */
 export type CoworkAttachmentCommit = (
   operation: 'rename' | 'unlink' | 'mkdir' | 'rmdir',
   anchor: string,
@@ -163,6 +192,12 @@ export type CoworkAttachmentCommit = (
   to?: CoworkAttachmentCommitEntry,
 ) => Promise<void>;
 
+/**
+ * Pure lexical containment check: returns true only when `child` resolves
+ * strictly inside `parent` without prefix tricks (`/dir` vs `/dir-evil`) or
+ * `..` traversal, while preserving valid filenames starting with `..` such as
+ * `..notes.txt`.
+ */
 export function isLexicalPathInside(parent: string, child: string): boolean {
   if (parent.includes('\0') || child.includes('\0')) return false;
   const rel = relative(resolve(parent), resolve(child));
@@ -174,6 +209,15 @@ export function isLexicalPathInside(parent: string, child: string): boolean {
   );
 }
 
+/**
+ * Canonical (`realpath`) containment check: rejects raw `..` segments before
+ * normalization (so `symlink/../outside` cannot be collapsed away before link
+ * inspection), then resolves `parent` and `child` (or the nearest existing
+ * ancestor of `child` when `child` does not exist yet) through `realpath`,
+ * rejecting symlinks that escape `parent`, dangling symlinks, prefix tricks,
+ * equal paths, and NUL bytes, while permitting valid leaf names such as
+ * `..notes.txt`.
+ */
 export async function isPathInside(
   parent: string,
   child: string,
@@ -202,6 +246,7 @@ export async function isPathInside(
       try {
         canonicalProbe = await realpath(probe);
       } catch {
+        // Dangling symlink or unreadable target: never treated as inside.
         return false;
       }
       const reconstructed =
@@ -332,6 +377,12 @@ export type CoworkWorkspaceRootResolution =
       readonly workspaceId: string;
     };
 
+/**
+ * Validates and normalizes a persisted manifest root path (`externalPath` or
+ * legacy `folderPath`). On Windows, rejects drive-relative rooted paths such
+ * as `\team\work` or `/team/work` so resolution never depends on the daemon's
+ * current working drive; requires a fully qualified drive or UNC share path.
+ */
 export function parseValidatedManifestRootPath(
   value: unknown,
   platform: PlatformOperatingSystem,
@@ -366,6 +417,11 @@ async function readBoundedHandleUtf8(
   return Buffer.concat(chunks, total).toString('utf8');
 }
 
+/**
+ * Confined, link-free, non-blocking, byte-capped reader for W5 metadata JSON
+ * files under `workspacesRoot`. Refuses symlinks, non-regular files, and files
+ * exceeding `MAX_W5_METADATA_BYTES` as `{ state: 'unreadable' }`.
+ */
 function createConfinedW5MetadataReader(
   workspacesRoot: string,
 ): (filePath: string) => Promise<W5FileRead> {
@@ -451,6 +507,19 @@ function createConfinedW5MetadataReader(
   };
 }
 
+/**
+ * Resolves a project ID through the read-only migration lookup, confined W5
+ * `workspaces/index.json`, and confined W5 `workspaces/<id>/workspace.json` to
+ * establish whether it is a Cowork workspace and its authoritative root
+ * decision (`externalPath` or managed `null`).
+ *
+ * Fails closed as `unavailable` when the workspace index is absent, partial,
+ * unreadable, or has any duplicate workspace ID; when an indexed Cowork
+ * workspace's manifest is absent or unreadable; when manifest `type` is not
+ * explicitly `'cowork'` or identity disagrees; or when `externalPath` /
+ * `folderPath` is present but malformed, unqualified, or conflicting — never
+ * silently falling back to managed `home/`.
+ */
 export async function resolveCoworkWorkspaceRoot(
   dataRoot: string,
   projectId: string,
@@ -882,6 +951,13 @@ async function acquireCrossProcessLockFile(
   }
 }
 
+/**
+ * Shared cross-process Cowork attachment store lock keyed by canonical store
+ * path. Lockfiles live strictly under `<dataRoot>/.cowork-attachment-locks/`
+ * so user external folders are never modified, while Electron main's retained
+ * S1 attachment writers and core-daemon's rollback handler serialize against
+ * the exact same lockfile.
+ */
 export async function withCoworkAttachmentStoreLock<Result>(
   options: {
     readonly dataRoot: string;
@@ -963,6 +1039,13 @@ async function observeExternalRootIdentity(
   return { dev: info.dev, ino: info.ino, canonicalPath };
 }
 
+/**
+ * Serializes every Cowork attachment store mutation across processes through a
+ * per-store lock keyed by canonical store path, while asserting external-root
+ * presence and filesystem identity (`dev:ino`) before and after
+ * `ENOENT`/`ENOTDIR` failures inside the lock so concurrent mutations (import,
+ * delete, promote, rollback, reconcile) never interleave.
+ */
 export async function withDaemonCoworkWrite<Result>(
   target: DaemonCoworkStoreTarget & {
     readonly platform: PlatformOperatingSystem;
@@ -1035,6 +1118,12 @@ async function assertAdmittedDirectoryUnchanged(
   }
 }
 
+/**
+ * Converts `BigIntStats.birthtimeNs` to the exact ISO string produced by
+ * Node's non-bigint `Stats.birthtime`: floating-point `sec * 1000 + nsec / 1e6`
+ * rounded via `Math.round`. This matches Electron's `stat()` receipt producer
+ * even at IEEE-754 half-millisecond boundaries (for example `499,999 ns`).
+ */
 export function receiptBirthtimeIsoFromNs(birthtimeNs: bigint): string {
   const sec = Number(birthtimeNs / 1_000_000_000n);
   const nsec = Number(birthtimeNs % 1_000_000_000n);
@@ -1157,6 +1246,9 @@ export async function rollbackPromotedCoworkAttachmentsInDaemon(options: {
     { ...storeTarget, platform },
     async (assertRootIdentity) => {
       throwIfAborted(signal);
+      // Re-resolve the authoritative W5 workspace binding inside the lock so a
+      // queued rollback never deletes attachments from a detached or rebound
+      // external Cowork project.
       const currentBinding = await resolveCoworkWorkspaceRoot(
         dataRoot,
         options.workspaceId,
@@ -1198,6 +1290,10 @@ export async function rollbackPromotedCoworkAttachmentsInDaemon(options: {
         keep: boolean;
       } = { dir: null, parentIdentity: null, keep: false };
 
+      // The private staging directory is created and removed only through
+      // the commit helper, relative to the checked brand directory handle
+      // (no absolute-path mkdir/rmdir), private to the current user (0700, or
+      // a protected owner-only DACL on Windows).
       const ensurePrivateStageDir = async (
         admittedDir: CheckedCoworkAttachmentDirectory,
         commit: CoworkAttachmentCommit,
@@ -1327,6 +1423,9 @@ export async function rollbackPromotedCoworkAttachmentsInDaemon(options: {
               const entryIdentity = `${info.dev}:${info.ino}`;
 
               throwIfAborted(signal);
+              // Stage 1: Confined same-filesystem rename into private staging.
+              // If an independent writer raced fstatat->renameat and replaced
+              // `filename`, Stage 2 detects the mismatch before any unlink.
               let moved = false;
               try {
                 await commitVerified(
@@ -1347,6 +1446,9 @@ export async function rollbackPromotedCoworkAttachmentsInDaemon(options: {
               } catch (error) {
                 const code = filesystemErrorCode(error);
                 if (code === 'ENOENT') {
+                  // ENOENT also answers a missing staging folder, so the
+                  // receipt counts as removed only while its source name is
+                  // verifiably absent and the staging folder is unchanged.
                   await assertRootIdentity();
                   await assertAdmittedDirectoryUnchanged(dir);
                   await assertAdmittedDirectoryUnchanged(privateStage);
@@ -1365,6 +1467,11 @@ export async function rollbackPromotedCoworkAttachmentsInDaemon(options: {
               }
 
               if (moved) {
+                // Stage 2: Verify the captured entry in private staging before
+                // unlinking; preserve any mismatch (or aborted entry) without
+                // overwriting a newer replacement at `filename`. The restore
+                // is a no-replace rename, so a name created at `filename`
+                // after the check is never overwritten.
                 const restoreCaptured = async (
                   capturedIdentity: string,
                 ): Promise<boolean> => {
@@ -1385,10 +1492,17 @@ export async function rollbackPromotedCoworkAttachmentsInDaemon(options: {
                     );
                     return true;
                   } catch {
+                    // A newer replacement already occupies `filename` or the
+                    // directory changed: keep the staging directory intact so
+                    // neither file is lost or overwritten.
                     stageState.keep = true;
                     return false;
                   }
                 };
+                // After a failed staged check or unlink the original name is
+                // already gone: restore it, or fail with the staged copy
+                // preserved. Never report `kept` for a file that is hidden in
+                // staging.
                 const restoreOrFail = async (
                   capturedIdentity: string,
                   cause?: unknown,
@@ -1403,6 +1517,8 @@ export async function rollbackPromotedCoworkAttachmentsInDaemon(options: {
                 try {
                   stagedInfo = await statAttachmentPath(stagedPath);
                 } catch (error) {
+                  // The rename verified the source entry, so the staged name
+                  // holds the captured entry.
                   await restoreOrFail(entryIdentity, error);
                   kept.push(filename);
                   continue;
@@ -1479,13 +1595,19 @@ export async function rollbackPromotedCoworkAttachmentsInDaemon(options: {
           commitVerified &&
           !stageState.keep
         ) {
+          // Handle-relative and identity-checked: only the empty staging
+          // directory this call created is removed. The native helper may
+          // throw synchronously; a cleanup refusal never replaces the
+          // rollback's own result or error.
           try {
             await commitVerified('rmdir', stage.anchor, {
               components: stage.components,
               folder: stageState.parentIdentity,
               entry: `${stage.dev}:${stage.ino}`,
             });
-          } catch {}
+          } catch {
+            // The empty staging directory stays; nothing is lost.
+          }
         }
       }
     },
@@ -1686,6 +1808,13 @@ export type CoworkAttachmentListResult =
       readonly entries: readonly CoreWorkspaceAttachmentEntry[];
     };
 
+/**
+ * Lists top-level regular files in a Cowork workspace's attachments store
+ * (`<coworkRoot>/.{brand}/attachments/`). Validates the external root (never
+ * masking a missing or swapped folder as `[]`), enforces link-free directory
+ * traversal, and lists dotfiles and existing native POSIX filenames (such as
+ * `report: Q1.pdf` or `..notes.txt`) newest first.
+ */
 export async function listCoworkAttachmentsInDaemon(options: {
   readonly dataRoot: string;
   readonly platform: PlatformOperatingSystem;
@@ -1830,6 +1959,12 @@ export type CoworkAttachmentImportResult =
       readonly entry: CoreWorkspaceAttachmentEntry;
     };
 
+/**
+ * Imports one attachment into a Cowork workspace's attachments store under the
+ * shared cross-process canonical store lock (`withDaemonCoworkWrite`),
+ * creating a fresh exclusive `0o600` regular file with portable filename
+ * normalization and collision suffixing (`-2`, `-3`, ...).
+ */
 export async function importCoworkAttachmentInDaemon(options: {
   readonly dataRoot: string;
   readonly platform: PlatformOperatingSystem;
@@ -1917,6 +2052,8 @@ export async function importCoworkAttachmentInDaemon(options: {
         rawName.slice(0, rawName.length - extension.length) || 'attachment';
       const normalizedBase =
         normalizeCloudAttachmentFilenameStem(stem) || 'item';
+      // Validate filename syntax/length before opening the source or creating
+      // a private staging folder.
       uniqueCoworkAttachmentCandidate(dir.path, normalizedBase, 1, extension);
 
       const openedSource =
@@ -1931,6 +2068,11 @@ export async function importCoworkAttachmentInDaemon(options: {
         await assertRootIdentity();
         await assertAdmittedDirectoryUnchanged(dir);
 
+        // Stage into a private sibling directory under the brand folder
+        // (`.import-<uuid>`, created and removed only via `commitVerified`),
+        // then publish into `attachments/` with a no-replace rename so
+        // concurrent readers or a mid-copy failure/crash never observe a
+        // partial file under its final name.
         const parent = await checkedAttachmentDirectory(
           storeTarget.base,
           dirname(storeTarget.directory),
@@ -2091,7 +2233,9 @@ export async function importCoworkAttachmentInDaemon(options: {
                 folder: stageIdentity,
                 entry: `${owned.dev}:${owned.ino}`,
               });
-            } catch {}
+            } catch {
+              // Best-effort cleanup of the unpublished temp file.
+            }
           }
           if (stageParentIdentity !== null) {
             try {
@@ -2100,7 +2244,9 @@ export async function importCoworkAttachmentInDaemon(options: {
                 folder: stageParentIdentity,
                 entry: stageIdentity,
               });
-            } catch {}
+            } catch {
+              // Best-effort cleanup of the empty private staging folder.
+            }
           }
         }
       }
@@ -2114,6 +2260,13 @@ export type CoworkAttachmentDeleteResult =
   | { readonly kind: 'not_cowork' }
   | { readonly kind: 'cowork'; readonly deleted: boolean };
 
+/**
+ * Deletes one attachment from a Cowork workspace's attachments store
+ * atomically inside `withDaemonCoworkWrite` (covering W5 binding re-check,
+ * external-root verification, exact-name lookup including existing native
+ * POSIX filenames, `expectedRevision === 0` check, and handle-relative
+ * no-follow `commitVerified('unlink')`).
+ */
 export async function deleteCoworkAttachmentInDaemon(options: {
   readonly dataRoot: string;
   readonly platform: PlatformOperatingSystem;
@@ -2143,11 +2296,9 @@ export async function deleteCoworkAttachmentInDaemon(options: {
     return { kind: 'not_cowork' };
   }
   const { workspaceId, externalRoot } = resolved;
-  if (workspaceId !== options.workspaceId) {
-    if (ref.exactWorkspace) return { kind: 'cowork', deleted: false };
-    throw unsupportedCoworkScope(
-      "Couldn't change this because it belongs to another project. Change it there.",
-    );
+  // A canonical exact-workspace ID never follows a migration alias.
+  if (ref.exactWorkspace && workspaceId !== options.workspaceId) {
+    return { kind: 'cowork', deleted: false };
   }
   const storeTarget = coworkAttachmentsDirectoryPaths(
     dataRoot,
@@ -2174,6 +2325,8 @@ export async function deleteCoworkAttachmentInDaemon(options: {
       ) {
         throw coworkSettingsUnavailable();
       }
+      // An exact ID names one workspace instance (FU-L6-S21A-5): a stale
+      // generation, checked under the store lock, names no item.
       if (ref.exactWorkspace) {
         const exact = await resolveCoworkWorkspaceForRead(
           dataRoot,
@@ -2312,12 +2465,24 @@ const isSentinelId = (id: string): boolean =>
   isBotProjectId(id) ||
   APP_MANAGED_SENTINELS.has(id);
 
+/**
+ * A read resolution; a Cowork one carries the `generation` of the workspace
+ * instance, which exact item IDs and list cursors bind to.
+ */
 export type CoworkWorkspaceReadResolution =
   | (Extract<CoworkWorkspaceRootResolution, { kind: 'cowork' }> & {
       readonly generation: string;
     })
   | Extract<CoworkWorkspaceRootResolution, { kind: 'not_cowork' }>;
 
+/**
+ * The generation of a Cowork workspace instance (FU-L6-S21A-5): 16 hex
+ * characters over its attach-time `cowork.createdAt` and the identity
+ * (`dev`, `ino`, birth time) of its metadata folder. Detach removes both and
+ * a later attach creates new ones, so a reattach that reuses the workspace
+ * ID gets a new generation; settings updates rewrite the manifest inside the
+ * folder and keep it.
+ */
 async function coworkWorkspaceGeneration(
   wsRoot: string,
   id: string,
@@ -2348,6 +2513,7 @@ async function coworkWorkspaceGeneration(
     .slice(0, 16);
 }
 
+/** Read-only Cowork scope resolver for `core.workspace.item.{get,list}`. */
 export async function resolveCoworkWorkspaceForRead(
   dataRoot: string,
   projectId: string,
@@ -2441,6 +2607,7 @@ export async function prepareCoworkAttachmentsRead(opts: {
   | {
       readonly kind: 'cowork';
       readonly workspaceId: string;
+      /** The workspace instance; the read fails if it changes. */
       readonly generation: string;
       readonly read: () => Promise<readonly CoreWorkspaceAttachmentEntry[]>;
     }

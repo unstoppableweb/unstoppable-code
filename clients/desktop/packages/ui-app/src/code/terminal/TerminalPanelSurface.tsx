@@ -71,8 +71,14 @@ interface TerminalSize {
 
 const DEFAULT_SIZE: TerminalSize = { cols: 80, rows: 24 };
 
+/**
+ * Hydration failures already recorded. Panels of one worktree, and a spawn
+ * joining the effect's load, share one hydration promise and so its error:
+ * one failed load records once, and a retry's fresh error records again.
+ */
 const recordedHydrationFailures = new WeakSet<object>();
 
+/** A hydration failure the panel moves past without showing anything. */
 function recordHydrationFailure(error: unknown): void {
   if (typeof error === 'object' && error !== null) {
     if (recordedHydrationFailures.has(error)) return;
@@ -88,6 +94,11 @@ function recordHydrationFailure(error: unknown): void {
 const isWholePositive = (value: number | undefined): value is number =>
   value !== undefined && Number.isInteger(value) && value > 0;
 
+/**
+ * The size a restarted shell starts at, read while the terminal's xterm is
+ * still cached: what its attached pane fits to now, else the size a usable fit
+ * last gave the xterm, else 80x24.
+ */
 function restartSize(terminalId: string): TerminalSize {
   const entry = peekInstance(terminalId);
   if (!entry) return DEFAULT_SIZE;
@@ -96,6 +107,7 @@ function restartSize(terminalId: string): TerminalSize {
     entry.container.parentElement,
   );
   if (fitted) return fitted;
+  // Read defensively: the fallback must not assume a live xterm.
   const last: Partial<TerminalSize> | undefined = entry.term;
   const cols = last?.cols;
   const rows = last?.rows;
@@ -104,8 +116,18 @@ function restartSize(terminalId: string): TerminalSize {
     : DEFAULT_SIZE;
 }
 
+/**
+ * Who began a start or restart. The host's registered actions reject to the
+ * host. The surface's own buttons and queued gestures have no awaiting caller,
+ * so their failures are shown or reported instead.
+ */
 type RecoveryOrigin = 'surface' | 'host';
 
+/**
+ * The origin of an attempt in flight. A host start that joins a surface-begun
+ * attempt takes it over, so its failure reaches the host once, through the
+ * rejection, rather than also through `onRecoveryError`.
+ */
 interface RecoveryAttemptOrigin {
   current: RecoveryOrigin;
 }
@@ -125,10 +147,31 @@ export interface TerminalPanelSurfaceProps {
   worktreeId: string;
   panelId: string;
   terminalId?: string;
+  /** Only the active terminal panel consumes worktree shortcut requests. */
   active?: boolean;
+  /**
+   * Why the host keeps the terminal from taking input now, shown over the
+   * pane with no Restart. The pane still reports its size while the shell
+   * is live (CAN-7779).
+   */
   readOnlyReason?: ReactNode;
 }
 
+/**
+ * One workspace terminal panel = one terminal session. Session switching,
+ * splits, profile selection, and add controls belong to the outer workspace
+ * panel system, so this surface renders only terminal content (or the single
+ * Start terminal empty-state action).
+ *
+ * Mount may hydrate worktree state, attach history, list sessions, and restore a
+ * shutdown session when the host permits it. Spawning requires Start or a queued
+ * user gesture. Cloud hosts set restoreOnReveal false to keep mount read-only;
+ * explicit Restart remains available.
+ *
+ * Start, queued gestures and the host's registered start share one spawn/bind
+ * path. A host with `ownsRecoveryUi` renders Start, Restart and their errors
+ * itself, so the surface then shows terminal output only.
+ */
 export const TerminalPanelSurface = memo(function TerminalPanelSurface({
   host,
   appName,
@@ -180,6 +223,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     };
     updateVisibility();
     ownerDocument.addEventListener('visibilitychange', updateVisibility);
+    // Pop-out and merge-back adopt mounted content without remounting it.
     const contentHost = root.closest(`[${PANEL_CONTENT_HOST_ATTRIBUTE}]`);
     const onAdopted = (): void => {
       if (root.ownerDocument === ownerDocument) return;
@@ -207,9 +251,17 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     );
   }, [projectId, refreshHistory, visible, worktreeId]);
 
+  // Recovery refreshes notices and tells the pane, which repaints only what
+  // its attach replies declared partial (CAN-8024); other output stays.
   const historyRevision = bucket?.historyRevision ?? 0;
+  // CAN-7051: a load that could not reach the terminal history's background
+  // service, and history held in memory because it could not be saved. Hosts
+  // that never report either (cloud terminals) show neither.
   const historyUnavailable =
     bucket?.historyUnavailable === true && session?.live === false;
+  // A bound terminal that load could not show yet. Its panel stays
+  // retryable until the terminal appears: the store keeps the partial load as
+  // hydrated, so nothing else loads it again.
   const sessionUnavailable =
     terminalId !== undefined &&
     session === undefined &&
@@ -225,6 +277,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     const strip = historyStripRef.current;
     if (!surface || !strip || !hasHistoryNotices) return undefined;
     const measure = (): void => {
+      // Reserve body space for both a viewport and an unbound panel's Start.
+      // A missing session's notice is its recovery UI and must stay visible.
       setShowHistoryStrip(
         sessionUnavailable ||
           surface.getBoundingClientRect().height >=
@@ -254,6 +308,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
   const [retryingHistory, setRetryingHistory] = useState(false);
   const [historyAttempts, setHistoryAttempts] = useState(0);
   useEffect(() => {
+    // A recovered load and the next outage may be batched into one render.
     setHistoryAttempts(0);
   }, [bucket?.historyUnavailable, historyRevision]);
   const retryHistory = useCallback(
@@ -264,6 +319,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
           .getState()
           .hydrateWorktree(projectId, worktreeId, { automatic });
       } catch {
+        // The notice stays; the next try may reach it.
       } finally {
         setRetryingHistory(false);
         const latestBucket = selectBucket(
@@ -279,6 +335,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     [projectId, worktreeId],
   );
 
+  // Retried on its own too, backing off to 30 seconds; never beside a try
+  // still in flight.
   useEffect(() => {
     if (
       !visible ||
@@ -316,6 +374,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     </>
   );
 
+  // Cleared when the panel closes or is replaced, so a start's hydration that
+  // rejects afterwards is a discarded load, not a failure.
   const panelMountedRef = useRef(true);
   useEffect(() => {
     panelMountedRef.current = true;
@@ -324,13 +384,19 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     };
   }, []);
 
+  // Automatic restore publishes success through the store, outside Restart.
   useEffect(() => {
     if (session?.live) setError(null);
   }, [session?.live]);
 
+  // A new terminal's pane does not exist yet, so measure the space it will
+  // fill: this surface's content area.
   const startSize = useCallback(async (): Promise<TerminalSize> => {
     const area = rootRef.current;
     if (!area) return DEFAULT_SIZE;
+    // This helper imports xterm to measure the configured font. Keep that
+    // browser-only dependency out of the panel registry's module graph until
+    // a terminal is actually started.
     const { measureTerminalDimensions } = await import('./terminal-dimensions');
     return measureTerminalDimensions(area) ?? DEFAULT_SIZE;
   }, []);
@@ -345,6 +411,9 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
           : ensureTerminalWorktreeHydrated(projectId, worktreeId);
         void preparation.catch((error: unknown) => {
           if (isCurrent()) recordHydrationFailure(error);
+          // Empty panels retry hydration before spawn. A persisted binding has no
+          // equivalent user action, so keep its loading state and retry after a
+          // short delay instead of leaving it permanently stranded.
           if (isCurrent() && terminalId) {
             retryTimer = window.setTimeout(() => {
               setHydrationRetry((attempt) => attempt + 1);
@@ -358,6 +427,9 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     [host, hydrationRetry, projectId, terminalId, worktreeId, worktreeKey],
   );
 
+  // Desktop keeps the surface's own message for every failure. A host that
+  // owns recovery UI hears only about attempts the surface began itself: its
+  // own registered calls already reject with the original error.
   const reportFailure = useCallback(
     (error: unknown, message: string, origin: RecoveryOrigin): void => {
       if (!host.ownsRecoveryUi)
@@ -367,6 +439,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     [host],
   );
 
+  // Rejects with the original error. Resolves once a new terminal is bound to
+  // this panel, or at once when the panel is already bound.
   const runSpawn = useCallback(
     async (
       terminalProfileId: TerminalShellProfileId | undefined,
@@ -388,6 +462,16 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
           },
         );
         if (!lifetime.isCurrent()) throw clientChangedError();
+        // A persisted terminal panel remains bound even while its session is
+        // unresolved. Reveal/empty-state paths must not replace that binding;
+        // only an explicit new-tab request may spawn beside it.
+        //
+        // Read the binding LIVE rather than from the captured `terminalId`
+        // prop: the hydration await above is exactly when a restored session
+        // binds this placeholder, and a stale read there spawns a duplicate
+        // PTY beside the one that just appeared. Reaching that race takes a
+        // reveal gesture landing mid-restore, which auto-start now makes
+        // routine.
         const bound = host.getBinding(worktreeKey, panelId) ?? terminalId;
         if (bound && !allowBoundTerminal) return;
         const { cols, rows } = await startSize();
@@ -401,6 +485,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
           ...(terminalProfileId ? { terminalProfileId } : {}),
         });
         if (!lifetime.isCurrent()) {
+          // The request may have created a PTY after its host was disposed.
+          // Clean up through that original transport, never the replacement.
           await lifetime.client.command('terminal.kill', {
             terminalId: created.id,
           });
@@ -424,6 +510,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
           });
           throw new Error('Unable to bind terminal panel');
         }
+        // Only a successfully bound terminal in this host may claim the caret.
+        // The pane observes intent revisions, including requests made after mount.
         requestTerminalFocus(
           created.id,
           rootRef.current?.ownerDocument ?? document,
@@ -450,6 +538,10 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     ],
   );
 
+  // The one spawn/bind path for Start, queued gestures and the host's start.
+  // A second request while one is in flight joins it rather than spawning
+  // again; only the attempt's originator shows or reports its failure. A host
+  // start that joins a surface-begun attempt becomes its originator.
   const startTerminal = useCallback(
     (
       terminalProfileId: TerminalShellProfileId | undefined,
@@ -476,6 +568,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     [runSpawn],
   );
 
+  // Rejects with the original error. Resolves once the terminal is live again.
   const runRestart = useCallback(
     async (target: string, origin: RecoveryOrigin): Promise<void> => {
       setRestarting(true);
@@ -483,6 +576,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
       let lifetime: TerminalClientLifetime | undefined;
       try {
         lifetime = requireTerminalClientLifetime();
+        // The shell draws its first prompt at this size, before any resize.
         const { cols, rows } = restartSize(target);
         const restored = await lifetime.client.command('terminal.restore', {
           terminalId: target,
@@ -495,8 +589,16 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
           });
           throw clientChangedError();
         }
+        // Recreate xterm so the first attach replays persisted scrollback plus
+        // the synthetic restart marker before live output resumes.
         disposeInstance(target);
         useTerminalStore.getState().markTerminalLive(restored);
+        // Restart is an explicit user gesture, so the restarted terminal is
+        // entitled to the caret (CAN-2309). The request must be recorded AFTER
+        // the remount below, not here: the pane is keyed on `paneRevision`, and
+        // `restore` reuses the same terminal id, so the outgoing pane's unmount
+        // cleanup (`clearTerminalFocusRequest(terminalId)`) would delete a
+        // request recorded now before the incoming pane could consume it.
         restartFocusPendingRef.current = true;
         setPaneRevision((value) => value + 1);
       } catch (error: unknown) {
@@ -510,6 +612,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     [reportFailure],
   );
 
+  // A restart of the same terminal while one is in flight joins it.
   const restartTerminal = useCallback(
     (origin: RecoveryOrigin): Promise<void> => {
       if (!terminalId)
@@ -530,6 +633,9 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     [runRestart, terminalId],
   );
 
+  // The surface's own gestures have no awaiting caller. Their attempt already
+  // showed or reported its failure, so the rejection stops here instead of
+  // escaping as an unhandled rejection.
   const startFromSurface = useCallback((): void => {
     void startTerminal(undefined, false, 'surface').catch(() => undefined);
   }, [startTerminal]);
@@ -554,6 +660,11 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     [host, panelId, restartFromHost],
   );
 
+  // Records the restart gesture once the replacement pane has mounted. Child
+  // effects run before parent effects, so the new pane's claim effect has
+  // already run by the time this fires — it re-evaluates because
+  // `requestTerminalFocus` bumps the intent revision the pane subscribes to,
+  // which is exactly the after-mount reveal case that counter exists for.
   useEffect(() => {
     if (!restartFocusPendingRef.current) return;
     if (!terminalId) return;
@@ -567,6 +678,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
   useEffect(() => {
     if (!active) return undefined;
     let running = false;
+    // Cleared when this effect is cleaned up (the tab closed), so a
+    // hydration that rejects afterwards is a discarded load, not a failure.
     let effectActive = true;
     const consume = (): void => {
       if (running) return;
@@ -574,6 +687,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
       try {
         lifetime = requireTerminalClientLifetime();
       } catch {
+        // A disposed host cannot consume a pending user gesture.
         return;
       }
       const request = consumePendingTerminalSpawn(
@@ -598,13 +712,30 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
           worktreeId,
         );
         const count = current ? Object.keys(current.sessions).length : 0;
+        // Read the binding LIVE for the same reason `runSpawn` does: the
+        // hydration await above is exactly when a restored session binds this
+        // placeholder. Branching on the captured `terminalId` there sent a
+        // just-bound panel down the spawn path, where the live check inside
+        // `runSpawn` correctly declines to create a duplicate PTY — and then
+        // nobody requested the caret for the terminal that had just appeared,
+        // so the reveal gesture landed without moving it.
         const bound = host.getBinding(worktreeKey, panelId) ?? terminalId;
         if (request.mode === 'ensure' && count > 0 && bound) {
+          // An explicit reveal is a user gesture. The pane consumes this
+          // once; a gesture left unhonored when the window blurs is
+          // discarded by the intent module (CAN-2309).
+          //
+          // Live-only by design: the pane's claim effect requires `live`, so
+          // revealing an EXITED terminal records a request that is dropped on
+          // the same commit and the caret stays where it is. That is the
+          // fail-closed side to be on — there is nothing to type into — and
+          // Restart above is the path that re-arms the claim.
           requestTerminalFocus(
             bound,
             rootRef.current?.ownerDocument ?? document,
           );
         } else {
+          // The attempt shows or reports its own failure; nothing awaits it.
           await startTerminal(
             undefined,
             request.mode === 'new-tab',
@@ -684,6 +815,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
                 getPathsForFiles={getPathsForFiles}
                 suppressNativeContextMenu={suppressNativeContextMenu}
                 onOpenLink={onOpenLink}
+                // Searchable even once exited: the scrollback stays readable.
                 findTitle={session.title?.trim() || 'Terminal'}
                 live={readOnlyReason === null && session.live}
                 reportResize={session.live}
@@ -692,6 +824,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
                   active &&
                   isTerminalRestorableSession(session)
                 }
+                // A host that owns recovery UI shows the one restart notice, so
+                // the pane draws no read-only bar or second Restart button.
                 readOnlyMessage={
                   readOnlyReason ??
                   (ownsRecoveryUi
@@ -706,11 +840,16 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
                     : undefined
                 }
                 onRestoreFailed={(error: unknown): void => {
+                  // Only a chosen shell that cannot start, or a restore the
+                  // background service refused, is worth a message; any other
+                  // lazy-restore failure keeps the read-only bar.
                   const reason = terminalFailureDisplay(error, null);
                   if (reason !== null && !ownsRecoveryUi) setError(reason);
                 }}
                 restarting={restarting}
                 historyRevision={historyRevision}
+                // Eligibility only — the pane claims the caret solely for a
+                // recorded user gesture, and releases it when this goes false.
                 focused={active}
                 onFocus={(): void => undefined}
               />
@@ -718,6 +857,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
                 <div className="pointer-events-none absolute inset-x-3 top-3 z-10">
                   <Banner
                     errorSource="terminal-panel-error"
+                    // The overlay passes clicks through; a refusal's banner
+                    // takes them for its Restart app action.
                     className={
                       typeof error === 'string' ? '' : 'pointer-events-auto'
                     }
@@ -734,6 +875,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
               className="flex min-h-0 flex-1 items-center justify-center text-xs fg-secondary"
               aria-live="polite"
             >
+              {/* One flex item, so a reason's text and name keep their spaces. */}
               <span>{readOnlyReason ?? 'Loading terminal…'}</span>
             </div>
           )

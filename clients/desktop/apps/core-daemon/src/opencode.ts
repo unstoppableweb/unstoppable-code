@@ -10,7 +10,6 @@ import {
   CORE_OPENCODE_QUERY_DEFINITIONS,
   CORE_OPENCODE_SETUP_TIMEOUT_MS,
   type CoreOpenCodeErrorCode,
-  type CoreOpenCodeModelEntry,
   type CoreOpenCodeModelsResult,
 } from '@canopy/protocol/canopy-core';
 import type { PreferencesData } from '@canopy/protocol/preferences';
@@ -21,17 +20,23 @@ import {
 import {
   probeOpenCodeModels,
   type OpenCodeModelsProbeResult,
-  readProviderConfig as readOpenCodeSettings,
 } from './opencode-runtime-probe';
-import {
-  openCodeSignInNames,
-  OPENCODE_KEYS_UNREAD_MESSAGE,
-  OPENCODE_KEYS_WITHHELD_MESSAGE,
-  OPENCODE_PROXY_SIGN_IN_WITHHELD_MESSAGE,
-  type DaemonOpenCodeSignInAsk,
-} from './opencode-sign-in';
 import type { WriteLatch } from './write-latch';
 
+/*
+ * CAN-9909 (RC-10 / CAN-3745): the daemon is the one writer of the
+ * `opencodeEnabled` preference, served as `core.opencode.*` through its own
+ * preferences document with client-level write admission (while the document
+ * is closed or in the host-only startup phase, writes are refused and nothing
+ * is admitted or written). `connect` admits and reserves a setup and writes
+ * `opencodeEnabled: false`; Electron main only then revokes its live runtimes
+ * and installs the pinned runtime; `models.list` verifies the pinned runtime
+ * and discovers connected models and accounts on the daemon; `enable` writes
+ * `opencodeEnabled: true` for that same admitted setup; `cancel` and
+ * `disconnect` end it.
+ */
+
+/** The document reads and saves the OpenCode module uses. */
 export interface DaemonOpenCodePreferences {
   read(): Promise<PreferencesData>;
   update(
@@ -41,59 +46,39 @@ export interface DaemonOpenCodePreferences {
 
 export interface DaemonOpenCodeOptions {
   readonly preferences: DaemonOpenCodePreferences;
+  /**
+   * Client-level write admission for preference saves: refuses writes during
+   * the closed and host-only startup phases while normal client saves are
+   * held.
+   */
   readonly writes?: Pick<WriteLatch, 'admit'>;
+  /** Canonical daemon data root containing `<data>/opencode-runtime`. */
   readonly dataRoot?: string;
+  /** Host operating system, forwarded from the daemon platform layer. */
   readonly os?: PlatformOperatingSystem;
+  /** Host CPU architecture (`process.arch`). */
   readonly arch?: string;
+  /** Daemon startup environment for OpenCode model discovery probes. */
   readonly environment?: Readonly<Record<string, string | undefined>>;
+  /** Build-profile egress policy for guarded child telemetry opt-outs. */
   readonly egressPolicy?: DaemonEgressPolicy;
-  readonly signIn?: DaemonOpenCodeSignInAsk;
+  /** Test seam overriding OpenCode runtime model/account discovery. */
   readonly probeModels?: (
     signal: AbortSignal,
-    environment: Readonly<Record<string, string | undefined>>,
   ) => Promise<OpenCodeModelsProbeResult>;
+  /** Tests only: the setup bound. */
   readonly setupTimeoutMs?: number;
+  /** Tests only: model cache TTL in milliseconds. */
   readonly modelsCacheTtlMs?: number;
-  readonly runEndLimitMs?: number;
-}
-
-export interface DaemonOpenCodeRun {
-  readonly generation: number;
-  readonly signal: AbortSignal;
-  readonly abandoned: AbortSignal;
-  close(): void;
-}
-
-export interface DaemonOpenCodeRuns {
-  open(signal: AbortSignal): Promise<DaemonOpenCodeRun>;
-  assertCurrent(generation: number): void;
-  model(
-    id: string,
-    signal: AbortSignal,
-    signedIn: boolean,
-    turnKeys?: Readonly<Record<string, string>>,
-  ): Promise<CoreOpenCodeModelEntry>;
-  modelWithoutKeys(
-    id: string,
-    signal: AbortSignal,
-    environment: Readonly<Record<string, string | undefined>>,
-    leavesOutProxySignIn: boolean,
-  ): Promise<CoreOpenCodeModelEntry>;
-  signIn(
-    signal: AbortSignal,
-    turn?: {
-      readonly rawModelId: string;
-      readonly settings: Readonly<Record<string, unknown>>;
-    },
-  ): Promise<Readonly<Record<string, string>> | undefined>;
 }
 
 export interface DaemonOpenCode {
   readonly module: RuntimeModule;
-  readonly runs: DaemonOpenCodeRuns;
+  /** Ends a running setup; the daemon's stop runs it. */
   shutdown(): Promise<void>;
 }
 
+/** A refusal with its wire code. */
 class OpenCodeRefusal extends Error {
   constructor(
     message: string,
@@ -133,39 +118,22 @@ function toOperationError(error: unknown): CanopyOperationError {
 interface Setup {
   readonly operationId: string;
   readonly controller: AbortController;
+  /** True only once `connect`'s disable save succeeded without cancellation. */
   admitted: boolean;
+  /** Settles when `connect`'s disable save settles; never rejects. */
   preparing: Promise<void>;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** The `enable` save in flight; cancel and the bound wait for it. */
   enabling?: Promise<void>;
 }
 
 const DEFAULT_MODELS_CACHE_TTL_MS = 60_000;
-export const OPENCODE_RUN_END_LIMIT_MS = 10_000;
 const MODELS_DISCOVERY_TIMEOUT_MS = 60_000;
 
-type ModelListKeys = 'any' | 'given' | 'without';
-
 interface ActiveDiscovery {
-  readonly asksKeys: boolean;
-  readonly turnNames?: string;
   readonly controller: AbortController;
   readonly promise: Promise<CoreOpenCodeModelsResult>;
   waiters: number;
-}
-
-function settledOrAborted(
-  work: Promise<unknown>,
-  signal: AbortSignal,
-): Promise<void> {
-  return new Promise((resolve) => {
-    const done = (): void => {
-      signal.removeEventListener('abort', done);
-      resolve();
-    };
-    signal.addEventListener('abort', done, { once: true });
-    if (signal.aborted) done();
-    void work.then(done, done);
-  });
 }
 
 function cloneModelsResult(
@@ -182,18 +150,13 @@ export function createDaemonOpenCode(
   const modelsCacheTtlMs =
     options.modelsCacheTtlMs ?? DEFAULT_MODELS_CACHE_TTL_MS;
   const egressPolicy = options.egressPolicy ?? createDaemonEgressPolicy();
+  /** At most one connect or disconnect at a time. */
   let setup: Setup | undefined;
   let disconnecting = false;
   let shuttingDown = false;
   let generation = 0;
   let cachedModels:
-    | {
-        generation: number;
-        expires: number;
-        signedIn: boolean;
-        turnNames?: string;
-        result: CoreOpenCodeModelsResult;
-      }
+    | { generation: number; expires: number; result: CoreOpenCodeModelsResult }
     | undefined;
   let activeDiscovery: ActiveDiscovery | undefined;
 
@@ -202,62 +165,18 @@ export function createDaemonOpenCode(
     cachedModels = undefined;
   };
 
-  const liveRuns = new Set<{
-    readonly controller: AbortController;
-    readonly abandoned: AbortController;
-    readonly closed: Promise<void>;
-  }>();
-
-  const endedInTime = (closing: readonly Promise<void>[]): Promise<void> =>
-    new Promise((resolve) => {
-      const limit = setTimeout(
-        resolve,
-        options.runEndLimitMs ?? OPENCODE_RUN_END_LIMIT_MS,
-      );
-      void Promise.all(closing).then(() => {
-        clearTimeout(limit);
-        resolve();
-      });
-    });
-
-  const endRunsAndDiscovery = async (): Promise<void> => {
+  const drainModelsDiscovery = async (): Promise<void> => {
     invalidateModels();
-    const runs = [...liveRuns];
-    for (const { controller } of runs) controller.abort();
     const current = activeDiscovery;
-    current?.controller.abort();
-    await Promise.all([
-      current?.promise.catch(() => undefined),
-      endedInTime(runs.map(({ closed }) => closed)),
-    ]);
-    for (const run of runs) if (liveRuns.delete(run)) run.abandoned.abort();
-  };
-
-  const askSignIn: DaemonOpenCodeRuns['signIn'] = async (
-    signal,
-    turn,
-  ): Promise<Readonly<Record<string, string>> | undefined> => {
-    if (!options.signIn) return {};
-    const settings =
-      turn?.settings ??
-      (await readOpenCodeSettings(
-        options.environment ?? {},
-        options.os ?? 'linux',
-      ).catch(() => ({})));
-    return options.signIn(
-      openCodeSignInNames(settings, turn?.rawModelId),
-      signal,
-    );
+    if (current === undefined) return;
+    current.controller.abort();
+    await current.promise.catch(() => undefined);
   };
 
   const runModelsProbe = async (
     signal: AbortSignal,
-    signIn: Readonly<Record<string, string>>,
-    own: Readonly<Record<string, string | undefined>> = options.environment ??
-      {},
   ): Promise<OpenCodeModelsProbeResult> => {
-    const environment = { ...signIn, ...own };
-    if (options.probeModels) return options.probeModels(signal, environment);
+    if (options.probeModels) return options.probeModels(signal);
     if (!options.dataRoot || !options.os) {
       throw new OpenCodeRefusal(
         'OpenCode model discovery is not configured on this daemon.',
@@ -268,7 +187,7 @@ export function createDaemonOpenCode(
       dataRoot: options.dataRoot,
       os: options.os,
       arch: options.arch ?? process.arch,
-      environment,
+      environment: options.environment ?? {},
       egressPolicy,
       signal,
     });
@@ -276,9 +195,7 @@ export function createDaemonOpenCode(
 
   const listModels = async (
     params: { readonly refresh?: boolean },
-    context: Pick<CanopyHandlerContext, 'signal'>,
-    keys: ModelListKeys = 'given',
-    turnKeys?: Readonly<Record<string, string>>,
+    context: CanopyHandlerContext,
   ): Promise<CoreOpenCodeModelsResult> => {
     if (shuttingDown) {
       throw new OpenCodeRefusal(
@@ -296,6 +213,8 @@ export function createDaemonOpenCode(
     if (setup !== undefined || disconnecting) {
       return { models: [] };
     }
+    // A withdrawn last waiter can leave session/delete and process teardown
+    // pending. Do not start a second native session against the same database.
     const retiring = activeDiscovery;
     if (retiring?.controller.signal.aborted) {
       await retiring.promise.catch(() => undefined);
@@ -321,24 +240,12 @@ export function createDaemonOpenCode(
     if (params.refresh === true && activeDiscovery === undefined) {
       cachedModels = undefined;
     }
-    const turnNames = turnKeys && JSON.stringify(Object.keys(turnKeys).sort());
     if (
       cachedModels !== undefined &&
-      cachedModels.turnNames === turnNames &&
       cachedModels.generation === generation &&
-      cachedModels.expires > Date.now() &&
-      (keys === 'any' || cachedModels.signedIn === (keys === 'given'))
+      cachedModels.expires > Date.now()
     ) {
       return cloneModelsResult(cachedModels.result);
-    }
-    const asksKeys = keys !== 'without';
-    if (
-      activeDiscovery !== undefined &&
-      (activeDiscovery.turnNames !== turnNames ||
-        (keys !== 'any' && activeDiscovery.asksKeys !== asksKeys))
-    ) {
-      await settledOrAborted(activeDiscovery.promise, context.signal);
-      return listModels(params, context, keys, turnKeys);
     }
     if (activeDiscovery === undefined) {
       const controller = new AbortController();
@@ -347,19 +254,9 @@ export function createDaemonOpenCode(
         controller.signal,
         AbortSignal.timeout(MODELS_DISCOVERY_TIMEOUT_MS),
       ]);
-      let signedIn = false;
-      const promise = (
-        turnKeys
-          ? Promise.resolve(turnKeys)
-          : asksKeys
-            ? askSignIn(signal)
-            : Promise.resolve(undefined)
-      )
-        .then((signIn) => {
-          signedIn = signIn !== undefined;
-          return runModelsProbe(signal, signIn ?? {});
-        })
+      const promise = runModelsProbe(signal)
         .catch(() => {
+          // ACP errors and native configuration diagnostics may include secrets.
           throw new OpenCodeRefusal(
             controller.signal.aborted
               ? 'OpenCode connection changed. Try again.'
@@ -387,17 +284,13 @@ export function createDaemonOpenCode(
             accounts: probeResult.accounts,
           };
           cachedModels = {
-            turnNames,
             generation: epoch,
             expires: Date.now() + modelsCacheTtlMs,
-            signedIn,
             result: cloneModelsResult(result),
           };
           return result;
         });
       const current: ActiveDiscovery = {
-        asksKeys,
-        turnNames,
         controller,
         promise,
         waiters: 0,
@@ -460,6 +353,12 @@ export function createDaemonOpenCode(
   const readEnabled = async (): Promise<boolean> =>
     (await options.preferences.read()).opencodeEnabled === true;
 
+  /**
+   * Saves `opencodeEnabled` from the latest value; `null` or an unchanged
+   * value patches nothing. Checks client-level write admission first and
+   * always runs through the document, so a closed or host-only document
+   * refuses before any setup is admitted even when nothing would change.
+   */
   const writeEnabled = async (
     update: (current: boolean) => boolean | null,
   ): Promise<void> => {
@@ -474,6 +373,7 @@ export function createDaemonOpenCode(
         );
       });
     } catch (error) {
+      // A held or failed save is the setup's failure, with its copy.
       throw new Error(
         error instanceof Error && error.message.length > 0
           ? error.message
@@ -508,6 +408,9 @@ export function createDaemonOpenCode(
       preparing: Promise.resolve(),
       timer: undefined,
     };
+    // The whole setup, main's install and discovery included, has the Settings
+    // bound. An `enable` save already in flight settles first, and a timeout
+    // during `writeEnabled` waits for it to settle before releasing the slot.
     current.timer = setTimeout(() => {
       if (current.enabling !== undefined) return;
       current.controller.abort();
@@ -519,7 +422,7 @@ export function createDaemonOpenCode(
     setup = current;
     const { signal } = controller;
     const prepare = async (): Promise<void> => {
-      await endRunsAndDiscovery();
+      await drainModelsDiscovery();
       signal.throwIfAborted();
       await writeEnabled(() => false);
       signal.throwIfAborted();
@@ -534,6 +437,7 @@ export function createDaemonOpenCode(
       await preparing;
       return { enabled: false };
     } catch (error) {
+      // Read before `end`, which aborts the setup's own signal.
       const cancelled = signal.aborted;
       end(current);
       if (cancelled)
@@ -560,6 +464,9 @@ export function createDaemonOpenCode(
       current.controller.signal.aborted
     )
       throw notCurrent();
+    // Claimed with no await before it: from here cancel and the bound wait
+    // for this enable, so a cancel never answers before an enablement it
+    // could not stop.
     const enabling = (async (): Promise<void> => {
       if (setup !== current) throw notCurrent();
       await writeEnabled(() => true);
@@ -582,11 +489,14 @@ export function createDaemonOpenCode(
     )
       return false;
     if (current.enabling !== undefined) {
+      // Too late: the enablement is already being saved.
       await current.enabling;
       return false;
     }
     clearTimeout(current.timer);
     current.controller.abort();
+    // Keep the slot reserved until any in-flight disable save settles so a
+    // retry cannot overlap it.
     await current.preparing;
     end(current);
     invalidateModels();
@@ -597,7 +507,7 @@ export function createDaemonOpenCode(
     refuseWhileRunning();
     disconnecting = true;
     try {
-      await endRunsAndDiscovery();
+      await drainModelsDiscovery();
       let wasEnabled = false;
       await writeEnabled((current) => {
         wasEnabled = current;
@@ -620,7 +530,7 @@ export function createDaemonOpenCode(
 
   const shutdown = async (): Promise<void> => {
     shuttingDown = true;
-    await endRunsAndDiscovery();
+    await drainModelsDiscovery();
     const current = setup;
     if (current === undefined) return;
     await current.enabling;
@@ -630,90 +540,6 @@ export function createDaemonOpenCode(
     end(current);
   };
 
-  const assertCurrent = (expected: number): void => {
-    if (generation !== expected)
-      throw new Error('OpenCode connection changed. Try again.');
-  };
-
-  const runs: DaemonOpenCodeRuns = {
-    async open(signal) {
-      signal.throwIfAborted();
-      const refuseUnlessReady = (): void => {
-        if (shuttingDown)
-          throw new Error('OpenCode connection service is stopping.');
-        if (setup !== undefined || disconnecting)
-          throw new Error('OpenCode setup is still in progress.');
-      };
-      refuseUnlessReady();
-      const opened = generation;
-      const enabled = await readEnabled();
-      signal.throwIfAborted();
-      refuseUnlessReady();
-      if (!enabled) throw new Error('Connect OpenCode in Settings.');
-      assertCurrent(opened);
-      const controller = new AbortController();
-      let close: () => void = () => undefined;
-      const run = {
-        controller,
-        abandoned: new AbortController(),
-        closed: new Promise<void>((resolve) => {
-          close = resolve;
-        }),
-      };
-      liveRuns.add(run);
-      return {
-        generation: opened,
-        signal: AbortSignal.any([signal, controller.signal]),
-        abandoned: run.abandoned.signal,
-        close: () => {
-          liveRuns.delete(run);
-          close();
-        },
-      };
-    },
-    assertCurrent,
-    async model(id, signal, signedIn, turnKeys) {
-      const find = async (
-        keys: ModelListKeys,
-      ): Promise<CoreOpenCodeModelEntry | undefined> =>
-        (await listModels({}, { signal }, keys, turnKeys)).models.find(
-          (model) => model.id === id,
-        );
-      const entry = signedIn
-        ? ((await find('any')) ??
-          (cachedModels?.signedIn === false ? await find('given') : undefined))
-        : await find('without');
-      if (!entry)
-        throw new Error(
-          signedIn
-            ? 'This OpenCode model is unavailable. Choose another model.'
-            : OPENCODE_KEYS_UNREAD_MESSAGE,
-        );
-      return entry;
-    },
-    async modelWithoutKeys(id, signal, environment, leavesOutProxySignIn) {
-      const { models } = await runModelsProbe(
-        AbortSignal.any([
-          signal,
-          AbortSignal.timeout(MODELS_DISCOVERY_TIMEOUT_MS),
-        ]),
-        {},
-        environment,
-      ).catch(() => {
-        signal.throwIfAborted();
-        throw new Error(
-          leavesOutProxySignIn
-            ? OPENCODE_PROXY_SIGN_IN_WITHHELD_MESSAGE
-            : 'OpenCode model discovery failed.',
-        );
-      });
-      const entry = models.find((model) => model.id === id);
-      if (!entry) throw new Error(OPENCODE_KEYS_WITHHELD_MESSAGE);
-      return entry;
-    },
-    signIn: askSignIn,
-  };
-
   const module = defineRuntimeModule({
     name: 'core.opencode',
     plane: 'core',
@@ -721,6 +547,7 @@ export function createDaemonOpenCode(
       {
         name: 'core.opencode',
         plane: 'core',
+        // A setup reservation never outlives the daemon's stop.
         stop: { 4: shutdown },
       },
     ],
@@ -753,5 +580,5 @@ export function createDaemonOpenCode(
     },
   });
 
-  return { module, runs, shutdown };
+  return { module, shutdown };
 }

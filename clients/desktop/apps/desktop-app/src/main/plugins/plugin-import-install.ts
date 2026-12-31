@@ -38,12 +38,17 @@ function fence({
   return item;
 }
 
+/** I1 and I4 share one fence and settlement. Only a personal IPC install
+ * can move to the listing. Imports never claim a window or device identity,
+ * and only a window's install refuses a pre-send outage (CAN-9913). */
 export async function installImportedPlugin(
   request: ImportRequest,
   inProcess: () => ReturnType<typeof service.installPlugin>,
   origin?: PluginWriteOrigin,
 ): ReturnType<typeof service.installPlugin> {
   const item = fence(request);
+  // Only main verifies a reviewed commit's reachability and reuses an offline
+  // pinned checkout. Never put that request on a wire that would omit the pin.
   if (request.revision !== undefined) return inProcess();
   const { marketplaceId, pluginName, sourceUrl, remote } = request;
   const outcome = await daemonPluginWriteRoute.installExternal(
@@ -68,6 +73,8 @@ export async function installImportedPlugin(
   return routed;
 }
 
+/** Backfill adds a provider to an existing built-in. Keep its provider
+ * outcomes, error recording and single end-of-batch inventory refresh. */
 export async function installImportedBuiltIn(
   request: InstallBuiltInPluginRequest,
   inProcess: () => ReturnType<typeof service.installBuiltInPlugin>,

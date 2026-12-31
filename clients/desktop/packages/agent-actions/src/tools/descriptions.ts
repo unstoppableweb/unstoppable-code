@@ -5,23 +5,37 @@ import type { AgentActionHostCapabilities } from '../surface/capabilities';
 import { agentActionCodexToolName } from '../tool-keys';
 import { offersCanonicalChatWatchers } from '../watchers/chat-watchers';
 
+/**
+ * The host capabilities the tool descriptions depend on. Without them the
+ * builders return the desktop wording, which every desktop surface keeps.
+ */
 export type AgentActionDescriptionCapabilities = Pick<
   AgentActionHostCapabilities,
   'hiddenInstructions' | 'watcherTargetScope'
 > &
   Partial<Pick<AgentActionHostCapabilities, 'watcherTriggers'>>;
 
+/**
+ * What SearchActions and DispatchAction are worded from: the host's
+ * capabilities and the catalog entries of the actions it dispatches, in
+ * advertised order.
+ */
 export interface AgentActionDescriptionOffer {
   capabilities: AgentActionDescriptionCapabilities;
   actions: readonly Pick<AgentActionCatalogEntry, 'type' | 'category'>[];
 }
 
+/** Whether watcher tools offer only chat-completion watchers in the current project. */
 export function workspaceChatWatchersOnly(
   capabilities: AgentActionDescriptionCapabilities | undefined,
 ): boolean {
   return capabilities?.watcherTargetScope === 'current_workspace';
 }
 
+/**
+ * Whether a host whose watchers reach the current project also offers
+ * pipeline-completion watchers, on the runs its chat started.
+ */
 export function workspacePipelineWatchers(
   capabilities: AgentActionDescriptionCapabilities | undefined,
 ): boolean {
@@ -32,6 +46,11 @@ export function workspacePipelineWatchers(
   );
 }
 
+/**
+ * Whether a host whose own chat watchers reach the current project also
+ * offers canonical project chat watchers, on chats and tasks in the
+ * projects it may read by canonical id.
+ */
 export function workspaceProjectWatchers(
   capabilities: AgentActionDescriptionCapabilities | undefined,
 ): boolean {
@@ -41,6 +60,7 @@ export function workspaceProjectWatchers(
   );
 }
 
+/** Whether a host's watcher tools also schedule wakeups (ScheduleWakeup). */
 export function offersScheduledWakeups(
   capabilities: AgentActionDescriptionCapabilities | undefined,
 ): boolean {
@@ -53,6 +73,11 @@ function visibleFollowUps(
   return capabilities?.hiddenInstructions === false;
 }
 
+/**
+ * The actions of a host whose reach is the current workspace, which the
+ * action tools name instead of the desktop categories. Null keeps the
+ * desktop wording.
+ */
 export function workspaceScopedActions(
   offer: AgentActionDescriptionOffer | undefined,
 ): AgentActionDescriptionOffer['actions'] | null {
@@ -61,12 +86,14 @@ export function workspaceScopedActions(
     : null;
 }
 
+/** The distinct categories of `actions`, in order of first appearance. */
 export function agentActionCategories(
   actions: AgentActionDescriptionOffer['actions'],
 ): string[] {
   return Array.from(new Set(actions.map((action) => action.category)));
 }
 
+/** `a`, `a and b`, or `a, b, and c`, with `or` in place of `and` on request. */
 export function listInProse(
   items: readonly string[],
   conjunction: 'and' | 'or' = 'and',
@@ -182,6 +209,14 @@ export function startForkedAgentDescription(
     : START_FORKED_AGENT_DESCRIPTION;
 }
 
+/**
+ * Standing guidance for an agent whose host delivers instructions separately
+ * from the tool descriptions, such as a cloud chat's session instructions.
+ * With `managedDelegation`, the chat may have the delegation tools, and the
+ * guidance adds their completion workflow for when it does: a bundle is
+ * built before its chat's conversation protocol is known, and only protocol
+ * 2 chats get the tools.
+ */
 export function agentActionInstructions(
   brand: AgentActionBrand,
   options: { readonly managedDelegation?: boolean } = {},
@@ -192,6 +227,11 @@ export function agentActionInstructions(
     : `${base} Start other chats only when the user asks for parallel or delegated work.`;
 }
 
+/**
+ * Standing guidance for a managed delegate's agent actions, in place of its
+ * parent's: it may run only what its grant allows, and asks its parent for
+ * direction with RequestSteering.
+ */
 export function delegateAgentActionInstructions(
   brand: AgentActionBrand,
 ): string {

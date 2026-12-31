@@ -1,3 +1,4 @@
+// Lazy subpath only. Never export Office from the root ui-rich barrel.
 export { DocxPreview, type DocxPreviewProps } from './DocxPreview';
 export { XlsxPreview, type XlsxPreviewProps } from './XlsxPreview';
 export { PptxPreview, type PptxPreviewProps } from './PptxPreview';

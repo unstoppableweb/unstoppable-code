@@ -46,6 +46,37 @@ import {
   type LocalProject,
 } from './local-project';
 
+/*
+ * One cloud binding per local workspace (CAN-5190, contract sections 21.4 to
+ * 21.6). The binding keeps each workspace's `cloudBinding` in step with its
+ * cloud project:
+ *
+ * - an organization workspace's `owner` is mirrored into it, with no network
+ *   call and no change to any organization code path;
+ * - a single-repository Personal workspace binds without asking (D7): to the
+ *   project it matches, or to a new one created with its `personalCatalogId`
+ *   as the creation key;
+ * - a multi-repository or remote-less workspace binds only when the user
+ *   links it from the Link to cloud project dialog;
+ * - a bound workspace follows its project's lifecycle events (a merge moves
+ *   the binding, a detach or delete stops it from binding again on its own)
+ *   and publishes its repository list (D10) and this device's selection (D9);
+ * - every request reaches the Cloud only through the consent fence
+ *   (cloud-project-fence.ts), which checks before each one that the account
+ *   is still signed in and that the Personal project list is still shared;
+ *   the engine never holds the raw client.
+ *
+ * No Electron imports: the host injects the client, the stores and the clock,
+ * so the same code can move with the sync engine when the daemon owns
+ * workspace manifests (D15).
+ */
+
+/**
+ * The organization project a Personal project moved into, while its checkout
+ * is there. The binding follows that project's feed from `eventCursor` until
+ * `moved_to_personal` brings the checkout back; `failures` and `retryAt`
+ * space out reads the feed keeps refusing.
+ */
 export interface BindingMove {
   projectId: string;
   eventCursor?: string;
@@ -53,11 +84,20 @@ export interface BindingMove {
   retryAt?: string;
 }
 
+/** The binding fields this build adds to the stored record (kept loose). */
 interface BindingProgress {
+  /** The opaque feed position after the last lifecycle event applied. */
   eventCursor?: string;
+  /** Set when this device's binding was detached or its project deleted. */
   detachedAt?: string;
+  /** The cloud project's name, for the Link dialog. */
   name?: string;
+  /** Set while the project is in an organization (D20). */
   movedTo?: BindingMove;
+  /**
+   * On an organization binding: the Personal binding it replaced, restored
+   * when the workspace is Personal again (D20).
+   */
   personal?: StoredBinding;
 }
 
@@ -68,7 +108,12 @@ export interface BindingWorkspace {
   owner: WorkspaceOwnerBinding | undefined;
   temporary: boolean;
   binding: StoredBinding | undefined;
+  /** Null for a workspace identity does not cover (Cowork). */
   local: LocalProject | null;
+  /**
+   * `suppressedRepoIds`: `canopy.json` repo ids, or cloud manifest repository
+   * ids, this device does not clone.
+   */
   suppressedSourceKeys: readonly string[];
 }
 
@@ -76,6 +121,10 @@ export type BindingAccount =
   | (CloudProjectSessionAccount & { ok: true; sharing: boolean })
   | { ok: false; reason: 'signed-out' | 'not-supported' };
 
+/**
+ * The account an operation runs for, from its start to its last write, and
+ * the fenced client that sends every request under that account's credential.
+ */
 interface Session {
   accountId: string;
   cloud: FencedCloudProjectClient;
@@ -84,40 +133,57 @@ interface Session {
 export interface CloudProjectBindingFailure {
   status?: number;
   code?: string;
+  /** The cause the error body names beside its code, e.g. a claim conflict's. */
   reason?: string;
   transient: boolean;
 }
 
 export interface CloudProjectBindingDeps extends CloudProjectConsent {
+  /** The raw routes: the engine reaches them only through the consent fence. */
   client: CloudProjectClient;
   account(): Promise<BindingAccount>;
   device(): Promise<{ deviceId: string; installationGeneration: number }>;
   workspaceIds(): Promise<readonly string[]>;
+  /** Null when unreadable; rejects when Git or `canopy.json` cannot be read. */
   readWorkspace(workspaceId: string): Promise<BindingWorkspace | null>;
+  /** The workspace's `personalCatalogId`, allocated when it has none. */
   creationKey(workspaceId: string): Promise<string | undefined>;
   writeBinding(
     workspaceId: string,
     compare: WorkspaceCloudBindingCompare,
   ): Promise<WorkspaceOwnershipRecordStatus>;
+  /** The opaque id this workspace claims under (the Personal catalog's). */
   localWorkspaceId(workspaceId: string): string | null;
   failure(error: unknown): CloudProjectBindingFailure;
   now(): Date;
   randomKey(): string;
+  /** Records a failure the next pass retries. */
   warn(message: string, context: Record<string, unknown>): void;
 }
 
+/** Redirects and creates one bind may follow before it gives up. */
 const BIND_HOPS_MAX = 4;
+/** The first wait after a moved project's feed refuses a read, doubled after each refusal. */
 const MOVE_BACKOFF_MS = 5 * 60_000;
 const MOVE_BACKOFF_MAX_MS = 24 * 60 * 60_000;
 
+/** How a bind reached its project, which decides what a lost claim does. */
 type BindOrigin =
+  /** The user chose it: never swapped for another project. */
   | { kind: 'chosen' }
+  /** Matched, or reached through a redirect or a merge. */
   | { kind: 'found' }
+  /** Answered by a create with this key. */
   | { kind: 'created'; creationKey: string };
 
 const CHOSEN: BindOrigin = { kind: 'chosen' };
 const FOUND: BindOrigin = { kind: 'found' };
 
+/**
+ * The creation key of the project that replaces `lostProjectId`, one this
+ * workspace can no longer bind (empty when it never had a binding): derived,
+ * so a bind interrupted after its create finds the same project again.
+ */
 function freshCreationKey(creationKey: string, lostProjectId: string): string {
   const hex = createHash('sha256')
     .update(`cloud-project-rebind:${creationKey}:${lostProjectId}`)
@@ -136,6 +202,14 @@ export function isConflict(failure: CloudProjectBindingFailure): boolean {
   return failure.status === 409 && failure.code === 'conflict';
 }
 
+/**
+ * Why a claim answered `409 conflict`, from the reason its body names
+ * (CAN-5189): the account is at its active setup limit, another checkout of
+ * this installation holds the project, or the key's claim was released.
+ * Any other conflict, a reason this build does not know or none, is
+ * `unknown`, which creates nothing and tries no new key. Null when the
+ * failure is not a claim conflict.
+ */
 type ClaimConflict = 'limit' | 'held' | 'released' | 'unknown';
 
 function claimConflict(
@@ -160,19 +234,26 @@ export function isProjectRedirected(
   return failure.status === 409 && failure.code === 'project_redirected';
 }
 
+/** The project this creation key made was archived or deleted. */
 function isNotRestorable(failure: CloudProjectBindingFailure): boolean {
   return failure.status === 409 && failure.code === 'not_restorable';
 }
 
+/**
+ * The project is gone. A route outside the identity rollout also answers
+ * 404, with no code, and says nothing about the project.
+ */
 export function isProjectGone(failure: CloudProjectBindingFailure): boolean {
   return failure.status === 404 && failure.code === 'not_found';
 }
 
+/** Where a redirected project leads: a merged duplicate's survivor, or the organization it moved into. */
 export interface ProjectRedirect {
   kind: 'merged' | 'moved';
   projectId: string;
 }
 
+/** The redirect of `projectId` once `event` is applied, in feed order. */
 export function redirectAfter(
   event: CloudProjectLifecycleEvent,
   projectId: string,
@@ -188,22 +269,29 @@ export function redirectAfter(
   return current;
 }
 
+/** A bound claim's fate in its project's feed: a detach or delete ends it, until then the redirect. */
 interface ClaimFate {
   redirect: ProjectRedirect | null;
   detachedAt: string | null;
 }
 
+/** A read of a feed from a stored position: where it stopped, and whether nothing is left to read. */
 interface FeedRead {
   cursor: string | null;
+  /** The read reached the feed's end, or the caller stopped it. */
   complete: boolean;
 }
 
+/** A bound project's new events applied to its binding. */
 interface BoundRead {
   binding: StoredBinding;
+  /** The read reached the feed's end, or a merge or move stopped it. */
   complete: boolean;
+  /** A merge or move the binding leaves for, which ended the read. */
   leave: ProjectRedirect | null;
 }
 
+/** A stored feed position the server can be sent; anything else reads from the start. */
 function feedPosition(cursor: string | undefined): string | null {
   return cursor !== undefined &&
     CloudProjectEventCursorSchema.safeParse(cursor).success
@@ -229,7 +317,9 @@ export class CloudProjectBindingEngine {
   private readonly busy = new Set<string>();
   private readonly deps: Omit<CloudProjectBindingDeps, 'client'>;
   private readonly consent: CloudProjectFence;
+  /** Each project's redirect, and so its feed's end, read on from pass to pass. */
   private readonly redirects = new FeedFolds<ProjectRedirect | null>(null);
+  /** Each bound claim's fate, read on from pass to pass. */
   private readonly claimFates = new FeedFolds<ClaimFate>({
     redirect: null,
     detachedAt: null,
@@ -240,23 +330,28 @@ export class CloudProjectBindingEngine {
     this.consent = createCloudProjectFence(client, deps);
   }
 
+  /** The session an operation runs: every request through the fence. */
   private open(account: CloudProjectSessionAccount): Session {
     return { accountId: account.accountId, cloud: this.consent.open(account) };
   }
 
+  /** A failure as the binding reads it; a fence stop is never transient. */
   private failure(error: unknown): CloudProjectBindingFailure {
     return error instanceof BindingStop
       ? { transient: false }
       : this.deps.failure(error);
   }
 
+  /** Reconciles every workspace; one workspace's failure never stops the rest. */
   async reconcileAll(): Promise<void> {
     const account = await this.deps.account();
     if (!account.ok) return;
     for (const workspaceId of await this.deps.workspaceIds()) {
       try {
         await this.reconcile(workspaceId);
-      } catch {}
+      } catch {
+        // The next pass retries; a binding is never half-written.
+      }
     }
   }
 
@@ -312,6 +407,15 @@ export class CloudProjectBindingEngine {
       await this.bindAutomatically(workspace, local, session);
   }
 
+  /**
+   * The workspace is Personal again, as after this device moved it back from
+   * its organization or undid a conversion, while its record is still the
+   * organization binding (D20). The record becomes the Personal binding the
+   * organization binding replaced, or none when it replaced none, so nothing
+   * of the organization stays behind. The caller then treats a live Personal
+   * binding as one whose project moved, so its project answering again
+   * claims it again.
+   */
   private async leaveOrganization(
     workspace: BindingWorkspace,
     organization: StoredBinding,
@@ -331,6 +435,7 @@ export class CloudProjectBindingEngine {
     return restored;
   }
 
+  /** D7: the project the workspace matches, or a new one of its own. */
   private async bindAutomatically(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -343,15 +448,20 @@ export class CloudProjectBindingEngine {
         await this.bindTo(workspace, local, session, match.projectId, FOUND);
         return;
       } catch (error) {
-        if (!(
-          error instanceof BindingStop && error.code === 'project-unavailable'
-        ))
+        // A project this workspace cannot take, such as a multi-repository
+        // one, leaves it to a project of its own.
+        if (
+          !(
+            error instanceof BindingStop && error.code === 'project-unavailable'
+          )
+        )
           throw error;
       }
     }
     await this.createAndBind(workspace, local, session, false);
   }
 
+  /** The project a local workspace matches, as the checkout it is. */
   private async match(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -364,6 +474,7 @@ export class CloudProjectBindingEngine {
     });
   }
 
+  /** This device's checkout of a workspace, as its claim names it. */
   private async checkoutOf(
     workspaceId: string,
   ): Promise<CloudProjectCheckout | null> {
@@ -381,6 +492,7 @@ export class CloudProjectBindingEngine {
     return checkout;
   }
 
+  /** The options the Link to cloud project dialog shows. */
   async findLink(workspaceId: string): Promise<CloudProjectLinkOptions> {
     const account = await this.deps.account();
     if (!account.ok) return { status: 'unavailable', reason: account.reason };
@@ -399,6 +511,7 @@ export class CloudProjectBindingEngine {
     const session = this.open(account);
     const local = workspace.local;
     try {
+      // A moved binding offers the projects to link: a manual link wins.
       if (
         binding !== undefined &&
         binding.detachedAt === undefined &&
@@ -408,6 +521,9 @@ export class CloudProjectBindingEngine {
         if (linked !== null) return linked;
       }
       const match = await this.match(workspace, local, session);
+      // Only a project of the workspace's own topology can take it: the
+      // server keeps a project's topology, and a single-repository list
+      // would replace a multi-repository project's.
       const fitting = async (
         projectId: string,
       ): Promise<CloudProjectManifest | null> => {
@@ -470,6 +586,14 @@ export class CloudProjectBindingEngine {
     }
   }
 
+  /**
+   * A live binding's project, as the dialog shows it linked. Null when the
+   * dialog offers projects to link instead: the project redirects, or it no
+   * longer has the workspace's topology (a workspace converted between one
+   * repository and several), so the binding publishes nothing to it and only
+   * a link to a project that fits recovers it. A project that cannot be read
+   * right now shows by the name the binding recorded.
+   */
   private async linkedProject(
     local: LocalProject,
     binding: StoredBinding,
@@ -493,6 +617,7 @@ export class CloudProjectBindingEngine {
       : null;
   }
 
+  /** Links a workspace to the project the user chose, or to a new one. */
   async link(
     request: CloudProjectLinkRequest,
   ): Promise<CloudProjectLinkResult> {
@@ -529,6 +654,7 @@ export class CloudProjectBindingEngine {
       if (failure.transient) return { ok: false, code: 'offline' };
       if (isProjectGone(failure) || isProjectRedirected(failure))
         return { ok: false, code: 'project-unavailable' };
+      // A codeless 404 is a route outside the identity rollout.
       if (failure.status === 404 && failure.code === undefined)
         return { ok: false, code: 'unavailable' };
       return { ok: false, code: 'link-failed' };
@@ -537,6 +663,11 @@ export class CloudProjectBindingEngine {
     }
   }
 
+  /**
+   * Refuses a `cloudBinding` write once another account is signed in or,
+   * unless it only mirrors an organization, once the Personal project list
+   * is no longer shared: the check every request makes, read again each time.
+   */
   private async fence(session: Session, personal = true): Promise<void> {
     await this.consent.require(session.accountId, { sharing: personal });
   }
@@ -549,6 +680,8 @@ export class CloudProjectBindingEngine {
     const owner = workspace.owner;
     if (owner?.type !== 'organization') return;
     const existing = workspace.binding;
+    // The Personal binding this one replaces comes back with the workspace
+    // when it is Personal again (D20).
     const personal =
       existing?.ownerType === 'user' ? existing : existing?.personal;
     const next: StoredBinding = {
@@ -578,6 +711,17 @@ export class CloudProjectBindingEngine {
     );
   }
 
+  /**
+   * Creates the workspace's project under its creation key and binds it. A
+   * key whose project was archived or deleted answers `not_restorable`; when
+   * the user asked for a new project (`replace`), the next key is derived
+   * from that key and the project the workspace was bound to, so a link
+   * interrupted after its create finds the same project again. A bind of its
+   * own never replaces a project the user deleted. A key whose project has
+   * the other topology, as after the workspace was converted between one
+   * repository and several, leads to a key derived from it and that project
+   * the same way: a project keeps its topology.
+   */
   private async createAndBind(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -617,6 +761,7 @@ export class CloudProjectBindingEngine {
     }
   }
 
+  /** The workspace's `personalCatalogId`, its first creation key. */
   private async catalogKey(workspace: BindingWorkspace): Promise<string> {
     const creationKey = await this.deps.creationKey(workspace.workspaceId);
     if (creationKey === undefined)
@@ -624,6 +769,13 @@ export class CloudProjectBindingEngine {
     return creationKey;
   }
 
+  /**
+   * Creates the project, or finds again the one this key made, as this
+   * checkout: without the checkout the server never merges the project into
+   * a duplicate another computer uses. A key whose project moved into an
+   * organization answers `project_redirected` until the checkout moves back,
+   * which ends the bind: nothing is claimed or created meanwhile.
+   */
   private async create(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -642,6 +794,12 @@ export class CloudProjectBindingEngine {
     });
   }
 
+  /**
+   * Claims this device's instance of a project whose topology fits,
+   * publishes the repository list, completes the claim and only then records
+   * the binding, so a list the server refuses never leaves a link behind and
+   * a recorded one is a link made.
+   */
   private async bindTo(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -664,6 +822,8 @@ export class CloudProjectBindingEngine {
     }
     if (!fitsTopology(local, manifest))
       throw new BindingStop('project-unavailable');
+    // Bound to the project it names, so a redirect's target never replays
+    // the key of the project it replaced.
     const stableKey = createHash('sha256')
       .update(
         `cloud-project-bind:${accountId}:${checkout.deviceId}:${checkout.installationGeneration}:${projectId}:${checkout.localWorkspaceId}`,
@@ -687,6 +847,7 @@ export class CloudProjectBindingEngine {
       const conflict = claimConflict(this.failure(error));
       if (conflict === null) return follow(error);
       if (conflict !== 'released') return refused(error, conflict);
+      // A replayed key whose claim was released starts a fresh claim.
       try {
         claim = await claimWith(this.deps.randomKey());
       } catch (again) {
@@ -701,6 +862,9 @@ export class CloudProjectBindingEngine {
     try {
       published = await this.publishListOnBind(local, manifest, session);
     } catch (error) {
+      // A list the server refused releases the claim. After a fence stop the
+      // fenced detach sends nothing: the claim lapses with its lease, and
+      // this checkout's next bind with consent claims it again.
       if (claim.state === 'CLAIMED')
         await session.cloud
           .detach(claim.instanceId, claim)
@@ -709,6 +873,9 @@ export class CloudProjectBindingEngine {
     }
     if (claim.state === 'CLAIMED')
       await session.cloud.complete(claim.instanceId, claim);
+    // The binding follows the feed from the claim on. A server that predates
+    // the claim's cursor gets the feed's end instead, so the new binding
+    // never replays history such as the detach a reclaim follows.
     const eventCursor =
       claim.eventsCursor ?? (await this.currentCursor(session, projectId));
     const binding: StoredBinding = {
@@ -737,6 +904,12 @@ export class CloudProjectBindingEngine {
     return this.catchUp(workspace, local, binding, session);
   }
 
+  /**
+   * A bind has succeeded once its binding is recorded. Its first sync is
+   * catch-up like any pass's: a failure there, a fence stop included, leaves
+   * the record for the next pass, which retries. Answers the project the
+   * record ends on.
+   */
   private async catchUp(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -758,6 +931,12 @@ export class CloudProjectBindingEngine {
     }
   }
 
+  /**
+   * Binds to the project a `409 project_redirected` leads to: a merged
+   * duplicate's survivor. A project that moved into an organization is
+   * unavailable to a Personal bind, which never claims an organization
+   * project.
+   */
   private async followRedirect(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -771,6 +950,7 @@ export class CloudProjectBindingEngine {
       session,
       projectId,
     );
+    // The feed is longer than one read: the next pass or link reads on.
     if (!complete) throw new BindingStop('link-failed');
     if (redirect?.kind !== 'merged' || redirect.projectId === projectId)
       throw new BindingStop('project-unavailable');
@@ -784,6 +964,14 @@ export class CloudProjectBindingEngine {
     );
   }
 
+  /**
+   * After another checkout of this installation claimed `lostProjectId`
+   * first, creates again with the same key and checkout: a merged project
+   * comes back on its own. When the answer is that same project, it is this
+   * checkout's own, claimed by the other checkout after this one let it go.
+   * It is never taken back, which would detach the other checkout: a new
+   * project is created under a fresh creation key instead.
+   */
   private async recreate(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -817,6 +1005,11 @@ export class CloudProjectBindingEngine {
     );
   }
 
+  /**
+   * D10 as a bind starts: the list this device owns, published before the
+   * binding is recorded. A write the manifest moved past (`409 conflict`) is
+   * tried once more on the manifest it lost to; any other refusal is final.
+   */
   private async publishListOnBind(
     local: LocalProject,
     manifest: CloudProjectManifest,
@@ -834,6 +1027,11 @@ export class CloudProjectBindingEngine {
     return this.writeList(local, current, session);
   }
 
+  /**
+   * The only manifest write a binding makes: the list `listToPublish`
+   * allows, when it allows one (D10 and the topology rule). Answers the
+   * manifest.
+   */
   private async writeList(
     local: LocalProject,
     manifest: CloudProjectManifest,
@@ -850,6 +1048,15 @@ export class CloudProjectBindingEngine {
     });
   }
 
+  /**
+   * Pages a project's feed after `after` (null: from its first event), at
+   * most `EVENT_PAGES_MAX` pages, handing each event to `apply` until it
+   * answers `'stop'`. Answers the last `nextCursor`, which the caller stores
+   * so its next read goes on from there, and whether the read reached the
+   * feed's end. A position the server rejects (`invalid_cursor`: one from
+   * another project, or ahead of the feed) restarts from the first event;
+   * event IDs keep the restart from applying an event twice.
+   */
   private async readFeed(
     session: Session,
     projectId: string,
@@ -885,6 +1092,10 @@ export class CloudProjectBindingEngine {
     return failure.status === 400 && failure.code === 'invalid_cursor';
   }
 
+  /**
+   * A project's feed folded from its first event under `key`, read on from
+   * where the last fold of that key stopped (cloud-project-feed.ts).
+   */
   private foldFeed<State>(
     folds: FeedFolds<State>,
     session: Session,
@@ -899,6 +1110,11 @@ export class CloudProjectBindingEngine {
     });
   }
 
+  /**
+   * The feed position after the project's latest lifecycle event, or, for a
+   * feed longer than one read, the furthest this device has read; the next
+   * call reads on from there.
+   */
   private async currentCursor(
     session: Session,
     projectId: string,
@@ -906,6 +1122,7 @@ export class CloudProjectBindingEngine {
     return (await this.redirectOf(session, projectId)).cursor;
   }
 
+  /** Where a redirected project leads, from its whole feed. */
   private redirectOf(
     session: Session,
     projectId: string,
@@ -919,6 +1136,11 @@ export class CloudProjectBindingEngine {
     );
   }
 
+  /**
+   * Where a bound project that answers `project_redirected` leads, from its
+   * whole feed in order. A detach of this binding's claim, or the project's
+   * deletion, ends the binding there: a redirect after it is passed over.
+   */
   private boundRedirect(
     session: Session,
     binding: StoredBinding,
@@ -943,6 +1165,13 @@ export class CloudProjectBindingEngine {
     );
   }
 
+  /**
+   * Applies a bound project's new lifecycle events, then publishes the
+   * repository list and this device's selection while it is still bound.
+   * Answers the project the binding ends on. The events read are recorded
+   * even when publishing fails, so a binding whose publish keeps failing,
+   * such as one whose project redirects, still reads on through its feed.
+   */
   private async followBound(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -1005,6 +1234,16 @@ export class CloudProjectBindingEngine {
     return binding.projectId;
   }
 
+  /**
+   * A bound project's routes failed. A redirect is not a project gone: a
+   * project that moved into an organization answers it until its checkout
+   * moves back, also through a Personal catalog removal and restore. While
+   * the bound feed has more to read (`feedEnd` false) it finds the redirect
+   * on a later pass; otherwise the project's whole feed tells, read on from
+   * pass to pass. After a Personal catalog removal the identity routes answer
+   * 404 with no lifecycle event: the binding stops as after a delete, rather
+   * than retrying a project that is gone on every pass.
+   */
   private async boundFailed(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -1046,6 +1285,7 @@ export class CloudProjectBindingEngine {
     return binding.projectId;
   }
 
+  /** Replaces `binding` with its detached record, if it is still the one stored. */
   private async writeDetached(
     workspace: BindingWorkspace,
     binding: StoredBinding,
@@ -1061,6 +1301,7 @@ export class CloudProjectBindingEngine {
     );
   }
 
+  /** Records `next` over `binding` when a pass changed it. */
   private async writeFollowed(
     workspace: BindingWorkspace,
     binding: StoredBinding,
@@ -1077,6 +1318,13 @@ export class CloudProjectBindingEngine {
     );
   }
 
+  /**
+   * Reads the bound project's new events in feed order into the binding as
+   * it stands after each one. A detach or delete is final: a later merge or
+   * move in the same read is passed over, so the binding never rebinds on
+   * its own once detached. A merge or move ends the read: the binding leaves
+   * for that project.
+   */
   private async readBound(
     session: Session,
     binding: StoredBinding,
@@ -1134,6 +1382,8 @@ export class CloudProjectBindingEngine {
           ? { kind: 'moved', projectId: event.toProjectId }
           : { kind: 'none' };
       case 'instance_detached':
+        // A detach ends one claim; the same instance claimed again carries a
+        // higher generation.
         return event.instanceId === binding.instanceId &&
           event.fencingGeneration === binding.bindingGeneration
           ? { kind: 'detach' }
@@ -1154,6 +1404,14 @@ export class CloudProjectBindingEngine {
     }
   }
 
+  /**
+   * The bound project moved into the organization project `orgProjectId`
+   * (D20). The binding is kept, not detached: it publishes nothing, never
+   * claims the organization project, and follows that project's feed for its
+   * checkout's way back. That feed's end is read before the project itself,
+   * so a return landing in between shows either in the project answering
+   * again or in the feed after that position.
+   */
   private async startMove(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -1175,6 +1433,14 @@ export class CloudProjectBindingEngine {
     return binding.projectId;
   }
 
+  /**
+   * Follows a moved binding's organization project, on the pass's own
+   * cadence (D20). A `moved_to_personal` back to this binding's project,
+   * confirmed by the project answering again, claims it again; one naming
+   * another Personal project is not this checkout's and is passed over. A
+   * feed that refuses the read (403, 404 or 409) is read again after a
+   * doubling wait.
+   */
   private async followMoved(
     workspace: BindingWorkspace,
     local: LocalProject,
@@ -1222,6 +1488,7 @@ export class CloudProjectBindingEngine {
     return binding.projectId;
   }
 
+  /** Whether the project answers again rather than redirecting. */
   private async projectAnswers(
     session: Session,
     projectId: string,
@@ -1235,6 +1502,7 @@ export class CloudProjectBindingEngine {
     }
   }
 
+  /** A moved project's feed refusing this account, not a failure to retry at once. */
   private refusesMoveRead(error: unknown): boolean {
     const { status, transient } = this.failure(error);
     return !transient && (status === 403 || status === 404 || status === 409);
@@ -1269,6 +1537,15 @@ export class CloudProjectBindingEngine {
     );
   }
 
+  /**
+   * D10 and D9: publishes the local repository list when this device owns
+   * it (`canopy.json` at the root, or local repositories the cloud manifest
+   * lacks), then this device's selection. A conflicting write waits for the
+   * next pass. A project that no longer has the workspace's topology gets
+   * nothing, and the binding stays as it was: the server never changes a
+   * project's topology, so it publishes again only once linked to a project
+   * that fits (the Link dialog offers them) or converted back.
+   */
   private async publish(
     local: LocalProject,
     suppressedSourceKeys: readonly string[],
@@ -1315,6 +1592,10 @@ export class CloudProjectBindingEngine {
     const selected = manifest.repositories
       .filter((repository) => localKeys.has(repository.fingerprint.remoteKey))
       .map((repository) => repository.repositoryId);
+    // Declined here: an entry of this checkout's own `canopy.json` its
+    // `suppressedRepoIds` name (a checkout of another root does not share
+    // those ids with the project), or the repository id a setup on this
+    // device recorded for a cloud manifest repository (CAN-5192).
     const declined = local.repositories.filter(
       (repository) =>
         !repository.cloned &&
@@ -1352,6 +1633,7 @@ export class CloudProjectBindingEngine {
   }
 }
 
+/** The workspace's Personal binding under this account, if it has one. */
 function personalBinding(
   workspace: BindingWorkspace,
   accountId: string,

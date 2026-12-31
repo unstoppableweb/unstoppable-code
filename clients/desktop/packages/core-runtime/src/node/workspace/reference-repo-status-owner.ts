@@ -3,6 +3,12 @@ import type {
   CoreWorkspaceReferenceRepoStatusEventsItem as WorkspaceReferenceRepoStatusEvent,
 } from '@canopy/protocol/canopy-core';
 
+/*
+ * The reference repository status owner on core-daemon (CAN-9912): the one
+ * holder of the tracked set, both probe queues, their timers and the change
+ * dedupe. Main pushes tracked ids and refreshes; the daemon probes and emits.
+ * Its state is per process: one daemon graph runs it at a time.
+ */
 export interface ReferenceRepoStatusPorts {
   readonly probe: (
     workspaceId: string,
@@ -26,7 +32,7 @@ const gradualQueue: string[] = [];
 let pollTimeout: ReturnType<typeof setTimeout> | null = null;
 let ports: ReferenceRepoStatusPorts | null = null;
 let running = false;
-let checking: TrackedWorkspaceReferenceRepo | null = null;
+let ticking = false;
 let lastPollAt = 0;
 let lastGradualPollAt = 0;
 
@@ -86,7 +92,6 @@ async function checkWorkspace(
   owner: ReferenceRepoStatusPorts,
   entry: TrackedWorkspaceReferenceRepo,
 ): Promise<void> {
-  checking = entry;
   const status = await owner.probe(entry.workspaceId);
   const didUpdateReferenceRepo = Boolean(status?.didAutoPull);
   const changed = !statusesMatch(entry.lastStatus, status);
@@ -113,6 +118,17 @@ function getNextImmediateWorkspaceId(): string | null {
   return null;
 }
 
+function getNextGradualWorkspaceId(): string | null {
+  while (gradualQueue.length > 0) {
+    const workspaceId = gradualQueue[0];
+    if (tracked.has(workspaceId)) {
+      return workspaceId;
+    }
+    gradualQueue.shift();
+  }
+  return null;
+}
+
 function rotateGradualQueue(workspaceId: string): void {
   removeFromQueue(gradualQueue, workspaceId);
   gradualQueue.push(workspaceId);
@@ -124,39 +140,30 @@ function getImmediateDueAt(): number | null {
     : null;
 }
 
-interface GradualPoll {
-  entry: TrackedWorkspaceReferenceRepo;
-  dueAt: number;
-}
+function getGradualDueAt(): number | null {
+  const workspaceId = getNextGradualWorkspaceId();
+  if (!workspaceId) {
+    return null;
+  }
 
-function getNextGradualPoll(now: number): GradualPoll | null {
-  const slot = Math.max(
-    now,
+  return Math.max(
     lastPollAt + IMMEDIATE_TICK_DELAY,
     lastGradualPollAt + GRADUAL_TICK_DELAY,
   );
-  let next: GradualPoll | null = null;
-  for (const workspaceId of gradualQueue) {
-    const entry = tracked.get(workspaceId);
-    if (!entry) continue;
-    const dueAt = entry.lastCheckedAt + STALE_THRESHOLD;
-    if (dueAt <= slot) return { entry, dueAt: slot };
-    if (!next || dueAt < next.dueAt) next = { entry, dueAt };
-  }
-  return next;
 }
 
 function getNextDueAt(): number | null {
-  const immediate = getImmediateDueAt();
-  const gradual = getNextGradualPoll(Date.now());
-  if (!gradual) return immediate;
-  return immediate === null
-    ? gradual.dueAt
-    : Math.min(immediate, gradual.dueAt);
+  const dueTimes = [getImmediateDueAt(), getGradualDueAt()].filter(
+    (value): value is number => value !== null,
+  );
+  if (dueTimes.length === 0) {
+    return null;
+  }
+  return Math.min(...dueTimes);
 }
 
 function scheduleNext(): void {
-  if (!running || checking) {
+  if (!running || ticking) {
     return;
   }
 
@@ -187,9 +194,11 @@ function scheduleNext(): void {
 
 async function tick(): Promise<void> {
   const dispatcher = ports;
-  if (!running || checking || !dispatcher) {
+  if (!running || ticking || !dispatcher) {
     return;
   }
+
+  ticking = true;
 
   try {
     const now = Date.now();
@@ -207,15 +216,22 @@ async function tick(): Promise<void> {
       }
     }
 
-    const gradual = getNextGradualPoll(now);
-    if (gradual && gradual.dueAt <= now) {
-      lastPollAt = now;
-      lastGradualPollAt = now;
-      rotateGradualQueue(gradual.entry.workspaceId);
-      await checkWorkspace(dispatcher, gradual.entry);
+    const gradualDueAt = getGradualDueAt();
+    if (gradualDueAt !== null && gradualDueAt <= now) {
+      const workspaceId = getNextGradualWorkspaceId();
+      if (workspaceId) {
+        const entry = tracked.get(workspaceId);
+        if (entry) {
+          lastPollAt = Date.now();
+          lastGradualPollAt = lastPollAt;
+          rotateGradualQueue(workspaceId);
+          await checkWorkspace(dispatcher, entry);
+          return;
+        }
+      }
     }
   } finally {
-    checking = null;
+    ticking = false;
     scheduleNext();
   }
 }
@@ -226,6 +242,7 @@ export function startPolling(owner: ReferenceRepoStatusPorts): void {
   scheduleNext();
 }
 
+/** Stops the owner and forgets every tracked id, as a new daemon would. */
 export function stopPolling(): void {
   running = false;
   ports = null;
@@ -269,15 +286,16 @@ export function requestRefresh(
   force: boolean = false,
 ): void {
   const entry = ensureTracked(workspaceId);
-  if (
-    force ||
-    (entry !== checking && Date.now() - entry.lastCheckedAt >= STALE_THRESHOLD)
-  ) {
-    moveToFront(immediateQueue, workspaceId);
+  if (!force && Date.now() - entry.lastCheckedAt < STALE_THRESHOLD) {
+    scheduleNext();
+    return;
   }
+
+  moveToFront(immediateQueue, workspaceId);
   scheduleNext();
 }
 
+/** Every checked status as an event, for a stream that opens late. */
 export function cachedStatusEvents(): WorkspaceReferenceRepoStatusEvent[] {
   return Array.from(tracked.values())
     .filter((entry) => entry.lastCheckedAt > 0)

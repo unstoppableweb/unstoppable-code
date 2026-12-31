@@ -20,11 +20,27 @@ import {
   type LedgerSyncAccount,
   type LedgerWorkspaceOwner,
 } from './sync-policy';
-import { LedgerSyncService, type LedgerSyncDiagnostic } from './sync-service';
+import {
+  LedgerSyncService,
+  type LedgerSyncDiagnostic,
+  type LedgerSyncTiming,
+} from './sync-service';
 
+/*
+ * The Ledger sync host (phase 13), on core-daemon since CAN-9905 LG-3b: the
+ * sync service over the store and the mirror, fed by the signed-in account
+ * (the daemon's cloud custody), effective `summaries` sharing, workspace
+ * ownership and this launch's writer session (E06). It runs while
+ * `canopy-ledger-enabled` is on, and only ever reads the Ledger database once
+ * it exists. What it reads from its host is configured once, below.
+ */
+
+/** What the sync host reads from the process that runs it. */
 export interface LedgerSyncHostDeps {
   readonly mirror: LedgerMirrorClient;
+  /** The signed-in account as sync reads it; null when there is none. */
   readonly readAccount: () => Promise<LedgerSyncAccount | null>;
+  /** This device's portal id and installation generation; null when unknown. */
   readonly readDevice: () => Promise<{
     readonly deviceId: string;
     readonly installationGeneration: number;
@@ -32,11 +48,15 @@ export interface LedgerSyncHostDeps {
   readonly readWorkspaceOwner: (
     container: LedgerContainer,
   ) => Promise<LedgerWorkspaceOwner>;
+  /** Whether the mirror advertises `ledger-global-v1`; fails closed. */
   readonly supportsGlobalScopes: (options: {
     readonly live: boolean;
   }) => Promise<boolean>;
   readonly recordDiagnostic: (record: LedgerSyncHostDiagnostic) => void;
+  /** Calls `listener` when the account or what it may share may have changed. */
   readonly onPolicyInputsChanged: (listener: () => void) => () => void;
+  /** Quick timing for the E2E build's Ledger specs, which ask for it. */
+  readonly fastTiming: () => boolean;
 }
 
 export interface LedgerSyncHostDiagnostic {
@@ -48,6 +68,10 @@ export interface LedgerSyncHostDiagnostic {
 
 let deps: LedgerSyncHostDeps | undefined;
 
+/**
+ * Configures the host's sync inputs before sync is enabled. A later host in
+ * the same process (a test's newer daemon) gets a sync engine of its own.
+ */
 export function configureLedgerSyncHost(next: LedgerSyncHostDeps): void {
   deps = next;
   service = undefined;
@@ -59,7 +83,20 @@ function host(): LedgerSyncHostDeps {
   return deps;
 }
 
+/** The same diagnostic reason at most this often, so a stuck state is one line. */
 const DIAGNOSTIC_REPEAT_MS = 10 * 60_000;
+
+function ledgerSyncTiming(): Partial<LedgerSyncTiming> {
+  return host().fastTiming()
+    ? {
+        startupDelayMs: 500,
+        localChangeDelayMs: 200,
+        policyChangeDelayMs: 100,
+        retryInitialMs: 200,
+        retryMaxMs: 1_000,
+      }
+    : {};
+}
 
 let launchNonce: string | undefined;
 let launchSession: Promise<LedgerWriterSession | null> | undefined;
@@ -80,6 +117,11 @@ async function buildWriterSession(): Promise<LedgerWriterSession | null> {
   }
 }
 
+/**
+ * This launch's writer session (E06): the portal device, the installation's
+ * generation and a nonce minted for the launch. Read once; a failed read is
+ * tried again next time.
+ */
 function readLedgerWriterSession(): Promise<LedgerWriterSession | null> {
   launchSession ??= buildWriterSession().then(
     (session): LedgerWriterSession | null => {
@@ -92,6 +134,7 @@ function readLedgerWriterSession(): Promise<LedgerWriterSession | null> {
 
 let databaseFound = false;
 
+/** Whether the Ledger database exists. Sync and the Feed never create it. */
 export async function ledgerDatabaseExists(): Promise<boolean> {
   if (databaseFound) return true;
   try {
@@ -102,6 +145,11 @@ export async function ledgerDatabaseExists(): Promise<boolean> {
   return databaseFound;
 }
 
+/**
+ * Records sync diagnostics as global `ledger_sync_failed` app diagnostics: a
+ * code and a reason code or count, never ledger, entry or container IDs, or
+ * entry text. The same reason is recorded at most every 10 minutes.
+ */
 export function createLedgerSyncDiagnosticRecorder(
   record: (event: LedgerSyncHostDiagnostic) => void,
   now: () => number = Date.now,
@@ -130,6 +178,10 @@ const recordLedgerSyncDiagnostic = createLedgerSyncDiagnosticRecorder(
 
 let reprobeEnforcedSettings: () => void = (): void => undefined;
 
+/**
+ * What the host does when the mirror refuses summaries before this device's
+ * policy said so: read the organizations' enforced settings again.
+ */
 export function setLedgerSyncProhibitionHandler(handler: () => void): void {
   reprobeEnforcedSettings = handler;
 }
@@ -137,6 +189,7 @@ export function setLedgerSyncProhibitionHandler(handler: () => void): void {
 let enabled = false;
 let service: LedgerSyncService | undefined;
 
+/** The Ledger sync service. Creating it reads and sends nothing. */
 export function getLedgerSyncService(): LedgerSyncService {
   service ??= new LedgerSyncService({
     store: getLedgerStoreClient,
@@ -156,10 +209,12 @@ export function getLedgerSyncService(): LedgerSyncService {
       reprobeEnforcedSettings();
     },
     recordDiagnostic: recordLedgerSyncDiagnostic,
+    timing: ledgerSyncTiming(),
   });
   return service;
 }
 
+/** What a scope's revisions show beyond the store's facts, for the core service. */
 export const desktopLedgerSyncStatus: LedgerSyncStatusSource = {
   hold: (scope) => getLedgerSyncService().holdFor(scope.accountId),
   audienceChangePending: (scope) =>
@@ -172,6 +227,11 @@ export const desktopLedgerSyncStatus: LedgerSyncStatusSource = {
 
 let policyKey: string | undefined;
 
+/**
+ * After the account, its organizations or summary sharing may have changed:
+ * when what may sync, or where, did change, every scope is looked at again
+ * and every view re-reads its sync states.
+ */
 async function checkLedgerSyncPolicy(): Promise<void> {
   const key = ledgerSyncPolicyKey(
     await host()
@@ -198,6 +258,10 @@ function subscribeTriggers(): void {
   ];
 }
 
+/**
+ * Follows `canopy-ledger-enabled`: sync starts with a scheduled check when it
+ * turns on, and stops, cancelling what is in flight, when it turns off.
+ */
 export function setLedgerSyncEnabled(next: boolean): void {
   if (next === enabled) return;
   enabled = next;
@@ -211,10 +275,15 @@ export function setLedgerSyncEnabled(next: boolean): void {
   void service?.stop();
 }
 
+/**
+ * Something other than an entry command added to a scope's outbox, such as an
+ * archive or a restore: sync sends it soon, while sync is on.
+ */
 export function requestLedgerSync(): void {
   if (enabled) getLedgerSyncService().requestSync('local_change');
 }
 
+/** Stops sync before the Ledger's storage shuts down. Never rejects. */
 export async function stopLedgerSync(): Promise<void> {
   enabled = false;
   for (const unsubscribe of unsubscribers) unsubscribe();
@@ -222,6 +291,10 @@ export async function stopLedgerSync(): Promise<void> {
   await service?.stop().catch((): undefined => undefined);
 }
 
+/**
+ * Sends a retiring scope's outbox before its purge, waiting a bounded time
+ * (LD10). Never rejects.
+ */
 export async function drainLedgerScopeBeforePurge(
   ledgerId: string,
 ): Promise<void> {
@@ -262,6 +335,13 @@ function getLedgerGuestRebinder(): LedgerGuestRebinder {
   return guestRebinder;
 }
 
+/**
+ * The server merged a guest account into the account signed in now: the
+ * guest's scopes move to it and resume syncing (LD02). Call only after the
+ * server confirmed the merge. Resolves once the rebind is recorded durably,
+ * before it is applied, so a quit or an unavailable store leaves it for the
+ * next time sync starts. Never rejects.
+ */
 export function rebindLedgerGuestScopes(
   fromAccountId: string,
   toAccountId: string,

@@ -9,6 +9,7 @@ const LazyCostActivityPreviewSection = lazy(() =>
   })),
 );
 
+/** Standalone registry body; the shared rail supplies its own shared store. */
 export function CostActivitySection({
   projectId,
   worktreeId,

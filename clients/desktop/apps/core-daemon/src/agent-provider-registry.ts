@@ -23,19 +23,44 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { readDaemonProviderPlatformSupport } from './agent-providers';
 
+/*
+ * Daemon provider registry (CAN-9909): serves `worker.agent.provider.list`
+ * on core-daemon's worker plane.
+ *
+ * Electron main keeps the host facts only it can read today (model registry,
+ * provider sign-in probes, Ollama state, usage and organization model policy)
+ * and publishes them per scope and probe mode as
+ * `worker.agent.provider.facts.publish`. The registry owns the list: it
+ * answers only for its own selection, keeps the providers its own platform
+ * support (pinned runtime artifacts and platform checks) admits, supplies
+ * the provider names and canonical order, and stamps the probe echo. Facts
+ * live in memory only, so a restarted daemon answers `unavailable` until main
+ * publishes again; nothing here reads a provider, a credential or a policy,
+ * and nothing calls back into the publisher.
+ */
+
+/** Grants the launching desktop's proven peer needs to publish provider facts. */
 export const WORKER_AGENT_PROVIDER_REGISTRY_PUBLISHER_GRANTS = [
   WORKER_AGENT_PROVIDER_FACTS_PUBLISH_GRANT,
 ] as const;
 
+/**
+ * Most desktop app runs whose facts one daemon keeps. Only the launching
+ * desktop's proven peer publishes, so more than one is a handover; the least
+ * recently used publisher is forgotten first.
+ */
 export const PROVIDER_FACTS_MAX_PUBLISHERS = 4;
+/** Most scope and probe combinations held per publisher, least recent first out. */
 export const PROVIDER_FACTS_MAX_SCOPES = 32;
 
+/** The message a list read without published facts refuses with. */
 export const PROVIDER_FACTS_ABSENT_MESSAGE =
   'No agent provider facts have been published for this scope.';
 
 interface HeldProviderFacts {
   readonly revision: number;
   readonly facts: WorkerAgentProviderFacts;
+  /** The facts as published, to accept an identical republish. */
   readonly fingerprint: string;
 }
 
@@ -44,9 +69,11 @@ export interface DaemonAgentProviderRegistryOptions {
   readonly os: PlatformOperatingSystem;
   readonly arch?: string;
   readonly targetId?: string;
+  /** Platform support in canonical order; defaults to the pinned artifacts. */
   readonly platformSupport?: () => readonly WorkerAgentProviderId[];
 }
 
+/** The key one scope and probe mode's facts are held under. */
 export function providerFactsKey(
   scope: {
     readonly workspaceId?: string;
@@ -71,6 +98,7 @@ function invalidFacts(message: string): CanopyOperationError {
   });
 }
 
+/** Refuses facts the list could not answer before they are held. */
 function assertPublishableFacts(facts: WorkerAgentProviderFacts): void {
   const providers = new Set<WorkerAgentProviderId>();
   for (const provider of facts.providers) {
@@ -86,6 +114,7 @@ function assertPublishableFacts(facts: WorkerAgentProviderFacts): void {
   }
 }
 
+/** The list the registry answers from one scope's facts. */
 export function composeProviderInventory(
   facts: WorkerAgentProviderFacts,
   platformSupport: readonly WorkerAgentProviderId[],
@@ -110,6 +139,10 @@ export function composeProviderInventory(
   return { providers };
 }
 
+/**
+ * Composes `worker.agent.provider.list` and
+ * `worker.agent.provider.facts.publish` on the daemon's worker plane.
+ */
 export function createDaemonAgentProviderRegistryModule(
   options: DaemonAgentProviderRegistryOptions,
 ): RuntimeModule {
@@ -147,10 +180,13 @@ export function createDaemonAgentProviderRegistryModule(
             'Newer agent provider facts are already held for this scope.',
           retry: { kind: 'never' },
         });
+      // Identical replay: accepted without letting a stale publisher take
+      // a newer active publisher's place.
       if (params.revision === current.revision)
         return { publisherId: params.publisherId, revision: params.revision };
     }
     const next = scopes ?? new Map<string, HeldProviderFacts>();
+    // Re-inserted, so this scope and this publisher become the most recent.
     next.delete(key);
     next.set(key, {
       revision: params.revision,

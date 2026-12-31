@@ -38,6 +38,11 @@ import {
   mcpProviderOnlyGuidance,
 } from './mcpConnectionCopy';
 
+/**
+ * How a provider-only service connects, for a detail with no provider route
+ * on screen to do it from (REG-3034). Hosts that render their own route area
+ * place it there; `CuratedMcpDetail` shows it when no route is passed.
+ */
 export function McpProviderOnlyGuidance({
   entry,
 }: {
@@ -58,6 +63,7 @@ export function McpProviderOnlyGuidance({
   );
 }
 
+/** Display-only metadata; local servers need no fabricated catalog entry. */
 export type McpDetailEntry = Pick<
   CuratedMcpServerEntry,
   'name' | 'shortDescription'
@@ -81,8 +87,14 @@ export type McpDetailEntry = Pick<
     >
   >;
 
+/**
+ * The routes a service offers when this entry is not the only one, such as a
+ * provider connector folded into an integration card (REG-3033).
+ */
 export interface CuratedMcpDetailRoutes {
+  /** Names the app connection when one exists; omitted for provider-only entries. */
   own?: { title: string; description: string };
+  /** The other routes, each its own section, after this entry's tools. */
   others: ReactNode;
 }
 
@@ -99,18 +111,44 @@ export interface CuratedMcpDetailProps<
   renderLogo?: (entry: T) => ReactNode;
   actions?: ReactNode;
   connectionContent?: ReactNode;
+  /**
+   * The person's accounts of this connector (CAN-6226), under the name,
+   * description and categories, so the header reads before them. It is given
+   * the facts that describe one account (Health and Placement from
+   * `renderManagement`, then `connectionContent`) to draw inside the account
+   * the detail shows; the page then leaves them out. Pass it only when the
+   * person holds an account, so the facts never go missing.
+   */
   renderAccounts?: (accountDetails: ReactNode) => ReactNode;
+  /**
+   * Where the server is installed (the Works with list). It describes the
+   * server, not an account, so it stays on the page after the facts.
+   */
   availability?: ReactNode;
+  /**
+   * Set when the service can also be reached another way. This entry's
+   * connection and tools then read as one titled route, followed by the
+   * others, so nothing on the page reads as belonging to both.
+   */
   routes?: CuratedMcpDetailRoutes;
+  /** The installed item's Status, under the name and description. */
   statusContent?: ReactNode;
+  /** The installed server's Health and Placement facts, above Connection. */
   renderManagement?: () => ReactNode;
+  /** On a page that sets its own width, so it lines up with the page actions. */
   flush?: boolean;
+  /** New Customize: the tile's 40px logo. */
   logo?: ReactNode;
+  /** New Customize: the tile's publisher line. */
   publisher?: ReactNode;
+  /** New Customize: when the installed server last changed, formatted. */
   updated?: string;
   otherVersions?: ReactNode;
+  /** New Customize: the collapsed Configuration section. */
   configuration?: ReactNode;
+  /** New Customize: the Works with table, as the tile's chips read it. */
   worksWith?: ReactNode;
+  /** New Customize: the Related section. */
   related?: ReactNode;
 }
 
@@ -139,8 +177,11 @@ export function CuratedMcpDetail<T extends McpDetailEntry>({
   worksWith,
   related,
 }: CuratedMcpDetailProps<T>): JSX.Element {
+  // New Customize draws the page through the shared detail layout.
   const layout = useItemStateMarks();
   const providerOnly = curatedMcpProviderOnly(entry);
+  // With no provider route on screen (the MCP tab's Browse dialog), say how
+  // this service connects rather than ending on its description.
   const showProviderGuidance = providerOnly && !routes?.others;
   const links: Array<{ href: string; label: string }> = [];
   if (entry.docsUrl)
@@ -166,6 +207,7 @@ export function CuratedMcpDetail<T extends McpDetailEntry>({
     </div>
   );
   const management = renderManagement?.();
+  // With an accounts list, the facts about one account move into its row.
   const accounts =
     renderAccounts?.(
       providerOnly ? null : (
@@ -211,7 +253,7 @@ export function CuratedMcpDetail<T extends McpDetailEntry>({
   }
   return (
     <div
-      className={`flex flex-1 min-h-0 flex-col gap-6 pb-5 overflow-y-auto focus-rings-inset${flush ? '' : ' px-5'}`}
+      className={`flex flex-1 min-h-0 flex-col gap-6 pb-5 overflow-y-auto${flush ? '' : ' px-5'}`}
       data-testid="mcp-browse-detail"
     >
       <div className="flex items-start gap-3">
@@ -316,6 +358,7 @@ export function CuratedMcpDetail<T extends McpDetailEntry>({
         </>
       ) : (
         <>
+          {/* Facts stay one list: Status, Health, Placement, Connection. */}
           <div className="flex flex-col gap-1 empty:hidden">
             {statusContent}
             {!providerOnly && pageManagement}
@@ -329,6 +372,7 @@ export function CuratedMcpDetail<T extends McpDetailEntry>({
   );
 }
 
+/** New Customize's MCP page on the shared layout (`CuratedMcpDetail`). */
 function McpLayoutDetail<T extends McpDetailEntry>({
   entry,
   renderLogo,
@@ -379,9 +423,11 @@ function McpLayoutDetail<T extends McpDetailEntry>({
   showProviderGuidance: boolean;
   links: readonly { href: string; label: string }[];
   management: ReactNode;
+  /** The accounts list, holding the facts about the account it shows. */
   accounts: ReactNode;
   tools: ReactNode;
 }): JSX.Element {
+  // The management card's Placement row lands here, after Connection.
   const [placementSlot, setPlacementSlot] = useState<HTMLElement | null>(null);
   const defaultAction = providerOnly ? null : installedServerId !== null &&
     onConfigure ? (
@@ -402,7 +448,7 @@ function McpLayoutDetail<T extends McpDetailEntry>({
   return (
     <McpPlacementSlotProvider value={placementSlot}>
       <div
-        className={`flex flex-1 min-h-0 flex-col gap-6 pb-5 overflow-y-auto focus-rings-inset${flush ? '' : ' px-5'}`}
+        className={`flex flex-1 min-h-0 flex-col gap-6 pb-5 overflow-y-auto${flush ? '' : ' px-5'}`}
         data-testid="mcp-browse-detail"
       >
         <CapabilityDetailLayout
@@ -430,6 +476,10 @@ function McpLayoutDetail<T extends McpDetailEntry>({
           description={entry.longDescription ?? entry.shortDescription}
           facts={{
             status: statusContent,
+            // Health, then Placement, from the shared management card. The
+            // fact list is a two-column grid and this is not a DetailFact, so
+            // the grid item spans both columns here: a host's own wrapper or
+            // the card inside it would not be the grid item.
             health:
               !providerOnly && management ? (
                 <div className="col-span-2">{management}</div>
@@ -483,6 +533,8 @@ function McpLayoutDetail<T extends McpDetailEntry>({
                 {showProviderGuidance && (
                   <McpProviderOnlyGuidance entry={entry} />
                 )}
+                {/* This server's tools, then any other way to reach the
+                    service (a provider connector), each its own section. */}
                 {!providerOnly && tools}
                 {routes?.others}
               </>
@@ -497,6 +549,7 @@ function McpLayoutDetail<T extends McpDetailEntry>({
   );
 }
 
+/** The tool names the loading skeleton measures. */
 function ToolChips({
   toolNames,
 }: {
@@ -513,6 +566,7 @@ function ToolChips({
   );
 }
 
+/** Plain tool names the loading skeleton measures. */
 const SAMPLE_TOOL_NAMES: readonly string[] = [
   'search_issues',
   'create_issue',
@@ -520,6 +574,7 @@ const SAMPLE_TOOL_NAMES: readonly string[] = [
   'add_comment',
 ];
 
+/** What the installed server's tools show, in a section or a card's row. */
 function McpToolsBody({
   installed,
   toolNames,
@@ -528,6 +583,7 @@ function McpToolsBody({
   inlineError = false,
   published,
 }: {
+  /** New Customize: a failure as a line, not a banner; names replay-blocked. */
   inlineError?: boolean;
   published?: PublishedMcpContent;
   installed: boolean;
@@ -623,6 +679,8 @@ function McpToolsBody({
           render: (tool: string): JSX.Element => (
             <span
               data-testid="mcp-browse-tool-chip"
+              // A server's tool names can carry private organization names:
+              // session replay keeps a placeholder for them.
               className={`font-mono text-xs${inlineError ? ` ${REPLAY_BLOCK_CLASS}` : ''}`}
             >
               {tool}

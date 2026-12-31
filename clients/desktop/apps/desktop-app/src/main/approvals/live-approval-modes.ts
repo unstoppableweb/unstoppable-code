@@ -10,13 +10,13 @@ import {
   type PreferencesApprovalAuthority,
 } from '@canopy/core-runtime/node/agent/approvals/approvals-persistence';
 
-import {
-  statedTurnApprovalModes,
-  type StatedTurnChat,
-} from './stated-daemon-turns';
-
 export { narrowsFileWriteRules, type PreferencesApprovalAuthority };
 
+/*
+ * Electron main's approval rule revisions (CAN-3166). Hosted beside the live
+ * approval modes so main's bundle carries one approvals module for both;
+ * `./rule-revisions` re-exports these for every existing importer.
+ */
 export const approvalRuleRevisions: ApprovalRuleRevisions =
   createApprovalRuleRevisions();
 
@@ -155,6 +155,12 @@ export function endApprovalModeTransition(
   }
 }
 
+/**
+ * Linearizes approval-mode transitions with operations that copy a chat's
+ * authority into another scope. A caller may hold the slot across an atomic
+ * copy when the trusted approval mode must land in the same durable commit as
+ * the destination chat.
+ */
 export async function withApprovalModeOperation<T>(
   projectId: string,
   worktreeId: string,
@@ -199,6 +205,12 @@ export function clampToLiveApprovalMode(
     : requestedMode;
 }
 
+/**
+ * The loosest mode a chat may grant now: `mode`, clamped to its live mode
+ * and to a pending switch, whichever is stricter. A restrictive switch
+ * updates both before it awaits anything, so a synchronous check against
+ * this sees a switch whose persisted write has not landed yet.
+ */
 export function boundingApprovalMode(
   projectId: string,
   worktreeId: string,
@@ -213,6 +225,7 @@ export function boundingApprovalMode(
     : bound;
 }
 
+/** What a chat's live provider session applies; each part undefined when unknown. */
 export interface AppliedApproval {
   mode: ApprovalMode | undefined;
   rules: readonly ApprovalRule[] | undefined;
@@ -226,66 +239,40 @@ type AppliedApprovalReader = (
 
 let readAppliedApproval: AppliedApprovalReader = () => undefined;
 
+/**
+ * Sets where the caller bounds below read what a chat's live provider
+ * session has applied. The session manager sets it as it loads; until then
+ * no chat has a session.
+ */
 export function setAppliedApprovalReader(reader: AppliedApprovalReader): void {
   readAppliedApproval = reader;
 }
 
-type TerminalApprovalModeReader = (
-  projectId: string,
-  worktreeId: string,
-  chatId: string,
-) => ApprovalMode | undefined;
-
-let readTerminalApprovalMode: TerminalApprovalModeReader = () => undefined;
-
-export function setTerminalApprovalModeReader(
-  reader: TerminalApprovalModeReader,
-): void {
-  readTerminalApprovalMode = reader;
-}
-
-export function getTerminalApprovalMode(
-  projectId: string,
-  worktreeId: string,
-  chatId: string,
-): ApprovalMode | undefined {
-  return readTerminalApprovalMode(projectId, worktreeId, chatId);
-}
-
-function statedBoundingMode(
-  chat: StatedTurnChat,
-  mode: ApprovalMode,
-): ApprovalMode {
-  return statedTurnApprovalModes(chat).reduce(
-    (bound, stated) =>
-      isApprovalModeDowngrade(bound, stated) ? stated : bound,
-    mode,
-  );
-}
-
+/**
+ * The loosest mode a calling chat's agent may act with now:
+ * `boundingApprovalMode`, clamped to the mode the chat's live session has
+ * applied when it reports one. The registry holds the chat's own mode, so an
+ * admitted agent turn's cap does not outlast that turn, while the turn's
+ * agent stays within the cap (CAN-4821).
+ */
 export function callerBoundingApprovalMode(
   projectId: string,
   worktreeId: string,
   chatId: string,
   mode: ApprovalMode,
 ): ApprovalMode {
-  const bound = statedBoundingMode(
-    { projectId, worktreeId, chatId },
-    boundingApprovalMode(projectId, worktreeId, chatId, mode),
-  );
-  const running = [
-    readAppliedApproval(projectId, worktreeId, chatId)?.mode,
-    getTerminalApprovalMode(projectId, worktreeId, chatId),
-  ];
-  return running.reduce<ApprovalMode>(
-    (lowest, held) =>
-      held !== undefined && isApprovalModeDowngrade(lowest, held)
-        ? held
-        : lowest,
-    bound,
-  );
+  const bound = boundingApprovalMode(projectId, worktreeId, chatId, mode);
+  const applied = readAppliedApproval(projectId, worktreeId, chatId)?.mode;
+  return applied !== undefined && isApprovalModeDowngrade(bound, applied)
+    ? applied
+    : bound;
 }
 
+/**
+ * A calling chat's session rules `rules`, narrowed to the rules its live
+ * session applies when it reports them: only the allow rules both hold, and
+ * the deny rules of either. Never wider than `rules` (CAN-4821).
+ */
 export function callerBoundingSessionApprovalRules(
   projectId: string,
   worktreeId: string,
@@ -298,6 +285,10 @@ export function callerBoundingSessionApprovalRules(
     : rules;
 }
 
+/**
+ * The loosest mode a chat's turns may run with once its pending switch
+ * lands: the looser of `mode` and that switch.
+ */
 export function reachableApprovalMode(
   projectId: string,
   worktreeId: string,

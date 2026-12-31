@@ -17,10 +17,13 @@ import {
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 
+/** Authenticated thin projections; native paths never enter core DTOs. */
 export function registerSharedMultiRepoHandlers(runtime: {
   dispatcher?: Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
   resolveCaller: DesktopIpcCallerResolver;
 }): void {
+  // CAN-9912 L6: core-daemon answers the preview; main authenticates the
+  // window and asks on its own peer session, deciding nothing in process.
   registerIpcHandler(
     IPC_CHANNELS.orgProjectsSharedMultiRepoPrepare,
     (event, request: unknown) => {

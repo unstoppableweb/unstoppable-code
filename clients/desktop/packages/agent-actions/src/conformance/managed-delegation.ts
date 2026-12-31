@@ -28,12 +28,20 @@ import type {
   AgentConformanceTestApi,
 } from './suite';
 
+/**
+ * The delegations the managed delegation suite's backend holds before any
+ * call. IDs are lowercase UUIDs, so a host can seed stores that only take
+ * UUIDs.
+ */
 export interface ManagedDelegationConformanceWorld {
+  /** A delegate of the calling chat that settled one run. */
   readonly settled: {
     readonly delegationId: string;
     readonly resultText: string;
   };
+  /** A delegation of another chat: the caller must never reach it. */
   readonly foreignDelegationId: string;
+  /** The model delegates run on, and one they can't. */
   readonly models: AgentDelegationModelsValue;
 }
 
@@ -73,16 +81,26 @@ export const MANAGED_DELEGATION_CONFORMANCE_WORLD: ManagedDelegationConformanceW
     },
   };
 
+/** One write that reached a delegation backend. */
 export interface ManagedDelegationBackendWrite {
   readonly kind: 'spawn' | 'stop' | 'message' | 'steering';
+  /** The tool call's idempotency key, as the host passed it on. */
   readonly key: string;
 }
 
+/**
+ * The in-memory delegation backend the reference host serves the tools
+ * from, over `MANAGED_DELEGATION_CONFORMANCE_WORLD`. A host whose real
+ * backend can't run in a test serves its own adapter from it, so the suite
+ * reaches the host's real tool, port and error mapping. Spawns are keyed:
+ * the same key returns the same delegation.
+ */
 export function createReferenceDelegationBackend(
   world: ManagedDelegationConformanceWorld = MANAGED_DELEGATION_CONFORMANCE_WORLD,
 ): {
   readonly port: AgentManagedDelegationPort<unknown>;
   readonly writes: () => readonly ManagedDelegationBackendWrite[];
+  /** The spawn requests the backend accepted, in order. */
   readonly spawns: () => readonly AgentDelegationSpawnRequest[];
 } {
   const writes: ManagedDelegationBackendWrite[] = [];
@@ -234,11 +252,20 @@ export function createReferenceDelegationBackend(
   };
 }
 
+/**
+ * A host that offers the managed delegation tools (CAN-6301). Its parent
+ * and delegate surfaces are built through its real path over the backend it
+ * was made with, seeded with the world.
+ */
 export interface ManagedDelegationConformanceHost<H> {
+  /** The surface a chat that may delegate gets. */
   parent: AgentActionSurface<H>;
+  /** The surface a read-only delegate of that chat gets. */
   delegate: AgentActionSurface<H>;
   call(identity: AgentConformanceCallIdentity): AgentActionCall<H>;
+  /** Every write that reached the delegation backend, in order. */
   writes(): readonly ManagedDelegationBackendWrite[];
+  /** The spawn requests the backend accepted, in order. */
   spawns(): readonly AgentDelegationSpawnRequest[];
 }
 
@@ -266,6 +293,13 @@ const DELEGATION_TOOL_KEYS: readonly AgentActionToolKey[] = [
   'request_steering',
 ];
 
+/**
+ * The managed delegation conformance suite: a chat that may delegate gets
+ * DelegateTask and its controls, a delegate gets RequestSteering; input the
+ * surface doesn't run is refused before the backend; Codex field names are
+ * accepted; a retried call reaches the same delegation; and results and
+ * refusals come back in the delegation result envelope.
+ */
 export function runManagedDelegationConformance<H>(
   t: AgentConformanceTestApi,
   makeHost: MakeManagedDelegationConformanceHost<H>,
@@ -615,6 +649,11 @@ export function runManagedDelegationConformance<H>(
   });
 }
 
+/**
+ * The reference host for the managed delegation suite: the shared surface
+ * over the in-memory backend, with the parent tools for the world's chat and
+ * a read-only delegate's restricted surface.
+ */
 export function createReferenceManagedDelegationHost(
   world: ManagedDelegationConformanceWorld,
   brand: AgentActionBrand,

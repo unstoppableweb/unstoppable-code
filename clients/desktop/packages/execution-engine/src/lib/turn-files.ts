@@ -30,6 +30,7 @@ const collectionOptions: TurnFileCollectionOptions = {
         : undefined,
 };
 
+/** Shared derivation with the desktop registry's exact presentation identities. */
 export function collectTurnFiles(
   messages: readonly TurnMessage[],
   retained: readonly TranscriptTurnFile[] = [],
@@ -37,6 +38,7 @@ export function collectTurnFiles(
   return collectTranscriptTurnFiles(messages, retained, collectionOptions);
 }
 
+/** Windows paths compare case-insensitively. */
 function foldsCase(file: TurnFileLocation): boolean {
   return /^(?:[a-z]:\/|\/\/)/i.test(file.absolutePath);
 }
@@ -50,16 +52,24 @@ export interface TurnFileRoot {
   absolutePath: string;
 }
 
+/** A turn file projected onto one of the target's advertised roots. */
 export interface TurnFileLocation {
+  /** Transcript path identity, unchanged, for opening and keys. */
   path: string;
+  /** Normalized absolute path with forward slashes. */
   absolutePath: string;
   repoId: string;
+  /** Root-relative path with forward slashes, the changed-file record form. */
   relativePath: string;
+  /** Explicit workspace selected by an App Advisor ShowFiles call. */
   target?: TranscriptTurnFile['target'];
+  /** Edit of an existing file; omitted for saved files. */
   change?: TranscriptTurnFile['change'];
+  /** Successful Write/add evidence, retained for canonical deduplication. */
   saved?: true;
 }
 
+/** Project a path into the host roots; existence is checked separately. */
 export function locateTurnFile(
   path: string,
   roots: readonly TurnFileRoot[],
@@ -78,12 +88,14 @@ export function locateTurnFile(
     : undefined;
 }
 
+/** Files the turn diff does not already list; a diff is the primary home. */
 export function turnFilesOutsideDiff<T extends TurnFileLocation>(
   files: readonly T[],
   turnDiff: { files: readonly { path: string; repoId?: string }[] } | undefined,
   primaryRepoId?: string,
 ): T[] {
   if (!turnDiff?.files.length) return [...files];
+  // Index the diff once: it can list thousands of paths.
   const exact = new Set<string>();
   const folded = new Set<string>();
   for (const changed of turnDiff.files) {

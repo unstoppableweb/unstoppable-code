@@ -35,20 +35,28 @@ export interface StartupCrashDumpSweepDeps {
     classification: CrashDumpClassification,
   ) => void;
   readonly recordDiagnostic: (diagnostic: AppDiagnosticRecord) => void;
+  readonly now?: () => string;
 }
 
 export function buildCrashDumpSweepDiagnostic(
   counts: Omit<CrashDumpSweepResult, 'complete'>,
+  timestamp?: string,
 ): AppDiagnosticRecord | null {
+  // An empty, error-free sweep is the common launch; recording it adds noise.
   if (counts.listed === 0 && counts.errors === 0) return null;
   return {
     version: 1,
-    timestamp: new Date().toISOString(),
+    timestamp: timestamp ?? new Date().toISOString(),
     kind: 'crash_dump_sweep',
     crashDumpSweep: counts,
   };
 }
 
+/**
+ * Startup retention for the local Crashpad database (`uploadToServer: false`,
+ * so nothing else prunes it). Foreign dumps are deleted where the filter
+ * applies; on other hosts every dump is treated as Canopy's.
+ */
 export async function runStartupCrashDumpSweepWithDeps(
   deps: StartupCrashDumpSweepDeps,
 ): Promise<void> {
@@ -69,7 +77,7 @@ export async function runStartupCrashDumpSweepWithDeps(
       }),
     }),
   });
-  const diagnostic = buildCrashDumpSweepDiagnostic(counts);
+  const diagnostic = buildCrashDumpSweepDiagnostic(counts, deps.now?.());
   if (!diagnostic) return;
   deps.recordDiagnostic(diagnostic);
 }

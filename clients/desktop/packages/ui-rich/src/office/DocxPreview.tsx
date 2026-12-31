@@ -24,6 +24,7 @@ export interface DocxPreviewProps {
   readonly fileName: string;
   readonly createWorker: () => Worker;
   readonly copy?: OfficePreviewCopy;
+  /** `error` accompanies a `worker-defect` only, for the host to record. */
   readonly onRenderFailure: (
     failure: OfficePreviewRenderFailure,
     error?: unknown,

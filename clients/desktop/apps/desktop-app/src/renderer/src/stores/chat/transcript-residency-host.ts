@@ -24,6 +24,12 @@ function parseScopeKey(
   };
 }
 
+/**
+ * Root chats that visible Subagents and subagent chat panels render from the
+ * chat store (`useSubagentTree`, `DesktopSubagentChatPanelHost`). The chat
+ * interest names only chat panels, so these are added here: each visible
+ * group's active tab, honouring a maximized group and skipping collapsed ones.
+ */
 export function subagentPanelRootChats(
   scopeKey: string,
   viewModel: PanelLayoutViewModel,
@@ -60,6 +66,7 @@ function panelRenderedChats(): ChatInterestChatRef[] {
     subagentScopes[scopeKey]?.selectedRootId;
   const refs: ChatInterestChatRef[] = [];
   for (const [layoutKey, layout] of Object.entries(layouts)) {
+    // A pulled-out window's layout belongs to its owning worktree's scope.
     const scopeKey =
       auxWindows.find((aux) => aux.layoutKey === layoutKey)?.worktreeKey ??
       layoutKey;
@@ -70,6 +77,7 @@ function panelRenderedChats(): ChatInterestChatRef[] {
   return refs;
 }
 
+/** The renderer ports used by the transcript residency policy. */
 export const browserChatTranscriptResidencyHost: ChatTranscriptResidencyHost = {
   currentInterest: (): ChatTranscriptResidencyInterest | null => {
     const interest = getChatInterest();
@@ -85,6 +93,7 @@ export const browserChatTranscriptResidencyHost: ChatTranscriptResidencyHost = {
   now: (): number => Date.now(),
 };
 
+/** Keep this chat's transcript resident for as long as this view is mounted. */
 export function useChatTranscriptResidency(
   ref: ChatTranscriptViewRef | null,
 ): void {

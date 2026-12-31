@@ -12,17 +12,20 @@ export async function addRepoCheckoutToWorktree(
   workspaceId: string,
   worktreeId: string,
   repo: WorkspaceRepoData,
+  branchNameOverride?: string,
 ): Promise<void> {
   const repoWorktreePath = getWorkspaceWorktreeRepoDir(
     workspaceId,
     worktreeId,
     repo.id,
   );
-  const branchName = await resolveWorkspaceWorktreeBranchName(
-    workspaceId,
-    worktreeId,
-    repo.id,
-  );
+  const branchName =
+    branchNameOverride ??
+    (await resolveWorkspaceWorktreeBranchName(
+      workspaceId,
+      worktreeId,
+      repo.id,
+    ));
   await mkdir(dirname(repoWorktreePath), { recursive: true });
 
   if (await pathExists(repoWorktreePath)) {
@@ -38,6 +41,8 @@ export async function addRepoCheckoutToWorktree(
     await pruneWorktrees(repo.repoPath).catch(() => {});
   }
 
+  // Fall back to a fresh branch at the seed's tip when the branch is already
+  // checked out at another worktree of this repo (e.g. a split destination).
   await createWorktreeAvoidingCheckedOutBranch(
     repo.repoPath,
     repoWorktreePath,
@@ -51,6 +56,7 @@ export async function addRepoCheckoutToWorktree(
       repositoryPath: repo.repoPath,
     });
   } catch (error) {
+    // The checkout above is this call's own: the folder was absent or empty.
     await safeRemoveWorktree(
       repo.repoPath,
       repoWorktreePath,

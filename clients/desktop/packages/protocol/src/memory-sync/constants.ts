@@ -1,3 +1,9 @@
+/*
+ * The memory sync contract between desktop replicas and Canopy Cloud
+ * (`/api/v1/memory-sync/*`). Every number here is explained in
+ * docs/planning/2026-10-27-cloud-memory-sync/README.md.
+ */
+
 export const MEMORY_SYNC_CAPABILITY = 'memory-sync-v1';
 
 export const MEMORY_SYNC_PROTOCOL_VERSION = 1;
@@ -50,6 +56,8 @@ const FILE_NAME_MAX_BYTES = 200;
 const TOPIC_DOCUMENTS_PER_SCOPE_MAX = 500;
 const PENDING_NOTES_PER_SCOPE_MAX = 5_000;
 const DOCUMENT_PATH_MAX_BYTES = 'topics/'.length + FILE_NAME_MAX_BYTES;
+// Every topic and MEMORY.md deleted and put again, so a restore across
+// renames always fits one revision.
 const COMMIT_CHANGES_MAX = 2 * (TOPIC_DOCUMENTS_PER_SCOPE_MAX + 1);
 const COMMIT_REQUEST_MAX_BYTES = 16 * 1024 * 1024;
 const CHANGES_PAGE_ENVELOPE_MAX_BYTES = 1024;
@@ -122,6 +130,8 @@ export const MEMORY_SYNC_QUOTAS = {
   scopesPerAccount: 1_000,
   devicesPerAccount: 50,
   scopeStoredBytesMax: 64 * 1024 * 1024,
+  // A usage counter names a current document or a pending note, so a scope
+  // never needs more keys than every topic, MEMORY.md and its pending notes.
   usageKeysPerScopeMax:
     TOPIC_DOCUMENTS_PER_SCOPE_MAX + 1 + PENDING_NOTES_PER_SCOPE_MAX,
 } as const;

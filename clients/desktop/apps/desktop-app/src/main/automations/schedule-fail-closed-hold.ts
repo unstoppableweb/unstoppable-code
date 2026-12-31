@@ -1,40 +1,203 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import {
-  SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
-  definitionDigest,
-  parseRollbackDisabledEntries,
-  pendingDefinitionDigest,
-  rollbackEntryInScope,
-  runDigest,
-  stillDisabledByRollback,
-  type RollbackDisabledSchedule,
-} from '@canopy/core-runtime/node/automation/rollback-holds';
+import { isDeepStrictEqual } from 'node:util';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import type { PipelineExecutionInitiator } from '@canopy/execution-engine/types/pipeline';
 import { writeStoreFileDurably } from '../lib/durable-store-write';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getAutomationRollbackHoldsFilePath } from '../lib/paths';
 
-export { SCHEDULE_FAIL_CLOSED_RUN_MESSAGE };
+/**
+ * CAN-9910: schedules and their owned/bundled workflows held off in this
+ * process, honored before any run (due pass, Run now, sibling schedules,
+ * manual workflow runs, webhooks, If Command gate setup, and worker launch),
+ * without asking core-daemon.
+ *
+ * A failed shared update holds its schedule and workflows here for the whole
+ * rollback, and keeps holding them when the package pin could not be put back,
+ * until the schedule (and any enabled sibling schedules on the same workflow)
+ * are saved off. Once saved off, the failed revision stays recorded here so
+ * manual Run now, sibling schedules, and manual workflow runs stay refused
+ * until the owner schedule is repaired, updated, re-enabled, or removed.
+ */
 
 const held = new Map<string, number>();
 const heldPipelines = new Map<string, number>();
 
+/**
+ * A schedule saved off by a failed rollback, as kept on disk: the revision it
+ * was saved off at, digests of its definition and of its last run (so a run
+ * settling on it is not mistaken for an edit), and the workflows it holds.
+ */
+interface RollbackDisabledSchedule {
+  readonly scheduleId: string;
+  readonly updatedAt: string;
+  readonly definitionDigest: string;
+  readonly runDigest: string;
+  readonly pipelineIds: ReadonlySet<string>;
+  /**
+   * Recorded before the schedule is saved off: it holds while the schedule is
+   * still at this revision, enabled or not, so a restart before the save off
+   * lands still refuses its runs.
+   */
+  readonly pending: boolean;
+}
+
+/** The saved-off schedules recorded in one data dir's file. */
 interface RollbackDisabledRecords {
   readonly path: string;
   readonly entries: Map<string, RollbackDisabledSchedule>;
-  readonly undoing: Map<string, RollbackDisabledSchedule>;
+  /** Until the file is read, checks against these records fail closed. */
   loaded: boolean;
+  /**
+   * True when reading or parsing the file failed for any reason other than
+   * ENOENT: every check fails closed and the file on disk is not overwritten.
+   */
   readFailed: boolean;
+  /** A read after a failed one is under way. */
   rereading: boolean;
-  savingAgain: boolean;
   done: Promise<void>;
   writes: Promise<void>;
 }
 
 const recordsByPath = new Map<string, RollbackDisabledRecords>();
 
+function scheduleDefinition(
+  activity: ScheduledActivity,
+): Record<string, unknown> {
+  return {
+    ...activity,
+    // A form save returns a projection. Compare its original stored action
+    // with the one from allActivities, without the display-only metadata.
+    action: activity.ownedPipeline?.storedAction ?? activity.action,
+    ownedPipeline: undefined,
+    workflowSchedule: undefined,
+    updatedAt: undefined,
+    lastRunAt: undefined,
+    lastScheduledFor: undefined,
+    lastResult: undefined,
+    failureCount: undefined,
+    nextRunAt: undefined,
+  };
+}
+
+// Settlement also advances updatedAt. Compare the saved schedule without
+// the fields maintained by the scheduler, only after a run settled.
+export function onlyRunSettled(
+  saved: ScheduledActivity,
+  current: ScheduledActivity,
+): boolean {
+  if (
+    current.lastRunAt === saved.lastRunAt &&
+    isDeepStrictEqual(current.lastResult, saved.lastResult)
+  )
+    return false;
+  return isDeepStrictEqual(
+    scheduleDefinition(saved),
+    scheduleDefinition(current),
+  );
+}
+
+/** JSON with sorted object keys and without undefined members. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value))
+    return `[${value.map((item) => canonicalJson(item ?? null)).join(',')}]`;
+  if (typeof value === 'object' && value !== null) {
+    const members = Object.entries(value)
+      .filter(([, member]) => member !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(
+        ([key, member]) => `${JSON.stringify(key)}:${canonicalJson(member)}`,
+      );
+    return `{${members.join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function digestOf(value: unknown): string {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+function definitionDigest(activity: ScheduledActivity): string {
+  return digestOf(scheduleDefinition(activity));
+}
+
+/**
+ * The definition without what its own save off changes (`enabled`, the reason
+ * and the provenance log the edit appends): a pending hold outlives it.
+ */
+function pendingDefinitionDigest(activity: ScheduledActivity): string {
+  return digestOf({
+    ...scheduleDefinition(activity),
+    enabled: undefined,
+    disabledReason: undefined,
+    workflowProvenance: undefined,
+  });
+}
+
+function runDigest(activity: ScheduledActivity): string {
+  return digestOf({
+    lastRunAt: activity.lastRunAt,
+    lastResult: activity.lastResult,
+  });
+}
+
+function parseRollbackDisabledEntries(raw: string): RollbackDisabledSchedule[] {
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    !('version' in parsed) ||
+    parsed.version !== 1 ||
+    !('entries' in parsed) ||
+    !Array.isArray(parsed.entries)
+  )
+    throw new Error('Unrecognized automation rollback holds file');
+  const entries: RollbackDisabledSchedule[] = [];
+  const items: unknown[] = parsed.entries;
+  for (const item of items) {
+    if (
+      typeof item !== 'object' ||
+      item === null ||
+      !('scheduleId' in item) ||
+      typeof item.scheduleId !== 'string' ||
+      item.scheduleId.length === 0 ||
+      !('updatedAt' in item) ||
+      typeof item.updatedAt !== 'string' ||
+      !('definitionDigest' in item) ||
+      typeof item.definitionDigest !== 'string' ||
+      !('runDigest' in item) ||
+      typeof item.runDigest !== 'string' ||
+      !('pipelineIds' in item) ||
+      !Array.isArray(item.pipelineIds)
+    )
+      throw new Error('Unrecognized automation rollback holds entry');
+    const pending = 'pending' in item && item.pending === true;
+    const rawPipelineIds: unknown[] = item.pipelineIds;
+    const pipelineIds = new Set<string>();
+    for (const pid of rawPipelineIds) {
+      if (typeof pid !== 'string' || pid.length === 0)
+        throw new Error('Unrecognized automation rollback holds pipeline id');
+      pipelineIds.add(pid);
+    }
+    entries.push({
+      scheduleId: item.scheduleId,
+      updatedAt: item.updatedAt,
+      definitionDigest: item.definitionDigest,
+      runDigest: item.runDigest,
+      pipelineIds,
+      pending,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Reads `records` from their file, keeping entries this process already noted.
+ * ENOENT means no holds; any other failure is logged and leaves `readFailed`
+ * set, so every check fails closed until a later read succeeds (CAN-9910).
+ */
 function loadRecords(records: RollbackDisabledRecords): Promise<void> {
   return readFile(records.path, 'utf8')
     .then(
@@ -71,6 +234,11 @@ function loadRecords(records: RollbackDisabledRecords): Promise<void> {
     });
 }
 
+/**
+ * The records of the current data dir, read from disk the first time they are
+ * asked for in this process, so a restart keeps refusing their runs. ENOENT
+ * means no holds; any other read or parse error is logged and fails closed.
+ */
 function currentRecords(): RollbackDisabledRecords {
   const filePath = getAutomationRollbackHoldsFilePath();
   const existing = recordsByPath.get(filePath);
@@ -78,11 +246,9 @@ function currentRecords(): RollbackDisabledRecords {
   const records: RollbackDisabledRecords = {
     path: filePath,
     entries: new Map(),
-    undoing: new Map(),
     loaded: false,
     readFailed: false,
     rereading: false,
-    savingAgain: false,
     done: Promise.resolve(),
     writes: Promise.resolve(),
   };
@@ -91,17 +257,20 @@ function currentRecords(): RollbackDisabledRecords {
   return records;
 }
 
+/**
+ * Resolves once the current data dir's records are read from disk. After a
+ * failed read it reads again, so a holds file that becomes readable stops
+ * refusing every run without a restart (CAN-9910).
+ */
 export function whenRollbackDisabledLoaded(): Promise<void> {
   const records = currentRecords();
   if (records.loaded && records.readFailed && !records.rereading) {
     records.rereading = true;
     records.done = loadRecords(records)
       .then(() => {
-        if (
-          !records.readFailed &&
-          records.entries.size + records.undoing.size > 0
-        )
-          void persistOrSaveAgain(records);
+        // What this process noted while reads failed was never written.
+        if (!records.readFailed && records.entries.size > 0)
+          persistRollbackDisabledInBackground(records);
       })
       .finally(() => {
         records.rereading = false;
@@ -110,21 +279,19 @@ export function whenRollbackDisabledLoaded(): Promise<void> {
   return records.done;
 }
 
+/** Whether the current data dir's records are read (starts reading them if not). */
 export function isRollbackDisabledLoaded(): boolean {
   return currentRecords().loaded;
 }
 
+/** Writes `records` to their file; writes are applied in order. */
 function persistRollbackDisabled(
   records: RollbackDisabledRecords,
 ): Promise<void> {
-  const saved = new Map([...records.entries, ...records.undoing]);
-  const entries = Array.from(saved.values(), (entry) => ({
+  const entries = Array.from(records.entries.values(), (entry) => ({
     scheduleId: entry.scheduleId,
     updatedAt: entry.updatedAt,
     definitionDigest: entry.definitionDigest,
-    ...(entry.undoneDigest !== undefined && {
-      undoneDigest: entry.undoneDigest,
-    }),
     runDigest: entry.runDigest,
     pipelineIds: Array.from(entry.pipelineIds),
     ...(entry.pending ? { pending: true } : {}),
@@ -142,34 +309,20 @@ function persistRollbackDisabled(
   return write;
 }
 
-const SAVE_AGAIN_MS = [1_000, 5_000, 15_000, 60_000] as const;
-
-function saveAgain(records: RollbackDisabledRecords, tries = 0): void {
-  if (tries === 0 && records.savingAgain) return;
-  records.savingAgain = true;
-  const wait = SAVE_AGAIN_MS[Math.min(tries, SAVE_AGAIN_MS.length - 1)];
-  setTimeout(() => {
-    void persistRollbackDisabled(records).then(
-      () => {
-        records.savingAgain = false;
-      },
-      () => saveAgain(records, tries + 1),
-    );
-  }, wait).unref?.();
-}
-
-async function persistOrSaveAgain(
+function persistRollbackDisabledInBackground(
   records: RollbackDisabledRecords,
-): Promise<void> {
-  await persistRollbackDisabled(records).catch((error: unknown) => {
+): void {
+  void persistRollbackDisabled(records).catch((error: unknown) => {
     logMainProcessWarn(
-      '[automations] Could not save the schedules a failed update turned off; trying again',
+      '[automations] Could not save the schedules a failed update turned off',
       error,
     );
-    saveAgain(records);
   });
 }
 
+// If the hold came and went while preparation awaited the daemon or secret
+// bindings, the in-flight start still carries the old package. Invalidate just
+// that start and notify any active gate listener to abort before launch.
 interface PendingStart {
   readonly id: string;
   readonly relatedIds: Set<string>;
@@ -195,12 +348,39 @@ function startMatchesHold(
 export async function guardScheduleStart<T>(
   id: string,
   run: () => Promise<T>,
+  scope?: {
+    readonly relatedScheduleIds?: Iterable<string>;
+    readonly pipelineIds?: Iterable<string>;
+  },
 ): Promise<T> {
+  const relatedIds = new Set<string>([id]);
+  if (scope?.relatedScheduleIds) {
+    for (const related of scope.relatedScheduleIds) relatedIds.add(related);
+  }
+  const pipelineIds = new Set<string>();
+  if (scope?.pipelineIds) {
+    for (const pid of scope.pipelineIds) pipelineIds.add(pid);
+  }
+  let invalidated = false;
+  for (const related of relatedIds) {
+    if (held.has(related)) {
+      invalidated = true;
+      break;
+    }
+  }
+  if (!invalidated) {
+    for (const pid of pipelineIds) {
+      if (heldPipelines.has(pid)) {
+        invalidated = true;
+        break;
+      }
+    }
+  }
   const start: PendingStart = {
     id,
-    relatedIds: new Set([id]),
-    pipelineIds: new Set(),
-    invalidated: held.has(id),
+    relatedIds,
+    pipelineIds,
+    invalidated,
     onHold: new Set(),
   };
   preparing.add(start);
@@ -211,6 +391,11 @@ export async function guardScheduleStart<T>(
   }
 }
 
+/**
+ * Expands the active guarded start's scope once the schedule's workflow and
+ * package owner are resolved, immediately invalidating it if any of them is
+ * already held.
+ */
 export function scopeCurrentScheduleStart(scope: {
   readonly relatedScheduleIds?: Iterable<string>;
   readonly pipelineIds?: Iterable<string>;
@@ -234,6 +419,10 @@ export function scopeCurrentScheduleStart(scope: {
   }
 }
 
+/**
+ * Registers a callback invoked immediately if the active guarded start is
+ * invalidated by a rollback hold (or immediately if it is already held).
+ */
 export function onCurrentScheduleStartHold(listener: () => void): () => void {
   const start = currentStart.getStore();
   if (!start) return () => undefined;
@@ -255,6 +444,11 @@ function isCurrentStartHeld(start: PendingStart): boolean {
   return false;
 }
 
+/**
+ * Throws `SCHEDULE_FAIL_CLOSED_RUN_MESSAGE` if the active guarded start (or
+ * `id`, when provided) is currently held or was invalidated by a rollback hold
+ * since preparation began.
+ */
 export function assertCurrentScheduleStartAllowed(id?: string): void {
   if (id !== undefined && isScheduleHeldFailClosed(id))
     throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
@@ -285,6 +479,7 @@ export function assertScheduleLaunchAllowed(
   const start = currentStart.getStore();
   if (start && isCurrentStartHeld(start))
     throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+  // A failed rollback can save a schedule off while the start prepared.
   if (
     isRollbackBlocked(
       [
@@ -300,6 +495,7 @@ export function assertScheduleLaunchAllowed(
     throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
 }
 
+/** Holds `id` (and any owned/bundled `pipelineIds`) off; each hold is released by its own `release`. */
 export function holdScheduleFailClosed(
   id: string,
   pipelineIds?: Iterable<string>,
@@ -332,79 +528,7 @@ export function holdScheduleFailClosed(
   };
 }
 
-export interface ScheduleUndo {
-  readonly current: ScheduledActivity;
-  readonly undone?: ScheduledActivity;
-}
-
-function noUnreadFile(records: RollbackDisabledRecords): void {
-  if (records.readFailed)
-    throw new Error(
-      'Could not update the automation rollback holds file because reading it failed.',
-    );
-}
-
-export async function saveScheduleUndoHolds(
-  undos: readonly ScheduleUndo[],
-  pipelineIds: Iterable<string>,
-): Promise<void> {
-  if (undos.length === 0) return;
-  const records = currentRecords();
-  await records.done;
-  const pids = [...pipelineIds].filter((pid) => pid.length > 0);
-  for (const { current, undone } of undos)
-    records.undoing.set(current.id, {
-      scheduleId: current.id,
-      updatedAt: current.updatedAt,
-      definitionDigest: pendingDefinitionDigest(current),
-      ...(undone && { undoneDigest: pendingDefinitionDigest(undone) }),
-      runDigest: runDigest(current),
-      pipelineIds: new Set([
-        ...pids,
-        ...(records.entries.get(current.id)?.pipelineIds ?? []),
-      ]),
-      pending: true,
-    });
-  noUnreadFile(records);
-  await persistRollbackDisabled(records);
-}
-
-export function keepScheduleUndoHold(
-  id: string,
-  current: ScheduledActivity | undefined,
-): void {
-  const { entries, undoing } = currentRecords();
-  const hold = undoing.get(id);
-  if (hold)
-    entries.set(id, {
-      ...hold,
-      ...(current && {
-        updatedAt: current.updatedAt,
-        definitionDigest: pendingDefinitionDigest(current),
-      }),
-    });
-}
-
-export async function removeScheduleUndoHold(id: string): Promise<void> {
-  const records = currentRecords();
-  if (!records.undoing.delete(id) || records.readFailed) return;
-  await persistOrSaveAgain(records);
-}
-
-export type EarlierRollbackHold = Pick<
-  RollbackDisabledSchedule,
-  'pending' | 'pipelineIds'
->;
-
-export async function earlierRollbackHold(
-  schedule: ScheduledActivity,
-): Promise<EarlierRollbackHold | undefined> {
-  const records = currentRecords();
-  await records.done;
-  const entry = records.entries.get(schedule.id);
-  return entry && stillDisabledByRollback(entry, schedule) ? entry : undefined;
-}
-
+/** True while some hold keeps `id` (or any of `pipelineIds`) from running. */
 export function isScheduleHeldFailClosed(
   id: string,
   pipelineIds?: Iterable<string>,
@@ -421,6 +545,7 @@ export function isScheduleHeldFailClosed(
   );
 }
 
+/** True while some active rollback hold keeps `pipelineId` from running. */
 export function isPipelineHeldFailClosed(pipelineId: string): boolean {
   if (heldPipelines.has(pipelineId)) return true;
   const start = currentStart.getStore();
@@ -431,9 +556,17 @@ export function isPipelineHeldFailClosed(pipelineId: string): boolean {
   );
 }
 
+/**
+ * Records, durably, that `scheduleId` was saved off because its failed shared
+ * update's package pin could not be put back. Keeps manual runs, sibling
+ * schedules, and manual workflow runs blocked, across restarts, until the
+ * owner schedule is repaired, updated, re-enabled, or removed. Rejects when
+ * the record could not be saved; it is still honored in this process.
+ */
 export async function noteScheduleDisabledByFailedRollback(
   disabledSnapshot: ScheduledActivity,
   pipelineIds?: Iterable<string>,
+  /** Recorded before the save off: holds the revision even while enabled. */
   options: { readonly pending?: boolean } = {},
 ): Promise<void> {
   const records = currentRecords();
@@ -453,7 +586,10 @@ export async function noteScheduleDisabledByFailedRollback(
     pipelineIds: pids,
     pending: options.pending === true,
   });
-  noUnreadFile(records);
+  if (records.readFailed)
+    throw new Error(
+      'Could not update the automation rollback holds file because reading it failed.',
+    );
   await persistRollbackDisabled(records);
 }
 
@@ -463,15 +599,45 @@ export async function clearScheduleDisabledByFailedRollback(
   const records = currentRecords();
   await records.done;
   if (records.readFailed) return;
-  if (records.entries.delete(scheduleId)) await persistOrSaveAgain(records);
+  if (records.entries.delete(scheduleId))
+    persistRollbackDisabledInBackground(records);
 }
 
+function stillDisabledByRollback(
+  entry: RollbackDisabledSchedule,
+  owner: ScheduledActivity | undefined,
+): boolean {
+  if (!owner) return false;
+  // A pending hold was recorded before the save off: it holds while the
+  // definition is unchanged apart from being turned off (or a run settling),
+  // so a restart before the final record is written still refuses runs.
+  if (entry.pending)
+    return (
+      owner.updatedAt === entry.updatedAt ||
+      pendingDefinitionDigest(owner) === entry.definitionDigest
+    );
+  if (owner.enabled) return false;
+  if (owner.updatedAt === entry.updatedAt) return true;
+  // Only a run settling on the saved-off revision keeps it.
+  return (
+    runDigest(owner) !== entry.runDigest &&
+    definitionDigest(owner) === entry.definitionDigest
+  );
+}
+
+/**
+ * True while any matching failed-rollback disabled entry is still active on
+ * `activities` (its owner schedule still exists, is still disabled, and has
+ * not been edited beyond a run settling). Stale entries are pruned.
+ */
 export function isRollbackDisabledActive(
   activities: readonly ScheduledActivity[],
   scheduleIds: Iterable<string>,
   pipelineIds?: Iterable<string>,
 ): boolean {
   const records = currentRecords();
+  // Not loaded yet (callers await `whenRollbackDisabledLoaded` first), or
+  // reading the file failed: refuse (fail closed).
   if (!records.loaded || records.readFailed) return true;
   if (records.entries.size === 0) return false;
   const wantedSchedules = new Set(scheduleIds);
@@ -479,8 +645,16 @@ export function isRollbackDisabledActive(
   let pruned = false;
   let active = false;
   for (const entry of Array.from(records.entries.values())) {
-    if (!rollbackEntryInScope(entry, wantedSchedules, wantedPipelines))
-      continue;
+    let matches = wantedSchedules.has(entry.scheduleId);
+    if (!matches) {
+      for (const pid of entry.pipelineIds) {
+        if (wantedPipelines.has(pid)) {
+          matches = true;
+          break;
+        }
+      }
+    }
+    if (!matches) continue;
     const owner = activities.find((a) => a.id === entry.scheduleId);
     if (!stillDisabledByRollback(entry, owner)) {
       records.entries.delete(entry.scheduleId);
@@ -490,36 +664,8 @@ export function isRollbackDisabledActive(
     active = true;
     break;
   }
-  if (pruned) void persistOrSaveAgain(records);
+  if (pruned) persistRollbackDisabledInBackground(records);
   return active;
-}
-
-export function isHeldByUnfinishedUndo(
-  activities: readonly ScheduledActivity[],
-  scheduleIds: readonly string[],
-  pipelineIds: readonly string[],
-): boolean {
-  const records = currentRecords();
-  return (
-    records.loaded &&
-    !records.readFailed &&
-    !scheduleIds.some((id) => isScheduleHeldFailClosed(id, pipelineIds)) &&
-    isRollbackDisabledActive(activities, scheduleIds, pipelineIds)
-  );
-}
-
-export function dropEndedRollbackHolds(
-  activities: readonly ScheduledActivity[],
-): void {
-  const records = currentRecords();
-  if (!records.loaded || records.readFailed || records.entries.size === 0)
-    return;
-  const byId = new Map(activities.map((activity) => [activity.id, activity]));
-  let dropped = false;
-  for (const [id, entry] of [...records.entries])
-    if (!stillDisabledByRollback(entry, byId.get(id)))
-      dropped = records.entries.delete(id) || dropped;
-  if (dropped) void persistOrSaveAgain(records);
 }
 
 export function hasRollbackDisabledForPipeline(pipelineId: string): boolean {
@@ -531,6 +677,12 @@ export function hasRollbackDisabledForPipeline(pipelineId: string): boolean {
   return false;
 }
 
+/**
+ * True when a failed-rollback record names any of `scheduleIds` (as its owner)
+ * or `pipelineIds`, without pruning. The last check before a start dispatches:
+ * its earlier, pruning check (`isRollbackDisabledActive`) let stale records go,
+ * so one still here was recorded since and refuses the start (fail closed).
+ */
 export function isRollbackBlocked(
   scheduleIds: Iterable<string>,
   pipelineIds: Iterable<string> = [],
@@ -544,6 +696,13 @@ export function isRollbackBlocked(
   return false;
 }
 
+/**
+ * Whether a run of `pipelineId` (started by `initiator`) is refused right now,
+ * without awaiting: a live hold, or a failed-rollback record naming either
+ * (fail closed while the records are unread or unreadable). The last check
+ * before a start dispatches, after {@link assertWorkflowRunNotHeldByRollback}
+ * pruned the stale records.
+ */
 export function isWorkflowRunHeldNow(
   pipelineId: string | undefined,
   initiator?: PipelineExecutionInitiator,
@@ -558,6 +717,11 @@ export function isWorkflowRunHeldNow(
   );
 }
 
+/**
+ * CAN-9910: the synchronous last check right before work of a saved run
+ * commits (an executor resume or retry call, or each daemon send), after
+ * every awaited preparation: nothing can yield between it and the commit.
+ */
 export function assertWorkflowRunNotHeldNow(
   pipelineId: string | undefined,
   initiator?: PipelineExecutionInitiator,
@@ -566,6 +730,13 @@ export function assertWorkflowRunNotHeldNow(
     throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
 }
 
+/**
+ * CAN-9910: refuses a run of `pipelineId` (started by `initiator`) while a
+ * rollback holds it or a schedule a failed rollback saved off still names it.
+ * Used where work starts outside the schedule launch guards: a child
+ * workflow, and a resume, retry or start over of a saved run. Fails closed
+ * while the records are unreadable or the schedules cannot be listed.
+ */
 export async function assertWorkflowRunNotHeldByRollback(
   pipelineId: string | undefined,
   initiator?: PipelineExecutionInitiator,
@@ -590,6 +761,20 @@ export async function assertWorkflowRunNotHeldByRollback(
     )
       throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
   }
+  // A hold taken while the schedules were listed refuses too.
   if (isWorkflowRunHeldNow(pipelineId, initiator))
     throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
 }
+
+/** Forgets the in-memory failed-rollback records (test helper to simulate a restart). */
+export function resetRollbackDisabledForTests(): void {
+  recordsByPath.clear();
+}
+
+/** Waits for queued failed-rollback record writes (test helper). */
+export async function rollbackDisabledWritesSettledForTests(): Promise<void> {
+  await Promise.all(Array.from(recordsByPath.values(), ({ writes }) => writes));
+}
+
+export const SCHEDULE_FAIL_CLOSED_RUN_MESSAGE =
+  "This schedule is off until its update's package install is put back. Try again in a moment.";

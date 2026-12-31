@@ -18,6 +18,7 @@ type SnapshotStandaloneChat = Pick<
   'localId' | 'lastMessageAt' | 'createdAt'
 >;
 
+/** Where a snapshot result opens: a chat, as the sidebar search opens it, or a worktree. */
 export type SnapshotSearchPaletteTarget =
   | { readonly type: 'chat'; readonly result: SidebarChatSearchResult }
   | {
@@ -34,6 +35,10 @@ export interface SnapshotSearchPaletteInput {
   readonly workspaces: readonly SidebarWorkspace[];
   readonly worktrees: readonly SnapshotWorktree[];
   readonly standaloneChats: readonly SnapshotStandaloneChat[];
+  /**
+   * The chats the sidebar search lists, from
+   * `buildSidebarChatSearchCandidates`, already scoped to the context.
+   */
   readonly chats: readonly SidebarChatSearchResult[];
 }
 
@@ -119,11 +124,13 @@ function worktreeItem(
     kind: 'worktree',
     title,
     project: projectBadge(workspace),
+    // A task-named worktree ends with its branch; a branch name is not repeated.
     ...(workspace.type !== 'cowork' && worktree.branch !== title
       ? { context: worktree.branch }
       : {}),
     keywords: [
       workspace.name,
+      // The worktree's name, shown under its title in the sidebar.
       worktree.localId,
       worktree.branch,
       worktree.label ?? '',
@@ -138,6 +145,10 @@ function worktreeItem(
   };
 }
 
+/**
+ * Catalog-only placeholders and flat (Cowork) projects have no worktree
+ * rows; hidden worktrees stay out, as on desktop.
+ */
 function listsWorktree(
   workspace: SidebarWorkspace | undefined,
   worktree: SnapshotWorktree,
@@ -150,6 +161,14 @@ function listsWorktree(
   );
 }
 
+/**
+ * The palette's chats and worktrees from a sidebar snapshot, for a host that
+ * has no richer index (the Portal). Rows match the desktop palette's: chats
+ * and worktrees lead with their project's badge, a chat ends with its
+ * worktree, and a worktree whose title is a task name ends with its branch.
+ * A chat's recency is its worktree's last activity, or a Cowork chat's last
+ * message.
+ */
 export function buildSnapshotSearchPaletteItems({
   workspaces,
   worktrees,

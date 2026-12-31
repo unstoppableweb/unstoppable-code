@@ -9,6 +9,18 @@ import {
   cloudModelPolicySnapshotUnavailable,
 } from './record';
 
+/**
+ * The daemon's refresh entry, built with the same normalizers and
+ * replace-not-merge rules as the desktop store's re-probe (CAN-6997). Unknown
+ * stored fields survive. A response without an account custody can identify
+ * builds nothing, so the refresher withdraws verification and keeps the held
+ * account instead of replacing it.
+ *
+ * The app's organization snapshot transition (purging replicas of removed
+ * organizations) is app-local and is not run here. Client and daemon records
+ * are independent: only the client's own refresh drives its replica cleanup.
+ * A daemon loss checkpoint does not propagate back to a client.
+ */
 export const buildCloudAccountSnapshot: CloudAccountSnapshotBuilder = ({
   current,
   capabilities,
@@ -25,18 +37,24 @@ export const buildCloudAccountSnapshot: CloudAccountSnapshotBuilder = ({
   const base: Record<string, unknown> = { ...current.entry };
   for (const field of CANOPY_ACCOUNT_REFRESH_REPLACED_FIELDS)
     delete base[field];
+  // Read from the raw payload: the tolerant normalizer drops malformed rows.
   const modelPolicyEnforcementUnavailable = cloudModelPolicySnapshotUnavailable(
     Reflect.get(Object(payload), 'enforcedSettings'),
   );
   const entry: Record<string, unknown> = {
     ...base,
     ...canopyAccountRefreshFields(snapshot),
+    // Set here, as key sign-in does, so the shared refresh fields and the
+    // desktop record stay unchanged until desktop provisioning lands.
     organizationsVerified: snapshot.organizationsRefreshed,
     modelPolicyVerified: !modelPolicyEnforcementUnavailable,
     modelPolicyEnforcementUnavailable,
     account,
     updatedAt,
   };
+  // An inconclusive capability probe (neither well-known nor /account
+  // returned an explicit capability array) must not persist a synthesized
+  // empty list: keep any previously stored list or leave the field absent.
   if (capabilitiesConfirmed === false) {
     if (Array.isArray(current.entry['capabilities'])) {
       entry['capabilities'] = current.entry['capabilities'];

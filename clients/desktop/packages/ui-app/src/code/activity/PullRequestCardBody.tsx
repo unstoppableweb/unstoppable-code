@@ -1,24 +1,18 @@
 'use client';
 
-import type { PullRequestActivityRow } from '@canopy/protocol/pull-requests';
-import { Fragment, useState, type JSX, type ReactNode } from 'react';
+import { Fragment, type JSX, type ReactNode } from 'react';
 import {
   ActivityCardGroup,
-  GroupedDiffStats,
-  ActivityCardIconAction,
   ActivityCardItem,
   ActivityCardNote,
   ActivityCardState,
   StatusGlyph,
 } from '@canopy/ui-shared/components';
 import {
-  ChevronDownIcon,
-  ChevronRightIcon,
+  GitPullRequestIcon,
   MessageIcon,
   WarningIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { PR_STATUS_LINES } from '@canopy/ui-shared/components';
-import { OPERATIONAL_STATUS_COLORS } from '@canopy/ui-shared/lib';
 import { PR_PHASE_LABELS, type StatusGlyphState } from '@canopy/ui-shared/lib';
 import type {
   PullRequestSectionCheckDetail,
@@ -29,6 +23,13 @@ import type {
   PullRequestSectionRepo,
   PullRequestSectionReviewStatus,
 } from './PullRequestSectionBody';
+
+// The Activity card's form of the Pull requests section: per repository a
+// quiet group label, the pull request as one row, then one row each for the
+// checks that need attention, the passing checks as one row, reviews,
+// a merge conflict and comments. The host's rows (the desktop's Split PR,
+// single-repository only) follow the first pull request, and the review
+// approval notices close the section. The side panel keeps its rich body.
 
 const PR_STATE_LABELS: Readonly<Record<PullRequestSectionPrState, string>> = {
   open: 'Open',
@@ -49,6 +50,7 @@ const REVIEW_ROWS: Readonly<
   none: { glyph: 'queued', label: 'No reviews' },
 };
 
+/** Opens a GitHub page the way the side panel's links do (a new window). */
 function openExternal(url: string): void {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
@@ -61,6 +63,7 @@ function CheckRows({
   const attention = checks.filter(
     (check) => check.status === 'failing' || check.status === 'pending',
   );
+  // Failing first, then running, in GitHub's order within each.
   const ordered = [
     ...attention.filter((check) => check.status === 'failing'),
     ...attention.filter((check) => check.status === 'pending'),
@@ -99,62 +102,27 @@ function CheckRows({
 function PullRequestRows({
   status,
 }: {
-  readonly status: PullRequestSectionPrStatus | PullRequestActivityRow;
+  readonly status: PullRequestSectionPrStatus;
 }): JSX.Element {
-  const [expanded, setExpanded] = useState(false);
-  const review =
-    'reviewStatus' in status ? REVIEW_ROWS[status.reviewStatus] : undefined;
+  const merged = status.state === 'merged';
+  const review = REVIEW_ROWS[status.reviewStatus];
   const label = `#${String(status.prNumber)} ${status.title}`;
-  const description = `${label} · ${PR_STATE_LABELS[status.state]}`;
   const openPr =
     status.prUrl === '' ? undefined : (): void => openExternal(status.prUrl);
-  const { Icon, ink } = PR_STATUS_LINES[status.state];
-  const { additions, deletions } = status;
-  const known = additions !== undefined && deletions !== undefined;
-  const hasDetails =
-    'checkDetails' in status &&
-    status.state !== 'merged' &&
-    (status.checkDetails.length > 0 ||
-      status.reviewStatus !== 'none' ||
-      status.hasConflicts ||
-      status.commentCount > 0);
   return (
     <>
       <ActivityCardItem
-        icon={
-          <Icon
-            className={
-              status.state === 'open'
-                ? OPERATIONAL_STATUS_COLORS.success.foreground
-                : ink
-            }
-          />
-        }
+        icon={merged ? <StatusGlyph state="merged" /> : <GitPullRequestIcon />}
         label={label}
-        title={description}
-        ariaLabel={
-          known
-            ? `${description}, ${additions} additions, ${deletions} deletions`
-            : description
-        }
+        title={label}
         onClick={openPr}
         testId="pr-status-badge"
-        actions={
-          hasDetails ? (
-            <ActivityCardIconAction
-              label={`${expanded ? 'Hide' : 'Show'} checks and reviews for #${status.prNumber}`}
-              onClick={() => setExpanded(!expanded)}
-            >
-              {expanded ? <ChevronDownIcon /> : <ChevronRightIcon />}
-            </ActivityCardIconAction>
-          ) : undefined
-        }
       >
-        {known ? (
-          <GroupedDiffStats insertions={additions} deletions={deletions} />
-        ) : null}
+        {merged ? null : (
+          <ActivityCardState>{PR_STATE_LABELS[status.state]}</ActivityCardState>
+        )}
       </ActivityCardItem>
-      {!hasDetails || !expanded || !review ? null : (
+      {merged ? null : (
         <>
           <CheckRows checks={status.checkDetails} />
           <ActivityCardItem
@@ -268,6 +236,7 @@ export interface PullRequestCardBodyProps {
   readonly isCreating: boolean;
   readonly creationProgress?: PullRequestSectionCreationProgress;
   readonly renderReviewNotice?: (repo: PullRequestSectionRepo) => ReactNode;
+  /** Host rows under the first pull request (the desktop's Split PR). */
   readonly children?: ReactNode;
 }
 
@@ -288,12 +257,14 @@ export function PullRequestCardBody({
       .filter((group) => isCreating || group.currentPhase === 'error')
       .map((group) => group.repoName),
   );
+  // A single-repository creation replaces the pull request until it ends.
   const hideRepos = isCreating && groups.length === 0;
   const shownRepos = hideRepos
     ? []
     : (repos ?? []).filter(
         (repo) => repo.status !== null && !creatingRepoNames.has(repo.repoName),
       );
+  // A single-repository creation reports no repository names.
   const unnamedCreation =
     creating &&
     groups.length === 0 &&
@@ -303,13 +274,8 @@ export function PullRequestCardBody({
       {shownRepos.map((repo, index) =>
         repo.status === null ? null : (
           <div key={repo.repoId} className="flex flex-col">
-            {shownRepos.length > 1 ? (
-              <ActivityCardGroup>{repo.repoName}</ActivityCardGroup>
-            ) : null}
-            <PullRequestRows key={repo.status.prNumber} status={repo.status} />
-            {repo.status.relatedPullRequests?.map((row) => (
-              <PullRequestRows key={row.prNumber} status={row} />
-            ))}
+            <ActivityCardGroup>{repo.repoName}</ActivityCardGroup>
+            <PullRequestRows status={repo.status} />
             {index === 0 ? children : null}
           </div>
         ),

@@ -1,3 +1,5 @@
+// Preserve the IPC captures' local Git shim and command log. The bundled
+// worker and its actual Git effects run in git-worktree-golden.test.ts.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
@@ -30,6 +32,8 @@ export async function sendRepositoryCreation(
     : git.cloneRepoWithLiveProgress(effect.url, effect.destination, effect);
 }
 
+// Exercise the worker's record, directory and Git identity checks. Only a
+// failed Git command after those checks can trigger its folder fallback.
 const os = hostPlatformOperatingSystem();
 const worktreeRemoval = createWorktreeRemovalCoordinator({ platform: os });
 export async function sendWorktreeRemove(

@@ -32,6 +32,7 @@ export function matchesTurn(
   );
 }
 
+/** No provider payload, error string or unbound display data leaves the host. */
 export function createSessionEventProducer(
   scope: SessionEventScope,
   turnId: string,

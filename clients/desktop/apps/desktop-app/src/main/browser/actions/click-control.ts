@@ -5,6 +5,7 @@ import type { ResolvedActionTarget } from '../frames/action-targets';
 import type { BrowserCdpSend } from './actionability';
 import { FormActionError } from './form-action';
 
+/** A read in the host world; even a forced click cannot open these pickers. */
 export const CLICK_CONTROL_FUNCTION = `function(secret) {
   if (this.tagName === 'SELECT') {
     const result = { kind: 'select' };
@@ -41,6 +42,7 @@ function decodeOptions(value: unknown): BrowserInputOption[] {
   return options;
 }
 
+/** Refusals precede click actionability, input, and its synthetic fallback. */
 export async function refuseClickControl(options: {
   send: BrowserCdpSend;
   target: ResolvedActionTarget;

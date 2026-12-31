@@ -9,8 +9,15 @@ export const BOTS_EFFECTIVE_GATE_RELATIVE_PATH = [
 export type LabsBotsGateState = 'enabled' | 'disabled' | 'unavailable';
 
 export interface LabsChoicesBotsGate {
+  /** Last refreshed enabled value (starts false, fails closed). */
   readonly isEnabled: () => boolean;
+  /** Stat-cached async refresh against `<dataRoot>/labs-experiments/bots-effective.json`. */
   readonly refresh: () => Promise<boolean>;
+  /**
+   * Stat-cached async refresh distinguishing an explicitly disabled gate
+   * (`{ version: 1, enabled: false }`) from an absent, unreadable, or
+   * malformed gate file (`unavailable`).
+   */
   readonly refreshState?: () => Promise<LabsBotsGateState>;
 }
 
@@ -26,15 +33,29 @@ function parseEffectiveBotsGate(raw: unknown): boolean | null {
   return enabled;
 }
 
+/**
+ * Evaluates whether Bots are available under `dataRoot`.
+ *
+ * The only source is `<dataRoot>/labs-experiments/bots-effective.json`
+ * (`{ version: 1, enabled }`), synced atomically by Electron main from
+ * `LabsExperimentsService` (`isBotsAvailable`, CAN-10543), so flag flips,
+ * dev/test defaults, sign-outs and account switches take effect immediately.
+ * An absent, unreadable or corrupt file reads as off. Stored Labs choices
+ * are never read: Bots have no per-user choice.
+ *
+ * Uses async `stat` + `readFile` only (never blocking main-thread sync I/O).
+ */
 export function createLabsChoicesBotsGate(
   dataRoot: string,
-): Required<LabsChoicesBotsGate> {
+): LabsChoicesBotsGate {
   const effectivePath = join(dataRoot, ...BOTS_EFFECTIVE_GATE_RELATIVE_PATH);
   let lastStamp: string | null = null;
   let lastState: LabsBotsGateState = 'unavailable';
   let refreshQueue: Promise<LabsBotsGateState> = Promise.resolve('unavailable');
 
   const refreshUncoalesced = async (): Promise<LabsBotsGateState> => {
+    // Bounded retry defeats an atomic rename landing between the pre-read
+    // stat and post-read stat, ensuring `lastState` matches a stable file.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         const before = await stat(effectivePath, { bigint: true });
@@ -64,6 +85,8 @@ export function createLabsChoicesBotsGate(
     return lastState;
   };
 
+  // Serialize refreshes so overlapping calls across a gate flip cannot finish
+  // out of order and overwrite newer state with an older stat/read snapshot.
   const refreshState = (): Promise<LabsBotsGateState> => {
     const next = refreshQueue
       .catch((): LabsBotsGateState => 'unavailable')

@@ -6,6 +6,7 @@ import { CanopyOperationError } from '../../runtime/errors';
 import { validateId } from '../identifiers';
 import { filesystemErrorCode } from './cowork-folder';
 
+/** Read-only lookup of Electron main's cowork id map (`cowork_migration_map`). */
 const COWORK_MIGRATION_MAP_FILE = 'cowork-migration.json';
 const MAX_COWORK_MAP_BYTES = 4 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -43,6 +44,13 @@ async function readBoundedUtf8(
   return Buffer.concat(chunks, total).toString('utf8');
 }
 
+/**
+ * Read-only lookup of `<dataRoot>/cowork-migration.json`. Missing file or
+ * absent key maps to `projectId`. Any link, FIFO, oversized file, damaged
+ * JSON, newer version, non-string entry for `projectId`, or invalid mapped ID
+ * (including W5 reserved names or lengths) fails closed as `unavailable`
+ * (never silently falling back to identity).
+ */
 export async function readCoworkMigrationWorkspaceId(
   dataRoot: string,
   projectId: string,

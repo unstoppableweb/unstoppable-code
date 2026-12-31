@@ -12,6 +12,10 @@ import {
 } from '@canopy/ui-shared/components';
 import { SLOW_LOAD_NOTE_DELAY_MS, useDelayedFlag } from '@canopy/ui-shared/lib';
 
+/**
+ * Neutral, display-only project option for {@link WorkspaceMultiSelectPicker}.
+ * Every caller maps its own data into this shape.
+ */
 export interface WorkspacePickerOption {
   readonly id: string;
   readonly name: string;
@@ -19,9 +23,15 @@ export interface WorkspacePickerOption {
   readonly isMultiRepo: boolean;
   readonly repoCount: number;
   readonly temporary: boolean;
+  /** GitHub owner avatar for a single-repo project, when the host has it. */
   readonly avatarUrl?: string;
 }
 
+/**
+ * Subtitle for a project entry in the worktree-join pickers. Multi-repo
+ * projects show "N repos" (with "• Temporary" appended for temporary ones);
+ * single-repo projects have no subtitle.
+ */
 export function describeWorkspaceSubtitle({
   isMultiRepo,
   repoCount,
@@ -49,9 +59,13 @@ export interface WorkspaceMultiSelectPickerProps<
   readonly label?: string;
   readonly emptyMessage?: string;
   readonly testIdPrefix?: string;
+  /** The list's height cap; the list scrolls inside it. */
   readonly listHeight?: WorkspacePickerListHeight;
+  /** The row's project icon; defaults to the shared project avatar badge. */
   readonly renderOptionIcon?: (option: TOption) => ReactNode;
+  /** The options are on their way: the search waits over placeholder rows. */
   readonly loading?: boolean;
+  /** Says what is still loading once a load runs long. */
   readonly loadingSlowNote?: ReactNode;
 }
 
@@ -76,6 +90,12 @@ function getWorkspaceOptionDisplayName(option: WorkspacePickerOption): string {
     : 'Repository';
 }
 
+/**
+ * Searchable multi-select list of projects: the shared search field over the
+ * shared choice list, one row per project with its checkbox mark, icon and
+ * subtitle; clicking a row toggles its selection. Presentation only: the
+ * caller owns the selection and the options.
+ */
 export function WorkspaceMultiSelectPicker<
   TOption extends WorkspacePickerOption,
 >({
@@ -121,6 +141,8 @@ export function WorkspaceMultiSelectPicker<
         disabled={loading}
       />
       {loading ? (
+        // No placeholder delay: these rows hold the list's shape from the first
+        // frame, and only the slow-load note waits.
         <div className="flex flex-col gap-3">
           <Skeleton
             loading
@@ -176,6 +198,8 @@ export function WorkspaceMultiSelectPicker<
                   data-testid={`${testIdPrefix}-option-${option.id}`}
                   end={subtitle || undefined}
                   label={
+                    // The project's glyph leads the name, between the mark
+                    // and the text.
                     <span className="flex min-w-0 items-center gap-3">
                       {renderOptionIcon ? (
                         renderOptionIcon(option)

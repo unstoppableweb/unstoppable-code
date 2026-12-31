@@ -38,6 +38,7 @@ export interface RuntimeDivergenceRecord {
 export interface RuntimeDivergenceDeps {
   now: () => number;
   confirm: typeof confirmCanonicalTurn;
+  /** Observes each repaired divergence; nothing records it by default. */
   record?: (event: RuntimeDivergenceRecord) => void;
 }
 
@@ -131,6 +132,7 @@ function consumeStatusWrite(
   return age >= 0 && age <= STATUS_TAG_MAX_AGE_MS ? pending.writer : undefined;
 }
 
+/** Called immediately before a renderer-local store write that may change status. */
 export function tagStatusWrite(chatId: string, writer: StatusWriter): void {
   pendingStatusWrites.set(chatId, { writer, taggedAt: now() });
 }
@@ -535,7 +537,9 @@ async function checkTrackedDivergence(
         runtimeStatus: tracked.runtimeStatus,
         divergedMs: now() - tracked.since,
       });
-    } catch {}
+    } catch {
+      // Diagnostics must never affect the chat store.
+    }
     const repairedState = api.getState();
     const repairedTab = findTargetTab(repairedState, tracked.target);
     if (repairedTab) evaluateTarget(repairedState, tracked.target, repairedTab);
@@ -550,6 +554,9 @@ async function checkTrackedDivergence(
     return;
   }
   reEvaluateTracked(tracked, api.getState());
+  // A read which produced no repair can otherwise immediately re-enter a
+  // zero-delay timer if the tab is still divergent but already has the
+  // confirmed state. Keep the next read behind the ordinary grace window.
   const stillTracked = trackedByKey.get(key);
   if (stillTracked === tracked && !stillTracked.inFlight) {
     const afterConfirmAt = now();
@@ -636,8 +643,6 @@ function processScope(
 function handleStoreChange(state: ChatState, previous: ChatState): void {
   try {
     const changedScopes = new Set<string>();
-    const phaseChanged = (key: string): boolean =>
-      state.chatStateSync[key]?.phase !== previous.chatStateSync[key]?.phase;
     if (state.worktreeChats !== previous.worktreeChats) {
       for (const key of changedRecordKeys(
         previous.worktreeChats,
@@ -651,7 +656,7 @@ function handleStoreChange(state: ChatState, previous: ChatState): void {
         previous.chatStateSync,
         state.chatStateSync,
       )) {
-        if (phaseChanged(key)) changedScopes.add(key);
+        changedScopes.add(key);
       }
     }
 
@@ -663,7 +668,7 @@ function handleStoreChange(state: ChatState, previous: ChatState): void {
         state,
         scopeChanged ? previous.worktreeChats[key] : state.worktreeChats[key],
         state.worktreeChats[key],
-        phaseChanged(key),
+        state.chatStateSync[key] !== previous.chatStateSync[key],
       );
     }
 
@@ -691,9 +696,13 @@ function handleStoreChange(state: ChatState, previous: ChatState): void {
         }
       }
     }
-  } catch {}
+  } catch {
+    // Store listeners are synchronous; a diagnostic failure must not break a
+    // chat action or another subscriber.
+  }
 }
 
+/** Idempotently install the singleton store subscription. */
 export function installRuntimeDivergenceDetector(
   overrides: Partial<RuntimeDivergenceDeps> = {},
 ): () => void {
@@ -721,6 +730,8 @@ export function installRuntimeDivergenceDetector(
     for (const [key, scope] of Object.entries(state.worktreeChats)) {
       processScope(key, state, undefined, scope, false);
     }
-  } catch {}
+  } catch {
+    // A failed initial scan is recoverable on the next immutable store update.
+  }
   return uninstall;
 }

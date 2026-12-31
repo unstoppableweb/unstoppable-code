@@ -1,3 +1,4 @@
+/** The selection shape the composer editors report (a Slate range). */
 export interface ComposerCaretRange {
   readonly anchor: {
     readonly path: readonly number[];
@@ -6,6 +7,10 @@ export interface ComposerCaretRange {
   readonly focus: { readonly path: readonly number[]; readonly offset: number };
 }
 
+/**
+ * True when a collapsed caret sits in the draft's first block (its first
+ * line): the only place the `!` typeahead opens.
+ */
 export function caretOnFirstLine(
   selection: ComposerCaretRange | null | undefined,
 ): boolean {

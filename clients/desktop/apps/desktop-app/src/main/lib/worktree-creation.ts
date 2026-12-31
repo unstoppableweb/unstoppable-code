@@ -37,6 +37,13 @@ import {
 } from './worktree-service';
 import { routeWorktreeCreate } from './daemon-worktree-create-route';
 
+/**
+ * The host lifecycle a creation runs with: deferred Git setup, post-create
+ * setup scripts, readiness callbacks, repair handling and sidebar grouping.
+ * These stay in the existing host and worker seam. The restore-only default
+ * start points are not part of it: only an archive restore's checked refs
+ * may replace the default branch lookup.
+ */
 export type WorktreeCreationLifecycle = Omit<
   CreateWorktreeServiceOptions,
   | keyof WorktreeSelectionFields
@@ -46,6 +53,7 @@ export type WorktreeCreationLifecycle = Omit<
   | 'defaultStartPointsByRepo'
 >;
 
+/** The trusted host callers that record keyed worktree creation receipts. */
 export type WorktreeCreationCallerSource =
   | 'worktree-selection'
   | 'pipeline-host'
@@ -57,24 +65,52 @@ export interface WorktreeCreationRequest<
 > extends WorktreeCreationLifecycle {
   workspaceId: string;
   idempotencyKey?: string;
+  /**
+   * The trusted host caller a keyed receipt is recorded under, as
+   * `desktop-host:<source>`. Defaults to `worktree-selection`. Never part of
+   * the service request or the fingerprint.
+   */
   callerSource?: WorktreeCreationCallerSource;
+  /**
+   * A keyed wire call's receipt caller (W7b-3), derived from its principal;
+   * replaces `desktop-host:<callerSource>`. Never part of the fingerprint.
+   */
   receiptCaller?: string;
+  /**
+   * Called when a keyed create returns its saved outcome instead of creating.
+   * Never part of the service request or the fingerprint.
+   */
   onKeyedReplay?: () => void;
+  /**
+   * CAN-10290 S2a: a Bot's create that is held at its work limit instead of
+   * refused. Set only by App Advisor's `worktree.create` and by a relayed
+   * create main's own relay record allows. Never part of the fingerprint.
+   */
   botHoldable?: true;
+  /** Window IPC accepts a ready checkout from the daemon. Only the legacy
+   * path needs to return a pending reservation and run Git in the background. */
   deferGitSetupOnMain?: true;
+  /** Desktop replay scope only. Never used as the daemon's idempotency key. */
   submissionId?: string;
+  /** The workspace kind the caller resolved; a mismatch is refused. */
   workspaceKind: Kind;
   branch: WorktreeBranchSelection;
   base: WorktreeBaseSelection;
 }
 
+/**
+ * The persisted fields a creation owns, as typed values: the row the create
+ * commits, read back the same way.
+ */
 export interface WorktreeCreationRecord {
   worktreeId: string;
   branchName: string;
   createdAt: string;
+  /** `git-pending` while deferred Git setup runs; an absent phase is ready. */
   setupPhase: 'git-pending' | 'git-ready';
   trackedBaseBranch: string | null;
   trackedRepoBaseBranches: Record<string, string>;
+  /** Null means every repository of a multi-repository workspace. */
   includedRepoIds: string[] | null;
 }
 
@@ -82,6 +118,7 @@ export interface SingleRepoWorktreeCreationOutcome {
   status: 'created';
   workspaceKind: 'single-repo';
   record: WorktreeCreationRecord;
+  /** The compatibility response the IPC and Portal adapters return. */
   response: CreateWorktreeResponse;
 }
 
@@ -93,6 +130,10 @@ export type MultiRepoWorktreeCreationOutcome =
       response: CreateWorkspaceWorktreeResponse;
     }
   | {
+      /**
+       * A synchronous creation found the workspace root needs repair and
+       * retained its reservation for explicit recovery.
+       */
       status: 'needs-repair';
       workspaceKind: 'multi-repo';
       worktreeId: string;
@@ -105,6 +146,7 @@ export type WorktreeCreationOutcome =
   | SingleRepoWorktreeCreationOutcome
   | MultiRepoWorktreeCreationOutcome;
 
+/** The typed creation record of a persisted worktree row. */
 export function projectWorktreeCreationRecord(
   worktree: WorktreeData,
 ): WorktreeCreationRecord {
@@ -193,6 +235,11 @@ const worktreeReceiptSchema = z.union([
   }),
 ]);
 
+/**
+ * A receipt saved before UUID IDs names its worktree by its old ID and has no
+ * display name. A replay returns the worktree's current ID: the listed row's,
+ * else the UUID it had when its creation date is known.
+ */
 function projectSavedCreationReceipt(
   workspaceId: string,
   saved: unknown,
@@ -220,6 +267,11 @@ function projectSavedCreationReceipt(
   };
 }
 
+/**
+ * A saved receipt as its key replays it, before any reserve or Git. A create
+ * maintenance settled as abandoned (CAN-7263) replays a refusal, never an
+ * outcome; one the stored-outcome projection refuses fails to decode.
+ */
 export function replaySavedCreation(
   workspaceId: string,
   saved: unknown,
@@ -240,6 +292,7 @@ function admitCreation(
   request: WorktreeCreationRequest,
 ): CreateWorktreeServiceOptions {
   const { workspaceId, workspaceKind, branch, base, ...lifecycle } = request;
+  // Keyed-boundary controls: never service options or fingerprint parameters.
   delete lifecycle.idempotencyKey;
   delete lifecycle.callerSource;
   delete lifecycle.receiptCaller;
@@ -248,6 +301,8 @@ function admitCreation(
   delete lifecycle.deferGitSetupOnMain;
   delete lifecycle.submissionId;
   validateId(workspaceId, 'workspaceId');
+  // A claim becomes a directory name: malformed is an input error, while a
+  // well-formed claim that is taken or misshapen falls back in the service.
   if (lifecycle.claimedWorktreeId !== undefined) {
     validateId(lifecycle.claimedWorktreeId, 'worktreeId');
   }
@@ -263,6 +318,8 @@ function admitCreation(
       'includedRepoIds is only supported for multi-repository projects',
     );
   }
+  // Re-resolving the projected selection refuses a variant the workspace
+  // kind cannot honor and normalizes the branch names.
   const selection = resolveWorktreeCreationSelection(
     projectWorktreeCreationSelection({ branch, base }),
     workspaceKind,
@@ -274,6 +331,21 @@ function admitCreation(
   };
 }
 
+/**
+ * The typed in-process worktree creation boundary (CAN-3810). The renderer's
+ * single- and multi-repository creates go through it, and the service entry
+ * points it calls run the same selection admission for every other caller.
+ * Admission (ids, the read-only shared-container scope, the branch and base
+ * selection for the workspace kind) runs before anything is read or
+ * reserved. The service then reserves the id and commits a leading
+ * `git-pending` row. Git setup, post-create setup and cleanup run in the
+ * existing host and worker seam. The reservation commit checks an optional
+ * worktrees collection revision. Keyed calls keep their durable reservation
+ * through synchronous setup. The final response is saved after setup, or with
+ * the needs-repair row removal. Deferred calls save their returned pending
+ * outcome; later readiness and
+ * repair remain lifecycle effects, and replay never restarts them (CAN-3814).
+ */
 export async function createWorktreeFromSelection(
   request: WorktreeCreationRequest<'single-repo'>,
 ): Promise<SingleRepoWorktreeCreationOutcome>;
@@ -342,14 +414,20 @@ export async function createWorktreeFromSelection(
             request.botHoldable,
           ),
         );
+        // Repair retains its recovery row and records the outcome in one decision.
+        // Success is decided only after the service has built its final response;
+        // no canonical write remains, so finish with a receipt-only decision.
         if (outcome.status === 'created') {
           try {
             await withW5Commit({ ...binding, outcome }, async () => {});
           } catch (error) {
+            // The reply can be lost after the receipt became durable. Recover
+            // and replay that exact decision, never creation or Git setup.
             try {
               if (binding.receipt) {
                 const receipt = binding.receipt;
                 const store = getW5ReceiptStore();
+                // A transient lookup failure must not hide our live key.
                 const saved = await store
                   .lookupReceipt(receipt)
                   .catch(() => store.lookupReceipt(receipt));
@@ -363,13 +441,16 @@ export async function createWorktreeFromSelection(
                     await withW5Commit({ ...binding, outcome }, async () => {});
                     return outcome;
                   } catch {
+                    // The retry can also commit before losing its reply.
                     const completed = await store.lookupReceipt(receipt);
                     if (completed.status === 'replay')
                       return worktreeReceiptSchema.parse(completed.outcome);
                   }
                 }
               }
-            } catch {}
+            } catch {
+              // Unproved completion keeps the original failure and identity.
+            }
             throw error;
           }
         }
@@ -390,6 +471,13 @@ export async function createWorktreeFromSelection(
   );
 }
 
+/**
+ * CAN-10092: a Bot's create is admitted against its work limit here, inside a
+ * keyed attempt, so a replay of a created key is never refused and a refusal
+ * is pre-effect (the key is released). A holdable create (CAN-10290 S2a)
+ * at the limit runs without a slot, and its held row is written before it
+ * returns, so a keyed receipt commits after the row.
+ */
 async function createAdmittedWorktree(
   options: CreateWorktreeServiceOptions,
   workspaceKind: WorktreeCreationWorkspaceKind,
@@ -426,6 +514,8 @@ async function createAdmittedWorktree(
   } catch (error) {
     if (error instanceof BotWorkLimitError)
       refuseWorktreeCreation('bot-work-limit', error.message);
+    // An admission read that failed created nothing: refuse pre-effect, so
+    // a keyed create's key is released rather than left needing recovery.
     if (!started)
       throw new WorktreeCreationRefusedError(
         'bot-work-limit-unreadable',

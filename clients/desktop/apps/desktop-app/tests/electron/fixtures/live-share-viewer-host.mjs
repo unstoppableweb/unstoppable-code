@@ -1,3 +1,12 @@
+/**
+ * Installs a fake owner's computer behind the viewer's `live-share:viewer`
+ * channel in Electron main (CAN-10565 captures and golden): one share from
+ * "Aaron", connected, serving `layout`, with a chat, a few files and an HTML
+ * report. `sendLayout(layout)` sends a layout frame; `follows` records what
+ * the viewer said about following. `media` maps a relative path to base64
+ * bytes the view's media URL serves in ranges, as the real media source
+ * does over the owner's range reads.
+ */
 export async function installFakeViewerHost(electronApp, options = {}) {
   await electronApp.evaluate(
     ({ BrowserWindow, ipcMain, protocol }, options) => {
@@ -81,25 +90,6 @@ export async function installFakeViewerHost(electronApp, options = {}) {
       }
       globalThis.__canopyLiveShareTest = {
         state,
-        sendRow: (fields) =>
-          send({
-            type: 'sharedWithMe',
-            shares: [
-              {
-                grantId,
-                shareId: '11111111-1111-4111-8111-111111111111',
-                kind: 'worktree',
-                title: 'Fix retry backoff',
-                ownerName: 'Aaron',
-                ownerImage: null,
-                entryName: 'tarsier',
-                sharedAt: now,
-                ownerOnline: true,
-                ...options.row,
-                ...fields,
-              },
-            ],
-          }),
         sendLayout: (layout) => {
           state.layouts.push(layout);
           send({
@@ -133,7 +123,6 @@ export async function installFakeViewerHost(electronApp, options = {}) {
                   entryName: 'tarsier',
                   sharedAt: now,
                   ownerOnline: true,
-                  ...options.row,
                 },
               ],
             };
@@ -144,7 +133,7 @@ export async function installFakeViewerHost(electronApp, options = {}) {
                   type: 'status',
                   grantId,
                   status: 'connected',
-                  title: options.row?.title ?? 'Fix retry backoff',
+                  title: 'Fix retry backoff',
                   viewing: 1,
                   serves: options.serves ?? ['layout'],
                 }),
@@ -229,7 +218,7 @@ export async function installFakeViewerHost(electronApp, options = {}) {
                 return {
                   ok: true,
                   value: {
-                    roots: options.roots ?? [
+                    roots: [
                       {
                         fileRootId: 'project',
                         name: 'tarsier',
@@ -299,7 +288,6 @@ export async function installFakeViewerHost(electronApp, options = {}) {
             entryName: 'tarsier',
             sharedAt: now,
             ownerOnline: true,
-            ...options.row,
           },
         ],
       });

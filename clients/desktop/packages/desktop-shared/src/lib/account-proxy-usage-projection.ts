@@ -1,7 +1,11 @@
+/**
+ * Portable display projection of provider plan usage, shared by the Remote
+ * Control `provider_usage` publication in main and the desktop renderer's
+ * account-proxy usage views, so both show the same windows for an account.
+ * Only display fields cross: never credential file names, proxy status
+ * messages, raw provider errors, or connection data.
+ */
 import {
-  REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_LABEL_LENGTH,
-  REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_WINDOWS,
-  REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNTS,
   type RemoteControlProviderUsageAccount,
   type RemoteControlProviderUsageCredits,
   type RemoteControlProviderUsageError,
@@ -19,10 +23,6 @@ import type {
   ProviderRateLimitSnapshot,
   UsageFetchErrorKind,
 } from '@canopy/execution-engine/types/observability';
-import {
-  accountProxyAccountsForHarness,
-  type AccountProxyHarness,
-} from './account-proxy';
 import { buildProviderUsageWindows } from './provider-usage-windows';
 import { usageFetchErrorHeadline } from './usage-fetch-error';
 
@@ -40,6 +40,7 @@ function finiteNumber(value: number | undefined): number | undefined {
   return value !== undefined && Number.isFinite(value) ? value : undefined;
 }
 
+/** An ISO timestamp, or undefined for a missing or invalid time. */
 export function toRemoteControlIsoTimestamp(
   value: string | number | null | undefined,
 ): string | undefined {
@@ -71,6 +72,11 @@ function projectCredits(
   };
 }
 
+/**
+ * A provider's rate-limit snapshots as portable windows: stable ids, display
+ * titles, true durations, and credits. A Codex bucket repeats its balance on
+ * both windows; it is carried under the bucket's first window only.
+ */
 export function projectProviderUsageWindows(
   provider: AgentProviderType,
   rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,
@@ -109,12 +115,17 @@ export function projectProviderUsageWindows(
   );
 }
 
+/**
+ * The wire kinds predate `rate_limited`; older clients read a throttled read
+ * as a transient service failure, while the curated headline stays specific.
+ */
 export function remoteControlProviderUsageErrorKind(
   kind: UsageFetchErrorKind,
 ): RemoteControlProviderUsageErrorKind {
   return kind === 'rate_limited' ? 'service' : kind;
 }
 
+/** Curated copy for a failed read; never the raw provider message. */
 export function projectProviderUsageError(
   kind: UsageFetchErrorKind,
   providerLabel: string,
@@ -125,6 +136,7 @@ export function projectProviderUsageError(
   };
 }
 
+/** The account fields the projection reads. */
 export type AccountProxyUsageProjectionInput = Pick<
   AccountProxyAccount,
   | 'authIndex'
@@ -173,6 +185,13 @@ function usageProviderType(provider: string): AgentProviderType | null {
   return provider === 'claude' || provider === 'codex' ? provider : null;
 }
 
+/**
+ * One account-proxy account as portable display data. A present usage
+ * snapshot is authoritative even with no windows; the proxy's own reported
+ * limits are used only when the account has no snapshot. With neither, the
+ * account has no windows and no source: usage is unavailable, never 0%.
+ * A failed read keeps the last known windows beside its curated error.
+ */
 export function projectAccountProxyUsageAccount(
   account: AccountProxyUsageProjectionInput,
 ): RemoteControlProviderUsageAccount {
@@ -182,6 +201,7 @@ export function projectAccountProxyUsageAccount(
     id: account.authIndex,
     ...(account.label ? { label: account.label } : {}),
     ...(plan ? { planLabel: plan } : {}),
+    // Older hosts know no sign-in status; they show this one as an error.
     ...(account.status === 'sign-in-required'
       ? { status: 'error' as const, signInRequired: true as const }
       : { status: account.status }),
@@ -218,54 +238,4 @@ export function projectAccountProxyUsageAccount(
     ...(retryAt === undefined ? {} : { retryAt }),
     windows,
   };
-}
-
-function withoutFileLabel(account: AccountProxyAccount): AccountProxyAccount {
-  const label = account.label.trim();
-  return label.length === 0 ||
-    label === account.authIndex ||
-    (account.fileName !== null &&
-      (label === account.fileName ||
-        label === account.fileName.split(/[\\/]/).pop()))
-    ? { ...account, label: '' }
-    : account;
-}
-
-function boundLabel(label: string | undefined): string | undefined {
-  return label === undefined
-    ? undefined
-    : label.slice(0, REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_LABEL_LENGTH);
-}
-
-function boundForWire(
-  account: RemoteControlProviderUsageAccount,
-): RemoteControlProviderUsageAccount {
-  const label = boundLabel(account.label);
-  const planLabel = boundLabel(account.planLabel);
-  return {
-    ...account,
-    ...(label === undefined ? {} : { label }),
-    ...(planLabel === undefined ? {} : { planLabel }),
-    windows: account.windows.slice(
-      0,
-      REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_WINDOWS,
-    ),
-  };
-}
-
-export function projectAccountProxyPoolAccounts(
-  accounts: readonly AccountProxyAccount[],
-  harness: AccountProxyHarness,
-): RemoteControlProviderUsageAccount[] {
-  const seen = new Set<string>();
-  const projected: RemoteControlProviderUsageAccount[] = [];
-  for (const account of accountProxyAccountsForHarness(accounts, harness)) {
-    if (projected.length >= REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNTS) break;
-    if (seen.has(account.authIndex)) continue;
-    seen.add(account.authIndex);
-    projected.push(
-      boundForWire(projectAccountProxyUsageAccount(withoutFileLabel(account))),
-    );
-  }
-  return projected;
 }

@@ -7,6 +7,8 @@ export interface WindowsDefaultBrowserCapabilities {
   executablePath: string;
 }
 
+type RunRegCommand = (args: string[]) => Promise<void>;
+
 function runRegCommand(args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile('reg.exe', args, { windowsHide: true }, (error) => {
@@ -17,8 +19,15 @@ function runRegCommand(args: string[]): Promise<void> {
   });
 }
 
+/**
+ * Advertise the running executable in the current user's Windows Default Apps
+ * catalog. This deliberately does not claim HTTP(S); Windows keeps that choice
+ * behind its Settings UI. Running it again is idempotent and also covers the
+ * published ZIP build, which never executes the NSIS registration macros.
+ */
 export async function advertiseWindowsDefaultBrowserCapabilities(
   capabilities: WindowsDefaultBrowserCapabilities,
+  run: RunRegCommand = runRegCommand,
 ): Promise<void> {
   const classesKey = `HKCU\\Software\\Classes\\${capabilities.appId}.URL`;
   const clientKey = `HKCU\\Software\\Clients\\StartMenuInternet\\${capabilities.appId}`;
@@ -82,5 +91,5 @@ export async function advertiseWindowsDefaultBrowserCapabilities(
     ],
   ];
 
-  for (const args of writes) await runRegCommand(args);
+  for (const args of writes) await run(args);
 }

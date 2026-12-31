@@ -20,21 +20,28 @@ import { CUSTOMIZE_INSTALLED_PREVIEW_LIMIT } from './customizeSections';
 import { recommendedScopeKey } from './mcp-needs-you-model';
 import { recommendedConnectorsOwner } from './recommended-connector-cues';
 
+/** The connector's own catalog entry, whose page a tile opens. */
 export interface RecommendedConnectorEntry {
   readonly value: UnifiedPluginEntry;
   readonly open: () => void;
   readonly href?: string;
 }
 
+/** Finds a connector's catalog entry by its curated server key. */
 export type RecommendedConnectorEntryFor = (
   serverKey: string,
 ) => RecommendedConnectorEntry | undefined;
 
+/**
+ * Who recommends a connector, as every row names its source: the name alone,
+ * with the sentence, and which projects it is for, on hover.
+ */
 function ScopeLine({
   scopes,
 }: {
   readonly scopes: readonly RecommendedConnectorScopeEntry[];
 }): JSX.Element {
+  // The wire type is any JSON value; only a string is a name.
   const nameOf = (scope: RecommendedConnectorScopeEntry): string =>
     typeof scope.organizationName === 'string'
       ? scope.organizationName
@@ -68,20 +75,28 @@ function ScopeLine({
 }
 
 export interface RecommendedConnectorTileProps {
+  /** Which band the tile is in, so repeated connectors keep unique ids. */
   readonly sectionId: string;
   readonly serverKey: string;
   readonly name: string;
   readonly logoUrl?: string | null;
   readonly desktopOnly: boolean;
   readonly scopes: readonly RecommendedConnectorScopeEntry[];
+  /** The status line under the scopes, such as a failure with Try again. */
   readonly status?: ReactNode;
   readonly action: CustomizeRowSplitAction;
+  /** The caret's menu; empty shows no caret. */
   readonly menuItems: readonly CustomizeRowMenuItem[];
   readonly entry?: RecommendedConnectorEntry;
   readonly McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
   readonly menuTestId: string;
 }
 
+/**
+ * One recommended connector, as the row every Customize tab draws: the
+ * connector's own catalog entry when the catalog has it, with who recommends
+ * it as the source on line two.
+ */
 export function RecommendedConnectorTile({
   sectionId,
   serverKey,
@@ -96,9 +111,11 @@ export function RecommendedConnectorTile({
   McpServerLogoComponent,
   menuTestId,
 }: RecommendedConnectorTileProps): JSX.Element {
+  // Apart from the same connector's own row further down.
   const rowId = `${sectionId}:${serverKey}`;
   const surface = entry?.value.surface ?? (desktopOnly ? 'desktop' : undefined);
   const value: UnifiedPluginEntry = {
+    // Until the catalog lists it, the recommendation names the connector.
     kind: 'app',
     origin: 'curated',
     description: '',
@@ -134,8 +151,11 @@ export function RecommendedConnectorTile({
 export interface RecommendedConnectorsBandProps<
   Item extends { readonly id: string },
 > {
+  /** The band's DOM id; its heading is `${domId}-heading`. */
   readonly domId: string;
+  /** The list's section id, as the grid's test id names it. */
   readonly sectionId: string;
+  /** What decides "Recommended by <organization>". */
   readonly owners: readonly {
     readonly scopes: readonly RecommendedConnectorScopeEntry[];
   }[];
@@ -143,9 +163,15 @@ export interface RecommendedConnectorsBandProps<
   readonly description: string;
   readonly items: readonly Item[];
   readonly renderTile: (item: Item) => ReactNode;
+  /** Below the cards: a result line, Set aside. */
   readonly children?: ReactNode;
 }
 
+/**
+ * Customize's band of recommended connectors: "Recommended by <organization>"
+ * over the cards, in the grid every Customize band uses, with Show all past
+ * the preview. All and MCP servers both draw it.
+ */
 export function RecommendedConnectorsBand<
   Item extends { readonly id: string },
 >({
@@ -192,6 +218,10 @@ export function RecommendedConnectorsBand<
   );
 }
 
+/**
+ * The band's cards in Customize's grid, with Show all past the preview. Set
+ * aside draws its cards with it too.
+ */
 export function RecommendedConnectorsBandGrid<
   Item extends { readonly id: string },
 >({
@@ -204,6 +234,8 @@ export function RecommendedConnectorsBandGrid<
 >): JSX.Element {
   const [expanded, setExpanded] = useState(false);
   return (
+    // What an organization recommends stays out of session replay: the
+    // names are in the cards' text and in their buttons' labels.
     <div className={REPLAY_MASK_CLASS}>
       <CustomizeInstalledList
         sectionId={sectionId}
@@ -216,6 +248,10 @@ export function RecommendedConnectorsBandGrid<
   );
 }
 
+/**
+ * "Set aside (n)": the connectors the member set aside with Not now, as the
+ * same cards with Undo. All and MCP servers both draw it below their cards.
+ */
 export function RecommendedConnectorsSetAside<
   Item extends { readonly id: string },
 >({

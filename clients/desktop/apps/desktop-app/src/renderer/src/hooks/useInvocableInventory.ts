@@ -11,10 +11,20 @@ import {
 } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 export interface UseInvocableInventoryResult {
+  /** Cached invocable-inventory rows for the effective provider. */
   entries: InvocableInventoryEntry[];
+  /** True while a list/refresh round-trip is in flight. */
   loading: boolean;
+  /** True when the served cache is stale (a rebuild is in progress). */
   stale: boolean;
+  /** Force a rebuild and adopt the rebuilt cache. */
   refresh: () => Promise<void>;
+  /**
+   * List the cache again without forcing a rebuild. The composer menu calls
+   * this on open: the backend answers from its cache and re-checks the
+   * inherited Cursor folders (home skills, the Cursor app's plugin cache),
+   * which no Canopy mutation marks stale, pushing a change if they moved.
+   */
   reload: () => Promise<void>;
 }
 
@@ -134,6 +144,8 @@ function updateWorkspaceGeneration(
     !cache.contextInitialized ||
     cache.context.enabled !== context.enabled ||
     cache.context.generation !== context.generation;
+  // Another workspace context lists other rows; do not show the old ones
+  // while the new list loads.
   if (changed && cache.contextInitialized)
     publishCache(cache, { entries: EMPTY_ENTRIES, stale: false });
   cache.contextInitialized = true;
@@ -191,7 +203,11 @@ function applyResponse(
     return;
   }
 
+  // A list that lands after the last reader left stays unloaded: nobody
+  // heard change events since, so the next reader lists again.
   if (cache.subscribers.size > 0) cache.hasLoaded = true;
+  // Keep the previously shown entries when the backend serves an empty
+  // placeholder during a rebuild; adopt entries in every other case.
   if (
     !context.enabled &&
     response.rebuilding &&
@@ -220,7 +236,9 @@ async function listOnce(
     const result = await inventory.list({ providerType: cache.provider });
     if (result.success && result.data)
       applyResponse(cache, context, result.data);
-  } catch {}
+  } catch {
+    // Keep the previously loaded entries on a transient IPC failure.
+  }
 }
 
 function requestList(
@@ -291,6 +309,8 @@ function subscribeToCache(
   if (provider === undefined) return NOOP;
   const cache = getOrCreateCache(provider);
   if (!cache.subscribers.has(subscriber)) {
+    // The first reader after a gap: a list still on the wire was asked before
+    // the gap and may predate a change nobody heard, so one more follows it.
     if (cache.subscribers.size === 0 && cache.inFlightList) {
       cache.reloadAfterInFlight = true;
     }
@@ -302,6 +322,10 @@ function subscribeToCache(
   return (): void => {
     if (!cache.subscribers.delete(subscriber)) return;
     activeSubscriberCount = Math.max(0, activeSubscriberCount - 1);
+    // The rows stay for the next reader: switching chats unmounts every reader
+    // and mounts new ones in the same commit, and dropping the rows there
+    // re-rendered the new transcript and composer twice (empty, then listed).
+    // Nobody hears change events while unsubscribed, so that reader lists again.
     if (cache.subscribers.size === 0) cache.hasLoaded = false;
     if (activeSubscriberCount === 0) {
       unsubscribeInventoryChanged?.();
@@ -328,6 +352,7 @@ async function refreshCache(provider: InventoryProviderKey): Promise<void> {
     if (result.success && result.data)
       applyResponse(cache, context, result.data);
   } catch {
+    // Keep the previously loaded entries on a transient IPC failure.
   } finally {
     endLoading(cache);
   }
@@ -339,6 +364,7 @@ function reloadCache(provider: InventoryProviderKey): Promise<void> {
   return requestList(cache, getWorkspaceGeneration(), false, true);
 }
 
+/** Renderer hook over the prebuilt inventory exposed by the preload bridge. */
 export function useInvocableInventory(
   providerType: InvocableInventoryProvider | null | undefined,
 ): UseInvocableInventoryResult {
@@ -362,6 +388,8 @@ export function useInvocableInventory(
     const cache = getOrCreateCache(providerType);
     const context = { enabled: contextEnabled, generation: contextGeneration };
     const contextChanged = updateWorkspaceGeneration(cache, context);
+    // Rows kept from an earlier reader are shown while this list checks them,
+    // so only an empty cache reports loading.
     if (contextChanged || (!cache.hasLoaded && !cache.inFlightList))
       void requestList(cache, context, cache.entries.length === 0, true);
   }, [contextEnabled, contextGeneration, providerType]);

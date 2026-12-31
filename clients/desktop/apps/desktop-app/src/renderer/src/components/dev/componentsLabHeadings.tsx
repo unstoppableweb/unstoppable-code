@@ -26,6 +26,7 @@ const TONES: readonly HeadingTone[] = [
   'muted',
 ];
 
+/** Each heading role, and the status inks a heading can take. */
 export function HeadingsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

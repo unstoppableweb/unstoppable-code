@@ -2,12 +2,14 @@ import {
   ChatStorageV2,
   type ChatArchiveIndex,
   type ChatLiveIndex,
-  type CommittedChatIndexIdentity,
-  type CommittedChatIndexMetadata,
 } from './chat-storage-v2';
 
-export type { CommittedChatIndexIdentity, CommittedChatIndexMetadata };
-
+/**
+ * Read committed indexes without acquiring a scope lease. Archived containers
+ * supply the root and scope explicitly because their flat legacy filenames
+ * do not identify the V2 scope. Only v1 authority returns null. A newer,
+ * sealed or damaged scope rejects without migration, repair or writes.
+ */
 export async function readCommittedChatIndexes(
   paths: {
     readonly tabs: string;
@@ -31,25 +33,11 @@ export async function readCommittedChatIndexes(
   return { live, archive };
 }
 
-export async function readCommittedChatIndexMetadata(paths: {
-  readonly tabs: string;
-  readonly archives: string;
-  readonly journal: string;
-}): Promise<CommittedChatIndexMetadata | null> {
-  return ChatStorageV2.fromLegacyPaths(paths).committedIndexMetadata();
-}
-
-export async function committedChatIndexesUnchanged(
-  paths: {
-    readonly tabs: string;
-    readonly archives: string;
-    readonly journal: string;
-  },
-  known: CommittedChatIndexIdentity,
-): Promise<boolean> {
-  return ChatStorageV2.fromLegacyPaths(paths).committedIndexesUnchanged(known);
-}
-
+/**
+ * The chat storage directory of a scope named by its legacy file paths, as
+ * the store derives it. Pure: no file is read, written or locked, so a host
+ * that must never reach the store's write code can key a scope by it.
+ */
 export function chatStorageDirectoryOfLegacyPaths(paths: {
   readonly tabs: string;
   readonly archives: string;

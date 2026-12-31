@@ -1,7 +1,9 @@
 import { app, session, type Session } from 'electron';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 
+/**
+ * The user agent without Electron's own product token, so sites that refuse
+ * embedded browsers (Google sign-in among them) see an ordinary Chromium.
+ */
 export function withoutElectronUserAgentToken(userAgent: string): string {
   return userAgent
     .split(/\s+/)
@@ -11,6 +13,15 @@ export function withoutElectronUserAgentToken(userAgent: string): string {
 
 let fallbackStripped = false;
 
+/**
+ * A page popup's first request and its `navigator.userAgent` come from the
+ * app-wide fallback, not from its session or its own `setUserAgent` (checked
+ * on Electron 45, CAN-6497). The fallback drops the token once; the app's own
+ * default session keeps the user agent it had, so the app renderer's
+ * requests are unchanged. Every other session that never sets its own user
+ * agent (Remote Control windows, visual previews, the cloud settings
+ * partition) also drops the token once the first Browser tab session exists.
+ */
 function stripUserAgentFallback(): void {
   if (fallbackStripped) return;
   fallbackStripped = true;
@@ -19,71 +30,14 @@ function stripUserAgentFallback(): void {
   app.userAgentFallback = withoutElectronUserAgentToken(app.userAgentFallback);
 }
 
-const GREASE_CHARACTERS = [
-  ' ',
-  '(',
-  ':',
-  '-',
-  '.',
-  '/',
-  ')',
-  ';',
-  '=',
-  '?',
-  '_',
-];
-const GREASE_VERSIONS = ['8', '99', '24'];
-
-export function chromiumBrandList(major: number): string {
-  const n = GREASE_CHARACTERS.length;
-  const grease = `Not${GREASE_CHARACTERS[major % n]}A${GREASE_CHARACTERS[(major + 1) % n]}Brand`;
-  const brands = [
-    `"${grease}";v="${GREASE_VERSIONS[major % GREASE_VERSIONS.length]}"`,
-    `"Chromium";v="${major}"`,
-  ];
-  return major % 2 === 0
-    ? brands.join(', ')
-    : [brands[1], brands[0]].join(', ');
-}
-
-export function clientHintPlatform(platform: PlatformOperatingSystem): string {
-  if (platform === 'darwin') return '"macOS"';
-  if (platform === 'win32') return '"Windows"';
-  return '"Linux"';
-}
-
-function useBrowserClientHints(tabSession: Session): void {
-  const brands = chromiumBrandList(
-    Number.parseInt(process.versions.chrome, 10),
-  );
-  const platform = clientHintPlatform(hostPlatformOperatingSystem());
-  tabSession.webRequest.onBeforeSendHeaders(
-    { urls: ['https://*/*'], types: ['mainFrame'] },
-    (details, callback) => {
-      const headers = details.requestHeaders;
-      const present = Object.keys(headers).some(
-        (name) => name.toLowerCase() === 'sec-ch-ua',
-      );
-      if (present) {
-        callback({});
-        return;
-      }
-      callback({
-        requestHeaders: {
-          ...headers,
-          'Sec-CH-UA': brands,
-          'Sec-CH-UA-Mobile': '?0',
-          'Sec-CH-UA-Platform': platform,
-        },
-      });
-    },
-  );
-}
-
+/**
+ * Gives a Browser tab session the browser user agent, covering sub-resource,
+ * service worker, and popup requests as well as the view's own. Idempotent:
+ * stripping an already stripped value changes nothing.
+ */
 export function useBrowserUserAgent(tabSession: Session): void {
   stripUserAgentFallback();
   tabSession.setUserAgent(
     withoutElectronUserAgentToken(tabSession.getUserAgent()),
   );
-  useBrowserClientHints(tabSession);
 }

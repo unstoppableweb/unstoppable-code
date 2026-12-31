@@ -21,6 +21,8 @@ export async function pacmanUpdateInfo(
   try {
     if ((await availableSystemUpdater()) === 'pamac-manager')
       info.systemUpdater = 'pamac-manager';
-  } catch {}
+  } catch {
+    // Pamac is optional. Keep the update offer even when the probe fails.
+  }
   return info;
 }

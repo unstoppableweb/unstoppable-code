@@ -9,6 +9,11 @@ import {
 } from '@canopy/core-runtime/node/org-projects/catalog-service';
 import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 
+/*
+ * CAN-9912 L6 A1: compose `core.orgProject.catalog.*` over the CAN-6997 Cloud
+ * account request port and the daemon's workspace context store. The daemon
+ * is the one writer of `<dataRoot>/org-project-catalog`.
+ */
 export function createDaemonOrgProjectCatalogModule(options: {
   readonly cloudAccount: DaemonCloudAccountServices;
   readonly workspaceContext: DaemonWorkspaceContextStore;
@@ -16,9 +21,10 @@ export function createDaemonOrgProjectCatalogModule(options: {
   readonly os: string | null;
 }): {
   readonly module: RuntimeModule;
+  /** The catalog the daemon's org project links and folder inspection read (CAN-10302, CAN-9912). */
   readonly service: Pick<
     OrgProjectCatalogService,
-    'peek' | 'refresh' | 'getInstallId' | 'subscribe'
+    'peek' | 'refresh' | 'getInstallId'
   >;
 } {
   const { cloudAccount, workspaceContext } = options;

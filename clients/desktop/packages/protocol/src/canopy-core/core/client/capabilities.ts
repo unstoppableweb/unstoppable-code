@@ -17,6 +17,7 @@ export const CoreClientCapabilitySchema = z
   .catchall(json);
 export type CoreClientCapability = z.output<typeof CoreClientCapabilitySchema>;
 
+// The binding resolves the lease from the authenticated caller, never params.
 export const CoreClientCapabilitiesRegisterParamsSchema = z.strictObject({
   capabilities: z.array(CoreClientCapabilitySchema).max(256),
   _meta: CanopyRequestMetadataSchema.extend({

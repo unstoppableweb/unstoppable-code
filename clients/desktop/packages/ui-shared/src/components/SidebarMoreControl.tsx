@@ -9,7 +9,6 @@ import {
   type RefObject,
 } from 'react';
 import { MoreHorizontalIcon } from '../icons/AppIcons';
-import { Dot } from '../primitives/Badge';
 import { ActionMenuRowStyle } from '../primitives/ActionMenuItems';
 import { Menu } from '../primitives/Menu';
 import { SidebarNavRow } from './SidebarNavRow';
@@ -27,10 +26,11 @@ export interface SidebarMoreControlProps {
   readonly compact?: boolean;
   readonly touchTarget?: 'coarse' | 'always' | 'none';
   readonly menuSize?: 'sidebar' | 'content';
+  /** A landmark only where the control is a distinct navigation region. */
   readonly landmarkLabel?: string;
-  readonly attentionLabel?: string;
 }
 
+/** Shared trigger and focus lifecycle; destinations remain owned by the caller. */
 export function SidebarMoreControl({
   open,
   onOpenChange,
@@ -43,17 +43,7 @@ export function SidebarMoreControl({
   touchTarget = 'coarse',
   menuSize = 'content',
   landmarkLabel,
-  attentionLabel,
 }: SidebarMoreControlProps): JSX.Element {
-  const dot =
-    attentionLabel === undefined ? null : (
-      <Dot
-        tone="unread"
-        label={attentionLabel}
-        className={compact ? 'absolute right-0.5 top-0.5' : 'ml-auto'}
-        data-testid={`${triggerTestId}-attention`}
-      />
-    );
   const menuId = useId();
   const triggerProps = {
     ref: triggerRef,
@@ -71,25 +61,15 @@ export function SidebarMoreControl({
   const control = (
     <>
       {compact ? (
-        <Tooltip
-          label={
-            attentionLabel === undefined ? 'More' : `More, ${attentionLabel}`
-          }
-        >
+        <Tooltip label="More">
           <ControlButton
             {...triggerProps}
             type="button"
-            aria-label={
-              attentionLabel === undefined ? 'More' : `More, ${attentionLabel}`
-            }
-            presentation="sidebar-icon"
-            appearance={{}}
+            aria-label="More"
+            presentation="sidebar-more-compact"
           >
-            <span
-              className={`relative ${SIDEBAR_LIST_ICON_CLASSNAME} fg-secondary`}
-            >
+            <span className={`${SIDEBAR_LIST_ICON_CLASSNAME} fg-secondary`}>
               <MoreHorizontalIcon size={16} />
-              {dot}
             </span>
           </ControlButton>
         </Tooltip>
@@ -100,7 +80,6 @@ export function SidebarMoreControl({
           touchTarget={touchTarget}
         >
           More
-          {dot}
         </SidebarNavRow>
       )}
       <Menu
@@ -113,6 +92,8 @@ export function SidebarMoreControl({
         data-testid={menuTestId}
         className={menuSize === 'sidebar' ? 'w-56' : 'min-w-48'}
       >
+        {/* The destinations take the action-menu rows (small text, tertiary
+            icons), like every other row menu. */}
         <ActionMenuRowStyle>{children}</ActionMenuRowStyle>
       </Menu>
     </>

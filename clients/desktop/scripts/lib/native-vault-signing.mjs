@@ -5,6 +5,7 @@ import { NATIVE_VAULT_FILE } from '../../packages/core-platform/src/secret-prote
 import { readCodeSignEntitlements } from './check-migration-role-package.mjs';
 import { getWindowsArtifactSigningOptions } from './windows-artifact-signing.mjs';
 
+/** Builder checks positive suffixes first: a broad .node defeats any exclusion. */
 export function windowsNativeSigningExtensions(
   root,
   extraResources = [],
@@ -46,6 +47,8 @@ export function windowsNativeSigningExtensions(
       continue;
     }
     if (source.startsWith('!')) continue;
+    // Builder strings are filters, not literal sources. Scan their static root;
+    // a conservative superset cannot override the vault's ambiguity guard.
     const parts = source.replaceAll('\\', '/').split('/');
     const magic = parts.findIndex((part) => /[*?[\]{}()]/.test(part));
     const directory =
@@ -58,6 +61,8 @@ export function windowsNativeSigningExtensions(
   return ['.exe', '.dll', ...[...names].sort(), `!${NATIVE_VAULT_FILE}`];
 }
 
+// Inherited PowerShell 7 module paths break 5.1's Security module autoload.
+// Pin both the executable and modules to the admin-owned System32 directory.
 export function windowsSignaturePowerShell(env = process.env) {
   const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? '';
   if (!/^[A-Za-z]:\\/.test(systemRoot))
@@ -79,6 +84,7 @@ export function windowsSignaturePowerShell(env = process.env) {
   };
 }
 
+/** Finish signing before catalog creation. No downstream hook may re-sign it. */
 export async function signNativeVaultBeforePin({ file, root, staging }) {
   if (process.platform === 'darwin') {
     const { createKeychain, findIdentity, removeKeychain } =
@@ -161,7 +167,7 @@ export async function signNativeVaultBeforePin({ file, root, staging }) {
     }
   } else if (process.platform === 'win32' && staging) {
     const azureSignOptions = getWindowsArtifactSigningOptions();
-    if (!azureSignOptions) return;
+    if (!azureSignOptions) return; // Unsigned development packaging is still byte-pinned.
     const { WindowsSignAzureManager } =
       await import('app-builder-lib/out/codeSign/windowsSignAzureManager.js');
     const { VmManager } = await import('app-builder-lib/out/vm/vm.js');

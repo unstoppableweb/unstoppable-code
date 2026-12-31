@@ -139,6 +139,10 @@ export interface FilesystemDocumentBytesChunk {
   readonly canonicalPath: string;
 }
 
+/**
+ * Reads one bounded byte chunk of a contained regular file with the same
+ * realpath containment and handle identity checks as `readFilesystemFile`.
+ */
 export async function readFilesystemDocumentBytesChunk(
   input: FilesystemDocumentBytesChunkInput,
 ): Promise<FilesystemDocumentBytesChunk> {
@@ -195,11 +199,14 @@ export async function readFilesystemDocumentBytesChunk(
       total += bytesRead;
     }
     const endPosition = input.offset + total;
+    // A short read before the fstat size means the file shrank mid-read.
     if (total < toRead) {
       throw filesystemDocumentBytesError('versionConflict');
     }
     let eof = false;
     if (endPosition === stats.size) {
+      // Probe one extra byte at EOF so a file that grew past fstat (and
+      // especially past maxFileBytes) is detected instead of truncated.
       const probe = Buffer.allocUnsafe(1);
       const { bytesRead: extraBytes } = await handle.read(
         probe,
@@ -249,6 +256,10 @@ export interface FilesystemScopeDocumentBytesOptions {
   readonly io?: FilesystemFileReadIo;
 }
 
+/**
+ * `worker.filesystem.documentBytes.read` over the trusted scope catalog:
+ * runs between two catalog resolutions and enforces the framed result budget.
+ */
 export async function readFilesystemScopeDocumentBytes(
   params: WorkerFilesystemDocumentBytesReadParams,
   dependencies: FilesystemScopeDependencies,

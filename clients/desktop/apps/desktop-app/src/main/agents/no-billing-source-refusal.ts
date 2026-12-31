@@ -22,6 +22,9 @@ import {
   getCurrentModelGatewayIndex,
   getCurrentModelGatewayRequirementForOwner,
 } from '../lib/model-gateway-state';
+// NOTE: `../auth/provider-auth-state` statically imports the session manager,
+// which imports this module. The same cycle already exists through
+// `./ai-credits-routing`; only function declarations are read across it.
 import {
   isProviderNativelyAuthenticatedForRouting,
   peekProviderNativeAuthAvailability,
@@ -32,13 +35,20 @@ import {
   resolveAiCreditsRoutingActivation,
   signedOutRoutesToAiCredits,
 } from './ai-credits-routing';
-import { resolveAiCreditsScopeOwner } from './work-owner';
 import {
   billedProviderFor,
   effectiveTabAiCreditsRouting,
 } from './effective-ai-credits-routing';
 import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
 
+/**
+ * Cache-only outcome of a confirmed native sign-out for a provider with no
+ * other routing decision (CAN-7062): `'routes'` in any routing mode except
+ * `off`, `'no-billing-source'` in `off`, and `'native'` when the provider is
+ * signed in, or its auth cache is cold or probe-failed, or the mode was never
+ * loaded. Shared by the session routing signature and
+ * {@link isNoBillingSourceRefusalCached} so the two can't drift.
+ */
 export function peekSignedOutBillingRoute(
   providerType: 'claude' | 'codex',
 ): 'native' | 'routes' | 'no-billing-source' {
@@ -50,11 +60,34 @@ export function peekSignedOutBillingRoute(
   return routes ? 'routes' : 'no-billing-source';
 }
 
+/**
+ * Whether provider work for these options is known, from caches alone, to be
+ * refused for `no_billing_source` (CAN-7062): the provider is confirmed signed
+ * out, AI Credits routing is `off`, and the work made no credits or
+ * subscription choice. The session refuses such a turn; helpers throw
+ * `HelperNoBillingSourceError`. Send paths use it to skip scheduling chat
+ * naming and branch naming for a send that will be refused, without delaying
+ * those helpers for everyone else, and periodic helpers use it to skip a run
+ * before opening an audit entry.
+ *
+ * Mirrors the session routing signature's early exits (a gateway-only or
+ * organization gateway model, an explicit subscription choice, active
+ * per-chat routing, a mode activation) and the session's treatment of the
+ * account proxy and of an Environment credential, which the auth probe can't
+ * see but the spawn uses. It also stays `false` while an organization
+ * enforces its gateway, because a helper's model may then be replaced by a
+ * gateway model that routes. A cold cache or an unknown mode returns `false`;
+ * `resolveHelperInvocation` still refuses such a helper before any spawn.
+ *
+ * The auth and mode caches are read first, so a signed-in provider answers
+ * without touching the other routing state.
+ */
 export function isNoBillingSourceRefusalCached(
   opts: Pick<
     AgentSessionOptions,
     'model' | 'aiCreditsRouting' | 'subscriptionBillingOverride'
   > & {
+    /** Workspace whose Environment credential applies; omitted reads global. */
     projectId?: string;
   },
   providerType: AgentProviderType,
@@ -63,12 +96,19 @@ export function isNoBillingSourceRefusalCached(
   if (peekSignedOutBillingRoute(providerType) !== 'no-billing-source') {
     return false;
   }
+  // A gateway-only model has no native path, and an organization gateway
+  // model may be an enforced route; both route instead of refusing.
   if (
     isGatewayOnlyModel(opts.model) ||
     resolveGatewayModelEntry(opts.model)?.origin === 'org-gateway'
   ) {
     return false;
   }
+  // An organization that enforces its gateway can have a helper's model
+  // replaced by one of its gateway models, which routes instead of refusing
+  // (`resolveHelperModelForEnforcedGateway`). The caches don't know which
+  // owner the work runs for, so any enforced or blocked requirement means
+  // don't predict.
   if (
     getCurrentModelGatewayRequirementForOwner(undefined).kind !==
       'unrestricted' ||
@@ -86,10 +126,18 @@ export function isNoBillingSourceRefusalCached(
   if (resolveAiCreditsRoutingActivation(aiCreditsRouting, providerType)) {
     return false;
   }
+  // The session asks the account proxy before AI Credits routing, so a
+  // configured proxy may carry the turn: don't predict a refusal.
   if (accountProxySettingsSignature(providerType) !== '') return false;
   return !hasUserSuppliedProviderCredential(providerType, opts.projectId);
 }
 
+/**
+ * The built-in provider `model` needs when nothing else can carry it: its
+ * sign-in is confirmed missing and no account proxy or user-supplied
+ * credential stands in. `undefined` for a gateway route, a non-Claude/Codex
+ * model, or any unknown.
+ */
 function signedOutBuiltInProvider(
   model: ChatModel,
   projectId: string | undefined,
@@ -105,6 +153,10 @@ function signedOutBuiltInProvider(
   return providerSignedOut(provider, projectId) ? provider : undefined;
 }
 
+/**
+ * The provider's sign-in is confirmed missing and no account proxy or
+ * user-supplied credential stands in for it.
+ */
 function providerSignedOut(
   provider: 'claude' | 'codex',
   projectId: string | undefined,
@@ -116,6 +168,12 @@ function providerSignedOut(
   );
 }
 
+/**
+ * The Personal gateway's models `owner`'s work may run on, in default order.
+ * Empty under an enforced or unavailable gateway requirement (left to
+ * `resolveHelperModelForEnforcedGateway`); organization work can't use
+ * Personal models.
+ */
 function personalGatewayCandidates(
   owner: WorkOwner | undefined,
 ): readonly ChatModel[] {
@@ -135,6 +193,11 @@ function personalGatewayCandidates(
   );
 }
 
+/**
+ * Whether a Personal gateway has any model this computer can run, before any
+ * owner is resolved. Synchronous and cheap, so send paths can skip the swap
+ * (and its owner, auth and credits reads) for everyone without one.
+ */
 export function hasPersonalGatewayModels(): boolean {
   return (
     listPersonalGatewayDefaultModels(
@@ -144,6 +207,7 @@ export function hasPersonalGatewayModels(): boolean {
   );
 }
 
+/** The Personal gateway model a helper runs on in place of `model`. */
 function personalGatewayHelperModel(
   model: ChatModel,
   owner: WorkOwner | undefined,
@@ -154,6 +218,18 @@ function personalGatewayHelperModel(
   );
 }
 
+/**
+ * The Personal gateway model that runs in place of `model` when `model` has no
+ * way to pay: its Claude or Codex sign-in is confirmed missing (probed first
+ * when `probe` is set) and AI Credits can't pay. Confirmed spendable credits,
+ * in a routing mode that uses them, keep `model`. A failed or unknown credits
+ * read swaps only when both sign-ins are missing, as `personalGatewayStandsIn`
+ * treats it.
+ *
+ * `'same-model'` returns only the gateway's copy of `model`: a chat's or
+ * automation's explicit pick never silently becomes another model.
+ * `'closest'` is for background helpers; see `pickPersonalGatewayHelperModel`.
+ */
 export async function resolvePersonalGatewayRoute(
   model: ChatModel,
   input: {
@@ -163,6 +239,9 @@ export async function resolvePersonalGatewayRoute(
     probe?: boolean;
   },
 ): Promise<ChatModel | undefined> {
+  // Cheap and synchronous first: a model already on a gateway route needs no
+  // swap, and most accounts have no Personal gateway, so neither pays for the
+  // probe or the credits read below.
   if (
     isGatewayOnlyModel(model) ||
     resolveGatewayModelEntry(model)?.origin === 'org-gateway'
@@ -189,6 +268,10 @@ export async function resolvePersonalGatewayRoute(
     if (context?.creditsEligibilityKnown === true && context.creditsEligible) {
       return undefined;
     }
+    // An unknown or failed credits read moves work to the gateway only when
+    // Claude and Codex are both signed out, the shared stand-in rule
+    // (`personalGatewayStandsIn`): a funded credits user whose read blipped
+    // is never moved onto their own key on a guess.
     const creditsConfirmedUnavailable =
       context === null
         ? !credits.degraded
@@ -204,7 +287,9 @@ export async function resolvePersonalGatewayRoute(
     }
   }
   return input.match === 'same-model'
-    ? personalGatewayEquivalentModel(
+    ? // Persisted on the tab, so never a context-window variant: a `[1m]`
+      // chat must not quietly move to a smaller window.
+      personalGatewayEquivalentModel(
         model,
         { models: candidates },
         { allowVariantFallback: false },
@@ -212,83 +297,14 @@ export async function resolvePersonalGatewayRoute(
     : pickPersonalGatewayHelperModel(model, candidates);
 }
 
-const CREDIT_CHECK_LIMIT_MS = 3_000;
-const CHOSEN_CREDITS_CHECK_LIMIT_MS = 10_000;
-
-export interface CreditHeldPress {
-  readonly model: ChatModel;
-  readonly auto: boolean;
-  readonly credits: 'chosen' | 'running' | undefined;
-}
-
-export async function creditRefusalOf(
-  press: CreditHeldPress,
-  chat: { projectId: string; worktreeId: string; chatId: string },
-): Promise<'missing' | 'unknown' | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<'unknown'>((resolve) => {
-    timer = setTimeout(
-      resolve,
-      press.credits === 'chosen'
-        ? CHOSEN_CREDITS_CHECK_LIMIT_MS
-        : CREDIT_CHECK_LIMIT_MS,
-      'unknown',
-    );
-  });
-  const found = await Promise.race([
-    readCreditRefusal(press, chat).catch(() => 'unknown' as const),
-    late,
-  ]);
-  clearTimeout(timer);
-  return found === 'unknown' && press.credits !== 'chosen' ? undefined : found;
-}
-
-async function readCreditRefusal(
-  { model, auto, credits }: CreditHeldPress,
-  chat: { projectId: string; worktreeId: string; chatId: string },
-): Promise<'missing' | 'unknown' | undefined> {
-  if (
-    !credits &&
-    (isAgentModel(model) ||
-      resolveGatewayModelEntry(model)?.origin === 'org-gateway')
-  )
-    return undefined;
-  const { projectId } = chat;
-  const owner = await resolveAiCreditsScopeOwner(
-    { kind: 'work', ...chat },
-    { askOnce: true },
-  );
-  if (!credits && !isGatewayOnlyModel(model)) {
-    const provider = getProviderForModel(model);
-    if (provider !== 'claude' && provider !== 'codex') return undefined;
-    for (const payer of auto ? (['claude', 'codex'] as const) : [provider]) {
-      await isProviderNativelyAuthenticatedForRouting(
-        payer,
-        'credit-held-press',
-      );
-      if (!providerSignedOut(payer, projectId)) return undefined;
-    }
-  }
-  if (
-    credits !== 'chosen' &&
-    !isAgentModel(model) &&
-    (await resolvePersonalGatewayRoute(model, {
-      owner,
-      projectId,
-      match: auto ? 'closest' : 'same-model',
-      probe: credits === 'running',
-    }))
-  )
-    return undefined;
-  const { context, degraded } = await getAiCreditsRoutingContextWithStatus({
-    owner,
-    forceRefresh: true,
-  });
-  if (context === null) return degraded ? 'unknown' : 'missing';
-  if (!context.creditsEligibilityKnown) return 'unknown';
-  return context.creditsEligible ? undefined : 'missing';
-}
-
+/**
+ * The send-time swap shared by the worktree and standalone send services: the
+ * fields to replace on the request when a built-in model this account can't
+ * pay for runs as the same model on the user's Personal gateway, or
+ * `undefined` to send unchanged. Callers apply it before their policy and
+ * billing gates, so those judge the model that runs, and the tab is stamped
+ * with it.
+ */
 export async function resolvePersonalGatewaySendRoute(
   model: ChatModel | undefined,
   input: { owner: () => Promise<WorkOwner | undefined>; projectId: string },
@@ -317,6 +333,13 @@ export async function resolvePersonalGatewaySendRoute(
   };
 }
 
+/**
+ * A background helper whose model's provider is signed out, and which AI
+ * Credits can't pay for, runs on the user's own Personal AI gateway instead:
+ * the same model there when it has one, otherwise the closest (see
+ * `pickPersonalGatewayHelperModel`). A gateway-only user's chat titles,
+ * summaries and the rest then work without a subscription or credits.
+ */
 export async function resolveHelperModelForPersonalGateway(
   model: ChatModel | undefined,
   owner: WorkOwner | undefined,
@@ -332,6 +355,12 @@ export async function resolveHelperModelForPersonalGateway(
   );
 }
 
+/**
+ * {@link isNoBillingSourceRefusalCached} for a background helper, which
+ * `resolveHelperModelForPersonalGateway` moves onto the Personal gateway
+ * instead of refusing. Owner-free like the caches it reads: a gateway that
+ * could take the helper means don't predict a refusal.
+ */
 export function isHelperNoBillingSourceRefusalCached(
   opts: Parameters<typeof isNoBillingSourceRefusalCached>[0],
   providerType: AgentProviderType,
@@ -340,6 +369,8 @@ export function isHelperNoBillingSourceRefusalCached(
   return !(
     opts.model !== undefined &&
     signedOutBuiltInProvider(opts.model, opts.projectId) !== undefined &&
+    // With no owner, an enforcing organization empties the candidates;
+    // Personal work can still use the Personal gateway, so ask for it too.
     (personalGatewayHelperModel(opts.model, undefined) ??
       personalGatewayHelperModel(opts.model, { kind: 'personal' })) !==
       undefined

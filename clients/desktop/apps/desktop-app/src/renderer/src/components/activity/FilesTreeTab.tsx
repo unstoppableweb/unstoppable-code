@@ -1,6 +1,5 @@
 import { FileTreeEditorRow } from '@canopy/ui-shared/components';
 import { EmbeddedFileTreeToolbar } from './EmbeddedFileTreeToolbar';
-import { FileTreeWatchNotice } from './FileTreeWatchNotice';
 import {
   createContext,
   memo,
@@ -36,7 +35,6 @@ import {
 import {
   acquireFileTreeWatch,
   releaseFileTreeWatch,
-  useFileTreeWatchUnavailable,
 } from '@/lib/file-tree-watch';
 import { requestFilePanelPlacementBesideChat } from '@/lib/panels/chat-panel-sync';
 import { usePanelHostState } from '@/lib/panels/panel-host-context';
@@ -92,6 +90,9 @@ import {
 import { brandText } from '@/lib/brand';
 import { Tooltip } from '@canopy/ui-shared';
 import { FolderIcon } from '@canopy/ui-shared/icons';
+// Search/close glyphs come from the canonical app icon API (the same
+// source the panel registry and top-level shell use); the barrel above has no
+// equivalent export.
 import {
   CloseIcon,
   ChevronUp,
@@ -285,6 +286,11 @@ interface ExplorerInteractionValue {
   selectedIds: ReadonlySet<string>;
   focusedId: string | null;
   currentFileId: string | null;
+  /**
+   * Host override for opening a file from the tree (embedded per-file-tab
+   * trees route the click into their own tab). Absent → the default
+   * `chatStore.openFileTab` behavior.
+   */
   openFile?: (file: { absolutePath: string; filename: string }) => void;
   activate: (
     node: ExplorerNode,
@@ -446,10 +452,12 @@ interface FolderRowProps {
   copyPath?: string;
   absolutePath?: string;
   onActionMenu?: (target: FileTreeFolderActionTarget) => void;
+  /** Unset where the files aren't on this computer: no row button. */
   onOpenInFileManager?: (absolutePath: string) => void;
   root?: FileTreeRoot;
   repoCount?: number;
   relativePath?: string;
+  /** Mask the label in session replays, e.g. for a project title. */
   replayMaskLabel?: boolean;
 }
 
@@ -489,6 +497,9 @@ function FolderRow({
     () => (node && interaction ? interaction.remember(node) : undefined),
     [interaction, node],
   );
+  // Every folder header is a sticky stacking header (VS Code Explorer sticky
+  // scroll). The FilesTreeTab scroll container flags which of them are actually
+  // pinned via `data-stuck`.
   const handleContextMenu = useCallback(
     (event: MouseEvent<HTMLButtonElement>): void => {
       if (!copyPath || !absolutePath || !onActionMenu) {
@@ -792,6 +803,7 @@ function DirectoryChildren({
     isLoading,
     error,
   );
+  // Keeps the failure on screen while its Try again runs.
   const [retrying, setRetrying] = useState(false);
 
   useEffect(() => {
@@ -819,6 +831,8 @@ function DirectoryChildren({
       ? interaction.inlineEditor
       : null;
 
+  // A sleeping cloud sandbox is said once, above the tree, which lists the
+  // folder again when a turn wakes it.
   if (error?.reason === 'sandbox_sleeping') {
     return createEditor ? (
       <InlineTreeEditorRow editor={createEditor} depth={depth} />
@@ -858,6 +872,10 @@ function DirectoryChildren({
   }
 
   if (!entry) {
+    // An open folder with no listing yet is loading: its request runs, or is
+    // about to. The loading row waits out the shared delay, so a local
+    // listing that lands at once still inserts its children in one update.
+    // A create placeholder renders at its final depth meanwhile (CAN-6756).
     return createEditor ? (
       <InlineTreeEditorRow editor={createEditor} depth={depth} />
     ) : (
@@ -866,6 +884,7 @@ function DirectoryChildren({
   }
 
   const entries = entry.data.entries;
+  // Said, so an empty folder never reads as one still loading (CAN-6756).
   if (entries.length === 0 && !createEditor)
     return <FileTreeFolderEmptyRow depth={depth} />;
 
@@ -999,6 +1018,13 @@ interface FilteredNodesProps {
   onOpenInFileManager?: (absolutePath: string) => void;
 }
 
+/**
+ * Renders one level of a search-filtered subtree. Unlike {@link
+ * DirectoryChildren} this never fetches: every node already came from the flat
+ * file index, so ancestor folders of a match render whether or not the user had
+ * expanded them. Folders start expanded (the point of the filter is to reveal
+ * hits) and collapse into `collapsedPaths`, which the tab resets per query.
+ */
 function FilteredNodes({
   nodes,
   root,
@@ -1077,16 +1103,36 @@ function FilteredNodes({
 interface FilesTreeTabProps {
   projectId: string | null;
   worktreeId: string | null;
+  /** Separates expansion and scroll state from other trees in the worktree. */
   uiStateScope?: string;
+  /**
+   * Whether this surface should respond to the Cmd/Ctrl+F search shortcut.
+   * The keydown listener is attached to the owning document, so the hosting
+   * panel passes its `isActive` bit and only the focused panel opens its search
+   * input. Defaults to `true` for single-instance hosts.
+   */
   searchShortcutActive?: boolean;
+  /** Native filesystem watching is armed only while this panel is visible. */
   isVisible?: boolean;
+  /**
+   * Host override for opening a file (row click and the context menu's
+   * plain "Open"). Embedded per-file-tab trees pass this so a selection
+   * lands in their own tab; "Open to the Side" keeps the global behavior.
+   */
   onOpenFile?: (file: { absolutePath: string; filename: string }) => void;
+  /** Absolute path of the file shown beside this embedded tree. */
   currentFilePath?: string;
+  /** Absolute path of a directory an empty file tab should reveal. */
   initialDirectoryPath?: string;
+  /** Reveal and expand `initialDirectoryPath` once. */
   revealInitialDirectory?: boolean;
+  /** Records that the one-shot directory reveal ran. */
   onInitialDirectoryReveal?: (directoryPath: string) => void;
+  /** Reveal `currentFilePath` once before yielding expansion state to the user. */
   revealCurrentFileInitially?: boolean;
+  /** Records that the one-shot reveal ran for this tab/file identity. */
   onCurrentFileInitialReveal?: (filePath: string) => void;
+  /** Embedded file panel toolbar; standalone Explorer retains its existing chrome. */
   onTreeModeChange?: (mode: 'file' | 'diff') => void;
 }
 
@@ -1129,7 +1175,11 @@ export function FilesTreeTab({
 }: FilesTreeTabProps): JSX.Element {
   const panelHostVisible = usePanelHostState().visible !== false;
   const effectiveVisible = isVisible && panelHostVisible;
+  // Read-only scopes browse and open files but
+  // never rename, delete, move, paste, or open the mutate context menu.
   const readOnly = useWorkspaceIsReadOnly();
+  // A cloud chat's sandbox files can't be handed to the OS, watched, copied
+  // or trashed (CAN-6175 R9).
   const localFiles =
     worktreeId === null || workspaceFileSourceFor(worktreeId).onThisComputer;
   const { chatFileMentions } = useScopeCapabilities({
@@ -1169,11 +1219,15 @@ export function FilesTreeTab({
   const [deleteTargets, setDeleteTargets] = useState<ExplorerNode[]>([]);
   const [mutationBusy, setMutationBusy] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
+  // The open delete dialog's latest failure, so the dialog can tell it from a
+  // rename's refusal or precondition that it also shows. Cleared on each
+  // attempt and on cancel, so a stale one never matches a later rename's text.
   const [deleteFailure, setDeleteFailure] = useState<string | null>(null);
+  // Main already recorded that failure's IPC call, so neither the banner nor
+  // the dialog records it again. Reset with `deleteFailure`.
   const [deleteFailureRecorded, setDeleteFailureRecorded] = useState(false);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [watching, setWatching] = useState(false);
-  const watchUnavailable = useFileTreeWatchUnavailable(projectId, worktreeId);
   const nodesRef = useRef(new Map<string, ExplorerNode>());
   const standaloneFileOpenedRef = useRef(false);
   const dragNodesRef = useRef<ExplorerNode[]>([]);
@@ -1184,6 +1238,8 @@ export function FilesTreeTab({
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
+  // Folders the user collapsed inside the current result set. Filtered folders
+  // default to expanded, so this tracks the exceptions and resets per query.
   const [collapsedSearchPaths, setCollapsedSearchPaths] = useState<Set<string>>(
     () => new Set<string>(),
   );
@@ -1193,9 +1249,16 @@ export function FilesTreeTab({
   const pendingCurrentFileScrollCleanupRef = useRef<(() => void) | null>(null);
   const initialRevealStartedRef = useRef<string | null>(null);
   const initialDirectoryRevealStartedRef = useRef<string | null>(null);
+  // Whether a filter is currently narrowing the tree. Read by scroll listeners
+  // that outlive a render, so it has to be a ref rather than the render value.
   const searchActiveRef = useRef(false);
   const previousSearchActiveRef = useRef(false);
+  // Tracks whether the saved scroll offset has been restored for the current
+  // worktree, so restoration runs once per worktree and does not fight the user.
   const scrollRestoredRef = useRef(false);
+  // The worktree the restore flag currently applies to; used to re-arm
+  // restoration when the worktree changes (checked inside the layout effect so
+  // it happens before restore, unlike a separate effect which would run after).
   const scrollCacheKeyRef = useRef<string | null>(null);
   const cacheKey =
     projectId && worktreeId ? getWorktreeCacheKey(projectId, worktreeId) : null;
@@ -1261,6 +1324,10 @@ export function FilesTreeTab({
     })),
   );
 
+  // Keep the last roots for this exact worktree mounted while an external
+  // invalidation refetches them. Unmounting the tree during that short window
+  // causes both a visible loading flash and loss of the selected folder used
+  // by toolbar create actions.
   const retainedRootsEntryRef = useRef<{
     cacheKey: string;
     entry: NonNullable<typeof rootsEntry>;
@@ -1294,11 +1361,16 @@ export function FilesTreeTab({
         !projectId ||
         !worktreeId ||
         !scrollRestoredRef.current ||
+        // A filtered tree is a transient view of a different row set; its
+        // offset must not overwrite the saved position of the real tree.
         searchActiveRef.current ||
         scrollTop <= 0
       ) {
         return;
       }
+      // This React-owned listener remains attached while the layout effect is
+      // replaced for tree-data changes. It is the stable fallback for a
+      // positive user offset observed during that replacement window.
       setFileTreeScrollPosition(projectId, worktreeId, scrollTop, uiStateScope);
     },
     [projectId, setFileTreeScrollPosition, uiStateScope, worktreeId],
@@ -1322,6 +1394,7 @@ export function FilesTreeTab({
     () => renderedRootsEntry?.data.roots ?? [],
     [renderedRootsEntry],
   );
+  // The catalog stays flat; only its presentation groups app-owned roots.
   const rootGroups = useMemo(() => partitionFileTreeRoots(roots), [roots]);
   const groupedRootTreePaths = useMemo(
     () => new Set(rootGroups.appManaged.map(getRepoTreePath)),
@@ -1449,6 +1522,8 @@ export function FilesTreeTab({
     };
   }, [cancelPendingCurrentFileScroll]);
 
+  // Seeded while rendering, not in an effect: every row reads the focused id
+  // from context, so an effect re-rendered the whole tree right after mount.
   if (!focusedId && roots.length > 0) {
     const firstId = explorerNodeId(roots[0], '');
     if (firstId !== focusedId) {
@@ -1519,6 +1594,9 @@ export function FilesTreeTab({
     revealCurrentFileInitially,
   ]);
 
+  // Debounce the raw input so a burst of keystrokes rebuilds the filtered tree
+  // once. Clearing the box takes effect immediately — there is nothing to
+  // recompute, and the unfiltered tree should come straight back.
   useEffect(() => {
     const trimmed = searchQuery.trim();
     if (trimmed.length === 0) {
@@ -1536,12 +1614,17 @@ export function FilesTreeTab({
   searchActiveRef.current = searchActive;
   useRetainFileIndex(effectiveVisible && searchActive ? indexCacheKey : null);
 
+  // A new query means a new result set, so per-result collapse state starts
+  // over. Skipped when nothing was collapsed, to avoid a pointless re-render.
   useEffect(() => {
     setCollapsedSearchPaths((current) =>
       current.size === 0 ? current : new Set<string>(),
     );
   }, [normalizedQuery]);
 
+  // The explorer-specific flat index is only pulled once the user actually
+  // searches. It includes paths excluded from Cmd+P/@ mentions because those
+  // paths remain visible in the explorer.
   useEffect(() => {
     if (!effectiveVisible || !searchActive || !projectId || !worktreeId) {
       return;
@@ -1589,6 +1672,10 @@ export function FilesTreeTab({
       window.removeEventListener(FILE_TREE_SET_SEARCH_EVENT, handleSetSearch);
   }, [projectId, searchShortcutActive, worktreeId]);
 
+  // Cmd/Ctrl+F opens the search input and focuses it; a repeat press re-focuses
+  // and selects the existing query. Gated on `searchShortcutActive` and the
+  // owning document's focus state so split panels and popped-out windows do not
+  // all react to one keypress (same contract as ChatContent's search tray).
   useEffect(() => {
     if (!searchShortcutActive) return;
     const shortcutDocument = hostRef.current?.ownerDocument ?? document;
@@ -1609,6 +1696,9 @@ export function FilesTreeTab({
       shortcutDocument.removeEventListener('keydown', handleKeyDown);
   }, [searchOpen, searchShortcutActive]);
 
+  // Focus on open. The input mounts with the tray, so this runs after the DOM
+  // node exists regardless of whether the shortcut or the toolbar button
+  // opened it.
   useEffect(() => {
     if (!searchOpen) return;
     searchInputRef.current?.focus();
@@ -1650,6 +1740,13 @@ export function FilesTreeTab({
     return { entries, matchCount, shownCount };
   }, [searchActive, indexEntry, roots, normalizedQuery]);
 
+  // VS Code-style sticky scroll: folder headers are `position: sticky` and stack
+  // at the top of the scroll container as you scroll into their subtree (see
+  // FileTreeRow's sticky styling). Here we (a) measure a real row height so the
+  // per-depth sticky offsets line up exactly, (b) flag which folder headers are
+  // actually pinned so only the current parent stack shows the drop shadow, and
+  // (c) persist/restore the scroll offset per worktree so navigating away,
+  // collapsing the panel, or switching worktrees returns to the same place.
   useLayoutEffect(() => {
     const container = scrollRef.current;
     if (!container) return;
@@ -1660,6 +1757,10 @@ export function FilesTreeTab({
       scrollRestoredRef.current = false;
     }
 
+    // Re-arm restoration (a) when the worktree changes, so the newly selected
+    // one restores its own saved offset, and (b) when content is gone — e.g. a
+    // refresh swapped the tree for a loading placeholder — so the saved offset
+    // is reapplied once it repopulates.
     if (scrollCacheKeyRef.current !== uiStateKey) {
       scrollCacheKeyRef.current = uiStateKey;
       scrollRestoredRef.current = false;
@@ -1722,6 +1823,8 @@ export function FilesTreeTab({
         return;
       }
       clearPersistTimer();
+      // Capture the meaningful offset now. Hiding or closing the panel can
+      // clamp the live scrollTop to zero before this debounce fires.
       pendingScrollTop = container.scrollTop;
       persistTimer = window.setTimeout(persistScrollPosition, 150);
     };
@@ -1734,6 +1837,11 @@ export function FilesTreeTab({
     };
 
     const measureRowHeight = (): void => {
+      // Nested folders (depth > 0) all share identical markup, so one of them is
+      // the exact per-level offset unit. The repo-root row (depth 0) is a
+      // slightly different height, so measure it separately — otherwise the
+      // first child would pin one nested-row-height down and leave a gap under
+      // the (shorter) root.
       const nested = container.querySelector<HTMLElement>(
         '[data-file-tree-folder]:not([data-sticky-depth="0"])',
       );
@@ -1756,6 +1864,8 @@ export function FilesTreeTab({
       }
     };
 
+    // Resting sticky offset for a header at `depth`: the root pins at 0, and
+    // each nested header pins below the root plus one row per intervening level.
     const expectedTop = (depth: number): number =>
       depth <= 0 ? 0 : rootHeight + (depth - 1) * rowHeight;
 
@@ -1767,6 +1877,10 @@ export function FilesTreeTab({
         container.scrollTop > 0 &&
         scrollRestoredRef.current
       ) {
+        // Passive compositor scrolling can become visible before Chromium
+        // delivers the corresponding DOM scroll event. Any layout/sticky
+        // observation of a new positive offset is therefore also a safe
+        // opportunity to queue the in-memory remount snapshot.
         schedulePersist(false);
       }
       lastObservedScrollTop = container.scrollTop;
@@ -1779,6 +1893,11 @@ export function FilesTreeTab({
       folders.forEach((folder) => {
         const depth = Number(folder.dataset.stickyDepth ?? '0');
         const offset = folder.getBoundingClientRect().top - containerTop;
+        // A header is pinned only while it rests exactly at its sticky line.
+        // Rows still scrolling toward it, or being pushed back out as their
+        // section ends, sit off the line and stay unpinned so they don't float
+        // over the pinned ancestor stack. The deepest pinned row (max depth) is
+        // the block's bottom edge and carries the radius + border + shadow.
         const stuck = scrolled && Math.abs(offset - expectedTop(depth)) <= 1;
         const next = stuck ? 'true' : 'false';
         if (folder.dataset.stuck !== next) {
@@ -1797,8 +1916,15 @@ export function FilesTreeTab({
       });
     };
 
+    // Restore the saved offset. The tree loads lazily, so scrollHeight may still
+    // be growing on mount; retry across a few frames until the container is tall
+    // enough to reach the saved offset. If it is still too short after the
+    // frame budget, leave restoration pending so later DOM growth can retry
+    // without persisting the temporary clamped offset.
     const restoreScroll = (): void => {
       if (scrollRestoredRef.current || !uiStateKey) return;
+      // Filtered rows are not the saved tree, so restoration waits for the
+      // query to clear rather than landing on an unrelated offset.
       if (searchActiveRef.current) return;
       if (!hasFolderRows()) return;
       const saved =
@@ -1837,6 +1963,11 @@ export function FilesTreeTab({
       if (intentPersistFrame) {
         cancelAnimationFrame(intentPersistFrame);
       }
+      // Chromium can apply compositor-driven wheel scrolling without
+      // delivering a usable DOM `scroll` event before this panel changes
+      // ownership. Read the post-default-action offset on the next frame so
+      // direct wheel/keyboard input still reaches the remount durability
+      // boundary.
       intentPersistFrame = requestAnimationFrame(() => {
         intentPersistFrame = 0;
         scrollRestoredRef.current = true;
@@ -1975,11 +2106,13 @@ export function FilesTreeTab({
     setActionTarget(null);
     setSearchOpen((open) => {
       if (open) {
+        // Closing drops the filter so the full tree comes back.
         setSearchQuery('');
         return false;
       }
       return true;
     });
+    // Re-focus when the tray was already open but the input had lost focus.
     searchInputRef.current?.focus();
     searchInputRef.current?.select();
   }, []);
@@ -2028,11 +2161,16 @@ export function FilesTreeTab({
     if (!projectId || !worktreeId) return;
     if (rootsLoading) return;
     setActionTarget(null);
+    // Keep the current tree mounted while refreshed data is fetched. Clearing
+    // these caches here replaced the entire panel with LoadingPlaceholder and
+    // made every filesystem mutation visibly flash.
     markFileTreeStale(projectId, worktreeId);
     void fetchFileTreeRoots(projectId, worktreeId);
     if (searchActive && effectiveVisible) {
       void fetchFileTreeIndex(projectId, worktreeId);
     }
+    // Re-fetch every visible directory so already-expanded folders refresh
+    // in place after the user clicks Refresh.
     if (searchActive) return;
     expandedPaths.forEach((treePath) => {
       if (
@@ -2118,6 +2256,9 @@ export function FilesTreeTab({
       setWatching(false);
       return;
     }
+    // Older embedded renderers and focused unit fixtures may expose the read
+    // API without the optional watcher bridge. The explorer remains fully
+    // usable via refresh in that compatibility mode.
     if (
       typeof window.api.onFileTreeChanged !== 'function' ||
       typeof window.api.startFileTreeWatch !== 'function' ||
@@ -2132,9 +2273,14 @@ export function FilesTreeTab({
         void refreshVisibleDirectoriesRef.current?.();
       }
     });
+    // Refcounted shared watch: multiple mounted explorer surfaces for the
+    // same worktree (standalone panel + embedded per-file-tab trees) share
+    // one main-side native watch, released with the last consumer.
     void acquireFileTreeWatch(projectId, worktreeId)
       .then(async () => {
         if (!disposed) {
+          // Reconcile changes that may have landed while this panel was hidden
+          // or before its first native watcher was attached.
           await refreshVisibleDirectoriesRef.current?.();
           if (!disposed) setWatching(true);
         }
@@ -2150,6 +2296,9 @@ export function FilesTreeTab({
     };
   }, [isVisible, localFiles, projectId, worktreeId]);
 
+  // A cloud chat's sandbox has no watcher, and only a turn wakes it. List
+  // the visible folders again whenever a chat's turn starts or ends, and when
+  // the panel shows again, forgetting that the sandbox was asleep.
   const busyChatIds = useBusyChatIds(
     localFiles ? null : projectId,
     localFiles ? null : worktreeId,
@@ -2160,6 +2309,8 @@ export function FilesTreeTab({
     busy: string;
     visible: boolean;
   } | null>(null);
+  // When each chat seen starting a turn started it, in the store's order of
+  // deletes; a chat already busy when first seen has no entry.
   const turnStartsRef = useRef(new Map<string, number>());
   useEffect(() => {
     if (localFiles || !projectId || !worktreeId) return;
@@ -2179,6 +2330,7 @@ export function FilesTreeTab({
     const now = new Set(busySignature.split(',').filter(Boolean));
     for (const id of now)
       if (!before.has(id)) turnStarts.set(id, fileTreeSequenceNow());
+    // A turn that ended may have recreated what was deleted before it began.
     let deletedBefore: number | null = null;
     for (const id of before) {
       if (now.has(id)) continue;
@@ -2202,6 +2354,10 @@ export function FilesTreeTab({
     retireFileTreeTombstones,
     worktreeId,
   ]);
+  // Opening Files on a sleeping sandbox wakes it, once; while that wake or a
+  // turn wakes it, the panel says so and lists again until it answers
+  // (CAN-6724).
+  // The worktree's sandbox as the web core reports it (CAN-6766).
   const cloudSandbox = useCloudWorktreeSandboxState(
     localFiles ? null : projectId,
     localFiles ? null : worktreeId,
@@ -2227,10 +2383,14 @@ export function FilesTreeTab({
 
   const noteFileOpened = useCallback((): void => {
     if (onOpenFile) {
+      // Embedded trees reserve their persistent row treatment for the file
+      // actually owned by the panel.
       setSelectedIds(new Set());
       setSelectionAnchorId(null);
       return;
     }
+    // A standalone tree keeps ordinary selection available for multi-select
+    // gestures until navigation hides it, then drops the opened-file marker.
     standaloneFileOpenedRef.current = true;
   }, [onOpenFile]);
 
@@ -2448,6 +2608,7 @@ export function FilesTreeTab({
                   mutate,
                 )
               : await mutate();
+          // Something exists at the target again, even if it was deleted.
           retireFileTreeTombstones(projectId, worktreeId, {
             entries: [transferred.target ?? requested],
           });
@@ -2555,6 +2716,7 @@ export function FilesTreeTab({
           target,
         });
       }
+      // Something exists at the target again, even if it was deleted.
       retireFileTreeTombstones(projectId, worktreeId, { entries: [target] });
       setInlineEditor(null);
       setSelectedIds(new Set());
@@ -2594,6 +2756,7 @@ export function FilesTreeTab({
           target,
           useTrash: localFiles,
         });
+        // Gone at once, and kept out of a listing that hasn't caught up.
         removeFileTreeEntries(projectId, worktreeId, target.repoId, [
           target.relativePath,
         ]);
@@ -2740,6 +2903,11 @@ export function FilesTreeTab({
     [projectId, worktreeId],
   );
 
+  // Share a file as an artifact (CAN-8219) or a folder as a site
+  // (CAN-8079), titled by its name. The dialog prefers an HTML page's
+  // `<title>` for a new artifact. An `index.html`'s site row shares its
+  // folder under the same source and title as the folder's own row, so both
+  // find the same earlier share.
   const shareHostAvailable = useArtifactShareHostAvailable();
   const requestTreeShare = useCallback(
     (
@@ -2832,6 +3000,7 @@ export function FilesTreeTab({
         focusVisibleRow(id, event.key === 'ArrowDown' ? 1 : -1);
       } else if (event.key === 'Home' || event.key === 'End') {
         event.preventDefault();
+        // focusVisibleRow clamps, so a full-length offset lands on an end row.
         const count = visibleRowIds().length;
         focusVisibleRow(id, event.key === 'End' ? count : -count);
       } else if (event.key === 'ArrowRight') {
@@ -2855,6 +3024,8 @@ export function FilesTreeTab({
   );
 
   const handleToggleAppManagedRoots = useCallback((): void => {
+    // Collapsing hides the managed rows; keep the roving focus on a mounted
+    // row so the tree stays reachable from the keyboard.
     const managedNodePrefixes = rootGroups.appManaged.map(
       (root) => `${encodeURIComponent(root.repoId)}:`,
     );
@@ -3313,6 +3484,8 @@ export function FilesTreeTab({
   const filteredManagedEntries = filteredResults.entries.filter(({ root }) =>
     rootGroups.appManaged.includes(root),
   );
+  // Search reveals matches inside the group without touching its saved
+  // expansion; collapsing it here is temporary to the current query.
   const filteredManagedExpanded = !collapsedSearchPaths.has(
     APP_MANAGED_ROOTS_TREE_PATH,
   );
@@ -3399,6 +3572,7 @@ export function FilesTreeTab({
     );
   } else if (searchActive) {
     if (sandboxStatus !== null && !indexEntry) {
+      // The status line above says why nothing can be searched.
       body = <></>;
     } else if ((indexError && !indexEntry) || (rootsError && !rootsEntry)) {
       body = (
@@ -3409,6 +3583,8 @@ export function FilesTreeTab({
         />
       );
     } else if (!indexEntry || !renderedRootsEntry) {
+      // Both data sets are required to key results by root. Before their first
+      // requests dispatch, absence still means loading rather than empty.
       body = (
         <DelayedLoadingPlaceholder className="">
           <div className="box-content flex min-h-full flex-1 py-12">
@@ -3542,7 +3718,7 @@ export function FilesTreeTab({
       ref={hostRef}
       className="flex min-h-0 flex-1 flex-col"
       data-testid="files-tree-tab"
-      data-watching={watching && watchUnavailable === null ? 'true' : 'false'}
+      data-watching={watching ? 'true' : 'false'}
     >
       {searchShortcutActive && projectId && worktreeId && (
         <FileTreeSearchUiStateReporter
@@ -3687,21 +3863,12 @@ export function FilesTreeTab({
         </Surface>
       )}
       {sandboxStatus !== null && sandboxStatus.kind !== 'ready' && (
+        // No Wake here: opening the panel wakes it once, and a message's turn
+        // wakes it (CAN-6724).
         <CloudSandboxStatusLine
           kind={sandboxStatus.kind}
           pending={false}
           testIdPrefix="files-tree-sandbox"
-        />
-      )}
-      {watchUnavailable !== null && projectId && worktreeId && (
-        <FileTreeWatchNotice
-          projectId={projectId}
-          worktreeId={worktreeId}
-          reason={watchUnavailable}
-          onResumed={() => {
-            setWatching(true);
-            void refreshVisibleDirectoriesRef.current?.();
-          }}
         />
       )}
       {!inlineEditor && mutationError && (
@@ -3779,7 +3946,6 @@ export function FilesTreeTab({
                 void saveStartPageFromAction(
                   projectId,
                   isStartPage ? null : candidate,
-                  worktreeId ?? undefined,
                 );
               },
             };
@@ -3798,6 +3964,9 @@ export function FilesTreeTab({
           busyLabel="Deleting…"
           busy={mutationBusy}
           errorMessage={mutationError}
+          // The tab banner above records a failed delete, except while an
+          // inline editor hides it; every path that opens or closes the editor
+          // clears the error, so the two never both record one failure.
           {...(inlineEditor &&
           mutationError === deleteFailure &&
           !deleteFailureRecorded

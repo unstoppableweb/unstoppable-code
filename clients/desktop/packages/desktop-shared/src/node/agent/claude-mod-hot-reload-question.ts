@@ -3,8 +3,11 @@ import type {
   McpQuestionAnswer,
 } from '@canopy/desktop-shared/types';
 
+/** The option Claude Code 2.1.319 offers to turn the session's Mods on. */
 export const CLAUDE_MOD_HOT_RELOAD_ACCEPT = 'Turn them on';
 
+// The consent epoch lives outside node/agent so Electron main can bump it
+// without loading an agent implementation; this re-export shares its counter.
 export {
   bumpClaudeModConsentEpoch,
   currentClaudeModConsentEpoch,
@@ -14,6 +17,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Claude's own question about the Mods it writes in a session: a forced
+ * `AskUserQuestion` with a `confirm_` id and `metadata.source:
+ * "mod_hot_reload"`. Only the person answers it, never the approval service.
+ */
 export function isClaudeModHotReloadQuestion(
   toolName: string,
   input: Record<string, unknown>,
@@ -27,6 +35,7 @@ export function isClaudeModHotReloadQuestion(
   );
 }
 
+/** The question as Canopy's chat question card shows it: the options only. */
 export function claudeModHotReloadQuestions(
   input: Record<string, unknown>,
 ): McpQuestion[] {
@@ -58,6 +67,7 @@ export function claudeModHotReloadQuestions(
   });
 }
 
+/** Claude's input with the person's picks, the shape it counts as answered. */
 export function withClaudeModHotReloadAnswers(
   input: Record<string, unknown>,
   answers: readonly McpQuestionAnswer[],

@@ -1,10 +1,5 @@
-import {
-  adhocStreamVersion,
-  type CopySource,
-} from '../../storage/adhoc-copy-baseline';
 import { isArtifactDispatchTool } from '../../storage/transcript-projection';
 import {
-  hasPendingInputWork,
   isInputLedger,
   shareInputLedgerText,
 } from './chat-input-delivery-state';
@@ -28,10 +23,7 @@ import {
 } from '../../storage/chat-delta-journal/reader';
 import { ChatDeltaJournalIntegrityError } from '../../storage/chat-delta-journal/format';
 import { ChatStorageIndexRevisionMismatchError } from '../../storage/chat-storage-indexes';
-import {
-  ChatTurnLaunchAttemptsView,
-  type ChatTurnQueuedRow,
-} from '../../storage/chat-turn-launch-attempts';
+import { ChatTurnLaunchAttemptsView } from '../../storage/chat-turn-launch-attempts';
 import {
   DELEGATION_COMPATIBILITY_NOTICES,
   DELEGATION_COMPATIBILITY_PAGE_LIMITS,
@@ -49,15 +41,7 @@ import {
   type ChildPageRead,
   type ChildPageSelection,
 } from '../lib/child-page-budget';
-import {
-  chatCopyRecord,
-  copiedFromChat,
-  copiedFromOutside,
-  startsWithHistory,
-  type ChatCopyRecord,
-} from '../lib/chat-copy-sources';
 import { settlePersistedForkMessages } from '../lib/persisted-chat-settle';
-import type { CopiedChatFiles } from '../lib/remote-turn-pending-bind';
 import {
   recordChatStorageCommit,
   recordChatStorageIndexClone,
@@ -72,7 +56,7 @@ import {
   type ChildSearchDocumentIdentity,
   type ChildSearchCard,
 } from '../../search/child-text';
-import { rethrowConfinementError, stat } from '../../storage/confined-fs';
+import { stat } from 'node:fs/promises';
 import {
   copyStreamClosure,
   keptStreamTargets,
@@ -220,7 +204,6 @@ import type {
 } from '@canopy/agent-transcript/chat-state/types';
 import type {
   ChatMutationOptions,
-  ChatScopeKey,
   ChatStateTransactionContext,
 } from './chat-state-contracts';
 import { reduceChatState, type CanonicalChatState } from './chat-state-reducer';
@@ -272,11 +255,17 @@ import {
 } from '../../../agent/hosting';
 import { admitChatStorageWriter } from '../../storage/chat-delta-journal/writer-lock';
 import type { StorageOwnershipRow } from '../../../../storage';
+// The backend reads the concrete chat document shapes this augmentation
+// declares; import it explicitly rather than relying on another module.
 import type {} from '../../storage/document-types';
 
+/** The writer a backend admits as when its host names none. Electron main
+ * hosts every desktop chat backend; the rows decide whether it may still
+ * write chats (CAN-6995). */
 export const DEFAULT_CHAT_BACKEND_WRITER_PRINCIPAL: ChatStorageWriterPrincipal =
   'electron_main';
 
+/** Messages `ChatTranscriptArtifacts` uses when visual bytes fail validation. */
 const VISUAL_INTEGRITY_FAILURES: ReadonlySet<string> = new Set([
   'Visual artifact failed integrity validation',
   'Visual artifact changed during validation',
@@ -296,24 +285,7 @@ export interface ChildStreamContentRange {
   encoding: 'utf8' | 'utf16le';
 }
 
-function storedQueueRows(indexes: ChatStorageIndexes): ChatTurnQueuedRow[] {
-  return Object.entries(indexes.live.runtimeByChatId).flatMap(
-    ([chatId, runtime]) => {
-      const rows = runtime.queuedMessages ?? [];
-      return [
-        ...rows.map(({ id, request }) => ({
-          chatId,
-          messageId: request.userMessageId,
-          rowId: id,
-        })),
-        ...runtime.queuedMessageIds
-          .filter((rowId) => !rows.some(({ id }) => id === rowId))
-          .map((rowId) => ({ chatId, rowId })),
-      ];
-    },
-  );
-}
-
+/** A child-stream operation was requested from storage below format 4. */
 export class ChildStreamUnsupportedFormatError extends Error {
   public constructor() {
     super('Delegation child streams require enabled format-4 storage');
@@ -321,6 +293,7 @@ export class ChildStreamUnsupportedFormatError extends Error {
   }
 }
 
+/** The whole body behind one stored reference, read in verified ranges. */
 async function readWholeBody(
   artifacts: ChatTranscriptArtifacts,
   chatId: string,
@@ -337,6 +310,10 @@ async function readWholeBody(
   return parts.join('');
 }
 
+/**
+ * A block with every stored body read back in place of its preview and the
+ * reference removed: the complete logical content for exports.
+ */
 async function expandBodyFields(
   artifacts: ChatTranscriptArtifacts,
   chatId: string,
@@ -375,14 +352,17 @@ async function expandBodyFields(
   return block;
 }
 
+/**
+ * A row for a format 2/3 scope: every generalized body read back inline.
+ * Tool output keeps its reference, which those formats read.
+ */
 async function inlineGeneralizedFields(
   artifacts: ChatTranscriptArtifacts,
   chatId: string,
   message: PersistedChatMessage,
 ): Promise<PersistedChatMessage> {
   if (message.blocksRef)
-    throw new StreamClosureCopyRefusalError(
-      'unsupported_destination',
+    throw new Error(
       'Block pages require format 4; cannot inline them into format 2 or 3 storage',
     );
   if (
@@ -432,6 +412,8 @@ async function copyTranscriptClosure(
         targetArtifacts,
         created,
       );
+    // A card's child transcript lives beside the transcript, not in it: carry
+    // each run even when its bounded parent row stores the card in block pages.
     if (
       block.type === 'delegated_agent_call' &&
       block.transcriptStore === DELEGATION_TRANSCRIPT_CHAT_LOG
@@ -443,53 +425,48 @@ async function copyTranscriptClosure(
         targetDelegations,
         created,
       );
+    // Stream-marked cards are handled together by copyStreamClosure before
+    // the row transaction, never here in a lazy import payload. In particular,
+    // every kept primary/child artifact must precede catalog publication.
   }
 }
 
 export interface ChatStorageImportOptions {
+  /** Per-version receipts committed with a single archive retry transaction. */
   captureMutationIds?: readonly string[];
   merge?: boolean;
   mutationId?: string;
-  omitRecoveryEvidence?: boolean;
   sourceChatIds?: Readonly<Record<string, string>>;
   settleFork?: boolean;
-  fromOutside?: boolean;
+  /** Archive committed history and leave undispatched inputs in the source. */
   readOnlyArchive?: boolean;
+  /** Destination chat id to inclusive canonical source-message anchor. */
   throughMessageIds?: Readonly<Record<string, string>>;
   transformMessage?: (
     message: PersistedChatMessage,
     chatId: string,
   ) => PersistedChatMessage;
+  /** Refreshes asynchronous authorization inputs before the final sync check. */
   preparePublish?: () => Promise<void>;
+  /** Final authorization check after payload preparation, before publication. */
   beforePublish?: () => void;
+  /** Synchronous notification once the pending journal rename succeeds. */
   onPublished?: () => void;
+  /** Synchronous notification once the pending journal parent directory sync succeeds. */
   onJournalDurable?: () => void;
 }
 
-export interface AdhocCopyRemoval {
-  source: ChatScopeKey;
-  undo: boolean;
-}
-
 export interface ChatReadSelection {
-  adhocMigration?:
-    | {
-        sourceStreams: Map<string, string>;
-        destination?: ChatScopeKey;
-        missingRuns?: Map<string, DelegationRun[]>;
-      }
-    | {
-        protectedCopies: Set<string>;
-        removal: AdhocCopyRemoval;
-        copyRuns?: Map<string, DelegationRun[]>;
-        copyStreams?: Map<string, DelegationTarget[]>;
-      };
-  queuedInputOriginsFor?: string;
-  hydratingQueue?: boolean;
   chatIds?: readonly string[];
   fullTranscript?: boolean;
+  /**
+   * Return stored delegation cards without the stream descriptor overlay.
+   * Startup recovery only: a whole-chat replacement built from overlaid
+   * cards would drop their stored text and reference pairs (phase 11b, B4).
+   */
   rawStreamCards?: boolean;
   pageOnly?: boolean;
+  /** Own-card lookup; legacy cards may also hydrate origin/sibling anchors. */
   messageAnchor?: {
     messageId: string;
     fallbackMessageId?: string;
@@ -497,30 +474,36 @@ export interface ChatReadSelection {
   };
 }
 export interface V2MutationOptions
-  extends ChatMutationOptions, ChatReadSelection {
-  onApplied?: () => void;
-  secretClose?: { id: string; pending(id: string): boolean };
-}
-
-function captureApplied({ onApplied }: V2MutationOptions): void {
-  try {
-    onApplied?.();
-  } catch {}
-}
+  extends ChatMutationOptions, ChatReadSelection {}
 export interface V2Commit {
   baseRevision: number;
   revision: number;
   state: CanonicalChatState;
   record: ChatJournalRecord;
   applied: boolean;
+  /**
+   * Chats whose prepared transcript writes are proven additions only. Missing
+   * means callers must treat the commit conservatively.
+   */
   appendOnlyChatIds?: readonly string[];
+  /** Chats whose marker revision this commit raised. */
   markerRaisedChatIds?: readonly string[];
   promotedVisuals?: PromotedVisual[];
 }
+/** A commit admitted for group commit ({@link ChatStateV2Backend.admit}). */
 export interface V2Admission {
   commit: V2Commit;
+  /**
+   * Present while the commit's delta-journal record is not durable: it
+   * resolves when the record's batch is synced and rejects when that batch
+   * failed. Absent when the commit is durable already.
+   */
   durable?: Promise<void>;
 }
+/**
+ * A lease link: settles when `operation` does, without its outcome, so an
+ * idle chain does not keep its last read or commit result alive.
+ */
 export function settledLease(operation: Promise<unknown>): Promise<void> {
   return operation.then(
     () => undefined,
@@ -532,6 +515,7 @@ function preparedRowKey(chatId: string, messageId: string): string {
   return JSON.stringify([chatId, messageId]);
 }
 
+/** Named checkpoints exposed to the repository's deterministic recovery tests. */
 export type ChatStorageTransactionCheckpoint =
   | 'prepared'
   | 'journal'
@@ -544,9 +528,25 @@ type TransactionBuilder = (
   context: ChatStateTransactionContext,
 ) => ChatCoreMutation[] | Promise<ChatCoreMutation[]>;
 export interface TranscriptConsumeOptions {
+  /**
+   * Follow each card whose children are in the chat's delegate log with
+   * those children as rows, and drop the card's `transcriptStore`: the form
+   * cards had before delegate logs. For copies that leave this scope's chat
+   * storage (publication, a resumed archive), which carry no delegate logs.
+   */
   readonly inlineDelegationChildren?: boolean;
+  /**
+   * Skip active rows whose id is already committed, as the full compatibility
+   * view does, while holding only the active ids.
+   */
   readonly excludeCommittedActiveEchoes?: boolean;
+  /** A missing chat or a file tab yields no rows instead of failing. */
   readonly skipNonChatTabs?: boolean;
+  /**
+   * Hydrate externalized dispatch receipts on rows yielded with
+   * `fullOutputs: false`, so attribution consumers see recovered receipts
+   * without expanding unrelated large outputs.
+   */
   readonly hydrateAgentArtifacts?: boolean;
 }
 
@@ -609,6 +609,7 @@ function sameVisualOwnerMessage(
   return owner.messageId === message.id && owner.toolUseId === toolUseId;
 }
 
+/** Transaction-local copy-on-write state for one recovery index ledger. */
 class VisualOwnerLedgerView {
   private readonly original: VisualOwnerIndex | undefined;
   private readonly edited = new Map<string, Map<string, VisualOwnerFence>>();
@@ -971,6 +972,7 @@ function previousMessagesForMutations(
   return previous;
 }
 
+/** Rows a mutation writes into an existing chat's transcript. */
 function rowsCarriedBy(
   mutation: ChatCoreMutation,
 ): { chatId: string; messages: readonly PersistedChatMessage[] } | undefined {
@@ -988,6 +990,7 @@ function rowsCarriedBy(
   return undefined;
 }
 
+/** A result row whose existing visual reference must be carried forward. */
 function needsPreviousResult(message: PersistedChatMessage): boolean {
   return message.blocks.some(
     (block) => block.type === 'tool_result' && !block.visualRef,
@@ -1080,6 +1083,7 @@ function promotedVisualsInWrites(
   return promoted;
 }
 
+/** A checkpoint replaced the journal file without changing committed state. */
 export interface DeltaJournalCheckpointRotation {
   previousMtimeNs: string;
   mtimeNs: string;
@@ -1094,29 +1098,58 @@ async function journalMtimeNs(path: string): Promise<string | undefined> {
 }
 
 export interface ChatStateV2BackendOptions {
+  /**
+   * The process this backend writes chat storage as. Every journal and
+   * storage write admits under it. Defaults to `electron_main`, the desktop
+   * host; another host (core-daemon) passes its own principal.
+   */
   writerPrincipal?: ChatStorageWriterPrincipal;
+  /** Ownership rows used to admit writes under `writerPrincipal`; defaults to compiled rows. */
   ownershipRows?: readonly StorageOwnershipRow[];
+  /** Workflow Restore fences its selection against intervening writes. */
   trackActiveTabRevision?: boolean;
+  /** An absent worktree scope has a read-only empty projection, not a store. */
   readOnlyEmpty?: boolean;
-  readOnly?: boolean;
+  /** Throws when the import would remove a protected Primary; supplied by the repository. */
   assertImportKeepsPrimary?: (
     entries: readonly ChatIndexEntry[],
     incomingIds: ReadonlySet<string>,
     merge: boolean,
   ) => void;
+  /** Format 4 writes and promotion; promotion is further gated by `format4Promotion`. */
   enableFormat4?: boolean;
+  /**
+   * Whether a writable format 3 scope may promote now, asked at each attempt.
+   * Absent means yes. A scope already in format 4 stays in format 4.
+   */
   format4Promotion?: () => boolean;
+  /**
+   * Content-free format 4 outcomes (CAN-6217): promotion attempts and
+   * checkpoint durations of format 4 scopes. Never changes the storage work.
+   */
   onFormat4Outcome?: (outcome: ChatFormat4Outcome) => void;
+  /**
+   * Admit version 3 (delta-journal) scopes and write them through the
+   * journal. Only the chat state repository sets it. A backend constructed
+   * without it fails closed on a version 3 scope, as every writer outside
+   * the repository must: its version 2 transactions refuse the format.
+   */
   deltaJournal?: {
+    /** Test-only durability fault seam; absent in production. */
     onBoundary?: ChatDeltaJournalWriterOptions['onBoundary'];
     onDiagnostic?: (diagnostic: DeltaJournalDiagnostic) => void;
+    /** Lets journal-mtime fingerprints follow a checkpoint's rotation. */
     onCheckpointed?: (rotation: DeltaJournalCheckpointRotation) => void;
     checkpointJournalBytes?: number;
+    /** See {@link ChatDeltaJournalWriterOptions.incrementalStreamMetadata}. */
     incrementalStreamMetadata?: boolean;
+    /** Overrides {@link LARGE_JOURNAL_RECORD_BYTES}; tests use it. */
     largeRecordBytes?: number;
     promotionRetry?: PromotionRetryOptions;
   };
+  /** Content-free report for an unrecognized or malformed visual owner ledger. */
   onVisualOwnerLedgerInvalid?: (detail: { reason: string }) => void;
+  /** Test-only interruption seam, forwarded to the real storage transaction. */
   testHooks?: {
     storageCheckpoint?: (
       point: ChatStorageTransactionCheckpoint,
@@ -1429,6 +1462,8 @@ function isUnknownChildStreamError(error: unknown): boolean {
   return error instanceof Error && error.message === 'Unknown child stream';
 }
 
+/** Validate supplied target identity at the backend boundary. Legacy readers
+ * omit target, so that hot path does no schema work. */
 function validateReadTarget(
   target: TranscriptTarget | undefined,
   chatId: string,
@@ -1464,12 +1499,19 @@ const EMPTY_DESCRIPTOR: TranscriptDescriptor = {
   hasActiveSidecar: false,
 };
 
+/** Unloaded history is an explicit programming error, never an empty array. */
 export class ChatTranscriptNotLoadedError extends Error {
   public constructor(public readonly chatId: string) {
     super(`Transcript ${chatId} was not selected for this operation`);
   }
 }
 
+/**
+ * The prototype of a tab whose transcript a read did not select: its
+ * `messages` throws. Inherited, not defined on each tab: an own accessor put
+ * every tab of every view into V8's dictionary mode, about 1.7 KB per tab
+ * (CAN-10236). Spreads, JSON and structured clones still omit `messages`.
+ */
 class UnloadedTranscriptTab {
   declare public readonly id: string;
   public get messages(): never {
@@ -1489,15 +1531,17 @@ function metadataTab(
   entry: ChatIndexEntry,
   guarded: boolean,
 ): PersistedChatTab {
-  const { transcript, copiedFrom: _copiedFrom, ...metadata } = entry;
-  void _copiedFrom;
+  const { transcript, ...metadata } = entry;
   let tab: PersistedChatTab;
   if (guarded) {
     const unloaded = withUnloadedTranscript({ ...metadata });
     const normalized = normalizeLegacyPersistedChatTab(unloaded);
+    // A legacy tab is normalized into a plain copy, without the prototype.
     tab =
       normalized === unloaded ? unloaded : withUnloadedTranscript(normalized);
   } else tab = normalizeLegacyPersistedChatTab({ ...metadata, messages: [] });
+  // Internal readers can inspect counts without loading the body. Transport
+  // snapshots attach this explicitly rather than serializing a guarded tab.
   Object.defineProperty(tab, 'transcript', {
     enumerable: true,
     value: transcript,
@@ -1505,6 +1549,11 @@ function metadataTab(
   return tab;
 }
 
+/**
+ * Tabs whose chat `guarded` names get the unloaded-transcript guard. The
+ * others are plain objects with an own `messages`, which a read that selects
+ * them fills in place, so selected tabs keep their key order and prototype.
+ */
 function metadataState(
   indexes: ChatStorageIndexes,
   guarded: (chatId: string) => boolean,
@@ -1528,6 +1577,15 @@ function metadataState(
   };
 }
 
+/**
+ * A view's private copy of `indexes` for the chats it selects. Every writer
+ * replaces an entry or runtime through a spread and the reducer never edits
+ * one, so views share the rest with the committed indexes: a scope holds
+ * hundreds of chats, and a copy of all of them per read or commit filled main's
+ * heap whenever callers kept results (CAN-10236). Selected chats are copied
+ * except their turn history, which holds megabytes in long chats and is
+ * replaced the same way. The recovery index is shared; views never expose it.
+ */
 function cloneSelectedEntries(
   indexes: ChatStorageIndexes,
   selected: ReadonlySet<string>,
@@ -1536,26 +1594,16 @@ function cloneSelectedEntries(
     turnDiffs: _turnDiffs,
     inputDelivery: _inputDelivery,
     agentArtifactCarryByTurn: _carry,
-    rootTurnInputIds: _rootTurnInputIds,
-    reducedRootTerminalTurnIds: _reducedRootTerminalTurnIds,
     ...entry
   }: ChatIndexEntry): ChatIndexEntry => {
     void _turnDiffs;
     void _inputDelivery;
     void _carry;
-    void _rootTurnInputIds;
-    void _reducedRootTerminalTurnIds;
     return entry;
   };
   const withHistory = (
     copy: ChatIndexEntry,
-    {
-      turnDiffs,
-      inputDelivery,
-      agentArtifactCarryByTurn,
-      rootTurnInputIds,
-      reducedRootTerminalTurnIds,
-    }: ChatIndexEntry,
+    { turnDiffs, inputDelivery, agentArtifactCarryByTurn }: ChatIndexEntry,
   ): ChatIndexEntry => ({
     ...copy,
     ...(turnDiffs === undefined ? {} : { turnDiffs }),
@@ -1563,19 +1611,15 @@ function cloneSelectedEntries(
     ...(agentArtifactCarryByTurn === undefined
       ? {}
       : { agentArtifactCarryByTurn }),
-    ...(rootTurnInputIds === undefined ? {} : { rootTurnInputIds }),
-    ...(reducedRootTerminalTurnIds === undefined
-      ? {}
-      : { reducedRootTerminalTurnIds }),
   });
-  const entry = (tab: ChatIndexEntry): ChatIndexEntry => {
-    if (!selected.has(tab.id)) return tab;
-    deepFreeze(tab.rootTurnInputIds);
-    deepFreeze(tab.reducedRootTerminalTurnIds);
-    return withHistory(structuredClone(withoutHistory(tab)), tab);
-  };
+  const entry = (tab: ChatIndexEntry): ChatIndexEntry =>
+    selected.has(tab.id)
+      ? withHistory(structuredClone(withoutHistory(tab)), tab)
+      : tab;
   const { tabs, runtimeByChatId, ...live } = indexes.live;
   const { archived, ...archive } = indexes.archive;
+  // Tests hold the sharing rule: a reader or writer that edits a shared value
+  // in place throws in the goldens instead of changing committed state.
   if (process.env.NODE_ENV === 'test') {
     for (const tab of tabs) if (!selected.has(tab.id)) deepFreeze(tab);
     for (const archivedEntry of archived)
@@ -1612,26 +1656,6 @@ function allEntries(indexes: ChatStorageIndexes): ChatIndexEntry[] {
     ...indexes.archive.archived.map((entry) => entry.tab),
   ];
 }
-
-export function holdsChatContent(indexes: ChatStorageIndexes): boolean {
-  return (
-    allEntries(indexes).some(
-      (tab) =>
-        (tab.transcript.messageCount ?? tab.transcript.committedMessageCount) >
-          0 ||
-        Boolean(tab.pendingSystemInstructions?.length) ||
-        hasPendingInputWork(tab.inputDelivery),
-    ) ||
-    Boolean(indexes.live.pendingQuestions?.length) ||
-    Object.values(indexes.live.runtimeByChatId).some(
-      (runtime) =>
-        ACTIVE.has(runtime.status) ||
-        runtime.queuedMessageIds.length > 0 ||
-        Boolean(runtime.queuedMessages?.length),
-    )
-  );
-}
-
 function boundedIds(
   values: readonly string[],
   additions: readonly string[],
@@ -1645,6 +1669,7 @@ function boundedIds(
   return Array.from(set).slice(-limit);
 }
 
+/** A load may introduce independent strings in every live and archived ledger. */
 function shareLoadedInputLedgerText(
   indexes: ChatStorageIndexes,
 ): ChatStorageIndexes {
@@ -1700,6 +1725,11 @@ function retainInputTextProperty(
     Reflect.defineProperty(holder, key, { ...descriptor, value: parent });
 }
 
+/**
+ * The journal retains its checkpoint graph until rotation. Reuse equal parent
+ * strings from the previous canonical row so a replacement row does not keep
+ * another flat copy alive alongside that checkpoint. Never retain a text table.
+ */
 function retainPreviousInputText(ledger: unknown, previous: unknown): void {
   try {
     if (
@@ -1741,9 +1771,12 @@ function retainPreviousInputText(ledger: unknown, previous: unknown): void {
         );
       }
     }
-  } catch {}
+  } catch {
+    // Host-owned malformed, frozen or exotic values cannot reject a commit.
+  }
 }
 
+/** Commit projections preserve tab order; visit only changed ledger positions. */
 function shareChangedInputLedgerText(
   indexes: ChatStorageIndexes,
   changes: readonly InputLedgerTextChange[],
@@ -1766,25 +1799,39 @@ function shareChangedInputLedgerText(
   return indexes;
 }
 
+/** Canonical metadata ownership plus explicit per-chat transcript views. */
 export class ChatStateV2Backend {
   public readonly storage: ChatStorageTransactions;
   private readonly artifactMaintenance: ChatArtifactMaintenance;
+  /** Read-only verifier shared by checkpoint-only registry views. */
   private registryArtifacts?: ChatTranscriptArtifacts;
   private indexes?: ChatStorageIndexes;
+  /** Settles without the last operation's result; see `settledLease`. */
   private tail: Promise<void> = Promise.resolve();
+  /** The open delta journal while the scope is version 3. */
   private journal?: ChatDeltaJournalWriter;
+  /**
+   * A large import or replacement demoted the scope for one version 2
+   * transaction; it is promoted again at its next idle point.
+   */
   private repromote = false;
   private readonly promotionRetry: PromotionRetry;
   private readonly format4PromotionRetry: PromotionRetry;
+  // Cache only successful ownership proofs. Transcript revision changes force
+  // revalidation, while caps keep occasional artifact reads from accumulating.
   private readonly verifiedArtifactOwnership = new Map<
     string,
     { transcriptRevision: number; keys: Set<string> }
   >();
+  // Committed child logs whose full digest was verified, by stream key and
+  // file version, so later pages of the same log stay bounded reads.
   private readonly verifiedChildLogs = new Map<string, string>();
+  /** The writer every storage write of this backend admits as. */
   private readonly writer: {
     readonly writerPrincipal: ChatStorageWriterPrincipal;
     readonly ownershipRows?: readonly StorageOwnershipRow[];
   };
+  /** Whether `this.writer` is admitted to write chat storage under its ownership rows. */
   private readonly storageWritesAllowed: boolean;
   public constructor(
     private readonly store: ChatStorageV2,
@@ -1813,7 +1860,7 @@ export class ChatStateV2Backend {
     this.storage = new ChatStorageTransactions(
       store,
       options.testHooks?.storageCheckpoint,
-      { ...this.writer, ...(options.readOnly ? { readOnly: true } : {}) },
+      this.writer,
     );
     this.promotionRetry = new PromotionRetry(
       options.deltaJournal?.promotionRetry,
@@ -1827,6 +1874,12 @@ export class ChatStateV2Backend {
     );
   }
 
+  /** Whether the scope is version 3 and committed through its journal. */
+  /**
+   * The field mode of the manifest this scope transaction selected: the
+   * open journal's captured manifest, else the manifest read now, inside
+   * the serialized transaction. Never cached on a store.
+   */
   private async transcriptFieldMode(): Promise<TranscriptFieldMode> {
     if (this.journal) return this.journal.fieldMode;
     return (await this.store.format()) === 'v4' ? 'format4' : 'legacy';
@@ -1836,7 +1889,13 @@ export class ChatStateV2Backend {
     return this.journal !== undefined;
   }
 
+  /**
+   * Whether promotion is wanted at this idle point: after a temporary
+   * demotion, or a failed promotion's bounded retry is due.
+   */
   public wantsRepromotion(): boolean {
+    // A due format 4 retry waits, with its backoff kept, while promotion is
+    // withheld; asking for it then would re-queue reconciliation forever.
     return (
       this.repromote ||
       this.promotionRetry.due() ||
@@ -1844,18 +1903,21 @@ export class ChatStateV2Backend {
     );
   }
 
+  /** Promotion policy only: handling selected format 4 never uses this gate. */
   public wantsFormat4Promotion(): boolean {
     return Boolean(
       this.allowsFormat4Promotion() && this.format4PromotionRetry.canAttempt(),
     );
   }
 
+  /** Whether a format 3 scope may start promoting now, before retry limits. */
   public allowsFormat4Promotion(): boolean {
     return Boolean(
       this.options.enableFormat4 && (this.options.format4Promotion?.() ?? true),
     );
   }
 
+  /** Records after the last checkpoint, or 0 for a version 2 scope. */
   public pendingJournalRecords(): number {
     try {
       return this.journal?.isOpen() ? this.journal.pendingRecordCount : 0;
@@ -1864,6 +1926,7 @@ export class ChatStateV2Backend {
     }
   }
 
+  /** Primary/index work alone may arm an idle checkpoint. */
   public pendingPrimaryRecordCount(): number {
     try {
       return this.journal?.isOpen()
@@ -1874,6 +1937,7 @@ export class ChatStateV2Backend {
     }
   }
 
+  /** The journal reached its size threshold (P1 §A). */
   public journalCheckpointDue(): boolean {
     try {
       return this.journal?.isOpen() === true && this.journal.needsCheckpoint();
@@ -1882,6 +1946,11 @@ export class ChatStateV2Backend {
     }
   }
 
+  /**
+   * Whether the idle trigger should checkpoint: not while an in-progress
+   * turn's active rows live only in the journal (phase 10). Its turn-end
+   * record checkpoints them, through the append, without a sidecar rewrite.
+   */
   public journalIdleCheckpointWanted(): boolean {
     try {
       return this.journal?.isOpen() === true && !this.journal.holdsActiveTurn();
@@ -1891,9 +1960,13 @@ export class ChatStateV2Backend {
   }
 
   private async openJournal(): Promise<ChatDeltaJournalWriter> {
+    // A previous writer (poisoned, or retired by a demotion) must not stay
+    // wired into the log the new writer recovers through.
     this.closeJournal();
     const settings = this.options.deltaJournal ?? {};
     const journal = await ChatDeltaJournalWriter.open(this.store, {
+      // The rows decide whether this backend's writer may still write chats
+      // (CAN-6995).
       ...this.writer,
       log: this.storage.transcripts,
       ...(settings.onBoundary ? { onBoundary: settings.onBoundary } : {}),
@@ -1931,6 +2004,10 @@ export class ChatStateV2Backend {
     this.storage.setDeltaJournalClear(undefined);
   }
 
+  /**
+   * Detach the writer and forget the cached indexes, so the next operation
+   * reloads from the manifest on disk after a compatibility demotion.
+   */
   public releaseJournal(): void {
     this.closeJournal();
     this.indexes = undefined;
@@ -1940,13 +2017,21 @@ export class ChatStateV2Backend {
     return this.storageWritesAllowed;
   }
 
+  /** A failed removal leaves a journal version 2 never reads; retried on load. */
   private async removeStrayJournal(): Promise<void> {
     if (!this.allowsStorageWrites()) return;
     try {
       await removeStrayDeltaJournal(this.store, this.writer);
-    } catch {}
+    } catch {
+      // The next load tries again.
+    }
   }
 
+  /**
+   * The committed indexes: version 2 files, or for a delta-journal scope the
+   * journal's metadata with each journaled chat's descriptor projected from
+   * its files plus its journaled active rows.
+   */
   private async loadIndexes(): Promise<ChatStorageIndexes> {
     if (this.options.readOnlyEmpty)
       return {
@@ -1971,6 +2056,8 @@ export class ChatStateV2Backend {
       const journal = this.journal?.isOpen()
         ? this.journal
         : await this.openJournal();
+      // A crash between a record changing committed rows and its checkpoint:
+      // finish the checkpoint before anything reads those rows.
       if (journal.hasCommittedRowChanges()) await journal.checkpoint();
       await this.removeStrayJournal();
       const indexes = shareLoadedInputLedgerText(
@@ -2001,10 +2088,17 @@ export class ChatStateV2Backend {
         this.options.onVisualOwnerLedgerInvalid?.({
           reason: 'malformed_visual_owner_ledger',
         });
-      } catch {}
+      } catch {
+        // A diagnostic sink must not make a valid storage load fail.
+      }
     }
   }
 
+  /**
+   * Child/registry projections leave ledger identities unchanged. Fresh loads
+   * and checkpoints share every ledger; ordinary transactions share only the
+   * changed positions collected by their existing tab-conversion pass.
+   */
   private async projectedIndexes(
     journal: ChatDeltaJournalWriter,
   ): Promise<ChatStorageIndexes> {
@@ -2023,6 +2117,9 @@ export class ChatStateV2Backend {
     currentWriteChats: ReadonlySet<string> = new Set(),
   ): Promise<ChatStorageIndexes> {
     const startedAt = performance.now();
+    // Current transaction writes are counted by committed() after this call.
+    // Other active projections have already been counted, but their physical
+    // sidecars are only now materialized. Capture no transcript rows here.
     const identities = new Map<string, string | undefined>();
     for (const chatId of journal.journaledChatIds()) {
       if (currentWriteChats.has(chatId)) continue;
@@ -2042,7 +2139,9 @@ export class ChatStateV2Backend {
         } catch {
           try {
             await this.artifactMaintenance.invalidate(chatId);
-          } catch {}
+          } catch {
+            // Cleanup accounting cannot reject a durable checkpoint.
+          }
         }
     };
     const onCheckpointed = this.options.deltaJournal?.onCheckpointed;
@@ -2052,6 +2151,8 @@ export class ChatStateV2Backend {
       await this.reportFormat4Checkpoint(startedAt);
       return shareLoadedInputLedgerText(journal.indexes());
     }
+    // Admitted records reach the journal first, so the rotation below covers
+    // exactly the committed state the earlier modification time stamped.
     await journal.pendingDurability()?.catch(() => undefined);
     const journalFile = await this.store.journalFile();
     if (!journalFile)
@@ -2071,6 +2172,12 @@ export class ChatStateV2Backend {
     return shareLoadedInputLedgerText(journal.indexes());
   }
 
+  /**
+   * Checkpoint a delta-journal scope. The repository holds the scope lease.
+   * False when nothing was pending, or, for the repository's idle and size
+   * timers (`trigger: 'timer'`), while an in-progress turn is journaled and
+   * the size trigger is not due.
+   */
   public async checkpointPendingJournal(trigger?: 'timer'): Promise<boolean> {
     return this.serial(async () => {
       this.indexes ??= await this.loadIndexes();
@@ -2087,6 +2194,11 @@ export class ChatStateV2Backend {
     });
   }
 
+  /**
+   * Promote a settled version-2 scope to format 3, or re-enter the format-4
+   * journal from selected checkpointed format 4. The
+   * repository holds the scope lease and decides which scopes promote.
+   */
   public async promoteToDeltaJournal(): Promise<boolean> {
     return this.serial(async () => {
       this.repromote = false;
@@ -2110,9 +2222,12 @@ export class ChatStateV2Backend {
     });
   }
 
-  public async promoteToFormat4({
-    ignorePolicy = false,
-  }: { readonly ignorePolicy?: boolean } = {}): Promise<boolean> {
+  /**
+   * Opt-in format-3 to format-4 promotion, after repository recovery and ready.
+   * A failed attempt returns false only after reopening the selected authority;
+   * failure of that reopen/recovery propagates as a storage error.
+   */
+  public async promoteToFormat4(): Promise<boolean> {
     return this.serial(async () => {
       if (!this.options.enableFormat4 || !this.options.deltaJournal)
         throw new Error('Format 4 promotion is not enabled');
@@ -2126,7 +2241,7 @@ export class ChatStateV2Backend {
         });
         return false;
       }
-      if (!ignorePolicy && !this.wantsFormat4Promotion()) return false;
+      if (!this.wantsFormat4Promotion()) return false;
       if ((await this.store.format()) !== 'v3')
         throw new Error('Format 4 promotion requires a format-3 scope');
       const attempt = this.format4PromotionRetry.failureCount() + 1;
@@ -2146,14 +2261,20 @@ export class ChatStateV2Backend {
           if (this.format4PromotionRetry.exhausted())
             this.reportFormat4({ event: 'retries_exhausted', attempt });
         };
+        // The helper retires its old writer before publication. Never reuse
+        // it, and never infer the selected manifest from the fault location.
         this.releaseJournal();
         try {
           this.indexes = await this.loadIndexes();
         } catch (recoveryError) {
+          // Report what the manifest shows: a published format 4 promoted,
+          // even when its reopen and this recovery both failed.
           let published = false;
           try {
             published = (await this.store.format()) === 'v4';
-          } catch {}
+          } catch {
+            // Unreadable: report the attempt's own failure.
+          }
           if (published) this.reportFormat4({ event: 'promoted', attempt });
           else reportFailure();
           throw recoveryError;
@@ -2166,6 +2287,7 @@ export class ChatStateV2Backend {
         reportFailure();
         return false;
       }
+      // Published: report it before the reload, which can still fail.
       this.reportFormat4({ event: 'promoted', attempt });
       this.releaseJournal();
       this.indexes = await this.loadIndexes();
@@ -2174,6 +2296,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** A format 4 scope's checkpoint duration, for the slow-checkpoint signal. */
   private async reportFormat4Checkpoint(startedAt: number): Promise<void> {
     if (!this.options.onFormat4Outcome) return;
     const durationMs = performance.now() - startedAt;
@@ -2188,7 +2311,9 @@ export class ChatStateV2Backend {
   private reportFormat4(outcome: ChatFormat4Outcome): void {
     try {
       this.options.onFormat4Outcome?.(outcome);
-    } catch {}
+    } catch {
+      // Diagnostics never change the storage outcome.
+    }
   }
 
   private async assertChildStreamSupport(): Promise<void> {
@@ -2246,6 +2371,8 @@ export class ChatStateV2Backend {
       if (!(await this.store.journalFile()))
         await promoteToDeltaJournal(this.store, this.writer);
       const journal = await this.openJournal();
+      // Loading the projection is read-only. In particular, do not call
+      // loadIndexes(): its recovery path may checkpoint committed child rows.
       this.indexes = shareLoadedInputLedgerText(
         await this.projectedIndexes(journal),
       );
@@ -2263,7 +2390,7 @@ export class ChatStateV2Backend {
     let indexes: ChatStorageIndexes;
     if (this.journal?.isOpen())
       indexes = await this.projectedIndexes(this.journal);
-    else indexes = this.indexes ??= await this.loadIndexes();
+    else indexes = this.indexes ?? (await this.storage.load());
     if (allEntries(indexes).some((entry) => entry.id === chatId)) return;
     const fence = this.storage.transcripts.childDeleteFence;
     if (fence.isDeleted(chatId))
@@ -2433,6 +2560,7 @@ export class ChatStateV2Backend {
     }
   }
 
+  /** Read a canonical replay before repository load can recreate a journal. */
   public readDelegationSettlementReplay(
     input: DelegationTranscriptSettleRequest,
   ): Promise<
@@ -2457,6 +2585,8 @@ export class ChatStateV2Backend {
     if (target.kind !== 'delegation')
       throw registryFailure('invalid_request', 'Invalid delegation target');
 
+    // A key is an immutable receipt. Compare its logical digest before looking
+    // at a descriptor or row that a prior settlement is allowed to have changed.
     const existing = await this.withDelegationRegistryReadView(
       target.chatId,
       (reader) =>
@@ -2891,6 +3021,7 @@ export class ChatStateV2Backend {
     };
     this.validateReceiptIdentity(identity);
     return this.serial(async () => {
+      // Check replay/conflict without promoting a checkpoint-only scope.
       const existing = await this.withDelegationRegistryReadView(
         entry.chatId,
         (reader) => reader.receipt(identity),
@@ -2987,6 +3118,11 @@ export class ChatStateV2Backend {
     return this.serial(() => this.settleRegistryResult(input));
   }
 
+  /**
+   * Whether a delegate generation has a registered stream, found as a page
+   * read finds it: that stream only, never the legacy parent scan or the
+   * whole registry (CAN-9561).
+   */
   public async hasRegisteredChildStream(
     target: TranscriptTarget,
   ): Promise<boolean> {
@@ -3003,6 +3139,7 @@ export class ChatStateV2Backend {
     );
   }
 
+  /** Current descriptor projected from the journal, falling back to storage. */
   public async childStreamDescriptor(
     target: TranscriptTarget,
   ): Promise<TranscriptStreamDescriptor | undefined> {
@@ -3022,6 +3159,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** Test-facing admission of an empty delegation stream. */
   public async registerTranscriptStream(
     target: TranscriptTarget,
   ): Promise<void> {
@@ -3033,6 +3171,8 @@ export class ChatStateV2Backend {
         throw new Error('Stream registration requires format 4');
       if (this.store.maxManifestVersion !== 4)
         throw new Error('Format-4 child admission is not enabled');
+      // Recovery may checkpoint this parent's deletion and retire its fence,
+      // which waits for leases; take ours only after indexes are loaded.
       this.indexes ??= await this.loadIndexes();
       this.indexedChat(validated.chatId);
       if (!this.journal) {
@@ -3048,6 +3188,7 @@ export class ChatStateV2Backend {
         const journal = this.journal;
         if (!journal) throw new Error('Format-4 journal is unavailable');
         const current = this.indexes ?? journal.indexes();
+        const mutationId = randomUUID();
         const next: ChatStorageIndexes = {
           ...current,
           live: { ...current.live, revision: current.live.revision + 1 },
@@ -3055,12 +3196,18 @@ export class ChatStateV2Backend {
             ...current.archive,
             revision: current.archive.revision + 1,
           },
+          recovery: {
+            ...current.recovery,
+            mutationIds: [...current.recovery.mutationIds, mutationId].slice(
+              -4096,
+            ),
+          },
         };
         await journal.commit({
           expectedRevision: current.live.revision,
           next,
           writes: [],
-          mutationIds: [],
+          mutationIds: [mutationId],
           streamRegistrations: [
             {
               target: validated,
@@ -3080,6 +3227,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** Test-facing format-4 child admission; legacy delegate logs are unchanged. */
   public async commitChildStream(
     target: TranscriptTarget,
     mutationId: string,
@@ -3101,6 +3249,14 @@ export class ChatStateV2Backend {
     return result;
   }
 
+  /**
+   * Format-4 child admission through group commit: the record joins the
+   * journal's next batch, and `durable` settles once that batch is synced.
+   * The caller must not acknowledge or publish it before then. The parent's
+   * delete fence is checked as the record is queued (`beforeAdmit`): a
+   * checkpoint, which retires the fence, first makes every queued record
+   * durable, and this admission's fence lease is held until its record is.
+   */
   public async admitChildStream(
     target: TranscriptTarget,
     mutationId: string,
@@ -3120,6 +3276,7 @@ export class ChatStateV2Backend {
         (await this.store.format()) !== 'v4'
       )
         throw new Error('Format-4 child admission is not enabled');
+      // Load first: see registerTranscriptStream.
       this.indexes ??= await this.loadIndexes();
       this.indexedChat(validated.chatId);
       if (!this.journal) {
@@ -3186,6 +3343,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** Point-read one child row with all stored block and body refs expanded. */
   public async childStreamMessage(
     target: TranscriptTarget,
     messageId: string,
@@ -3210,6 +3368,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** Phase-08 cursor page, pinned to the caller's observed stream revision. */
   public async childStreamPage(
     scope: { projectId: string; worktreeId: string },
     target: TranscriptTarget,
@@ -3258,6 +3417,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** A pinned byte range from an inline or artifact-backed child field. */
   public async childStreamContentRange(
     target: TranscriptTarget,
     streamRevision: number,
@@ -3296,6 +3456,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** Internal descriptor-only card update used by the format-4 fixture. */
   public async updateChildStreamCardState(
     target: TranscriptTarget,
     expectedRevision: number,
@@ -3349,12 +3510,21 @@ export class ChatStateV2Backend {
       if (fence.isDeleted(validatedTarget.chatId, lease.generation))
         throw registryFailure('not_found', 'Parent chat not found');
       const current = await this.projectedIndexes(writer);
+      const mutationId = randomUUID();
       const next: ChatStorageIndexes = {
         ...current,
         live: { ...current.live, revision: current.live.revision + 1 },
         archive: {
           ...current.archive,
           revision: current.archive.revision + 1,
+        },
+        recovery: {
+          ...current.recovery,
+          mutationIds: boundedIds(
+            current.recovery.mutationIds,
+            [mutationId],
+            4096,
+          ),
         },
       };
       const update: TranscriptStreamDescriptorUpdate = {
@@ -3368,7 +3538,7 @@ export class ChatStateV2Backend {
         expectedRevision: current.live.revision,
         next,
         writes: [],
-        mutationIds: [],
+        mutationIds: [mutationId],
         streamDescriptorUpdates: [{ target: validatedTarget, update }],
         beforePublish: () => {
           if (fence.isDeleted(validatedTarget.chatId, lease.generation))
@@ -3402,6 +3572,7 @@ export class ChatStateV2Backend {
     return contentRevision;
   }
 
+  /** Shared block/field resolution for phase-08 content and child-stream reads. */
   private async readChildContentRange(
     chatId: string,
     row: DelegationChildRow,
@@ -3470,6 +3641,10 @@ export class ChatStateV2Backend {
     return { ...metadata, blocks: expandedBlocks };
   }
 
+  /**
+   * Enter the file-transaction state: format 3 demotes to 2, while format 4
+   * checkpoints and retains its version. False when already checkpointed.
+   */
   public async demoteFromDeltaJournal(): Promise<boolean> {
     return this.serial(async () => this.demoteLocked());
   }
@@ -3484,6 +3659,8 @@ export class ChatStateV2Backend {
     }
     const settings = this.options.deltaJournal ?? {};
     const writer = this.journal?.isOpen() ? this.journal : undefined;
+    // A writer that cannot be used must not answer the log's reads while the
+    // demotion opens its own.
     if (!writer) this.closeJournal();
     try {
       const transition =
@@ -3500,6 +3677,8 @@ export class ChatStateV2Backend {
           : {}),
       });
     } catch (error) {
+      // The manifest on disk decides: once version 2 is published, no write
+      // may reach the journal again, whatever failed after it.
       this.releaseJournal();
       if (await this.store.journalFile().catch(() => 'unknown')) throw error;
     }
@@ -3509,12 +3688,18 @@ export class ChatStateV2Backend {
     return true;
   }
 
+  /**
+   * A large import or replacement uses one version 2 transaction: demote
+   * now, while this transaction holds the scope's write order, and promote
+   * at the next idle point.
+   */
   private async demoteForLargeMutation(): Promise<void> {
     if (!this.journal) return;
     await this.demoteLocked();
     this.repromote = true;
   }
 
+  /** The repository must hold the scope lease around this bounded chunk. */
   public async maintainArtifacts(
     chatId: string,
     maxBytes = 64 * 1024,
@@ -3530,7 +3715,11 @@ export class ChatStateV2Backend {
     hints?: readonly string[],
   ): Promise<string[]> {
     const indexes = this.indexes ?? (await this.load());
+    // Journal records may reference any artifact; maintenance waits for the
+    // checkpoint that writes them, after which the repository asks again.
     if (this.pendingJournalRecords() > 0) return [];
+    // Provider commits mostly hint an actively streaming chat. Check its
+    // cached runtime before traversing the whole live/archive catalog.
     const inactiveHints = hints
       ? Array.from(new Set(hints)).filter(
           (id) =>
@@ -3560,6 +3749,7 @@ export class ChatStateV2Backend {
     );
   }
 
+  /** An absent index means recovery may still be pending, not chat deletion. */
   public artifactMaintenanceChatRetired(chatId: string): boolean {
     return (
       this.indexes !== undefined &&
@@ -3595,6 +3785,7 @@ export class ChatStateV2Backend {
       throw error;
     }
   }
+  /** Derived cleanup shares ordering without invalidating canonical indexes. */
   private async serialDerived<T>(work: () => Promise<T>): Promise<T> {
     const next = this.tail.then(() => {
       this.dropUndurableIndexes();
@@ -3604,10 +3795,23 @@ export class ChatStateV2Backend {
     return next;
   }
 
+  /**
+   * A group-committed batch that failed leaves the cached indexes ahead of
+   * the journal, with no failing operation to drop them. Its writer is then
+   * no longer open: forget the indexes, so the next operation reloads from
+   * the files and the records that are durable.
+   */
   private dropUndurableIndexes(): void {
     if (this.journal && !this.journal.isOpen()) this.indexes = undefined;
   }
 
+  /**
+   * Settles when every commit admitted for group commit ({@link admit}) is
+   * durable; rejects when its batch failed. Undefined when nothing is
+   * pending. Until then this backend's state is ahead of the journal: the
+   * repository lets only the next admission run, and every other operation
+   * under the scope lease waits.
+   */
   public pendingJournalDurability(): Promise<void> | undefined {
     return this.journal?.pendingDurability();
   }
@@ -3618,19 +3822,10 @@ export class ChatStateV2Backend {
       return structuredClone(indexes);
     });
   }
-  public async copyRecord(chatId: string): Promise<ChatCopyRecord | undefined> {
-    return this.serial(async () => {
-      const indexes = (this.indexes ??= await this.loadIndexes());
-      const entry = allEntries(indexes).find(({ id }) => id === chatId);
-      return entry && chatCopyRecord(entry);
-    });
-  }
-  public async recovery(): Promise<ChatRecoveryIndex> {
-    return this.serial(async () => {
-      const indexes = (this.indexes ??= await this.loadIndexes());
-      return structuredClone(indexes.recovery);
-    });
-  }
+  /**
+   * Read one compatibility suffix. encodedBudget counts UTF-8 bytes of the
+   * compact JSON.stringify(items), including the empty-array `[]` case.
+   */
   public childStreamCompatibilityPage(
     request: ChildStreamCompatibilityPageRequest,
   ): Promise<ChildStreamCompatibilityPageReply> {
@@ -3736,7 +3931,6 @@ export class ChatStateV2Backend {
             'not_found',
             'Child transcript stream not found',
           );
-        rethrowConfinementError(error);
         return compatibilityPageFailure(
           'failed',
           error instanceof Error ? error.message : String(error),
@@ -3745,6 +3939,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** Read one stored parent row without applying the stream-card overlay. */
   public readStoredParentMessage(
     chatId: string,
     messageId: string,
@@ -3764,6 +3959,13 @@ export class ChatStateV2Backend {
     });
   }
 
+  /**
+   * One committed row of a live chat (PM 262), from indexes this backend
+   * already holds: never loads them, never reads archived chats or uses
+   * any repair path. `cold` when the indexes are not loaded;
+   * `uncommitted` when the row is one of the chat's active rows, written
+   * but not committed yet.
+   */
   public readLiveCommittedMessage(
     chatId: string,
     messageId: string,
@@ -3786,27 +3988,6 @@ export class ChatStateV2Backend {
       return (await transcripts.holdsActiveRow(chatId, messageId))
         ? { kind: 'uncommitted' }
         : { kind: 'read' };
-    });
-  }
-
-  public someLiveMessage(
-    chatId: string,
-    matches: (message: PersistedChatMessage) => boolean,
-  ): Promise<
-    | { readonly kind: 'unknown' }
-    | { readonly kind: 'read'; readonly found: boolean }
-  > {
-    return this.serialDerived(async () => {
-      const indexes = (this.indexes ??= await this.loadIndexes());
-      if (!indexes.live.tabs.some((tab) => tab.id === chatId))
-        return { kind: 'unknown' };
-      return {
-        kind: 'read',
-        found: await this.storage.transcripts.someMessageWithoutRepair(
-          chatId,
-          matches,
-        ),
-      };
     });
   }
 
@@ -3836,6 +4017,11 @@ export class ChatStateV2Backend {
     });
   }
 
+  /**
+   * Read-only counts and ids of committed chats and archives, including an
+   * unapplied `metadata-journal.jsonl` transaction if a writer exited between
+   * journal selection and index apply. Takes no writer lock.
+   */
   public async committedManifestCounts(): Promise<{
     readonly chatCount: number;
     readonly archivedChatCount: number;
@@ -3868,6 +4054,13 @@ export class ChatStateV2Backend {
     };
   }
 
+  /**
+   * The committed state another process wrote (the daemon chat host after a
+   * routed restore), read without a writer claim: it never opens this
+   * backend's journal writer, whose recovery may write and so needs writer
+   * admission, and never touches the cached indexes. A delta-journal scope is
+   * read through the read-only checkpoint + journal replay view.
+   */
   public async committedState(
     selection: ChatReadSelection = {},
   ): Promise<CanonicalChatState> {
@@ -3891,6 +4084,7 @@ export class ChatStateV2Backend {
                 await pending.dispose();
               }
             }
+            // A read-only log: an ordinary read may repair the files it reads.
             const log = new ChatTranscriptLog(
               join(this.store.directory, 'transcripts'),
               undefined,
@@ -3912,6 +4106,10 @@ export class ChatStateV2Backend {
           }
         }
       }
+      // The owner can checkpoint between the replay view's reads, including
+      // its lazy transcript and child stream descriptor reads after opening;
+      // each file is replaced atomically, so retrying the whole projection
+      // (open, transcripts and stream-card overlay) sees a consistent set.
       for (let attempt = 1; ; attempt += 1) {
         try {
           const replayed = await openReplayedChatScope(
@@ -3927,7 +4125,6 @@ export class ChatStateV2Backend {
               replayed.indexes,
               selection,
               (chatId) => replayed.transcript(chatId),
-              replayed,
             );
             return await this.overlaySelected(state, selection, replayed);
           } finally {
@@ -3947,6 +4144,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** The cached indexes' revision, never loading them. */
   public loadedRevision(): number | undefined {
     return this.indexes?.live.revision;
   }
@@ -3980,7 +4178,13 @@ export class ChatStateV2Backend {
     );
   }
 
+  /**
+   * Make the files the complete state: reload a version 2 scope, checkpoint
+   * a delta-journal one. Capture, copy, export, eviction and drain call it
+   * under the scope lease before they read the files.
+   */
   public async flush(): Promise<void> {
+    // Nothing is pending in an empty view; eviction and drain may still flush it.
     if (this.options.readOnlyEmpty) return;
     await this.serial(async () => {
       this.indexes = await this.loadIndexes();
@@ -3990,6 +4194,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** Held serial, after recovery/checkpointing; never prune on failure. */
   private async reclaimStreamOrphans(): Promise<void> {
     if (this.journal || (await this.store.format()) !== 'v4') return;
     const indexes = (this.indexes ??= await this.loadIndexes());
@@ -4032,9 +4237,13 @@ export class ChatStateV2Backend {
       );
   }
 
+  /** Restore uses the ordinary durable transaction, with one streamed payload
+   * per chat. The captured source remains intact until the caller commits the
+   * surrounding container restore.
+   */
   public async importScope(
     source: ChatStorageV2,
-    metadata: CopiedChatFiles,
+    metadata: Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>,
     options: ChatStorageImportOptions = {},
   ): Promise<V2Commit> {
     return this.serial(async () => {
@@ -4072,7 +4281,20 @@ export class ChatStateV2Backend {
         allEntries(current).some((tab) => incomingIds.has(tab.id))
       )
         throw new Error('Import would overwrite an existing chat');
-      if (!options.merge && holdsChatContent(current))
+      if (
+        !options.merge &&
+        (allEntries(current).some(
+          (tab) =>
+            (tab.transcript.messageCount ??
+              tab.transcript.committedMessageCount) > 0 ||
+            tab.pendingSystemInstructions?.length,
+        ) ||
+          current.live.pendingQuestions?.length ||
+          Object.values(current.live.runtimeByChatId).some(
+            (runtime) =>
+              ACTIVE.has(runtime.status) || runtime.queuedMessageIds.length,
+          ))
+      )
         throw new Error('Restore destination contains existing chat data');
       const captured = await source.indexes();
       if (
@@ -4129,6 +4351,7 @@ export class ChatStateV2Backend {
               parents,
             )
           : [];
+      // Read-only refusals before demotion, then recovered orphan reclaim.
       await this.refuseStreamCopyDestinations(selected, current);
       if (this.journal) await this.demoteForLargeMutation();
       current = this.indexes ??= await this.loadIndexes();
@@ -4154,15 +4377,7 @@ export class ChatStateV2Backend {
         Reflect.deleteProperty(copy, 'messages');
         Reflect.deleteProperty(copy, 'transcriptLoaded');
         Reflect.deleteProperty(copy, 'transcriptWindow');
-        Reflect.deleteProperty(copy, 'copiedFrom');
-        const copiedFrom = options.fromOutside
-          ? copiedFromOutside(tab, entry.copiedFrom)
-          : copiedFromChat(entry, tab.id);
-        return {
-          ...copy,
-          ...(copiedFrom !== undefined && { copiedFrom }),
-          transcript: entry.transcript,
-        };
+        return { ...copy, transcript: entry.transcript };
       };
       const revision = current.live.revision + 1;
       const indexes: ChatStorageIndexes = {
@@ -4212,27 +4427,22 @@ export class ChatStateV2Backend {
           ...(current.live.pendingQuestions ?? []),
           ...(indexes.live.pendingQuestions ?? []),
         ];
-        const approvals = [
-          ...(current.live.pendingApprovals ?? []),
-          ...(indexes.live.pendingApprovals ?? []),
-        ];
-        if (approvals.length > 0) indexes.live.pendingApprovals = approvals;
-        else delete indexes.live.pendingApprovals;
       }
       indexes.recovery.mutationIds = boundedIds(
         current.recovery.mutationIds,
         [mutationId, ...(options.captureMutationIds ?? [])],
         4096,
       );
-      const evidence = options.omitRecoveryEvidence
-        ? (current.recovery.legacyEvidence ?? [])
-        : await source.copyRecoveryEvidenceTo(
-            this.store,
-            current.recovery.legacyEvidence ?? [],
-          );
+      const evidence = await source.copyRecoveryEvidenceTo(
+        this.store,
+        current.recovery.legacyEvidence ?? [],
+      );
       if (evidence.length) indexes.recovery.legacyEvidence = evidence;
       const targetArtifacts = this.storage.transcripts.artifacts;
       const targetDelegations = this.storage.transcripts.delegations;
+      // A format 2/3 reader knows no generalized field reference: it would
+      // show the preview as the content and reclaim the body. Promotion is
+      // one-way, so a format 4 destination stays one through the commit.
       const inlineFields = (await this.transcriptFieldMode()) === 'legacy';
       const created = new CreatedArtifacts();
       let checkSources: () => void;
@@ -4297,13 +4507,13 @@ export class ChatStateV2Backend {
               if (message.id === throughMessageId) return;
             }
             const active = await sourceLog.activeMessages(sourceId);
-            const end = active.findIndex(({ id }) => id === throughMessageId);
-            const kept = end < 0 ? active : active.slice(0, end + 1);
             for (const message of options.settleFork
-              ? settlePersistedForkMessages(kept, Date.now())
-              : kept)
+              ? settlePersistedForkMessages(active, Date.now())
+              : active) {
               yield await copy(message);
-            if (throughMessageId !== undefined && end < 0)
+              if (message.id === throughMessageId) return;
+            }
+            if (throughMessageId !== undefined)
               throw new Error('Canonical branch message anchor was not found');
           })(),
         });
@@ -4325,6 +4535,9 @@ export class ChatStateV2Backend {
         options.onPublished,
         options.onJournalDurable,
       );
+      // Re-open the child-delete fence for any restored chat that was
+      // previously removed from this scope (even when it carries no child
+      // streams, so stream-closure copy did not restore it).
       for (const tab of importedEntries) {
         this.storage.transcripts.childDeleteFence.restoreIfDeleted(tab.id);
       }
@@ -4345,23 +4558,28 @@ export class ChatStateV2Backend {
         ),
         ...state.tabsFile.tabs
           .filter((tab) => incomingIds.has(tab.id))
-          .map((tab): ChatCoreMutation => ({
-            type: 'tab.created',
-            tab: {
-              ...tab,
-              messages: tab.id === indexes.live.activeTabId ? tab.messages : [],
-              transcriptLoaded: tab.id === indexes.live.activeTabId,
-            },
-          })),
+          .map(
+            (tab): ChatCoreMutation => ({
+              type: 'tab.created',
+              tab: {
+                ...tab,
+                messages:
+                  tab.id === indexes.live.activeTabId ? tab.messages : [],
+                transcriptLoaded: tab.id === indexes.live.activeTabId,
+              },
+            }),
+          ),
         ...state.archivesFile.archived
           .filter((entry) => incomingIds.has(entry.tab.id))
-          .map((entry): ChatCoreMutation => ({
-            type: 'archive.upserted',
-            entry: {
-              ...entry,
-              tab: { ...entry.tab, messages: [], transcriptLoaded: false },
-            },
-          })),
+          .map(
+            (entry): ChatCoreMutation => ({
+              type: 'archive.upserted',
+              entry: {
+                ...entry,
+                tab: { ...entry.tab, messages: [], transcriptLoaded: false },
+              },
+            }),
+          ),
         { type: 'tab.active_changed', activeTabId: indexes.live.activeTabId },
       ];
       recordChatStorageMutations(mutations.length, this.store.directory);
@@ -4394,6 +4612,7 @@ export class ChatStateV2Backend {
     return entry;
   }
 
+  /** Whether an index lists the chat, so its delegate log may be written. */
   public async listsDelegationChat(chatId: string): Promise<boolean> {
     return this.serial(async () => {
       this.indexes ??= await this.loadIndexes();
@@ -4401,28 +4620,12 @@ export class ChatStateV2Backend {
     });
   }
 
-  public async storesChildStreams(
-    chatId: string,
-    targets: readonly DelegationTarget[],
-  ): Promise<boolean> {
-    return this.serial(async () => {
-      const root = join(this.store.directory, 'transcripts');
-      try {
-        const catalog = await loadStreamCatalog(root);
-        for (const target of targets)
-          await validateStreamTarget(
-            root,
-            catalog,
-            { ...target, chatId },
-            { readOnly: true, deep: false, logMayExtend: true },
-          );
-        return true;
-      } catch {
-        return false;
-      }
-    });
-  }
-
+  /**
+   * Writes delegated runs' new and changed child transcript items to the
+   * chat's delegate logs, each run's file in parallel. Not serialized with
+   * the scope: the log store orders writes per file and drops writes for a
+   * chat whose logs were removed.
+   */
   public async appendDelegationLog(
     chatId: string,
     runs: readonly DelegationRunItems[],
@@ -4434,6 +4637,11 @@ export class ChatStateV2Backend {
     );
   }
 
+  /**
+   * Appends delegated runs' items to the chat's delegate logs. Returns false,
+   * writing nothing, when no index lists the chat (it was deleted): a late
+   * append never recreates its directory.
+   */
   public async appendDelegationItems(
     chatId: string,
     runs: readonly DelegationRunItems[],
@@ -4443,12 +4651,14 @@ export class ChatStateV2Backend {
     return true;
   }
 
+  /** A delegated run's child transcript items from the chat's delegate log. */
   public async readDelegationItems(
     chatId: string,
     run: DelegationRun,
   ): Promise<AgentDelegationTranscriptItem[]> {
     return this.serial(async () => {
       await this.requireChat(chatId);
+      // A stream is never an empty legacy log; its readers are target-aware.
       if (await this.streamChildReader(chatId, run))
         throw new Error(
           'Stream-backed delegation requires target-aware transcript reads',
@@ -4475,6 +4685,7 @@ export class ChatStateV2Backend {
     }
   }
 
+  /** Portable children of one stream card, oldest first, a page at a time. */
   private async *portableStreamChildren(
     chatId: string,
     run: DelegationRun,
@@ -4482,6 +4693,7 @@ export class ChatStateV2Backend {
     const reader = await this.streamChildReader(chatId, run);
     if (!reader) return;
     const limit = 100;
+    // Pages count back from the newest row; pin the total, then read forward.
     const latest = await reader.page({ limit });
     const total = (latest.nextBefore ?? 0) + latest.rows.length;
     for (let start = 0; start < total; start += limit) {
@@ -4494,6 +4706,7 @@ export class ChatStateV2Backend {
     }
   }
 
+  /** Registered retained generations, never discovery from dangling cards. */
   public listChildSearchDocuments(
     chatId: string,
     signal?: AbortSignal,
@@ -4540,6 +4753,9 @@ export class ChatStateV2Backend {
   private async childSearchFingerprint(
     reader: ChildTranscriptReader,
   ): Promise<string> {
+    // There is no existing exact open-only revision accessor in the private
+    // reader/writer API. compatibility() supplies actual open/pending identity
+    // but also walks committed sequence metadata; root measures this cost.
     const state = await reader.compatibility();
     return createHash('sha256')
       .update(
@@ -4559,6 +4775,7 @@ export class ChatStateV2Backend {
           },
           open: state.activeRows,
           pending: state.pendingRows,
+          // D11: creation-card text is write-once. Card overlays are descriptor-owned.
           card: [
             reader.descriptor.target.delegationId,
             reader.descriptor.target.runGeneration,
@@ -4599,6 +4816,7 @@ export class ChatStateV2Backend {
       const card = await find(anchor);
       if (card) return card;
     }
+    // Older creation cards did not always use the stable anchor as row id.
     for await (const row of transcript.iterate(target.chatId)) {
       signal?.throwIfAborted();
       const card = await find(row);
@@ -4612,6 +4830,7 @@ export class ChatStateV2Backend {
     return undefined;
   }
 
+  /** One bounded child per serial/normal repository read lease. */
   public readChildSearchDocument(
     identity: ChildSearchDocumentIdentity,
     signal?: AbortSignal,
@@ -4682,6 +4901,11 @@ export class ChatStateV2Backend {
     return parsed.data;
   }
 
+  /**
+   * A registered stream is authoritative; legacy generations never register.
+   * Only an unregistered target scans the parent for its exact card, so stream
+   * reads never pay for it, and the card alone names any legacy source.
+   */
   private async targetReader(
     chatId: string,
     target: TranscriptTarget | undefined,
@@ -4700,6 +4924,10 @@ export class ChatStateV2Backend {
       throw error;
     }
 
+    // A cold legacy lookup must not rebuild a derived parent index or recover
+    // a sidecar. Scope recovery belongs to load, before this read boundary.
+    // shortcut: each legacy read scans the whole parent chat; cache the card
+    // and rows per parent revision if legacy delegation paging becomes hot.
     const parentLog = new ChatTranscriptLog(
       join(this.store.directory, 'transcripts'),
       undefined,
@@ -4755,6 +4983,7 @@ export class ChatStateV2Backend {
     };
   }
 
+  /** Registered stream-only reader: retained port and writer behavior is unchanged. */
   private async childReader(
     chatId: string,
     target: TranscriptTarget | undefined,
@@ -4846,6 +5075,8 @@ export class ChatStateV2Backend {
       undefined,
       { childMode: true, readOnly: true, sealing: this.store.sealing },
     );
+    // Open rows stay in the stream's active sidecar, as the journal's child
+    // overlay reads them.
     const openRows = async (): Promise<DelegationChildRow[]> => {
       const open: DelegationChildRow[] = [];
       for (const row of await store.activeMessages(streamKey)) {
@@ -4919,9 +5150,11 @@ export class ChatStateV2Backend {
     );
   }
 
+  /** A primary read projection; descriptor state never enters stored messages. */
   private async overlayStreamBackedCards(
     chatId: string,
     messages: readonly PersistedChatMessage[],
+    /** A replayed read view: its descriptors, never this backend's writer. */
     replayed?: Pick<ReplayedChatScope, 'descriptor'>,
   ): Promise<PersistedChatMessage[]> {
     if (this.store.maxManifestVersion !== 4) return [...messages];
@@ -4952,6 +5185,8 @@ export class ChatStateV2Backend {
           });
       }
     } else if (journal) {
+      // The writer's O(1) guard avoids walking its target registry in the
+      // overwhelmingly common format-4 scope with no registered children.
       const registered = new Map<string, DelegationTarget>();
       for (const target of Array.from(journal.childTargets()))
         if (target.kind === 'delegation' && target.chatId === chatId)
@@ -5060,8 +5295,7 @@ export class ChatStateV2Backend {
           before: cursor.position + 1,
           limit: 1,
         });
-      } catch (error) {
-        rethrowConfinementError(error);
+      } catch {
         return staleStreamCursor();
       }
       if (boundary.rows[0]?.id !== cursor.messageId) return staleStreamCursor();
@@ -5069,7 +5303,6 @@ export class ChatStateV2Backend {
         selection = await selectChildPageRows(read, cursor.position, limit);
       } catch (error) {
         if (error instanceof ChildPageRowTooLargeError) throw error;
-        rethrowConfinementError(error);
         return staleStreamCursor();
       }
       totalMessages = cursor.totalMessages;
@@ -5079,6 +5312,8 @@ export class ChatStateV2Backend {
       totalMessages = selection.end;
     }
 
+    // The next older page ends at the oldest row this page kept, so rows left
+    // out for size are read next, in order.
     const cursor =
       selection.start > 0
         ? encodeChatTranscriptReadCursor(context, {
@@ -5208,6 +5443,7 @@ export class ChatStateV2Backend {
         request.firstBlockOrdinal !== undefined
       )
         return staleBlocksCursor();
+      // Validate cursor ownership before resolving a possibly different target.
       const incomingCursor =
         request.cursor === undefined
           ? undefined
@@ -5362,6 +5598,8 @@ export class ChatStateV2Backend {
         yield message;
         continue;
       }
+      // Search is a primary display reader. Portable consume and recovery
+      // intentionally continue to see the raw stored row.
       yield* await this.overlayStreamBackedCards(chatId, [message]);
     }
   }
@@ -5384,6 +5622,7 @@ export class ChatStateV2Backend {
     }
     return this.serial(async () => {
       signal?.throwIfAborted();
+      // Legacy generations never register; search reads them as pages do.
       const reader = await this.targetReader(request.chatId, request.target);
       const latestPage = await reader.page({ limit: 1 });
       const latestRow = latestPage.rows[0];
@@ -5439,9 +5678,16 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** Point lookup for one message id in a live or auto-archived chat: the
+   * active tail plus the committed per-message locator. It never iterates or
+   * pages the committed transcript. An unknown chat contains no messages.
+   */
   public async hasMessage(chatId: string, messageId: string): Promise<boolean> {
     return this.serial(async () => {
-      this.indexes ??= await this.loadIndexes();
+      if (!this.indexes) {
+        this.indexes = shareLoadedInputLedgerText(await this.storage.load());
+        this.reportInvalidVisualOwnerLedger(this.indexes);
+      }
       if (!allEntries(this.indexes).some((entry) => entry.id === chatId))
         return false;
       const transcript = this.storage.transcripts;
@@ -5538,6 +5784,7 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** The stored visual of a block of this chat (CAN-8018); see the log's lookup. */
   public async visualReference(
     chatId: string,
     match:
@@ -5617,6 +5864,8 @@ export class ChatStateV2Backend {
           VISUAL_INTEGRITY_FAILURES.has(error.message)
         )
           throw new ChatVisualReadError('invalid_state');
+        // Other I/O failures are not integrity failures; the adapter reports
+        // them as `internal` with a fixed message.
         throw error;
       }
     });
@@ -5658,6 +5907,9 @@ export class ChatStateV2Backend {
     return ownsReference;
   }
 
+  /** Capture preview file handles while the repository owns its short scope
+   * lease. No callback or transcript projection runs in this serializer.
+   */
   public async captureCommittedTranscriptPreview(
     chatId: string,
   ): Promise<CapturedTranscriptPreview> {
@@ -5683,6 +5935,12 @@ export class ChatStateV2Backend {
     });
   }
 
+  /**
+   * The rows a chat's in-progress turn changed since transcript revision
+   * `since`, with the chat's descriptor at the same point, for chat search's
+   * incremental projection. Undefined for a version 2 scope, or when only a
+   * full read of the active rows can answer.
+   */
   public async activeTurnDelta(
     chatId: string,
     since: number,
@@ -5702,6 +5960,10 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** The consumer completes while the scope lease excludes reset/delete.
+   * Streaming exports/reconstruction opt into full outputs one message at a
+   * time; preview-only search never reads artifact bodies.
+   */
   public async consumeTranscript<T>(
     chatId: string,
     fullOutputs: boolean,
@@ -5749,6 +6011,8 @@ export class ChatStateV2Backend {
           yield* stored();
           return;
         }
+        // Read under this lease directly: the chat's log reads would wait
+        // for it through the repository.
         const inlined = new Set<string>();
         for await (const storedMessage of stored()) {
           const message = storedMessage.blocksRef
@@ -5766,6 +6030,7 @@ export class ChatStateV2Backend {
             yield message;
             continue;
           }
+          // A stream card shows its descriptor state before losing its marker.
           const [shown = message] = await overlay([message]);
           yield {
             ...shown,
@@ -5837,124 +6102,15 @@ export class ChatStateV2Backend {
       );
     });
   }
-
-  private async collectAdhocMigration(
-    read: NonNullable<ChatReadSelection['adhocMigration']>,
-    state: CanonicalChatState,
-    indexes: ChatStorageIndexes,
-    transcriptsOf: (chatId: string) => ChatTranscriptLog,
-    replayed?: Pick<ReplayedChatScope, 'descriptor'>,
-  ): Promise<void> {
-    const source = 'sourceStreams' in read;
-    if (source) {
-      read.sourceStreams.clear();
-      read.missingRuns?.clear();
-    } else {
-      read.copyRuns?.clear();
-      read.copyStreams?.clear();
-      read.protectedCopies.clear();
-      const attempts = new ChatTurnLaunchAttemptsView(
-        indexes.recovery.turnLaunchAttempts,
-        0,
-      );
-      for (const record of attempts.toLedger().records)
-        if (
-          record.state === 'admitted' ||
-          record.state === 'parked' ||
-          record.state === 'claimed' ||
-          record.state === 'accepted'
-        )
-          read.protectedCopies.add(record.chatId);
-    }
-    const root = join(this.store.directory, 'transcripts');
-    let catalog: Awaited<ReturnType<typeof loadStreamCatalog>> | undefined;
-    for (const tab of state.tabsFile.tabs) {
-      if (tab.kind === 'file') continue;
-      const from: CopySource | undefined = tab.adhocMigrationSource;
-      if (!source) {
-        if (!from?.tabSha256) continue;
-        const runtime = state.runtimeByChatId[tab.id];
-        if (
-          runtime?.activeTurn ||
-          runtime?.turn?.current ||
-          runtime?.queuedMessages?.length ||
-          runtime?.queuedMessageIds.length ||
-          (runtime &&
-            [
-              'queued',
-              'starting',
-              'streaming',
-              'awaiting_input',
-              'completing',
-            ].includes(runtime.status)) ||
-          (tab.inputDelivery !== undefined &&
-            (!isInputLedger(tab.inputDelivery) ||
-              tab.inputDelivery.rows.length))
-        )
-          read.protectedCopies.add(tab.id);
-      }
-      const log = transcriptsOf(tab.id);
-      const legacyRuns = new Map<string, DelegationRun>();
-      const targets = await keptStreamTargets(
-        log,
-        {
-          sourceChatId: tab.id,
-          targetChatId: tab.id,
-          rows: async function* (): AsyncGenerator<PersistedChatMessage> {
-            yield* log.iterate(tab.id);
-            yield* await log.activeMessages(tab.id);
-          },
-        },
-        legacyRuns,
-      );
-      const descriptors: TranscriptStreamDescriptor[] = [];
-      for (const target of targets) {
-        let descriptor: TranscriptStreamDescriptor | undefined;
-        if (replayed) descriptor = await replayed.descriptor(target);
-        else if (this.journal?.isOpen())
-          descriptor = await this.journal.childDescriptor(target);
-        else {
-          catalog ??= await loadStreamCatalog(root);
-          descriptor = await validateStreamTarget(root, catalog, target, {
-            readOnly: true,
-            deep: false,
-          });
-        }
-        if (!descriptor) throw new Error('Missing migration child stream');
-        descriptors.push(descriptor);
-      }
-      const missing: DelegationRun[] = [];
-      const version = await adhocStreamVersion(
-        descriptors,
-        legacyRuns,
-        log.delegations,
-        tab.id,
-        missing,
-      );
-      if (source) {
-        if (version) read.sourceStreams.set(tab.id, version);
-        if (missing.length) read.missingRuns?.set(tab.id, missing);
-      } else if (version !== from?.streamVersion) {
-        read.protectedCopies.add(tab.id);
-      } else {
-        if (targets.length) read.copyStreams?.set(tab.id, targets);
-        if (legacyRuns.size > missing.length) {
-          const absent = new Set(missing);
-          read.copyRuns?.set(
-            tab.id,
-            [...legacyRuns.values()].filter((run) => !absent.has(run)),
-          );
-        }
-      }
-    }
-  }
-
   private async view(
     indexes: ChatStorageIndexes,
     selection: ChatReadSelection,
+    /** Where each chat's rows are read: this backend's log when omitted. */
     readFrom?: (chatId: string) => ChatTranscriptLog,
-    replayed?: Pick<ReplayedChatScope, 'descriptor'>,
   ): Promise<CanonicalChatState> {
+    // Not a parameter default: the main build lowers arrows to functions
+    // and declares their `this` alias in the body, which a default runs
+    // before (ReferenceError on every read).
     const transcriptsOf =
       readFrom ?? ((): ChatTranscriptLog => this.storage.transcripts);
     recordChatStorageIndexClone();
@@ -5963,14 +6119,6 @@ export class ChatStateV2Backend {
       cloneSelectedEntries(indexes, selected),
       (chatId) => !selected.has(chatId),
     );
-    if (selection.adhocMigration)
-      await this.collectAdhocMigration(
-        selection.adhocMigration,
-        state,
-        indexes,
-        transcriptsOf,
-        replayed,
-      );
     for (const tab of [
       ...state.tabsFile.tabs,
       ...state.archivesFile.archived.map((entry) => entry.tab),
@@ -5990,6 +6138,8 @@ export class ChatStateV2Backend {
         ).pageWithActiveMessages(
           tab.id,
           undefined,
+          // Transactions also need the current turn's frame (prompt, timers,
+          // open cards and tools) when it is older than the newest page.
           selection.pageOnly ? { view: 'turns' } : { reducerFrame: true },
         );
         if (selection.pageOnly) {
@@ -6061,53 +6211,10 @@ export class ChatStateV2Backend {
         value: messages,
       });
     }
-    const chatId = selection.queuedInputOriginsFor;
-    const runtime = chatId ? state.runtimeByChatId[chatId] : undefined;
-    if (chatId && runtime?.queuedMessages?.length) {
-      const ledger = new ChatTurnLaunchAttemptsView(
-        indexes.recovery.turnLaunchAttempts,
-        0,
-      );
-      const parked = new Map(
-        ledger
-          .toLedger()
-          .records.filter(
-            (record) =>
-              record.chatId === chatId &&
-              record.state === 'parked' &&
-              record.claim?.consuming !== false,
-          )
-          .map((record) => [record.queueEntryId, record.messageId] as const),
-      );
-      const rows = [...runtime.queuedMessages];
-      for (const [index, row] of rows.entries()) {
-        const { request } = row;
-        if (
-          parked.get(row.id) !== request.userMessageId ||
-          (request.remoteInput === true && request.inputMode !== undefined)
-        )
-          continue;
-        const prompt = await transcriptsOf(chatId).readMessage(
-          chatId,
-          request.userMessageId,
-        );
-        if (selection.hydratingQueue && prompt?.role !== 'user') continue;
-        rows[index] = {
-          ...row,
-          request: {
-            ...request,
-            ...((prompt?.role !== 'user' || prompt.remoteInput === true) && {
-              remoteInput: true,
-            }),
-            ...(prompt?.inputMode === 'voice' && { inputMode: 'voice' }),
-          },
-        };
-      }
-      state.runtimeByChatId[chatId] = { ...runtime, queuedMessages: rows };
-    }
     return state;
   }
 
+  /** Commit one transaction; resolves once it is durable. */
   public async transact(
     build: TransactionBuilder,
     options: V2MutationOptions,
@@ -6117,6 +6224,18 @@ export class ChatStateV2Backend {
       .commit;
   }
 
+  /**
+   * Commit one transaction, letting a delta-journal record share its sync
+   * with the commits admitted around it (group commit). The transaction is
+   * validated and applied in memory before this resolves, so the next one
+   * is built against it. When `durable` is returned the commit must not be
+   * acknowledged or published before it resolves; if it rejects, the commit
+   * was not made durable and the scope reloads on its next operation.
+   *
+   * Without `durable` the commit is durable already: a version 2 scope, a
+   * commit with publish hooks, and a record that changes committed rows,
+   * which is checkpointed before this resolves.
+   */
   public admit(
     build: TransactionBuilder,
     options: V2MutationOptions,
@@ -6125,6 +6244,11 @@ export class ChatStateV2Backend {
     return this.runTransaction(build, options, true, visualAdmission);
   }
 
+  /**
+   * A re-reported result whose row is outside the loaded window, or in a
+   * chat the transaction did not load, is read from storage so its visual
+   * reference is carried forward rather than dropped.
+   */
   private async addUnloadedPreviousResults(
     mutations: readonly ChatCoreMutation[],
     previous: Map<string, Map<string, PersistedChatMessage>>,
@@ -6201,6 +6325,8 @@ export class ChatStateV2Backend {
         occurredAt: new Date().toISOString(),
         mutations: [],
       };
+      // Nothing is written, but `view` may hold commits admitted ahead of
+      // this one that are not durable yet: wait for them before answering.
       const unapplied = (): V2Admission => {
         const pending = group ? this.pendingJournalDurability() : undefined;
         return {
@@ -6215,19 +6341,6 @@ export class ChatStateV2Backend {
         };
       };
       if (current.recovery.mutationIds.includes(mutationId)) return unapplied();
-      const mutationIds = [
-        mutationId,
-        ...(options.additionalMutationIds ?? []),
-      ];
-      if (
-        mutationIds.length > 1 &&
-        (mutationIds.length > 4096 ||
-          new Set(mutationIds).size !== mutationIds.length ||
-          mutationIds.some(
-            (id) => !id || current.recovery.mutationIds.includes(id),
-          ))
-      )
-        return unapplied();
       if (
         options.expectedRevision !== undefined &&
         options.expectedRevision !== baseRevision
@@ -6235,6 +6348,11 @@ export class ChatStateV2Backend {
         throw new Error(
           `Chat revision conflict: expected ${options.expectedRevision}, current ${baseRevision}`,
         );
+      // Artifacts are externalized while building and preparing the writes,
+      // before the scope transaction publishes its journal record. Track the
+      // files this transaction created so a failure before publication
+      // reclaims exactly those and nothing an earlier commit or pending
+      // payload references.
       const created = new CreatedArtifacts();
       const fields = await this.transcriptFieldMode();
       const artifacts = this.storage.transcripts.artifacts;
@@ -6245,11 +6363,9 @@ export class ChatStateV2Backend {
         ].map((tab) => tab.id),
       );
       let mutations: ChatCoreMutation[];
-      const stored = current;
       const launchAttempts = new ChatTurnLaunchAttemptsView(
         current.recovery.turnLaunchAttempts,
         baseRevision + 1,
-        () => storedQueueRows(stored),
       );
       try {
         mutations = await build(view, baseRevision, {
@@ -6268,6 +6384,8 @@ export class ChatStateV2Backend {
               : (current.recovery.removedMessageKeys ?? []).includes(
                   JSON.stringify([chatId, id]),
                 ),
+          // Only a scope whose selected manifest is format 4 publishes
+          // bodies during build, under this transaction's rollback.
           ...(fields === 'format4'
             ? {
                 transcriptFields: {
@@ -6296,10 +6414,13 @@ export class ChatStateV2Backend {
         await created.discard();
         throw error;
       }
+      // A launch attempt transition commits on its own (CAN-9909 8-C D2).
       if (!mutations.length && !launchAttempts.dirty) {
         await created.discard();
         return unapplied();
       }
+      // A retained stream card needs checkpointed files, not the journal's
+      // projected sidecars. Detect before constructing transcript writes.
       const copyParents: StreamCopyParent[] = [];
       let copiesStreams = false;
       const streamDestinationIds = new Set<string>();
@@ -6361,6 +6482,7 @@ export class ChatStateV2Backend {
             }
         }
         if (copiesStreams) {
+          // A refusal must not stage files, and an indexed empty id is still owned.
           const indexed = new Set(allEntries(current).map((entry) => entry.id));
           if (Array.from(streamDestinationIds).some((id) => indexed.has(id))) {
             await created.discard();
@@ -6433,8 +6555,10 @@ export class ChatStateV2Backend {
         return value;
       };
       const metadataMutations: ChatCoreMutation[] = [];
+      /** Committed rows in their prepared final form, by chat and row. */
       const prepared = new Map<string, PersistedChatMessage>();
       let committing = false;
+      /** Pending while the commit's journal record waits for its batch. */
       let durable: Promise<void> | undefined;
       let commandResult: V2Commit['record']['commandResult'];
       let promotedVisuals: PromotedVisual[] = [];
@@ -6445,6 +6569,7 @@ export class ChatStateV2Backend {
       try {
         for (const mutation of mutations) {
           if (mutation.type === 'message.upserted') {
+            // The open form; `writes` prepares the rows it commits as final.
             const incoming = preserveVisualReferences(
               currentMessagesByChatId
                 .get(mutation.chatId)
@@ -6464,6 +6589,7 @@ export class ChatStateV2Backend {
             if (mutation.afterMessageId)
               change.insertions.set(stored.id, mutation.afterMessageId);
             change.removed.delete(mutation.message.id);
+            // The real body is carried only by the per-chat delta below.
             metadataMutations.push({
               ...mutation,
               message: { ...mutation.message, blocks: [] },
@@ -6484,6 +6610,8 @@ export class ChatStateV2Backend {
             change.replacement = mutation.messages.map((message) =>
               preserveVisualReferences(previous?.get(message.id), message),
             );
+            // Explicit removals accompany intentional reset operations.
+            // Imports and migrations are not incidental rewrites.
             change.reportReplacement =
               options.source !== 'import' &&
               options.source !== 'migration' &&
@@ -6542,6 +6670,8 @@ export class ChatStateV2Backend {
                 ) &&
                 previous.messages === incoming.messages;
               if (!sameArray) {
+                // An archived update carries its whole reduced view. Keep a
+                // new row where the view puts it when retained rows follow.
                 const known =
                   mutation.type === 'archive.upserted' &&
                   previous &&
@@ -6592,20 +6722,6 @@ export class ChatStateV2Backend {
           metadataMutations,
         );
         const inputLedgerTextChanges: InputLedgerTextChange[] = [];
-        const copiedFrom = new Map<string, unknown>();
-        for (const mutation of mutations) {
-          if (
-            mutation.type !== 'tab.created' &&
-            mutation.type !== 'archive.upserted'
-          )
-            continue;
-          const tab =
-            mutation.type === 'tab.created' ? mutation.tab : mutation.entry.tab;
-          const source = oldEntries.get(mutation.transcriptSourceChatId ?? '');
-          if (source) copiedFrom.set(tab.id, copiedFromChat(source, tab.id));
-          else if (!oldEntries.has(tab.id) && startsWithHistory(tab))
-            copiedFrom.set(tab.id, copiedFromOutside(tab));
-        }
         const convert = (
           {
             messages: _messages,
@@ -6622,13 +6738,8 @@ export class ChatStateV2Backend {
           const previous = oldEntries.get(tab.id);
           if (!previous || tab.inputDelivery !== previous.inputDelivery)
             inputLedgerTextChanges.push({ archived, index, previous });
-          Reflect.deleteProperty(tab, 'copiedFrom');
-          const sources = copiedFrom.has(tab.id)
-            ? copiedFrom.get(tab.id)
-            : previous?.copiedFrom;
           return {
             ...tab,
-            ...(sources !== undefined && { copiedFrom: sources }),
             transcript: oldEntries.get(tab.id)?.transcript ?? {
               ...EMPTY_DESCRIPTOR,
             },
@@ -6652,11 +6763,13 @@ export class ChatStateV2Backend {
               tab: convert(entry.tab, index, true),
             })),
           },
+          // Every recovery field this commit changes is reassigned below, never
+          // mutated in place, so a shallow copy keeps `current` intact.
           recovery: { ...current.recovery },
         };
         indexes.recovery.mutationIds = boundedIds(
           indexes.recovery.mutationIds,
-          mutationIds,
+          [mutationId],
           4096,
         );
         for (const mutation of mutations) {
@@ -6714,15 +6827,6 @@ export class ChatStateV2Backend {
         commandResult = receipt;
         if (launchAttempts.dirty)
           indexes.recovery.turnLaunchAttempts = launchAttempts.toLedger();
-        if (options.secretClose) {
-          const close = options.secretClose;
-          indexes.recovery.secretCloseIds = [
-            ...(current.recovery.secretCloseIds ?? []).filter((id) =>
-              close.pending(id),
-            ),
-            close.id,
-          ];
-        }
         if (receipt)
           indexes.recovery.receipts = [
             ...indexes.recovery.receipts.filter(
@@ -6794,6 +6898,7 @@ export class ChatStateV2Backend {
           preparedAppendOnlyChats,
           committedOutputChats,
         );
+        // New visible output raises its chat's marker once per commit.
         const raisedLive = raiseMarkersForCommittedOutput(
           indexes.live.tabs,
           oldEntries,
@@ -6808,6 +6913,8 @@ export class ChatStateV2Backend {
         );
         for (const write of writes)
           if (write.kind === 'delete') visualOwners.removeChat(write.chatId);
+        // Claims refer to the admitted upsert identity, before final-field
+        // preparation replaces it with a bounded or block-paged projection.
         promotedVisuals = promotedVisualsInWrites(
           projectedMessages,
           deltas,
@@ -6815,6 +6922,7 @@ export class ChatStateV2Backend {
           visualOwners,
         );
         installVisualOwnerLedger(indexes.recovery, visualOwners);
+        // Publish the representation the commit stores for each row.
         for (const [mutation, message] of Array.from(projectedMessages)) {
           if (mutation.type !== 'message.upserted') continue;
           const stored = prepared.get(
@@ -6827,6 +6935,8 @@ export class ChatStateV2Backend {
           this.journal &&
           Array.from(deltas.values()).some((delta) => delta.insertions.size > 0)
         ) {
+          // The delta patch format cannot express insertion into committed
+          // history. Use the V2 ordered rewrite for this uncommon recovery.
           await this.demoteForLargeMutation();
         } else if (this.journal) {
           journalWrites = journalWritesFor(writes, forms);
@@ -6835,11 +6945,14 @@ export class ChatStateV2Backend {
             (this.options.deltaJournal?.largeRecordBytes ??
               LARGE_JOURNAL_RECORD_BYTES)
           ) {
+            // Too large for one record: this transaction is version 2.
             await this.demoteForLargeMutation();
             journalWrites = undefined;
           }
         }
         if (!journalWrites && fields === 'format4' && forms.patches.size > 0) {
+          // A size/insertion demotion uses V2 writes, not the journal patch
+          // forms. Restore its replacement semantics only on that fallback.
           const previous = new Map(
             allEntries(current).map((tab) => [tab.id, tab]),
           );
@@ -6900,7 +7013,12 @@ export class ChatStateV2Backend {
               write.chatId,
             );
             if (identity) beforeArtifactIdentities.set(write.chatId, identity);
-          } catch {}
+          } catch {
+            // Derived accounting cannot reject the canonical transaction.
+          }
+        // The scope commit is serialized. Observe only its application/checkpoint,
+        // correlate by chat, and release the bounded observer on either outcome.
+        // Never retain measurements for recovery or emit before durability.
         const stopObserving = this.storage.transcripts.observeReplacements(
           (measurement) => {
             for (const rewrite of fullRewrites)
@@ -6917,7 +7035,7 @@ export class ChatStateV2Backend {
               baseRevision,
               indexes,
               journalWrites,
-              mutationIds,
+              mutationId,
               created,
               options,
               group,
@@ -6925,27 +7043,22 @@ export class ChatStateV2Backend {
             );
             this.indexes = committed.indexes;
             durable = committed.durable;
-          } else {
-            const committed = await this.storage.commit(
-              baseRevision,
-              indexes,
-              writes,
-              created,
-              () => {
-                options.beforePublish?.();
-                checkCopySources();
-              },
-              options.preparePublish,
-              options.onPublished,
-              options.onApplied
-                ? (): void => captureApplied(options)
-                : undefined,
-            );
+          } else
             this.indexes = shareChangedInputLedgerText(
-              committed,
+              await this.storage.commit(
+                baseRevision,
+                indexes,
+                writes,
+                created,
+                () => {
+                  options.beforePublish?.();
+                  checkCopySources();
+                },
+                options.preparePublish,
+                options.onPublished,
+              ),
               inputLedgerTextChanges,
             );
-          }
         } finally {
           stopObserving();
         }
@@ -6953,22 +7066,35 @@ export class ChatStateV2Backend {
           recordChatStorageMutations(mutations.length, this.store.directory);
           this.promotionRetry.activity();
           this.format4PromotionRetry.activity();
+          // Durable now; report the rewrites this commit performed. A
+          // journaled commit is no exception: a record that changes committed
+          // rows is checkpointed before it is acknowledged, and that
+          // checkpoint runs the same committed replacement.
           for (const rewrite of fullRewrites)
             if (rewrite.measurement !== undefined)
               reportChatTranscriptFullRewrite(rewrite);
         };
         if (durable) {
+          // Group commit: counted and reported once, when the commit's batch
+          // is durable. Batches settle in commit order.
           durable = durable.then(markCommitted, async (error: unknown) => {
             for (const write of writes)
               try {
                 await this.artifactMaintenance.invalidate(write.chatId);
-              } catch {}
+              } catch {
+                // The failed journal remains a reclamation fence.
+              }
             throw error;
           });
+          // The caller observes the outcome; a failure before it does must
+          // not surface as an unhandled rejection.
           durable.catch(() => undefined);
         } else markCommitted();
         for (const write of writes)
           try {
+            // Active records count their logical projection in commit order;
+            // the journal fence forbids unlink until a trusted checkpoint
+            // rebases the physical identity. Rewrites still reset the filter.
             await this.artifactMaintenance.committed(
               write.chatId,
               write,
@@ -6979,12 +7105,19 @@ export class ChatStateV2Backend {
           } catch {
             try {
               await this.artifactMaintenance.invalidate(write.chatId);
-            } catch {}
+            } catch {
+              // Never turn a durable acknowledgement into a cleanup failure.
+            }
           }
       } catch (error) {
+        // The scope transaction owns reclamation once it starts; it knows
+        // whether its journal record published.
         if (!committing) await created.discard();
         throw error;
       }
+      // Publish the same lossless reference/preview representation that was
+      // durably committed. A write must never stream its raw artifact body to
+      // every renderer subscriber after the disk layer has externalized it.
       const projected: ChatCoreMutation[] = [];
       for (const mutation of mutations) {
         if (mutation.type === 'message.upserted') {
@@ -7007,14 +7140,14 @@ export class ChatStateV2Backend {
             projected.push(mutation);
             continue;
           }
+          // A raw tail can start inside a long turn, losing its owning prompt
+          // and timer. Publish the same bounded, framed view as initial loads.
           const page = await this.storage.transcripts.page(id, undefined, {
             view: 'turns',
           });
           const { messages, ...window } = page;
-          const { copiedFrom: _copiedFrom, ...shown } = entry;
-          void _copiedFrom;
           const tab: PersistedChatTab = {
-            ...shown,
+            ...entry,
             messages: [
               ...(page.latestHumanMessage &&
               !messages.some(
@@ -7070,12 +7203,27 @@ export class ChatStateV2Backend {
     });
   }
 
+  /**
+   * Commit through the delta journal: artifacts were published while the
+   * writes were prepared; the writer appends one record and syncs the
+   * journal once. A record that changes committed rows (an append, a
+   * rewrite, a chat created or deleted) is checkpointed before this returns,
+   * so committed rows are always read from the files; metadata and active
+   * rows stay journaled until a later checkpoint.
+   *
+   * With `group`, the record is admitted for group commit instead: it shares
+   * one append and one sync with the records admitted while a sync is in
+   * flight. A record that stays journaled returns at once with `durable`;
+   * one that must be checkpointed waits for its batch here, then checkpoints,
+   * as before. A commit with publish hooks is always written alone, so its
+   * check stays at the write boundary.
+   */
   private async commitToJournal(
     journal: ChatDeltaJournalWriter,
     baseRevision: number,
     next: ChatStorageIndexes,
     writes: readonly DeltaJournalWrite[],
-    mutationIds: readonly string[],
+    mutationId: string,
     created: CreatedArtifacts,
     options: V2MutationOptions,
     group: boolean,
@@ -7086,17 +7234,15 @@ export class ChatStateV2Backend {
       expectedRevision: baseRevision,
       next,
       writes,
-      mutationIds,
+      mutationIds: [mutationId],
       created,
     };
-    const recordCommit = (): void => {
-      captureApplied(options);
+    const recordCommit = (): void =>
       recordChatStorageCommit({
         scopeDirectory: this.store.directory,
         durationMs: performance.now() - startedAt,
         queueWaitMs: 0,
       });
-    };
     if (
       !group ||
       options.preparePublish ||
@@ -7133,13 +7279,10 @@ export class ChatStateV2Backend {
     const admitted = await journal.admit(input);
     if (!admitted.result.applied)
       throw new Error('Delta journal already holds this mutation');
-    const checkpoint =
-      options.checkpoint === true || journal.hasCommittedRowChanges();
-    if (checkpoint || options.onApplied) {
+    if (options.checkpoint === true || journal.hasCommittedRowChanges()) {
+      // A checkpoint applies records the journal holds durably.
       await admitted.durable;
       recordCommit();
-    }
-    if (checkpoint) {
       return {
         indexes: await this.checkpointJournal(
           journal,
@@ -7151,9 +7294,7 @@ export class ChatStateV2Backend {
       await this.projectedIndexes(journal),
       inputLedgerTextChanges,
     );
-    return options.onApplied
-      ? { indexes }
-      : { indexes, durable: admitted.durable.then(recordCommit) };
+    return { indexes, durable: admitted.durable.then(recordCommit) };
   }
 
   private async writes(
@@ -7176,6 +7317,7 @@ export class ChatStateV2Backend {
     committedOutputChats?: Set<string>,
   ): Promise<ChatTranscriptWrite[]> {
     const artifacts = this.storage.transcripts.artifacts;
+    /** A committed row's stored form: format 4 offloads its final fields. */
     const prepareFinal = async (
       chatId: string,
       message: PersistedChatMessage,
@@ -7257,6 +7399,10 @@ export class ChatStateV2Backend {
             for await (const row of this.storage.transcripts.iterate(id))
               priorCommittedRows.push(row);
         }
+        // Only a suffix after the last retained committed row can be mutable.
+        // Reordering or patching committed rows rewrites the committed log; it
+        // never transfers those rows into the active sidecar. New rows inserted
+        // before committed rows likewise belong to the committed replacement.
         const previouslyCommitted = new Set(
           priorCommittedRows.map((message) => message.id),
         );
@@ -7269,6 +7415,10 @@ export class ChatStateV2Backend {
         const activeTailCount = isActive
           ? replacementRows.length - committedPrefixCount
           : 0;
+        // A replacement can commit rows for the first time too, such as a
+        // card startup recovery restores; new visible output among them
+        // raises the chat's marker (CAN-7866). Rewriting committed rows
+        // raises nothing.
         if (
           replacementRows
             .slice(0, replacementRows.length - activeTailCount)
@@ -7299,6 +7449,8 @@ export class ChatStateV2Backend {
               changedCommitted = true;
               break;
             }
+          // An unchanged prefix with only a new/changed active tail (or an
+          // intentional truncation/reset) does not rewrite existing row data.
           if (changedCommitted)
             fullRewrites?.push({
               chatId: id,
@@ -7327,6 +7479,7 @@ export class ChatStateV2Backend {
       const patches = new Map<string, PersistedChatMessage>();
       const removed = change?.removed ?? new Set<string>();
       const changedActive = new Set<string>();
+      // Positions apply only to rows this write adds; stored rows keep theirs.
       const added = new Set<string>();
       let rewrite = false;
       let removedFromActive = false;
@@ -7349,6 +7502,8 @@ export class ChatStateV2Backend {
           changed = true;
           continue;
         }
+        // A committed row compares, and is patched, in the final form the
+        // writer stores; then an unchanged re-upsert stays identical.
         const committed =
           fields !== 'legacy' &&
           old &&
@@ -7383,7 +7538,6 @@ export class ChatStateV2Backend {
       }
       const committedInsertions = new Map<string, PersistedChatMessage[]>();
       const committedInsertionIds = new Set<string>();
-      let insertedBeforeActive = false;
       for (const [messageId, afterMessageId] of Array.from(
         change?.insertions ?? [],
       )) {
@@ -7409,9 +7563,6 @@ export class ChatStateV2Backend {
             ordered[insertAt]?.parentBlockId === afterMessageId
           )
             insertAt += 1;
-          insertedBeforeActive ||= ordered
-            .slice(insertAt)
-            .some(({ id: later }) => !added.has(later));
           ordered.splice(insertAt, 0, inserted);
           mutable.clear();
           for (const message of ordered) mutable.set(message.id, message);
@@ -7447,6 +7598,10 @@ export class ChatStateV2Backend {
           : firstMutable
         : tail.length;
       const activeTailCount = isActive ? tail.length - committedPrefixCount : 0;
+      // Rows this commit commits for the first time: the committed prefix of
+      // the rows not yet committed, and rows inserted into committed
+      // history. A visible assistant row among them raises the chat's
+      // marker (CAN-7866), whichever write path brought it.
       if (
         tail.slice(0, committedPrefixCount).some(isVisibleOutputRow) ||
         Array.from(committedInsertions.values()).some((rows) =>
@@ -7454,6 +7609,7 @@ export class ChatStateV2Backend {
         )
       )
         committedOutputChats?.add(id);
+      // The committed prefix is final; the active suffix stays open.
       if (fields !== 'legacy')
         for (let index = 0; index < committedPrefixCount; index++) {
           const row = tail[index];
@@ -7466,6 +7622,9 @@ export class ChatStateV2Backend {
         removedFromActive &&
         ((isActive && committedPrefixCount === 0) || tail.length === 0);
       if (removedFromActive && !canReplaceOnlyActive) rewrite = true;
+      // Reuse admission's exact membership facts, never a bounded read view.
+      // A final append may still replace an active row, so its kind alone
+      // is insufficient (notably a settlement that replaces final output).
       const addsOnly =
         !rewrite &&
         !removedFromActive &&
@@ -7494,6 +7653,8 @@ export class ChatStateV2Backend {
           }
         if (appendOnly) {
           if (addsOnly) appendOnlyChats?.add(id);
+          // Keep the format-4 patch encoding, but neither build a history
+          // generator nor report a rewrite for its guarded append checkpoint.
           forms.patches.set(id, {
             patches: [],
             removedMessageIds: [],
@@ -7587,9 +7748,7 @@ export class ChatStateV2Backend {
               ? 'active'
               : 'append',
           messages: tail,
-          ...(appendMixedTail || (insertedBeforeActive && !isActive)
-            ? { activeTailCount }
-            : {}),
+          ...(appendMixedTail ? { activeTailCount } : {}),
         });
       }
     }

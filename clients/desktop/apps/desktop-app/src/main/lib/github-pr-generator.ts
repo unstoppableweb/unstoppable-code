@@ -2,7 +2,10 @@ import {
   runHelperThroughWorker,
   linkHelperAbort,
 } from '../helper-runs/helper-runs';
-import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
+import {
+  type AgentModelConfig,
+  type ChatTabPluginSelections,
+} from '@canopy/desktop-shared/types';
 import {
   generatePrContentWithUsage,
   type GeneratePrContentOptions,
@@ -40,6 +43,14 @@ export type {
 
 export type GeneratePrContentAuditContext = HelperAuditContext;
 
+/**
+ * PR content generation ships the branch diff and commit log to an explicitly
+ * configured helper model, so an organization model policy applies here exactly
+ * as it does to an interactive chat turn. As a non-interactive helper it refuses
+ * rather than substituting a different model, and returns the same branch-name /
+ * commit-log fallback the shared generator already uses when the model produces
+ * nothing — the PR flow keeps working with non-AI content.
+ */
 const PR_GENERATION_MODEL_POLICY_REFUSAL =
   'PR content generation was skipped: this model is blocked by your organization policy.';
 
@@ -49,6 +60,7 @@ export interface GenerateObservedPrContentOptions extends Omit<
 > {
   auditContext?: GeneratePrContentAuditContext;
   pluginSelections?: ChatTabPluginSelections;
+  modelConfig?: AgentModelConfig;
 }
 
 export async function generatePrContent(
@@ -61,11 +73,19 @@ export async function generatePrContent(
     eventType: 'pr_generation',
     label: 'PR Content Generation',
     model: options.model,
+    modelConfig: options.modelConfig,
     auditContext,
   });
 
+  // Resolved once and used for BOTH the routing guard and the spawn below, so
+  // the user-supplied-credential check reads the same Canopy Environments
+  // assignment the helper actually runs with. A workspace assignment replaces
+  // the global one, so a mismatch here can miss a per-workspace provider key
+  // and bill AI Credits around it (ECW-9091).
   const effectiveWorkspaceId = options.workspaceId ?? auditContext?.projectId;
 
+  // Gated before any provider resolution so no diff/commit content leaves the
+  // machine.
   const workOwner = await resolveHelperWorkOwner({
     ...(effectiveWorkspaceId ? { workspaceId: effectiveWorkspaceId } : {}),
   });
@@ -95,6 +115,8 @@ export async function generatePrContent(
       invocation.aiCreditsRouted,
       invocation.accountProxyRouted === true,
     );
+    // Local memory is opt-in; only an enabled preference suppresses
+    // harness-native memory on the helper launch (CAN-1969).
     const localMemoryEnabled = await readLocalMemoryEnabledPreference();
     const result = await runHelperThroughWorker({
       kind: 'pr_generation',

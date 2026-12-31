@@ -41,7 +41,6 @@ import {
 } from '@/stores/panelLayoutStore';
 import { usePipelineList } from '@/hooks/usePipelineList';
 import { useMarketplaceList } from '@/hooks/useMarketplaceList';
-import { useJiraEnabled } from '@/hooks/useIssueTrackerOffers';
 import { useSkillList } from '@/hooks/useSkillList';
 import { getVisibleNavItems } from '@/components/settings/SettingsNav';
 import { useHostedSettingsAvailable } from '@/components/settings/hosted/hosted-settings-availability';
@@ -72,7 +71,6 @@ import {
   buildWorktreeItems,
   buildWorktreeLabelIndex,
   type AccountOrganizationPageEntry,
-  type BotHistory,
   type SettingsSectionEntry,
   type WorktreeLabelResolver,
 } from './paletteProviders';
@@ -80,72 +78,42 @@ import type { PaletteItem } from './paletteItems';
 import { usePaletteAccountFacts } from './usePaletteAccountFacts';
 import { shownTaskProjectId } from '@/lib/panels/paired-computer-support';
 import { useContextScopedWorkspaces } from '@/hooks/useContextScopedWorkspaces';
-import {
-  BOT_PRIMARY_SCOPE_ID,
-  botIdForProjectId,
-  type BotId,
-} from '@canopy/protocol/chat-targets';
-import { useAppAdvisorSidebarEntries } from '@/components/app-advisor/AppAdvisorSidebarEntries';
-import { trackBotScopes } from '@/lib/bots/bot-chats-tracked';
 import { BOT_HISTORY_SEARCH_PLACEHOLDER } from '@/lib/bots/bot-history';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
-import { PROMPT_STASH_EXPERIMENT_ID } from '@canopy/desktop-shared/lib/labs-experiments';
-import { usePromptStashShortcut } from '@/lib/promptStashShortcut';
 
 interface CommandPaletteProps {
   initialQuery: string;
+  /**
+   * A Bot's history search (CAN-7402): only that Bot project's chats,
+   * archives and plans, with the text query narrowed to it before ranking.
+   * The project is the one the person searched from.
+   */
   historyProjectId?: string | null;
   onClose: () => void;
 }
 
+/** Debounce before firing the deferred tier-2 transcript query (ms). */
 const TIER2_DEBOUNCE_MS = 200;
+/** Minimum query length before hitting the transcript FTS index. */
 const TIER2_MIN_QUERY_LENGTH = 2;
 
-export function CommandPalette(props: CommandPaletteProps): JSX.Element {
-  const projectId = props.historyProjectId;
-  const botId = projectId ? botIdForProjectId(projectId) : null;
-  return botId && projectId ? (
-    <BotHistoryPalette {...props} botId={botId} projectId={projectId} />
-  ) : (
-    <Palette {...props} />
-  );
-}
-
-function BotHistoryPalette({
-  botId,
-  projectId,
-  ...props
-}: CommandPaletteProps & {
-  readonly botId: BotId;
-  readonly projectId: string;
-}): JSX.Element {
-  const entries = useAppAdvisorSidebarEntries(false, botId, true, false);
-  useEffect(() => {
-    return trackBotScopes([
-      `${projectId}/${BOT_PRIMARY_SCOPE_ID}`,
-      ...entries
-        .filter((entry) => entry.chatCount > 1)
-        .map((entry) => `${projectId}/${entry.id}`),
-    ]);
-  }, [projectId, entries]);
-  const history = useMemo(() => ({ projectId, entries }), [projectId, entries]);
-  return <Palette {...props} botHistory={history} />;
-}
-
-function Palette({
+export function CommandPalette({
   initialQuery,
   historyProjectId = null,
-  botHistory,
   onClose,
-}: CommandPaletteProps & { readonly botHistory?: BotHistory }): JSX.Element {
+}: CommandPaletteProps): JSX.Element {
   const [query, setQuery] = useState(initialQuery);
   const [scope, setScope] = useState<SearchPaletteScopeId>('all');
   const [catalogEntries, setCatalogEntries] = useState<
     ChatSearchCatalogEntry[]
   >([]);
   const [contentResults, setContentResults] = useState<ChatSearchResult[]>([]);
+  // Bumped for every debounced `chatSearch.onUpdated` broadcast so the
+  // query-independent tier-1 catalog cannot miss an update while the user is
+  // typing.
   const [catalogRefreshNonce, setCatalogRefreshNonce] = useState(0);
+  // Bumped only when the query remains stable across the update debounce,
+  // preserving settled tier-2 rows without reissuing stale query work.
   const [refreshNonce, setRefreshNonce] = useState(0);
   const queryTokenRef = useRef(0);
   const queryRef = useRef(query);
@@ -155,6 +123,7 @@ function Palette({
     queryRevisionRef.current += 1;
   }
 
+  // --- Tier-0 sources (renderer stores/hooks) ----------------------------
   const {
     workspaces: projects,
     linkedPersonalWorkspaceIds,
@@ -188,10 +157,16 @@ function Palette({
     [contentResults, isInContext],
   );
   const selectedWorktree = useChatStore((state) => state.selectedWorktree);
+  // The task the window shows, on any computer, owns the panel grid the
+  // panel commands act on (CAN-8568).
   const shownWorktree = useChatStore(activeChatSelection);
+  // A task on another computer shown here hides its unsupported commands
+  // (CAN-7769), so the list rebuilds when the shown task changes.
   const shownProjectId = useChatStore(shownTaskProjectId);
   const allActivities = useAutomationsStore((state) => state.activities);
   const allWatchers = useAppAdvisorWatchersStore((state) => state.watchers);
+  // Automations and watchers follow the selected context, like the
+  // Automations page (CAN-3448).
   const automationScope = useAutomationScope();
   const activities = useMemo(
     () => allActivities.filter(automationScope.inContext),
@@ -211,11 +186,11 @@ function Palette({
   const branchMappingsVersion = useBranchDisplayStore(
     (state) => state.mappingsVersion,
   );
+  // Agent items open in the Marketplace Agents tab (CAN-4266), so they
+  // follow the Marketplace's availability.
   const agentsAvailable = useIsPageAvailable('plugins');
   const auditPageAvailable = useIsPageAvailable('audit');
   const statisticsPageAvailable = useIsPageAvailable('statistics');
-  const promptStashOn = useLabsExperimentEnabled(PROMPT_STASH_EXPERIMENT_ID);
-  const promptStashChord = usePromptStashShortcut();
   const orgProjectsEnabled = useCanopyOrgProjectsEnabled();
   const workspaceContext = useWorkspaceContextStore(
     useShallow((store) => ({
@@ -239,6 +214,8 @@ function Palette({
       : null;
   const panelViewModel = usePanelLayoutViewModel(panelWorktreeKey);
 
+  // Lazily hydrate the stores that don't self-fetch on mount so the palette is
+  // populated even if the user never visited those pages this session.
   useEffect(() => {
     void useAutomationsStore.getState().hydrate();
     void useAppAdvisorWatchersStore.getState().hydrate();
@@ -247,6 +224,8 @@ function Palette({
     }
   }, [agentsAvailable]);
 
+  // Tier 1: fetch the chat catalog on open and again whenever the backend
+  // signals an index change (`refreshNonce`).
   useEffect(() => {
     let cancelled = false;
     const request =
@@ -276,6 +255,11 @@ function Palette({
     linkedPersonalWorkspaceIds,
   ]);
 
+  // Live refresh: subscribe to the payload-less `chatSearch.onUpdated`
+  // broadcast on mount. Every debounced receipt refreshes the tier-1 catalog;
+  // only an unchanged query also refreshes the settled tier-2 results. This
+  // fills a palette opened mid initial-scan and reflects chats created/edited
+  // while it stays open. Unsubscribes on close.
   useEffect(() => {
     if (typeof window.api.chatSearch.onUpdated !== 'function') {
       return undefined;
@@ -314,6 +298,8 @@ function Palette({
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key),
   );
 
+  // Page availability is subscribed above, so the command list rebuilds when
+  // a page is switched on or off while the palette is open.
   const commands = useMemo(() => {
     const baseCommands = buildBaseCommands(selectedWorktree, shownProjectId);
     const projectCommands = buildProjectCommands(projects);
@@ -323,6 +309,7 @@ function Palette({
       workspaceContext,
       workspaceContext.setContext,
     );
+    // The selected context's organization pages, once the context is known.
     const organizationPageCommands = buildOrganizationPageCommands(
       hostedLayout && workspaceContext.hydrated,
       workspaceContext,
@@ -336,12 +323,12 @@ function Palette({
       ...contextCommands,
       ...organizationPageCommands,
     ].sort(comparePaletteCommands);
+    // The Labs page commands read the policy inside `buildBaseCommands`;
+    // these are their invalidation keys.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     auditPageAvailable,
     statisticsPageAvailable,
-    promptStashOn,
-    promptStashChord,
     projects,
     selectedWorktree,
     shownWorktree,
@@ -354,23 +341,27 @@ function Palette({
     digestsEnabled,
   ]);
 
-  const jiraEnabled = useJiraEnabled();
   const settingSections = useMemo(() => {
     const sections: SettingsSectionEntry[] = getVisibleNavItems(
       window.platform,
       true,
       false,
-      { hostedLayout, jiraEnabled },
+      { hostedLayout },
     ).map((item) => ({
       key: item.key,
       label: item.label,
     }));
+    // The hosted rail has no Notifications row, but the entry stays: the
+    // overlay redirects `openSettings('notifications')` to the hosted page.
     if (hostedLayout) {
       sections.push({ key: 'notifications', label: 'Notifications' });
     }
     return sections;
-  }, [hostedLayout, jiraEnabled]);
+  }, [hostedLayout]);
 
+  // The hosted account pages, with the rail's flag gating (Git is always
+  // listed on desktop), and the Organizations list. A page whose name
+  // a local section above already carries (Notifications) stays one entry.
   const accountPageEntries = useMemo((): AccountOrganizationPageEntry[] => {
     if (!hostedLayout) return [];
     const sectionLabels = new Set(
@@ -384,6 +375,7 @@ function Palette({
         gitEnabled: true,
       },
     ).flatMap((item) =>
+      // External agents is a hosted web page, not a settings route.
       item.key === 'externalAgents'
         ? []
         : [{ route: { scope: 'account', page: item.key }, label: item.label }],
@@ -425,6 +417,7 @@ function Palette({
         getBranchDisplayName,
       });
     },
+    // getBranchDisplayName is stable, while the version invalidates its cache.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [getBranchDisplayName, branchMappingsVersion, repoBranches],
   );
@@ -447,13 +440,9 @@ function Palette({
   const items = useMemo<PaletteItem[]>(
     () =>
       historyProjectId !== null
-        ? [
-            ...buildChatItems(
-              worktreeChats,
-              scopedCatalogEntries,
-              labelIndex,
-              botHistory,
-            ),
+        ? // A Bot's history lists only its chats, archives and plans.
+          [
+            ...buildChatItems(worktreeChats, scopedCatalogEntries, labelIndex),
             ...buildArchivedContainerItems(scopedCatalogEntries, labelIndex),
             ...buildPlanItems(scopedCatalogEntries, labelIndex),
           ]
@@ -478,7 +467,6 @@ function Palette({
           ],
     [
       historyProjectId,
-      botHistory,
       worktreeChats,
       scopedCatalogEntries,
       labelIndex,
@@ -498,10 +486,13 @@ function Palette({
     ],
   );
 
+  // Tier 2 query changes clear stale rows immediately, then debounce the new
+  // request. Index refreshes use a separate effect below so settled rows stay
+  // mounted while the unchanged query is refreshed.
   useEffect(() => {
     const { commandsOnly, query: parsed } = parseSearchPaletteQuery(query);
     if (commandsOnly || parsed.length < TIER2_MIN_QUERY_LENGTH) {
-      queryTokenRef.current += 1;
+      queryTokenRef.current += 1; // invalidate any in-flight response
       setContentResults([]);
       return;
     }
@@ -564,7 +555,10 @@ function Palette({
           startTransition(() => setContentResults(response.results));
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        // A refresh failure keeps the last settled results visible. A later
+        // update broadcast or user query retries from that stable state.
+      });
   }, [
     refreshNonce,
     workspaceContextKey,
@@ -577,6 +571,8 @@ function Palette({
     setQuery(initialQuery);
   }, [initialQuery]);
 
+  // Chat and plan content hits, minus the ones whose chat, plan or archive
+  // already has a title row.
   const buildContentItems = useCallback(
     (titleRowIds: ReadonlySet<string>): readonly PaletteItem[] =>
       buildChatContentItems(scopedContentResults, labelIndex, titleRowIds),
@@ -610,6 +606,7 @@ function Palette({
   );
 }
 
+// The desktop resolves a repository's owner avatar over IPC.
 function renderProjectBadge(item: PaletteItem): ReactNode {
   return item.project ? (
     <ProjectIcon
@@ -621,6 +618,7 @@ function renderProjectBadge(item: PaletteItem): ReactNode {
   ) : null;
 }
 
+// Automation pins the cost commands by their own test ids.
 function rowTestId(item: PaletteItem): string | undefined {
   return item.kind === 'command' &&
     (item.navigation.commandKey === 'open-cost-panel' ||

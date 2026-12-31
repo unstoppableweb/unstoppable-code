@@ -32,6 +32,7 @@ import type {
   LedgerOpenEntry,
 } from './ledger-entry-slots';
 
+/** Above this many threads, a list with a scroll element windows its rows. */
 export const LEDGER_THREAD_LIST_VIRTUALIZED_THRESHOLD = 120;
 const ESTIMATED_THREAD_HEIGHT_PX = 160;
 
@@ -39,13 +40,21 @@ function estimateThreadHeight(): number {
   return ESTIMATED_THREAD_HEIGHT_PX;
 }
 
+/** Inputs for a list of entry threads. */
 export interface LedgerThreadListProps {
   readonly entries: readonly LedgerEntrySearchItem[];
   readonly actors: Readonly<Record<string, LedgerActorLabel>>;
   readonly density: LedgerDensity;
   readonly now: Date;
   readonly timeField?: 'createdAt' | 'updatedAt';
+  /**
+   * Names the list read the entries come from. While it stays the same, the
+   * threads already shown keep their places as the entries change in place;
+   * a new value, for a list read afresh, places every thread by its newest
+   * entry again. Omitted, every change places threads afresh.
+   */
   readonly placementKey?: string | number;
+  /** The open entry; null when none is. */
   readonly openEntry: LedgerOpenEntry | null;
   readonly onToggleOpen: (entryId: string | null) => void;
   readonly onOpenFile: (
@@ -57,17 +66,29 @@ export interface LedgerThreadListProps {
   readonly entrySlots?: (
     entry: LedgerEntrySearchItem,
   ) => LedgerEntrySlots | undefined;
+  /**
+   * Correction boxes to show under threads, keyed by each thread's root entryId.
+   * Several can be open at once, across threads and within one thread.
+   */
   readonly corrections?: ReadonlyMap<string, ReactNode>;
+  /** An entry shown above the list, such as a selected one that is not loaded. */
   readonly pinnedEntry?: LedgerEntrySearchItem | null;
+  /** The composer row above everything (LedgerComposerPrompt or the open form). */
   readonly composer?: ReactNode;
   readonly hasMore: boolean;
   readonly loadingMore: boolean;
   readonly loadMoreError: string | null;
   readonly onLoadMore: () => void;
   readonly loadMoreTestId?: string;
+  /** Given one, a long list renders only the threads near the view. */
   readonly scrollElement?: () => HTMLElement | null;
 }
 
+/**
+ * Whether the open entry is this thread's root or one of its corrections.
+ * Only that thread receives it, so a change to the open entry's state
+ * renders that thread alone.
+ */
 function threadOwnsEntry(
   thread: LedgerThread<LedgerEntrySearchItem>,
   openEntry: LedgerOpenEntry | null,
@@ -85,6 +106,11 @@ type ThreadRenderer = (
   thread: LedgerThread<LedgerEntrySearchItem>,
 ) => JSX.Element;
 
+/**
+ * How far the windowed threads start below the top of the scroll element's
+ * content, such as below the composer and a pinned entry. It is measured
+ * again whenever the content above them changes size.
+ */
 function useScrollMargin(
   windowRef: { readonly current: HTMLElement | null },
   scrollElement: () => HTMLElement | null,
@@ -101,6 +127,7 @@ function useScrollMargin(
     );
     setScrollMargin((previous) => (previous === margin ? previous : margin));
   }, [scrollElement, windowRef]);
+  // After every render, for content added above; equal values don't rerender.
   useLayoutEffect(measure);
   useLayoutEffect(() => {
     const scroller = scrollElement();
@@ -145,6 +172,9 @@ function VirtualizedThreads({
     },
     [virtualizer],
   );
+  // An entry opened from elsewhere (Open entry) may sit outside the window,
+  // where no row renders: scroll to it once, so its row exists to show. An
+  // entry opened on screen keeps the list where it is.
   const revealedEntryId = useRef<string | null>(null);
   useLayoutEffect(() => {
     const entryId = openEntry?.entryId ?? null;
@@ -162,6 +192,7 @@ function VirtualizedThreads({
     }
     virtualizer.scrollToIndex(index, { align: 'start' });
   }, [openEntry, threads, virtualizer]);
+  // Item positions include the scroll margin; the total size does not.
   const virtualItems = virtualizer.getVirtualItems();
   const first = virtualItems[0];
   const paddingTop = first === undefined ? 0 : first.start - scrollMargin;
@@ -208,6 +239,11 @@ interface LedgerThreadPlacement {
   readonly threads: readonly LedgerThread<LedgerEntrySearchItem>[];
 }
 
+/**
+ * The threads in display order, regrouped only when the entries or the
+ * placement key change. It keeps the order it last rendered, the way React
+ * stores information from previous renders, so rendering stays pure.
+ */
 function useLedgerThreadPlacement(
   entries: readonly LedgerEntrySearchItem[],
   placementKey: string | number | undefined,
@@ -232,6 +268,7 @@ function useLedgerThreadPlacement(
   return threads;
 }
 
+/** Loads the next entries, or says why the last attempt failed. */
 function LoadMoreFooter({
   loadingMore,
   loadMoreError,
@@ -250,6 +287,8 @@ function LoadMoreFooter({
         className="self-stretch"
         error={loadMoreError}
       />
+      {/* The button stays mounted and focusable while loading
+          (aria-disabled, not disabled), so keyboard focus stays on it. */}
       <Button
         type="button"
         variant="ghost"
@@ -267,6 +306,7 @@ function LoadMoreFooter({
   );
 }
 
+/** All entry threads in one column, with one open row and optional windowing. */
 export const LedgerThreadList = memo(function LedgerThreadList({
   entries,
   actors,

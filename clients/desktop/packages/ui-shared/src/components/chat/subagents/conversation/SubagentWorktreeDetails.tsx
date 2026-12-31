@@ -69,6 +69,7 @@ function FileRow({
   );
 }
 
+/** Display one isolated delegate's worktree state and summary. */
 export function SubagentWorktreeDetails({
   state,
   onShowChanges,

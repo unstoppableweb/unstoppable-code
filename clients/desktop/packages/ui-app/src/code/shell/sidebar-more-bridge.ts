@@ -1,6 +1,17 @@
 import { useSyncExternalStore } from 'react';
 import type { SnapshotWorktree } from './worktree-status';
 
+/**
+ * The bridge between the shared sidebar and the More page.
+ *
+ * With hidden worktrees placed behind the More row, the sidebar no longer
+ * lists them, but it still owns them: their rows come from its snapshot, and
+ * Open, Unhide, Archive and Delete run through its own handlers and its own
+ * confirmation. The sidebar publishes each workspace's hidden worktrees here
+ * and serves requests from here, so the More page on either host shows the
+ * same rows and takes the same paths as the sidebar's own row menus.
+ */
+
 export type SidebarHiddenWorktreeRequest =
   | {
       readonly kind: 'open' | 'unhide';
@@ -14,21 +25,29 @@ export type SidebarHiddenWorktreeRequest =
       readonly mode: 'archive' | 'delete';
     };
 
+/** What the sidebar can do for a hidden worktree right now. */
 export interface SidebarHiddenWorktreeAbilities {
   readonly unhide: boolean;
   readonly archive: boolean;
   readonly delete: boolean;
+  /**
+   * Archive and Delete are offered but locked, as the row menu locks them: a
+   * running session, a split PR, or a removal already under way.
+   */
   readonly removalLocked: boolean;
 }
 
 export interface SidebarHiddenWorktreeEntry {
   readonly worktree: SnapshotWorktree;
+  /** The row's name as the sidebar shows it. */
   readonly label: string;
   readonly abilities: SidebarHiddenWorktreeAbilities;
 }
 
+/** A workspace whose hidden worktrees wait behind More. */
 export interface SidebarMoreWorkspace {
   readonly name: string;
+  /** What its rows are called, plural: `Worktrees` or `Chats`. */
   readonly unitLabelPlural: string;
   readonly hidden: readonly SidebarHiddenWorktreeEntry[];
 }
@@ -39,6 +58,13 @@ const EMPTY_HIDDEN: readonly SidebarHiddenWorktreeEntry[] = Object.freeze([]);
 let workspacesById: ReadonlyMap<string, SidebarMoreWorkspace> = new Map();
 const listeners = new Set<() => void>();
 let handler: RequestHandler | null = null;
+/**
+ * Whether the sidebar that registered `handler` is mounted. A sidebar can
+ * unmount while the page stays (the mobile web drawer closes): Open still
+ * reaches the host through its last handler. Unhide, Archive and Delete
+ * change the list the sidebar publishes (and Archive and Delete need its
+ * confirmation), so they wait until it is back.
+ */
 let attached = false;
 
 function sameEntries(
@@ -73,6 +99,7 @@ function sameWorkspace(
   );
 }
 
+/** The sidebar publishes every More workspace and its hidden worktrees. */
 export function publishSidebarMoreWorkspaces(
   next: ReadonlyMap<string, SidebarMoreWorkspace>,
 ): void {
@@ -96,6 +123,7 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
+/** The sidebar serves the page's requests; its last handler outlives it. */
 export function registerSidebarHiddenWorktreeHandler(
   next: RequestHandler,
 ): () => void {
@@ -109,6 +137,10 @@ export function registerSidebarHiddenWorktreeHandler(
   };
 }
 
+/**
+ * Asks the sidebar to act on a hidden worktree. False when nothing can serve
+ * it: no sidebar has mounted, or anything but Open while it is unmounted.
+ */
 export function requestSidebarHiddenWorktreeAction(
   request: SidebarHiddenWorktreeRequest,
 ): boolean {
@@ -125,6 +157,7 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
+/** A More workspace as its sidebar shows it; undefined until it publishes. */
 export function useSidebarMoreWorkspace(
   workspaceLocalId: string,
 ): SidebarMoreWorkspace | undefined {
@@ -135,12 +168,14 @@ export function useSidebarMoreWorkspace(
   );
 }
 
+/** A workspace's hidden worktrees, as its sidebar lists them. */
 export function useSidebarHiddenWorktrees(
   workspaceLocalId: string,
 ): readonly SidebarHiddenWorktreeEntry[] {
   return useSidebarMoreWorkspace(workspaceLocalId)?.hidden ?? EMPTY_HIDDEN;
 }
 
+/** Whether the sidebar is mounted to serve Unhide, Archive and Delete. */
 export function useSidebarHiddenWorktreeRemovalAvailable(): boolean {
   return useSyncExternalStore(
     subscribe,

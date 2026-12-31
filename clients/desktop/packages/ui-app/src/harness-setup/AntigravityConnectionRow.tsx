@@ -14,15 +14,25 @@ import {
 } from '@canopy/ui-shared/components';
 import { useHarnessSetupHost } from './host';
 
+/** The managed Antigravity CLI's status and the install this row started. */
 export interface AntigravityRuntimeState {
   readonly runtime: HarnessAntigravityRuntimeStatus | undefined;
   readonly installing: boolean;
   readonly runtimeError: string | undefined;
   readonly install: (connectAfterInstall?: boolean) => Promise<void>;
   readonly cancelInstall: () => void;
+  /**
+   * Reads the status again while an install this row isn't waiting on runs
+   * (another surface started it, or this row joined it and then cancelled).
+   */
   readonly checkInstall: () => Promise<void>;
 }
 
+/**
+ * Reads the Antigravity CLI's status and runs its managed install.
+ * `onInstalled` runs once an install this row started finishes installed, or
+ * Check again finds the managed CLI installed.
+ */
 export function useAntigravityRuntime(
   client: HarnessSetupClient['antigravity'],
   options: {
@@ -30,8 +40,21 @@ export function useAntigravityRuntime(
       connectAfterInstall: boolean,
       status: HarnessAntigravityRuntimeStatus,
     ) => Promise<void> | void;
+    /** Mints the install's operation id; a UUID. */
     readonly newOperationId?: () => string;
+    /**
+     * The status a host reads for the row, such as a page that read it to
+     * place the row. With it the row never reads the status itself, which
+     * can resolve and hash the executable: it starts on this one and follows
+     * each newer one the host passes, except while its own install runs.
+     * `null` while the host's read is on its way.
+     */
     readonly hostStatus?: HarnessAntigravityRuntimeStatus | null;
+    /**
+     * Reads the status again this often while an install this row didn't
+     * start runs, which sends it no progress, until that install ends. Off
+     * by default: the runtime line offers Check again instead.
+     */
     readonly observeElsewhereMs?: number;
   } = {},
 ): AntigravityRuntimeState {
@@ -50,7 +73,11 @@ export function useAntigravityRuntime(
   >(hostStatus);
   const [installing, setInstalling] = useState(false);
   const [runtimeError, setRuntimeError] = useState<string>();
+  // False while the row is unmounted or its page is kept hidden: a hidden
+  // page's effects are cleaned up and run again when it is shown, and the
+  // row's state survives the hide.
   const mounted = useRef(true);
+  // The install this row started; only it can cancel the download.
   const operation = useRef<string | undefined>(undefined);
   useEffect(() => {
     mounted.current = true;
@@ -90,6 +117,7 @@ export function useAntigravityRuntime(
         });
     };
   }, [client, hostReads]);
+  // A newer status from the host, while this row runs no install of its own.
   useEffect(() => {
     if (hostStatus !== undefined && !operation.current) setRuntime(hostStatus);
   }, [hostStatus]);
@@ -128,13 +156,19 @@ export function useAntigravityRuntime(
         setRuntimeError("Couldn't install the Antigravity CLI. Try again.");
     } finally {
       if (operation.current === operationId) operation.current = undefined;
+      // Never guarded: a row hidden when the install ended is shown again
+      // with this state, and nothing else would clear the flag.
       setInstalling(false);
     }
+    // A hidden row drops the answer: shown again, it takes the host's status
+    // or reads its own.
     if (!final || !mounted.current) return;
     setRuntime(final);
     if (final.phase === 'installed')
       await onInstalled.current?.(connectAfterInstall, final);
   };
+  // Reads the status again while another surface's install runs; the row
+  // gets no progress for an install it isn't waiting on.
   const checkInstall = async (): Promise<void> => {
     setRuntimeError(undefined);
     let status: HarnessAntigravityRuntimeStatus;
@@ -170,6 +204,13 @@ export function useAntigravityRuntime(
   };
 }
 
+/**
+ * The Antigravity CLI's part of the Antigravity row: its version and state
+ * in words for the row's subtitle, the one action that fits it (Install,
+ * Cancel or Check again) for the row's trailing edge, and a failed check or
+ * install. Progress reaches only the surface that started or joined an
+ * install.
+ */
 function useAntigravityRuntimeParts(state: AntigravityRuntimeState): {
   readonly label: string | undefined;
   readonly action: JSX.Element | null;
@@ -177,10 +218,15 @@ function useAntigravityRuntimeParts(state: AntigravityRuntimeState): {
 } {
   const host = useHarnessSetupHost();
   const { runtime, installing, runtimeError } = state;
+  // An install this row isn't waiting on (another window started it, or this
+  // row joined it and then cancelled, which only detaches) shows as such,
+  // with Check again to read its status.
   const installingElsewhere =
     !installing &&
     (runtime?.phase === 'downloading' || runtime?.phase === 'verifying');
   const inProgress = installing || installingElsewhere;
+  // A browser never receives the path of the person's own copy, and its
+  // wording names none.
   const ownCopyName =
     runtime?.executable ?? host.wording.antigravityOwnCopyFallback;
   const ownCopy = ownCopyName === undefined ? '' : ` at ${ownCopyName}`;
@@ -245,19 +291,34 @@ function useAntigravityRuntimeParts(state: AntigravityRuntimeState): {
 
 export interface AntigravityConnectionRowProps {
   readonly runtime: AntigravityRuntimeState;
+  /** The native session accepted the Google sign-in. */
   readonly connected: boolean;
   readonly signInUnknown?: boolean;
+  /** The person disconnected Antigravity from this app. */
   readonly disconnected: boolean;
   readonly busy: boolean;
+  /** Re-checks Antigravity and reloads its models. */
   readonly onRefresh: () => void;
+  /** Absent where the host can't change the connection setting. */
   readonly onDisconnect?: () => void;
   readonly onReconnect?: () => void;
+  /** Whether the sign-in is open; the host decides when it opens itself. */
   readonly signInOpen: boolean;
   readonly onSignInOpenChange: (open: boolean) => void;
   readonly error?: ReactNode;
+  /**
+   * A `Badge` after the provider's name, such as the host's mark for a
+   * provider that is still in preview.
+   */
   readonly titleBadge?: ReactNode;
 }
 
+/**
+ * The Antigravity provider row: the Google sign-in, the managed CLI and the
+ * connection setting, as one line of state under the name with their actions
+ * on the trailing edge. The sign-in runs Antigravity's own sign-in through
+ * the host's sign-in surface; closing it re-checks the models.
+ */
 export function AntigravityConnectionRow({
   runtime,
   connected,
@@ -288,6 +349,8 @@ export function AntigravityConnectionRow({
     !runtime.installing &&
     (runtime.runtime?.phase === 'downloading' ||
       runtime.runtime?.phase === 'verifying');
+  // The install this row started, before an account is connected: one line
+  // of progress and Cancel, like every provider while it sets up.
   if (
     runtime.runtime?.supported === true &&
     !connected &&
@@ -320,6 +383,9 @@ export function AntigravityConnectionRow({
       </>
     );
   }
+  // Not connected and nothing running: the whole row connects, with the plus
+  // of a provider not set up yet, like every other provider (Daniil,
+  // 2026-11-26). A failed install or check takes the subtitle's place.
   if (
     runtime.runtime?.supported === true &&
     !connected &&
@@ -359,6 +425,8 @@ export function AntigravityConnectionRow({
                     }}
                   />
                 ) : (
+                  // The CLI's state, under the id every form of the row
+                  // gives it.
                   <span data-testid="antigravity-runtime">
                     {cliInstalled
                       ? 'Log in with your personal Google account'

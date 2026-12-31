@@ -31,6 +31,7 @@ function EditableInstructions(): JSX.Element {
   );
 }
 
+/** Reference hover cards, ready lines and the instructions editor. */
 export function ReferenceAndInstructionsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

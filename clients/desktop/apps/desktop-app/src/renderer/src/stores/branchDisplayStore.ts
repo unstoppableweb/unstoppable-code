@@ -31,7 +31,9 @@ export const useBranchDisplayStore = create<BranchDisplayState>((set, get) => ({
         mappings: merged,
         mappingsVersion: s.mappingsVersion + 1,
       }));
-    } catch {}
+    } catch {
+      // Preferences unavailable — keep defaults
+    }
   },
 
   setMappings: (mappings: BranchDisplayMapping[]): void => {

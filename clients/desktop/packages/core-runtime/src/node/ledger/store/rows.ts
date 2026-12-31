@@ -31,6 +31,7 @@ export function rowNullableText(
   return value;
 }
 
+/** Metadata belongs to the mutation of the selected revision, not its entry. */
 export function rowLeftOpen(row: LedgerSqlRow): LedgerLeftOpen | undefined {
   const reason = rowNullableText(row, 'left_open_reason');
   if (reason === null) return undefined;
@@ -52,6 +53,7 @@ export function rowInteger(row: LedgerSqlRow, column: string): number {
   throw malformedRow();
 }
 
+/** Parses stored JSON text; a parse failure is a storage fault. */
 export function parseStoredJson(textValue: string): unknown {
   try {
     const parsed: unknown = JSON.parse(textValue);
