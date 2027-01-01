@@ -551,17 +551,28 @@ void main() {
         ),
       );
       expect(find.byKey(const ValueKey('preview-off')), findsOneWidget);
-      expect(
-        find.textContaining("Studio Mac isn't sharing its local web servers"),
-        findsOneWidget,
-      );
       expect(find.textContaining(previewConsentLabel), findsOneWidget);
       expect(
-        find.textContaining("the app on Studio Mac can't share previews yet"),
+        find.textContaining('this computer may need an update'),
         findsOneWidget,
       );
       expect(find.byKey(const ValueKey('preview-page')), findsNothing);
       expect(tester.takeException(), isNull);
+
+      final unavailable = ScriptedComputerPreview(
+        SharedProxiedPageStorage(ScriptedWebData(), MemoryRouteMarker()),
+        ScriptedPreview(PreviewStatus.off, null),
+        failure: const CoreFailure(
+          kind: FailureKind.refused,
+          code: 'capability_unavailable',
+        ),
+      );
+      await show(unavailable);
+      expect(find.byKey(const ValueKey('preview-unavailable')), findsOneWidget);
+      expect(find.textContaining(previewConsentLabel), findsNothing);
+      await tester.tap(find.text('Try again'));
+      await tester.pumpAndSettle();
+      expect(unavailable.opens, 2);
 
       final none = ScriptedComputerPreview(
         SharedProxiedPageStorage(ScriptedWebData(), MemoryRouteMarker()),
@@ -580,7 +591,10 @@ void main() {
       );
       await tester.tap(find.byKey(const ValueKey('preview-open-port')));
       await tester.pump();
-      expect(find.textContaining('Enter a port, such as 3000'), findsOneWidget);
+      expect(
+        find.textContaining('Enter a port or localhost address'),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
 
       tester.view.physicalSize = const Size(390 * 3, 360 * 3);
@@ -651,12 +665,14 @@ final class ScriptedComputerPreview implements ComputerPreview {
         lines: ['  - Local:   http://localhost:5173'],
       ),
     ],
+    this.failure,
   });
 
   @override
   final ProxiedPageStorage pages;
   final ScriptedPreview view;
   final List<PreviewScriptView> scripts;
+  final CoreFailure? failure;
   final asked = <(String, String)>[];
   int opens = 0;
   bool get opened => opens > 0;
@@ -664,6 +680,7 @@ final class ScriptedComputerPreview implements ComputerPreview {
   @override
   Future<PreviewHandle> open() async {
     opens++;
+    if (failure case final failure?) throw failure;
     return view;
   }
 

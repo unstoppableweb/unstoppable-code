@@ -8,6 +8,7 @@ import 'package:mobile/ui/core/format.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/workspaces/project_tint.dart';
 import 'package:mobile/ui/core/orchestrator_glyph.dart';
+import 'package:mobile/ui/core/orchestrator_name.dart';
 import 'home_recent_chat_row.dart';
 import 'home_recent_chats.dart';
 
@@ -39,10 +40,11 @@ class HomeRecentCardRow extends StatelessWidget {
     height: 20 / 15,
   );
 
-  static String _kindLabel(RecentChatKind? kind) => switch (kind) {
+  static String _kindLabel(HomeRecentChat entry) => switch (entry.kind) {
     RecentChatKind.worktree => 'Worktree chat',
     RecentChatKind.cowork => 'Cowork chat',
-    RecentChatKind.orchestrator => 'Orchestrator chat',
+    RecentChatKind.orchestrator =>
+      '${orchestratorDisplayName(entry.locationLabel)} chat',
     null => 'Chat',
   };
 
@@ -69,7 +71,7 @@ class HomeRecentCardRow extends StatelessWidget {
             spacing: 12,
             children: [
               Semantics(
-                label: '${_kindLabel(entry.kind)} on ${entry.computerName}',
+                label: '${_kindLabel(entry)} on ${entry.computerName}',
                 child: CanopySkeletonBlock(
                   radius: tileSize * 0.31,
                   child: _KindTile(entry: entry),

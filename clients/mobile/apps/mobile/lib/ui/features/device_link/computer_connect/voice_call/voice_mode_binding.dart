@@ -258,6 +258,11 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
       }
       _viewShown = expanded;
       final projectId = widget.chat?.projectId;
+      final agentName = voiceAgentName(
+        widget.bot,
+        projectId,
+        orchestratorName: widget.connection.orchestratorName,
+      );
       final issue = state.issue;
       return widget.builder(context, (
         button: active
@@ -273,7 +278,7 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
                   projectId: projectId,
                   size: 24,
                 ),
-                agentName: voiceAgentName(widget.bot, projectId),
+                agentName: agentName,
                 onExpand: _expand,
               )
             : null,
@@ -286,7 +291,7 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
                 child: VoiceModeView(
                   controller: controller,
                   title: widget.title ?? widget.chat?.title ?? '',
-                  agentName: voiceAgentName(widget.bot, projectId),
+                  agentName: agentName,
                   identity: VoiceModeIdentity(
                     bot: widget.bot,
                     projectId: projectId,

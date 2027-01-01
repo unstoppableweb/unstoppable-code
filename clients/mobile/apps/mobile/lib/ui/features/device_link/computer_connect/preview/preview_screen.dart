@@ -18,9 +18,7 @@ import 'preview_model.dart';
 import 'preview_ports.dart';
 import 'preview_servers.dart';
 
-const previewConsentLabel =
-    "Let paired computers and phones open this computer's local web servers "
-    '(localhost)';
+const previewConsentLabel = 'Preview local websites';
 
 class ComputerPreviewScreen extends StatefulWidget {
   const ComputerPreviewScreen({
@@ -146,7 +144,6 @@ class _ComputerPreviewScreenState extends State<ComputerPreviewScreen> {
   );
 
   String get _computer => widget.computerName ?? 'your computer';
-  String get _computerCapital => widget.computerName ?? 'Your computer';
 
   Widget _body(BuildContext context) {
     final padding = CanopyScaffold.contentPaddingOf(context);
@@ -169,8 +166,8 @@ class _ComputerPreviewScreenState extends State<ComputerPreviewScreen> {
           reloads: _model.reloads,
           mayNavigate: previewMayNavigate,
           failedText:
-              "This page didn't load. Check that the server is still "
-              'running on $_computer.',
+              "Couldn't load this page. Check that the server is running on "
+              '$_computer.',
         ),
       ),
       PreviewPhase.open => SingleChildScrollView(
@@ -181,11 +178,16 @@ class _ComputerPreviewScreenState extends State<ComputerPreviewScreen> {
         key: const ValueKey('preview-off'),
         padding: page,
         text:
-            "$_computerCapital isn't sharing its local web servers, so "
-            'nothing loads here. To preview them, open Remote access in its '
-            'settings and turn on “$previewConsentLabel”, then try again. '
-            "If that setting isn't there, the app on $_computer can't share "
-            'previews yet.',
+            "Previews are off on this computer. Turn on '$previewConsentLabel' "
+            "in Settings → Remote control. If it isn't there, this computer "
+            'may need an update.',
+        action: 'Try again',
+        onAction: () => unawaited(_model.start()),
+      ),
+      PreviewPhase.unavailable => _Explained(
+        key: const ValueKey('preview-unavailable'),
+        padding: page,
+        text: "This computer can't share previews yet.",
         action: 'Try again',
         onAction: () => unawaited(_model.start()),
       ),
@@ -193,15 +195,13 @@ class _ComputerPreviewScreenState extends State<ComputerPreviewScreen> {
         key: const ValueKey('preview-unsupported'),
         padding: page,
         text:
-            "This phone can't show previews. It needs iOS 17 or later, or an "
-            'Android WebView that supports proxy settings.',
+            "This phone can't show previews. Update to iOS 17 or later, or "
+            'update Android System WebView.',
       ),
       PreviewPhase.failed => _Explained(
         key: const ValueKey('preview-failed'),
         padding: page,
-        text:
-            "The preview didn't open. Check that $_computer is "
-            'online, then try again.',
+        text: "Couldn't open the preview. Check that $_computer is online.",
         action: 'Try again',
         onAction: () => unawaited(_model.start()),
       ),
@@ -209,8 +209,8 @@ class _ComputerPreviewScreenState extends State<ComputerPreviewScreen> {
         key: const ValueKey('preview-ended'),
         padding: page,
         text:
-            'The preview ended: the connection to $_computer '
-            'closed, or it stopped sharing its local web servers.',
+            'The preview ended. The connection dropped, or previews were '
+            'turned off.',
         action: 'Open again',
         onAction: () => unawaited(_model.start()),
       ),
@@ -256,7 +256,7 @@ class _ServerChooserState extends State<_ServerChooser> {
       widget.onChosen?.call();
     } else {
       setState(
-        () => _error = 'Enter a port, such as 3000, or a localhost address.',
+        () => _error = 'Enter a port or localhost address, such as 3000.',
       );
     }
   }
@@ -282,9 +282,8 @@ class _ServerChooserState extends State<_ServerChooser> {
               model.loadingServers
                   ? 'Looking for dev servers…'
                   : model.serversFailed
-                  ? "The worktree's scripts couldn't be read."
-                  : "None of this worktree's running scripts printed a "
-                        'dev server address. Start one on your computer, or '
+                  ? "Couldn't read this worktree's scripts."
+                  : 'No dev servers found. Start one on your computer, or '
                         'enter its port.',
               key: const ValueKey('preview-no-servers'),
               style: muted,
@@ -340,6 +339,7 @@ class _ServerChooserState extends State<_ServerChooser> {
             controller: _port,
             labelText: 'Port',
             hintText: '3000',
+            helperText: 'Enter a port from your computer, such as 3000.',
             errorText: _error,
             keyboardType: TextInputType.url,
             textInputAction: TextInputAction.go,
@@ -352,8 +352,6 @@ class _ServerChooserState extends State<_ServerChooser> {
             semanticsLabel: 'Open this port',
             onPressed: _enter,
           ),
-          const SizedBox(height: AppDimens.padding8),
-          Text("Previews open your computer's localhost only.", style: muted),
         ],
       ),
     );

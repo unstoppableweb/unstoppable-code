@@ -1280,7 +1280,6 @@ enum StepCategoryView {
   scriptOutput,
   watcher,
   canopy,
-  graph,
   appAdvisor,
   pipelineEditor,
   computerUse,

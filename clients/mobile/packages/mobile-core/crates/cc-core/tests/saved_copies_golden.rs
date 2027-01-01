@@ -979,6 +979,38 @@ fn a_message_the_computer_did_not_send_goes_again_as_a_new_one() {
 }
 
 #[test]
+fn a_message_refused_over_a_saved_secret_keeps_its_text() {
+    let dir = TempDir::new();
+    let desks = [Desk::new(7, "Studio")];
+    let desk = &desks[0];
+    let phone = Phone::open(&dir.0, &desks, true);
+    phone.sign_in();
+    phone.await_connected();
+    let chats = phone.open_chat(desk);
+    let text = "Deploy with the saved key";
+    phone.settle(
+        &chats,
+        ChatIntent::SetDraft {
+            chat: chat_ref(desk),
+            text: text.into(),
+            seq: 1,
+        },
+    );
+    let reason = "Couldn't send your message. This chat can't run in the background service yet.";
+    desk.answers_next(refusal("external.service_unavailable", reason));
+    let (settled, frame) = phone.send(&chats, text, false);
+    assert_ne!(settled.outcome, ACCEPTED);
+    assert!(frame.error.is_some_and(|shown| shown.contains(reason)));
+    let key = format!("{PROJECT}/{WORKTREE}/{CHAT}");
+    assert!(
+        frame.drafts.iter().any(|d| d.key == key && d.text == text),
+        "the draft is kept"
+    );
+    phone.settle(&chats, ChatIntent::Close);
+    phone.close();
+}
+
+#[test]
 fn a_message_that_may_have_been_sent_keeps_its_id() {
     let dir = TempDir::new();
     let desks = [Desk::new(7, "Studio")];

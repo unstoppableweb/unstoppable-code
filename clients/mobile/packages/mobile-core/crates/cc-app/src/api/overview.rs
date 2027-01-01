@@ -117,7 +117,6 @@ pub struct WorktreeView {
     pub pipeline_status: Option<String>,
     pub instance: u64,
     pub chats: WorktreeChatsView,
-    pub code_graph_building: bool,
     pub row: WorktreeRowView,
 }
 

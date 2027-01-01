@@ -20178,12 +20178,11 @@ impl SseDecode for crate::api::chats::StepCategoryView {
             19 => crate::api::chats::StepCategoryView::ScriptOutput,
             20 => crate::api::chats::StepCategoryView::Watcher,
             21 => crate::api::chats::StepCategoryView::Canopy,
-            22 => crate::api::chats::StepCategoryView::Graph,
-            23 => crate::api::chats::StepCategoryView::AppAdvisor,
-            24 => crate::api::chats::StepCategoryView::PipelineEditor,
-            25 => crate::api::chats::StepCategoryView::ComputerUse,
-            26 => crate::api::chats::StepCategoryView::Mcp,
-            27 => crate::api::chats::StepCategoryView::Other,
+            22 => crate::api::chats::StepCategoryView::AppAdvisor,
+            23 => crate::api::chats::StepCategoryView::PipelineEditor,
+            24 => crate::api::chats::StepCategoryView::ComputerUse,
+            25 => crate::api::chats::StepCategoryView::Mcp,
+            26 => crate::api::chats::StepCategoryView::Other,
             _ => unreachable!("Invalid variant for StepCategoryView: {}", inner),
         };
     }
@@ -21248,7 +21247,6 @@ impl SseDecode for crate::api::overview::WorktreeView {
         let mut var_pipelineStatus = <Option<String>>::sse_decode(deserializer);
         let mut var_instance = <u64>::sse_decode(deserializer);
         let mut var_chats = <crate::api::overview::WorktreeChatsView>::sse_decode(deserializer);
-        let mut var_codeGraphBuilding = <bool>::sse_decode(deserializer);
         let mut var_row = <crate::api::overview::WorktreeRowView>::sse_decode(deserializer);
         return crate::api::overview::WorktreeView {
             key: var_key,
@@ -21262,7 +21260,6 @@ impl SseDecode for crate::api::overview::WorktreeView {
             pipeline_status: var_pipelineStatus,
             instance: var_instance,
             chats: var_chats,
-            code_graph_building: var_codeGraphBuilding,
             row: var_row,
         };
     }
@@ -29773,12 +29770,11 @@ impl flutter_rust_bridge::IntoDart for crate::api::chats::StepCategoryView {
             Self::ScriptOutput => 19.into_dart(),
             Self::Watcher => 20.into_dart(),
             Self::Canopy => 21.into_dart(),
-            Self::Graph => 22.into_dart(),
-            Self::AppAdvisor => 23.into_dart(),
-            Self::PipelineEditor => 24.into_dart(),
-            Self::ComputerUse => 25.into_dart(),
-            Self::Mcp => 26.into_dart(),
-            Self::Other => 27.into_dart(),
+            Self::AppAdvisor => 22.into_dart(),
+            Self::PipelineEditor => 23.into_dart(),
+            Self::ComputerUse => 24.into_dart(),
+            Self::Mcp => 25.into_dart(),
+            Self::Other => 26.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -31141,7 +31137,6 @@ impl flutter_rust_bridge::IntoDart for crate::api::overview::WorktreeView {
             self.pipeline_status.into_into_dart().into_dart(),
             self.instance.into_into_dart().into_dart(),
             self.chats.into_into_dart().into_dart(),
-            self.code_graph_building.into_into_dart().into_dart(),
             self.row.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -38553,12 +38548,11 @@ impl SseEncode for crate::api::chats::StepCategoryView {
                 crate::api::chats::StepCategoryView::ScriptOutput => 19,
                 crate::api::chats::StepCategoryView::Watcher => 20,
                 crate::api::chats::StepCategoryView::Canopy => 21,
-                crate::api::chats::StepCategoryView::Graph => 22,
-                crate::api::chats::StepCategoryView::AppAdvisor => 23,
-                crate::api::chats::StepCategoryView::PipelineEditor => 24,
-                crate::api::chats::StepCategoryView::ComputerUse => 25,
-                crate::api::chats::StepCategoryView::Mcp => 26,
-                crate::api::chats::StepCategoryView::Other => 27,
+                crate::api::chats::StepCategoryView::AppAdvisor => 22,
+                crate::api::chats::StepCategoryView::PipelineEditor => 23,
+                crate::api::chats::StepCategoryView::ComputerUse => 24,
+                crate::api::chats::StepCategoryView::Mcp => 25,
+                crate::api::chats::StepCategoryView::Other => 26,
                 _ => {
                     unimplemented!("");
                 }
@@ -39426,7 +39420,6 @@ impl SseEncode for crate::api::overview::WorktreeView {
         <Option<String>>::sse_encode(self.pipeline_status, serializer);
         <u64>::sse_encode(self.instance, serializer);
         <crate::api::overview::WorktreeChatsView>::sse_encode(self.chats, serializer);
-        <bool>::sse_encode(self.code_graph_building, serializer);
         <crate::api::overview::WorktreeRowView>::sse_encode(self.row, serializer);
     }
 }

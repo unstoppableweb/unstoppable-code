@@ -18,7 +18,6 @@ class WorktreeRow extends StatelessWidget {
     required this.worktree,
     this.onTap,
     this.needsAnswer = false,
-    this.codeGraphBuilding = false,
     this.chatTitle,
   });
 
@@ -27,7 +26,6 @@ class WorktreeRow extends StatelessWidget {
   final String? chatTitle;
   final bool needsAnswer;
 
-  final bool codeGraphBuilding;
   final VoidCallback? onTap;
 
   @override
@@ -42,11 +40,7 @@ class WorktreeRow extends StatelessWidget {
       color: theme.colorScheme.onSurfaceVariant,
     );
     final leading = _leadingSignal(worktree, colors, needsAnswer: needsAnswer);
-    final fallbacks = _fallbackSignals(
-      worktree,
-      colors,
-      codeGraphBuilding: codeGraphBuilding,
-    );
+    final fallbacks = _fallbackSignals(worktree, colors);
     final promoted = leading == null ? fallbacks.firstOrNull : null;
     final badges = promoted == null ? fallbacks : fallbacks.skip(1).toList();
     final doneGlyph = done && leading == null && promoted == null
@@ -264,9 +258,8 @@ _RowSignal? _leadingSignal(
 
 List<_RowSignal> _fallbackSignals(
   RemoteWorktree worktree,
-  StatusColors colors, {
-  required bool codeGraphBuilding,
-}) => [
+  StatusColors colors,
+) => [
   if (worktree.scriptStatus == 'running')
     _RowSignal(
       'Scripts running',
@@ -292,12 +285,6 @@ List<_RowSignal> _fallbackSignals(
         'unseen-failure' => colors.failed,
         _ => colors.unread,
       },
-    ),
-  if (codeGraphBuilding)
-    _RowSignal(
-      'Building code graph',
-      glyph: CanopyGlyph.agents,
-      tint: colors.neutral,
     ),
 ];
 

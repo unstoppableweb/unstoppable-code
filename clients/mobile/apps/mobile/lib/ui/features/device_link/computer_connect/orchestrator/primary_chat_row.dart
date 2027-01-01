@@ -106,7 +106,7 @@ class OrchestratorTasksLabel extends StatelessWidget {
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
     child: Text(
-      'Tasks',
+      'Other chats',
       style: Theme.of(context).textTheme.labelMedium?.copyWith(
         color: AppColors.of(context).foregroundSecondary,
         fontWeight: AppTypography.emphasisWeight,

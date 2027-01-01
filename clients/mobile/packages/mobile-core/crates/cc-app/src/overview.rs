@@ -57,14 +57,13 @@ const DEBOUNCED: [&str; 13] = [
     "pipelines:execution-event",
     "pipelines:queue-event",
 ];
-const CODE_GRAPH: &str = "code-graph:build-status-changed";
 const OWNERSHIP: &str = "org-projects:ownership-changed";
 const DEBOUNCE: Duration = Duration::from_secs(2);
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 const BATCH: usize = 3;
 const COWORK_RECHECK: Duration = Duration::from_secs(10 * 60);
 
-const OBSERVED: [&str; 15] = [
+const OBSERVED: [&str; 14] = [
     DEBOUNCED[0],
     DEBOUNCED[1],
     DEBOUNCED[2],
@@ -78,7 +77,6 @@ const OBSERVED: [&str; 15] = [
     DEBOUNCED[10],
     DEBOUNCED[11],
     DEBOUNCED[12],
-    CODE_GRAPH,
     OWNERSHIP,
 ];
 
@@ -620,7 +618,6 @@ struct Actor {
     code_project_ids: Vec<String>,
     skipped: Vec<SkippedRow>,
     cached: HashMap<String, WorktreeChats>,
-    code_graph: Vec<String>,
     worktree_flows: HashMap<u64, WorktreesFlow>,
     cowork_generation: u64,
     targets: Vec<(String, ChatRef)>,
@@ -685,7 +682,6 @@ impl Actor {
             code_project_ids: Vec::new(),
             skipped: Vec::new(),
             cached: HashMap::new(),
-            code_graph: Vec::new(),
             worktree_flows: HashMap::new(),
             cowork_generation: 0,
             targets: Vec::new(),
@@ -1132,14 +1128,12 @@ impl Actor {
 
     fn pause_all(&mut self) {
         self.worktrees_generation += 1;
-        self.code_graph.clear();
         self.cowork_generation += 1;
         self.entries_generation += 1;
         self.pause_recents();
     }
 
     fn invalidate_all(&mut self) {
-        self.code_graph.clear();
         self.invalidate_inventory();
         self.invalidate_cowork();
         self.pause_recents();
@@ -1234,17 +1228,6 @@ impl Actor {
         let Some(push) = desktop::push(message) else {
             return;
         };
-        if push.channel == CODE_GRAPH
-            && let Some((key, building)) = desktop::code_graph_status(&push)
-        {
-            if building {
-                if !self.code_graph.contains(&key) {
-                    self.code_graph.push(key);
-                }
-            } else {
-                self.code_graph.retain(|k| k != &key);
-            }
-        }
         if push.channel == OWNERSHIP {
             return self.ownership_changed(done);
         }
@@ -2093,7 +2076,6 @@ impl Actor {
         for workspace in recents.iter().flat_map(|r| &r.workspaces) {
             add(&workspace.owner);
         }
-        let building: HashSet<&str> = self.code_graph.iter().map(String::as_str).collect();
         let orchestrator =
             domain::orchestrator_recents(&self.catalog, crate::orchestrator::PROJECT);
         let shown = self.error.as_ref().filter(|_| !self.session_ended);
@@ -2126,12 +2108,11 @@ impl Actor {
             worktrees: worktrees
                 .iter()
                 .map(|w| {
-                    let key = w.key();
                     let sequence = self
                         .worktree_reads
-                        .get(&(key.clone(), w.instance))
+                        .get(&(w.key(), w.instance))
                         .map_or(0, |reads| reads.last_success);
-                    worktree_view(w, building.contains(key.as_str()), sequence)
+                    worktree_view(w, sequence)
                 })
                 .collect(),
             code_project_ids: code_project_ids.clone(),
@@ -2280,7 +2261,7 @@ pub(crate) fn chats_view(c: &WorktreeChats, sequence: u64) -> WorktreeChatsView 
     }
 }
 
-fn worktree_view(w: &Worktree, building: bool, sequence: u64) -> WorktreeView {
+fn worktree_view(w: &Worktree, sequence: u64) -> WorktreeView {
     let row = domain::worktree_row(w);
     WorktreeView {
         key: w.key(),
@@ -2294,7 +2275,6 @@ fn worktree_view(w: &Worktree, building: bool, sequence: u64) -> WorktreeView {
         pipeline_status: w.pipeline_status.clone(),
         instance: w.instance,
         chats: chats_view(&w.chats, sequence),
-        code_graph_building: building,
         row: WorktreeRowView {
             local_id: row.local_id,
             workspace_local_id: row.workspace_local_id,

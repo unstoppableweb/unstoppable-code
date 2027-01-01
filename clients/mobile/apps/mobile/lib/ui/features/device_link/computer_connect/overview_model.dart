@@ -23,7 +23,6 @@ abstract interface class ComputerOverviewModel implements Listenable {
   List<DeviceProject> get projects;
   List<DeviceWorktree> get worktrees;
   Set<String> get codeProjectIds;
-  bool codeGraphBuilding(DeviceWorktree worktree);
 
   RemoteWorktree row(DeviceWorktree worktree);
   DeviceOverviewScope scope(WorkspaceContext context);

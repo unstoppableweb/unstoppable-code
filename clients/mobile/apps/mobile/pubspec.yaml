@@ -128,6 +128,7 @@ flutter:
   uses-material-design: true
 
   assets:
+    - assets/bitmap-avatars.json
     - assets/splash/splash_logo.png
     - assets/splash/splash_mark.png
     - assets/logos/google.svg

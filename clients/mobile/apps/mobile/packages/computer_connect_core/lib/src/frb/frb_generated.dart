@@ -16508,8 +16508,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   WorktreeView dco_decode_worktree_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 13)
-      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    if (arr.length != 12)
+      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
     return WorktreeView(
       key: dco_decode_String(arr[0]),
       projectId: dco_decode_String(arr[1]),
@@ -16522,8 +16522,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       pipelineStatus: dco_decode_opt_String(arr[8]),
       instance: dco_decode_CastedPrimitive_u_64(arr[9]),
       chats: dco_decode_worktree_chats_view(arr[10]),
-      codeGraphBuilding: dco_decode_bool(arr[11]),
-      row: dco_decode_worktree_row_view(arr[12]),
+      row: dco_decode_worktree_row_view(arr[11]),
     );
   }
 
@@ -27085,7 +27084,6 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var var_pipelineStatus = sse_decode_opt_String(deserializer);
     var var_instance = sse_decode_CastedPrimitive_u_64(deserializer);
     var var_chats = sse_decode_worktree_chats_view(deserializer);
-    var var_codeGraphBuilding = sse_decode_bool(deserializer);
     var var_row = sse_decode_worktree_row_view(deserializer);
     return WorktreeView(
       key: var_key,
@@ -27099,7 +27097,6 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       pipelineStatus: var_pipelineStatus,
       instance: var_instance,
       chats: var_chats,
-      codeGraphBuilding: var_codeGraphBuilding,
       row: var_row,
     );
   }
@@ -36627,7 +36624,6 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_opt_String(self.pipelineStatus, serializer);
     sse_encode_CastedPrimitive_u_64(self.instance, serializer);
     sse_encode_worktree_chats_view(self.chats, serializer);
-    sse_encode_bool(self.codeGraphBuilding, serializer);
     sse_encode_worktree_row_view(self.row, serializer);
   }
 

@@ -769,9 +769,7 @@ fn failure_message(failure: &Failure, port: Option<u16>, reach: Reach) -> String
             Failure::Open("limit") => {
                 "Your computer is limiting traffic right now. Try again in a moment.".into()
             }
-            Failure::Open(_) => {
-                "Your computer isn't sharing its local web servers right now.".into()
-            }
+            Failure::Open(_) => "Your computer isn't sharing previews right now.".into(),
             Failure::Unreachable => "This address didn't answer.".into(),
         };
     }

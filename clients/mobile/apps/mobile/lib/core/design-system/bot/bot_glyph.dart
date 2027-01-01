@@ -132,17 +132,17 @@ _Rgb _mix(_Rgb a, _Rgb b, double amount) => (
   _jsRound(a.$3 + (b.$3 - a.$3) * amount),
 );
 
-double _luminance(_Rgb color) {
-  double linear(int value) {
-    final c = value / 255;
-    return c <= 0.04045
-        ? c / 12.92
-        : math.pow((c + 0.055) / 1.055, 2.4).toDouble();
-  }
+double _linear(int value) {
+  final c = value / 255;
+  return c <= 0.04045
+      ? c / 12.92
+      : math.pow((c + 0.055) / 1.055, 2.4).toDouble();
+}
 
-  return 0.2126 * linear(color.$1) +
-      0.7152 * linear(color.$2) +
-      0.0722 * linear(color.$3);
+double _luminance(_Rgb color) {
+  return 0.2126 * _linear(color.$1) +
+      0.7152 * _linear(color.$2) +
+      0.0722 * _linear(color.$3);
 }
 
 double _contrast(_Rgb a, _Rgb b) {
@@ -193,8 +193,70 @@ BotColors deriveBotColors(BotColorView color, BotColorTheme theme) {
   );
 }
 
-Color _colorOfHex(String hex) =>
-    Color(int.parse('ff${hex.substring(1)}', radix: 16));
+Color _avatarBackground(BotColorView color, BotColorTheme theme) =>
+    switch (color) {
+      BotColorView_Custom(:final hex) => _customSwatch(hex, theme.neutral),
+      BotColorView_Theme(:final key) => _avatarSwatch(
+        theme.palette[key] ?? theme.neutral,
+      ),
+    };
+
+Color _customSwatch(String value, Color neutral) {
+  final normalized = normalizeBotHex(value);
+  if (normalized == null) return _avatarSwatch(neutral);
+  final source = _rgbOfHex(normalized);
+  var adjusted = source;
+  for (var step = 1; _contrast(_white, adjusted) < 3; step++) {
+    adjusted = _mix(source, _black, step / 100);
+  }
+  return Color.fromARGB(255, adjusted.$1, adjusted.$2, adjusted.$3);
+}
+
+Color _avatarSwatch(Color source) {
+  final (red, green, blue) = _rgbOf(source);
+  final r = _linear(red);
+  final g = _linear(green);
+  final b = _linear(blue);
+  double root(double x) => math.pow(x, 1 / 3).toDouble();
+  final l = root(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  final m = root(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  final s = root(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  final a = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
+  final bAxis = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+  final chroma = math.sqrt(a * a + bAxis * bAxis);
+  final hue = math.atan2(bAxis, a);
+  final lightness = chroma < 0.04 ? 0.62 : 0.64 + 0.02 * math.cos(hue);
+  final c = chroma < 0.04 ? 0.0 : 0.18;
+  final x = c * math.cos(hue);
+  final y = c * math.sin(hue);
+  double cube(double v) => v * v * v;
+  final ll = cube(lightness + 0.3963377774 * x + 0.2158037573 * y);
+  final mm = cube(lightness - 0.1055613458 * x - 0.0638541728 * y);
+  final ss = cube(lightness - 0.0894841775 * x - 1.291485548 * y);
+  int srgb(double v) {
+    final value = v <= 0.0031308
+        ? 12.92 * v
+        : 1.055 * math.pow(v, 1 / 2.4) - 0.055;
+    return (value.clamp(0, 1) * 255).round();
+  }
+
+  return Color.fromARGB(
+    255,
+    srgb(4.0767416621 * ll - 3.3077115913 * mm + 0.2309699292 * ss),
+    srgb(-1.2684380046 * ll + 2.6097574011 * mm - 0.3413193965 * ss),
+    srgb(-0.0041960863 * ll - 0.7034186147 * mm + 1.707614701 * ss),
+  );
+}
+
+Future<Map<String, Uint8List>> _decodePortraits(String json) async {
+  final entries = jsonDecode(json);
+  if (entries is! List) throw const FormatException('Invalid Bot portraits');
+  return {
+    for (final entry in entries)
+      if (entry case {'id': final String id, 'data': final String data})
+        id: base64Decode(data),
+  };
+}
 
 class BotGlyph extends StatefulWidget {
   const BotGlyph({super.key, required this.value, this.size = 32});
@@ -252,14 +314,38 @@ class _BotGlyphState extends State<BotGlyph> {
       case BotGlyphView_Default():
         return fallback;
       case BotGlyphView_Icon(:final name, :final color):
-        final derived = deriveBotColors(color, BotColorTheme.of(colors));
+        final background = _avatarBackground(color, BotColorTheme.of(colors));
+        if (name.startsWith('avatar-')) {
+          return FutureBuilder(
+            future: DefaultAssetBundle.of(context).loadStructuredData(
+              'assets/bitmap-avatars.json',
+              _decodePortraits,
+            ),
+            builder: (context, snapshot) {
+              final bytes = snapshot.data?[name];
+              if (bytes == null) return fallback;
+              return disc(
+                background: background,
+                child: ClipOval(
+                  child: Image.memory(
+                    bytes,
+                    width: size,
+                    height: size,
+                    filterQuality: FilterQuality.none,
+                    errorBuilder: (_, _, _) => fallback,
+                  ),
+                ),
+              );
+            },
+          );
+        }
         return disc(
-          background: _colorOfHex(derived.tile),
-          child: glyph(botIconGlyph(name), _colorOfHex(derived.ink)),
+          background: background,
+          child: glyph(botIconGlyph(name), colors['fg-emphasis']),
         );
-      case BotGlyphView_Emoji(:final emoji):
+      case BotGlyphView_Emoji(:final emoji, :final color):
         return disc(
-          background: colors['bg-muted'],
+          background: _avatarBackground(color, BotColorTheme.of(colors)),
           child: Text(
             emoji,
             maxLines: 1,

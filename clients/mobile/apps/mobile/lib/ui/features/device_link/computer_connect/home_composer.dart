@@ -53,9 +53,10 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
   TextEditingController get _draft =>
       _launcher.draftFor(widget.workspaceContext);
 
-  static const _orchestratorUnavailable =
-      "Orchestrator isn't available on this computer right now. Try again.";
-  static const _openFailed = "Couldn't open an Orchestrator chat. Try again.";
+  String get _orchestratorUnavailable =>
+      "$_orchestratorName isn't available on this computer right now. Try again.";
+  String get _openFailed =>
+      "Couldn't open a chat with $_orchestratorName. Try again.";
 
   void _handedOff(TextEditingController draft) {
     draft.clear();
@@ -108,7 +109,9 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
         onOpened: _voiceOpened,
       );
       if (!opened) {
-        _fail("Couldn't open an Orchestrator chat for voice mode. Try again.");
+        _fail(
+          "Couldn't open a chat with $_orchestratorName for voice mode. Try again.",
+        );
       }
     } catch (error) {
       debugPrint('Home could not open an Orchestrator chat: $error');

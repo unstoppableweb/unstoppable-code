@@ -21,7 +21,6 @@ enum TurnStepCategory {
   scriptOutput('script output'),
   watcher('watcher'),
   canopy('app'),
-  graph('code graph'),
   appAdvisor('orchestrator'),
   pipelineEditor('pipeline'),
   computerUse('computer use'),

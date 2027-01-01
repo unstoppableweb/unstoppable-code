@@ -144,9 +144,6 @@ class _DeviceWorktreeArchiveRowState extends State<DeviceWorktreeArchiveRow> {
             WorktreeRow(
               worktree: controller.overview.row(worktree),
               needsAnswer: worktree.pendingQuestion,
-              codeGraphBuilding: controller.overview.codeGraphBuilding(
-                worktree,
-              ),
               onTap: pending ? null : widget.onTap,
               chatTitle: widget.chatTitle,
             ),

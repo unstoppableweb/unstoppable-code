@@ -38,7 +38,6 @@ final class RustComputerOverview extends ChangeNotifier
   var _worktrees = const <DeviceWorktree>[];
   var _codeProjectIds = const <String>{};
   var _rows = const <String, RemoteWorktree>{};
-  var _building = const <String>{};
   var _scopes = const <String?, ContextScopeView>{};
   var _recents = const <String?, List<DeviceRecentChat>>{};
   var _coworkEntries = const <DeviceCoworkEntry>[];
@@ -57,10 +56,6 @@ final class RustComputerOverview extends ChangeNotifier
     ];
     _codeProjectIds = view.codeProjectIds.toSet();
     _rows = {for (final w in view.worktrees) w.key: _row(w.row)};
-    _building = {
-      for (final w in view.worktrees)
-        if (w.codeGraphBuilding) w.key,
-    };
     _scopes = {for (final s in view.scopes) s.owner.organizationId: s};
     _recents = {
       for (final r in view.recents)
@@ -247,9 +242,6 @@ final class RustComputerOverview extends ChangeNotifier
   List<DeviceWorktree> get worktrees => _worktrees;
   @override
   Set<String> get codeProjectIds => _codeProjectIds;
-  @override
-  bool codeGraphBuilding(DeviceWorktree worktree) =>
-      _building.contains(worktree.key);
   @override
   RemoteWorktree row(DeviceWorktree worktree) =>
       _rows[worktree.key] ??

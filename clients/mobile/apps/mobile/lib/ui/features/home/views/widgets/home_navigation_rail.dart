@@ -1,12 +1,16 @@
 import 'dart:math' as math;
 
+import 'package:computer_connect_core/computer_connect_core.dart'
+    show BotGlyphView;
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/core/design-system/overlay-action/canopy_overlay_action.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/features/home/home_tab.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
+import 'package:mobile/ui/core/orchestrator_glyph.dart';
 
 import 'home_navigation_drawer.dart';
 import 'home_waiting_count.dart';
@@ -34,6 +38,7 @@ class HomeNavigationRail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final orchestrator = HomeOrchestratorDestination.maybeOf(context);
     final destinations = [
       if (tabs.contains(HomeTab.chat)) HomeTab.chat,
       if (tabs.contains(HomeTab.advisor)) HomeTab.advisor,
@@ -47,6 +52,7 @@ class HomeNavigationRail extends StatelessWidget {
       VoidCallback? press, {
       bool selected = false,
       int count = 0,
+      BotGlyphView? avatar,
     }) => Semantics(
       selected: selected,
       child: DecoratedBox(
@@ -56,9 +62,13 @@ class HomeNavigationRail extends StatelessWidget {
         ),
         child: Stack(
           children: [
-            CanopyIconButton(
+            CanopyIconButton.custom(
               shape: CanopyIconButtonShape.circular,
-              glyph: glyph,
+              iconBuilder: (tint, size) => OrchestratorGlyph(
+                avatar: avatar,
+                size: size,
+                fallback: CanopyIcon(glyph: glyph, size: size, tint: tint),
+              ),
               tooltip: count == 0 ? label : '$label, $count waiting',
               onPressed: press,
               tint: selected ? colors.foreground : colors.foregroundSecondary,
@@ -138,16 +148,16 @@ class HomeNavigationRail extends StatelessWidget {
                                     ? 'Chats'
                                     : HomeNavigationDrawer.labelFor(
                                         tab,
-                                        orchestratorName:
-                                            HomeOrchestratorDestination.maybeOf(
-                                              context,
-                                            )?.name,
+                                        orchestratorName: orchestrator?.name,
                                       ),
                                 () => onSelected(tab),
                                 selected: selectedTab == tab,
                                 count: tab == HomeTab.decisions
                                     ? decisionsWaiting
                                     : 0,
+                                avatar: tab == HomeTab.advisor
+                                    ? orchestrator?.glyph
+                                    : null,
                               ),
                             ],
                           ],

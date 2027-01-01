@@ -6,7 +6,15 @@ import 'package:flutter/foundation.dart';
 import 'preview_ports.dart';
 import 'preview_servers.dart';
 
-enum PreviewPhase { opening, open, off, unsupported, failed, ended }
+enum PreviewPhase {
+  opening,
+  open,
+  off,
+  unavailable,
+  unsupported,
+  failed,
+  ended,
+}
 
 final class ComputerPreviewModel extends ChangeNotifier {
   ComputerPreviewModel({
@@ -88,7 +96,7 @@ final class ComputerPreviewModel extends ChangeNotifier {
       if (_disposed) return;
       _settle(
         error is CoreFailure && error.code == 'capability_unavailable'
-            ? PreviewPhase.off
+            ? PreviewPhase.unavailable
             : PreviewPhase.failed,
       );
     }

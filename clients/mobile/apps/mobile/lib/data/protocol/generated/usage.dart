@@ -357,30 +357,6 @@ class TelemetryUserLeaderboardRow {
       );
 }
 
-class TeamUsageResponseAutoRoutingSavings {
-  const TeamUsageResponseAutoRoutingSavings({this.actualWithAutoCostUsd, required this.autoTurnCount, this.benchmarkEstimatedExecutionCostUsd, required this.comparableTurnCount, this.netEstimatedSavingsUsd, this.previousNetEstimatedSavingsUsd, this.routingCostUsd, this.selectedExecutionCostUsd});
-
-  final num? actualWithAutoCostUsd;
-  final num autoTurnCount;
-  final num? benchmarkEstimatedExecutionCostUsd;
-  final num comparableTurnCount;
-  final num? netEstimatedSavingsUsd;
-  final num? previousNetEstimatedSavingsUsd;
-  final num? routingCostUsd;
-  final num? selectedExecutionCostUsd;
-
-  factory TeamUsageResponseAutoRoutingSavings.fromJson(Map<String, dynamic> json) => TeamUsageResponseAutoRoutingSavings(
-        actualWithAutoCostUsd: json['actualWithAutoCostUsd'] as num?,
-        autoTurnCount: (json['autoTurnCount'] as num?) ?? 0,
-        benchmarkEstimatedExecutionCostUsd: json['benchmarkEstimatedExecutionCostUsd'] as num?,
-        comparableTurnCount: (json['comparableTurnCount'] as num?) ?? 0,
-        netEstimatedSavingsUsd: json['netEstimatedSavingsUsd'] as num?,
-        previousNetEstimatedSavingsUsd: json['previousNetEstimatedSavingsUsd'] as num?,
-        routingCostUsd: json['routingCostUsd'] as num?,
-        selectedExecutionCostUsd: json['selectedExecutionCostUsd'] as num?,
-      );
-}
-
 class TeamUsageResponseBilledCost {
   const TeamUsageResponseBilledCost({required this.byBucket, required this.plans, this.previousTotalUsd, required this.savingsUsd, required this.totalUsd, required this.unpricedAccountCount});
 
@@ -416,9 +392,8 @@ class TeamUsageResponseRange {
 }
 
 class TeamUsageResponse {
-  const TeamUsageResponse({this.autoRoutingSavings, this.billedCost, required this.byUser, required this.costByModel, required this.costByProvider, required this.eventTypeStatusCounts, this.filterUserId, required this.headline, required this.impactByUser, required this.mostExpensiveRuns, required this.pipelines, required this.range, required this.scope, this.teamId, required this.tokensByModel, required this.tokensByProvider, required this.toolCategoryTotals});
+  const TeamUsageResponse({this.billedCost, required this.byUser, required this.costByModel, required this.costByProvider, required this.eventTypeStatusCounts, this.filterUserId, required this.headline, required this.impactByUser, required this.mostExpensiveRuns, required this.pipelines, required this.range, required this.scope, this.teamId, required this.tokensByModel, required this.tokensByProvider, required this.toolCategoryTotals});
 
-  final TeamUsageResponseAutoRoutingSavings? autoRoutingSavings;
   final TeamUsageResponseBilledCost? billedCost;
   final List<TelemetryUserLeaderboardRow> byUser;
   final List<TelemetryCostBucket> costByModel;
@@ -437,7 +412,6 @@ class TeamUsageResponse {
   final List<TelemetryToolCategoryTotal> toolCategoryTotals;
 
   factory TeamUsageResponse.fromJson(Map<String, dynamic> json) => TeamUsageResponse(
-        autoRoutingSavings: json['autoRoutingSavings'] == null ? null : TeamUsageResponseAutoRoutingSavings.fromJson(json['autoRoutingSavings'] as Map<String, dynamic>),
         billedCost: json['billedCost'] == null ? null : TeamUsageResponseBilledCost.fromJson(json['billedCost'] as Map<String, dynamic>),
         byUser: _parseList(json['byUser'], (e) => TelemetryUserLeaderboardRow.fromJson(e as Map<String, dynamic>)),
         costByModel: _parseList(json['costByModel'], (e) => TelemetryCostBucket.fromJson(e as Map<String, dynamic>)),

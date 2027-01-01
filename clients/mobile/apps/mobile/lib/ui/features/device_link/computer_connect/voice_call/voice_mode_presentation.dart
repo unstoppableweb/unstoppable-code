@@ -14,11 +14,15 @@ VoiceModeTalker voiceModeTalker(VoiceModeState state) => switch (state.phase) {
   _ => VoiceModeTalker.none,
 };
 
-String voiceAgentName(BotIdentityView? bot, String? projectId) {
+String voiceAgentName(
+  BotIdentityView? bot,
+  String? projectId, {
+  required String? orchestratorName,
+}) {
   final name = bot?.name.trim() ?? '';
   if (name.isNotEmpty) return name;
   if (projectId == voiceOrchestratorProjectId) {
-    return orchestratorDisplayName(null);
+    return orchestratorDisplayName(orchestratorName);
   }
   return 'Voice agent';
 }

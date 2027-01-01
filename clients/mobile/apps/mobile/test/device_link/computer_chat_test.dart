@@ -37,6 +37,7 @@ import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_state.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_view.dart';
 import 'package:mobile/ui/features/home/home_tab.dart';
+import 'package:mobile/ui/features/home/views/widgets/home_navigation_rail.dart';
 import 'package:mobile/ui/features/home/views/widgets/home_tab_stack.dart';
 import 'package:provider/provider.dart';
 
@@ -521,6 +522,28 @@ void main() {
       );
       expect(round, findsOneWidget);
       expect(tester.getSize(round), const Size.square(48));
+      for (final (glyph, drawn) in [
+        (const BotGlyphView.default_(), findsOneWidget),
+        (null, findsNothing),
+      ]) {
+        await pump(
+          HomeOrchestratorDestination(
+            builder: (_, _) => const SizedBox.shrink(),
+            name: 'Juniper',
+            glyph: glyph,
+            child: HomeNavigationRail(
+              tabs: const [HomeTab.advisor],
+              selectedTab: null,
+              onSelected: (_) {},
+              listVisible: true,
+              onToggleList: () {},
+              onSearch: () {},
+            ),
+          ),
+        );
+        expect(find.byTooltip('Juniper'), findsOneWidget);
+        expect(find.byType(BotGlyph), drawn, reason: '$glyph');
+      }
       expect(tester.takeException(), isNull);
     });
   });

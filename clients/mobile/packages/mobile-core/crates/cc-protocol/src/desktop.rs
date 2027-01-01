@@ -1045,18 +1045,6 @@ pub fn push(message: &Value) -> Option<Push> {
     })
 }
 
-pub fn code_graph_status(push: &Push) -> Option<(String, bool)> {
-    let event = map(push.args.first()?)?;
-    Some((
-        format!(
-            "{}/{}",
-            interpolated(get(event, "projectId")),
-            interpolated(get(event, "worktreeId"))
-        ),
-        get(event, "status").as_str() == Some("building"),
-    ))
-}
-
 pub fn chat_state_scope(push: &Push) -> Option<String> {
     let event = map(push.args.first()?)?;
     let relevant = get(event, "changes")

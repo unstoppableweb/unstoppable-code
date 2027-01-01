@@ -6,6 +6,6 @@
     "apps/mobile/lib/data/protocol/generated/feed.dart": "b2066ee88b343e3572b5519864bd34cff4836198b764878e580a3bd499a36fde",
     "apps/mobile/lib/data/protocol/generated/organization.dart": "aea72cc3b278874d63a1957afe7e91ff20bb593f52e512e1f8af9cce63d47888",
     "apps/mobile/lib/data/protocol/generated/provider_usage.dart": "e9aa3f4a608f990477353498a2c41129a5d97428acee9d92ad70f43ba9849e06",
-    "apps/mobile/lib/data/protocol/generated/usage.dart": "0c28b72f3febac6320683ca81b9a73d5e9c388b8ea55cd6f1062b1691d8729b5"
+    "apps/mobile/lib/data/protocol/generated/usage.dart": "80db12c9cec56167f254c105850ca53b146c6e8099e14cdc295bb0ed3468f9b5"
   }
 }

@@ -20,7 +20,6 @@ enum ChatGlyph {
   questionMark('assets/icons/chat/question-mark.svg'),
   terminalBordered('assets/icons/chat/terminal-bordered.svg'),
   watcher('assets/icons/chat/watcher.svg'),
-  graph('assets/icons/chat/graph.svg'),
   appAdvisor('assets/icons/chat/app-advisor.svg'),
   pipeline('assets/icons/chat/pipeline.svg'),
   mcp('assets/icons/chat/mcp.svg'),

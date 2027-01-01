@@ -5,6 +5,7 @@ import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/core/design-system/skeleton/canopy_skeleton.dart';
 import 'package:mobile/ui/core/orchestrator_glyph.dart';
+import 'package:mobile/ui/core/orchestrator_name.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'home_recent_chats.dart';
 
@@ -48,10 +49,11 @@ class HomeRecentChatRow extends StatelessWidget {
 
   static const double height = 56;
 
-  static String _kindLabel(RecentChatKind? kind) => switch (kind) {
+  static String _kindLabel(HomeRecentChat entry) => switch (entry.kind) {
     RecentChatKind.worktree => 'Worktree chat',
     RecentChatKind.cowork => 'Cowork chat',
-    RecentChatKind.orchestrator => 'Orchestrator chat',
+    RecentChatKind.orchestrator =>
+      '${orchestratorDisplayName(entry.locationLabel)} chat',
     null => 'Chat',
   };
 
@@ -74,7 +76,7 @@ class HomeRecentChatRow extends StatelessWidget {
       minTileHeight: subtitle == null ? 44 : height,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       leading: Semantics(
-        label: '${_kindLabel(entry.kind)} on ${entry.computerName}',
+        label: '${_kindLabel(entry)} on ${entry.computerName}',
         child: CanopySkeletonBlock(
           child: RecentChatIcon(kind: entry.kind, avatar: entry.avatar),
         ),

@@ -453,7 +453,7 @@
 .canopy-tab-list {
   position: relative;
   border-bottom: 0;
-  column-gap: 32px !important;
+  column-gap: var(--tab-list-gap, 32px) !important;
   scrollbar-width: none;
 }
 
@@ -522,9 +522,18 @@
   position: relative;
   border: 0;
   padding-right: 0 !important;
-  padding-bottom: 16px !important;
+  padding-bottom: var(--tab-bottom, 16px) !important;
   padding-left: 0 !important;
   touch-action: manipulation;
+}
+
+.canopy-tab-list[data-density='field'] {
+  --tab-list-gap: 22px;
+  --tab-bottom: 6px;
+}
+
+.canopy-tab-list[data-density='field'] .canopy-tab-trigger {
+  padding-top: 0;
 }
 
 .canopy-tab-trigger::before {

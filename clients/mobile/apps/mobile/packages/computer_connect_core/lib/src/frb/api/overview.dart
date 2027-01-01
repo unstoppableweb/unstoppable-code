@@ -958,7 +958,6 @@ class WorktreeView {
   /// [`OverviewService::load_worktree`].
   final int instance;
   final WorktreeChatsView chats;
-  final bool codeGraphBuilding;
   final WorktreeRowView row;
 
   const WorktreeView({
@@ -973,7 +972,6 @@ class WorktreeView {
     this.pipelineStatus,
     required this.instance,
     required this.chats,
-    required this.codeGraphBuilding,
     required this.row,
   });
 
@@ -990,7 +988,6 @@ class WorktreeView {
       pipelineStatus.hashCode ^
       instance.hashCode ^
       chats.hashCode ^
-      codeGraphBuilding.hashCode ^
       row.hashCode;
 
   @override
@@ -1009,6 +1006,5 @@ class WorktreeView {
           pipelineStatus == other.pipelineStatus &&
           instance == other.instance &&
           chats == other.chats &&
-          codeGraphBuilding == other.codeGraphBuilding &&
           row == other.row;
 }

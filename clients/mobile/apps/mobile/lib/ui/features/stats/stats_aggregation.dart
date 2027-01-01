@@ -191,7 +191,7 @@ String _humanizeEnum(String value) => value
 const Map<String, String> _eventTypeLabels = {
   'WORKTREE_CHAT': 'Worktree Chat',
   'STANDALONE_CHAT': 'Standalone Chat',
-  'APP_ADVISOR': 'Orchestrator',
+  'APP_ADVISOR': 'Bots',
   'PIPELINE_EDITOR': 'Pipeline Editor',
   'PIPELINE_AGENT_TURN': 'Pipeline',
   'PIPELINE_ADVISOR': 'Pipeline Advisor',

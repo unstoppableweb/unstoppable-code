@@ -190,7 +190,6 @@ class _StepKindIcon extends StatelessWidget {
       StepKind.read => ChatGlyph.document,
       StepKind.edit => ChatGlyph.documentPencil,
       StepKind.command => ChatGlyph.terminal,
-      StepKind.graph => ChatGlyph.graph,
       StepKind.web => ChatGlyph.globe,
       StepKind.tasks => ChatGlyph.task,
       StepKind.agent => ChatGlyph.agent,

@@ -117,7 +117,6 @@ pub struct WorktreeView {
     pub pipeline_status: Option<String>,
     pub instance: u64,
     pub chats: WorktreeChatsView,
-    pub code_graph_building: bool,
     pub row: WorktreeRowView,
 }
 
@@ -386,7 +385,6 @@ impl From<cc_core::WorktreeView> for WorktreeView {
             pipeline_status: v.pipeline_status,
             instance: v.instance,
             chats: v.chats.into(),
-            code_graph_building: v.code_graph_building,
             row: v.row.into(),
         }
     }
