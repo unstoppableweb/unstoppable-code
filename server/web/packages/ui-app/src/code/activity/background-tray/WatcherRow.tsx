@@ -10,6 +10,7 @@ import {
   Fact,
   FactList,
 } from '@canopy/ui-shared/components';
+import { WATCHER_MESSAGE_MAY_ARRIVE } from '@canopy/protocol/app-advisor-watchers/local-watchers';
 import { WatchingIcon, TrashIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { DrawerRow } from './DrawerRow';
@@ -19,7 +20,7 @@ export interface BackgroundTrayWatcher {
   readonly name: string;
   readonly watching: string;
   readonly trigger: string;
-  readonly status: 'active' | 'delivery_failed';
+  readonly status: 'active' | 'waiting' | 'delivery_failed';
   readonly details: readonly {
     readonly label: string;
     readonly value: string;
@@ -27,6 +28,14 @@ export interface BackgroundTrayWatcher {
   readonly followUpInstruction?: string;
   readonly deliveryError?: string;
 }
+
+const STATUS_LABELS: Readonly<
+  Record<BackgroundTrayWatcher['status'], string | undefined>
+> = {
+  active: undefined,
+  waiting: 'Delivery not confirmed',
+  delivery_failed: 'Delivery failed',
+};
 
 export type DeleteBackgroundTrayWatcher = (
   watcherId: string,
@@ -55,6 +64,7 @@ export function WatcherRow({
   const [error, setError] = useState<string | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const testId = `background-tray-watcher-${watcher.id}`;
+  const waiting = watcher.status === 'waiting';
   useEffect(() => {
     if (!onDelete) setConfirming(false);
   }, [onDelete]);
@@ -63,7 +73,7 @@ export function WatcherRow({
     setBusy(true);
     setError(null);
     try {
-      const result = await onDelete(watcher.id, notifySubscriber);
+      const result = await onDelete(watcher.id, notifySubscriber && !waiting);
       if (result.ok) {
         setDeleted(true);
         setConfirming(false);
@@ -82,10 +92,8 @@ export function WatcherRow({
         glyph={<WatchingIcon size="sm" className="fg-info" />}
         name={<span className={REPLAY_BLOCK_CLASS}>{watcher.name}</span>}
         detail={<span className={REPLAY_BLOCK_CLASS}>{watcher.watching}</span>}
-        status={
-          watcher.status === 'delivery_failed' ? 'Delivery failed' : undefined
-        }
-        attention={watcher.status === 'delivery_failed'}
+        status={STATUS_LABELS[watcher.status]}
+        attention={watcher.status !== 'active'}
         listRef={listRef}
         topInset={0}
         action={
@@ -172,7 +180,11 @@ export function WatcherRow({
                   errorSource="watcher-row"
                   intent="destructive"
                   role="none"
-                  title="Follow-up wasn’t delivered"
+                  title={
+                    waiting
+                      ? "Follow-up isn't confirmed as delivered yet"
+                      : "Follow-up wasn't delivered"
+                  }
                 >
                   <span className={REPLAY_BLOCK_CLASS}>
                     {watcher.deliveryError}
@@ -185,8 +197,12 @@ export function WatcherRow({
       />
       {confirming && (
         <ConfirmDialog
-          title="Delete watcher?"
-          message="This chat will stop waiting for this watcher."
+          title={waiting ? 'Delete this watcher?' : 'Delete watcher?'}
+          message={
+            waiting
+              ? WATCHER_MESSAGE_MAY_ARRIVE
+              : 'This chat will stop waiting for this watcher.'
+          }
           confirmLabel="Delete watcher"
           busyLabel="Deleting…"
           destructive
@@ -201,14 +217,16 @@ export function WatcherRow({
           dataTestId={`${testId}-delete-dialog`}
           confirmTestId={`${testId}-delete-confirm`}
         >
-          <ChoiceField
-            label="Notify subscribing chat"
-            checked={notifySubscriber}
-            disabled={busy}
-            onChange={(event): void =>
-              setNotifySubscriber(event.target.checked)
-            }
-          />
+          {!waiting && (
+            <ChoiceField
+              label="Notify subscribing chat"
+              checked={notifySubscriber}
+              disabled={busy}
+              onChange={(event): void =>
+                setNotifySubscriber(event.target.checked)
+              }
+            />
+          )}
         </ConfirmDialog>
       )}
     </>

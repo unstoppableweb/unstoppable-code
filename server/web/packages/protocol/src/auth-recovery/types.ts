@@ -20,6 +20,7 @@ export type AuthSettingsTarget =
 export type AuthRecoveryMethod =
   | { kind: 'provider_terminal'; provider: 'claude' | 'codex' }
   | { kind: 'mcp_oauth'; serverId: string; configId: string }
+  | { kind: 'claude_mcp'; serverName: string }
   | { kind: 'github_login' }
   | { kind: 'linear_login' }
   | { kind: 'settings_deeplink'; target: AuthSettingsTarget }
@@ -115,6 +116,8 @@ function isAuthRecoveryMethod(value: unknown): value is AuthRecoveryMethod {
       return (
         typeof value.serverId === 'string' && typeof value.configId === 'string'
       );
+    case 'claude_mcp':
+      return typeof value.serverName === 'string' && value.serverName !== '';
     case 'github_login':
     case 'linear_login':
     case 'none':

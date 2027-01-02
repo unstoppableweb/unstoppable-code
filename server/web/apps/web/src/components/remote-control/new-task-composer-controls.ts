@@ -43,7 +43,6 @@ export interface NewTaskReferenceChat extends NewTaskModelCatalog {
   readonly planMode?: boolean;
   readonly fastMode?: boolean;
   readonly pluginSelectionsDetail?: RemoteControlChatTabPluginSelections;
-  readonly modelRoutingSupported?: true;
 }
 
 export interface NewTaskComposerControlsInput {
@@ -55,9 +54,7 @@ export interface NewTaskComposerControlsInput {
   readonly hasWorktreeCreationAffordances: boolean;
   readonly referenceChat?: NewTaskReferenceChat;
   readonly coworkReferenceChat?: NewTaskReferenceChat;
-  readonly controlsWorktree?: NewTaskModelCatalog & {
-    readonly modelRoutingSupported?: true;
-  };
+  readonly controlsWorktree?: NewTaskModelCatalog;
   readonly carrierCatalog: NewTaskModelCatalog;
   readonly shellCatalog: NewTaskModelCatalog;
   readonly selectedModel?: string;
@@ -218,7 +215,6 @@ export interface NewTaskComposerControls extends NewTaskModelCatalog {
   readonly modelLabel: string | undefined;
   readonly providerType: RemoteControlChatAgentProviderType | undefined;
   readonly thinkingProviderHint: ChatThinkingProviderHint | undefined;
-  readonly modelRoutingSupported: boolean;
   readonly thinkingLevel: ThinkingLevel;
   readonly effectiveThinkingLevels: readonly ThinkingLevel[];
   readonly submittedThinkingLevel: ThinkingLevel | undefined;
@@ -411,10 +407,6 @@ export function resolveNewTaskComposerControls(
       (isCowork ? coworkReferenceChat?.modelLabel : referenceChat?.modelLabel),
     providerType,
     thinkingProviderHint,
-    modelRoutingSupported:
-      targetIsCloud ||
-      referenceChat?.modelRoutingSupported === true ||
-      controlsWorktree?.modelRoutingSupported === true,
     thinkingLevel,
     effectiveThinkingLevels,
     submittedThinkingLevel,
@@ -455,7 +447,6 @@ export interface NewTaskComposerContext extends Omit<
   'planMode' | 'runningTurn'
 > {
   readonly commandsDisabled: boolean;
-  readonly autoSelected: boolean;
 }
 
 export function newTaskComposerView(
@@ -475,7 +466,6 @@ export function newTaskComposerView(
     thinkingDefaultSelected: false,
     canSelectModel: true,
     commandsDisabled: context.commandsDisabled,
-    autoSelected: context.autoSelected,
     pluginSelections: controls.effectivePluginSelections,
     queuedWhileReconnecting: context.queuedWhileReconnecting,
     planMode: controls.planMode,

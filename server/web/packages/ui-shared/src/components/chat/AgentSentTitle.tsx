@@ -165,7 +165,7 @@ function ChatAgentSentTitle({
   );
   const content = bot ? (
     <>
-      <BotGlyph value={bot.glyph} size="xs" />
+      <BotGlyph value={bot.glyph} botId={bot.botId} size="xs" />
       <BotName bot={bot} />
       <span aria-hidden="true" className="shrink-0">
         ·
@@ -387,7 +387,7 @@ export const AgentSentFromLine = memo(function AgentSentFromLine({
   const chatSender = line.kind === 'chat' ? line.sender : null;
   const kindLabel = line.kind === 'chat' ? line.kindLabel : 'Workflow';
   const glyph = bot ? (
-    <BotGlyph value={bot.glyph} size="xs" />
+    <BotGlyph value={bot.glyph} botId={bot.botId} size="xs" />
   ) : chatSender === null ? (
     <WorkflowIcon size="sm" className="shrink-0" aria-hidden="true" />
   ) : (

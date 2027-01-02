@@ -169,7 +169,11 @@ function ScopeMark({
   );
   if (workspace.kind === 'bot')
     return (
-      <BotGlyph value={identity?.glyph ?? { kind: 'default' }} size="xs" />
+      <BotGlyph
+        value={identity?.glyph ?? { kind: 'default' }}
+        {...(identity === null ? {} : { botId: identity.botId })}
+        size="xs"
+      />
     );
   return (
     <ProjectAvatarBadge
@@ -281,7 +285,11 @@ function TargetMark({
   );
   if (target?.kind === 'bot')
     return (
-      <BotGlyph value={identity?.glyph ?? { kind: 'default' }} size="xs" />
+      <BotGlyph
+        value={identity?.glyph ?? { kind: 'default' }}
+        {...(identity === null ? {} : { botId: identity.botId })}
+        size="xs"
+      />
     );
   return <>{fallback}</>;
 }

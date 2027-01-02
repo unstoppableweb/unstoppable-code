@@ -3,7 +3,11 @@
 import { useCallback, useEffect, useState, type JSX } from 'react';
 import type { BotSchedulesRead, CanopyClient } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
-import { BotGlyph, BotHoverCardBody } from '@canopy/ui-shared/components';
+import {
+  BotGlyph,
+  BotHoverCardBody,
+  BotImagesWithheldProvider,
+} from '@canopy/ui-shared/components';
 import { useMinuteClock } from '@canopy/ui-shared/lib/useMinuteClock';
 import { formatNextRun } from '@canopy/ui-app/workflows';
 import {
@@ -65,7 +69,11 @@ export function WebBotHoverPreview({
   return (
     <BotHoverCardBody
       name={bot.name}
-      glyph={<BotGlyph value={bot.glyph} size="xs" emojiTile={false} />}
+      glyph={
+        <BotImagesWithheldProvider>
+          <BotGlyph value={bot.glyph} botId={bot.botId} size="xs" />
+        </BotImagesWithheldProvider>
+      }
       facts={webBotHoverFacts({
         chats: current.chats,
         schedules: readSchedules === undefined ? null : current.schedules,

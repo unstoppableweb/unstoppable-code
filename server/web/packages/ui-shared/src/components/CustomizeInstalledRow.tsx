@@ -1158,7 +1158,7 @@ export function CustomizeInstalledRow({
     signInCount > 0
       ? pendingSignInLabel(signInCount)
       : entry.state === 'needs-auth'
-        ? 'Needs attention'
+        ? 'Needs login'
         : undefined;
   const connectMenuItems =
     health === undefined &&

@@ -3,6 +3,7 @@ import {
   CORE_CONTRACT_VIOLATION,
   CoreApiError,
   getCoreFacade,
+  isMessageRequestConflict,
 } from '@/lib/agentic-core/core-facade';
 import { z } from 'zod';
 import type {
@@ -20,7 +21,6 @@ import {
   readForkSourceToolActivity,
   postConversationTurn,
   resolveEffectiveChatModelDefinitionId,
-  prepareChatModelLibraryForTurn,
   nameChatFromFirstMessage,
   withOwnedChatExecution,
   type ChatTranscriptChain,
@@ -50,9 +50,6 @@ import { getAgenticCoreConfig } from '@/lib/agentic-core/config';
 import type { CoreThinkingUpdate } from '@/lib/agentic-core/types';
 import { assertCoreModelAllowedForUser } from '@/lib/model-policy/model-policy-service';
 import { verifiedWorkOwnerForWorkspace } from '@/lib/work-owner/verified-work-owner';
-import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { resolveCloudAutoModel } from '@/lib/cloud/auto-model-routing';
-import type { RemoteControlTurnTimerAutoRoutedModel } from '@canopy/protocol/remote-control/shell';
 import type {
   QueuedTurnEditHoldInput,
   QueuedTurnEditHoldReceipt,
@@ -68,7 +65,13 @@ import type {
   ConversationTurn,
 } from './conversation-v2-wire';
 import { textOfConversationContent } from './conversation-content';
+import { readCoreMessageModel } from './core-wire';
+import {
+  autoPickModelDefinitionId,
+  savedAutoPick,
+} from '@/lib/cloud/saved-auto-model';
 import { measureCloudLatency } from '@/lib/cloud/cloud-latency';
+import { assertCloudWorkOwner } from '@/lib/cloud/cloud-work-owner';
 import { thinkingEffortForTurnModel } from '@/lib/cloud/cloud-turn-thinking';
 import { isTerminalChatSessionStatus } from '@/lib/cloud/cloud-session-status';
 
@@ -122,11 +125,13 @@ export async function acceptedClientRequest(
 ): Promise<{
   readonly receipt: ConversationAcceptedTurn;
   readonly isLatest: boolean;
+  readonly answeredModelDefinitionId?: string;
 } | null> {
   const seenCursors = new Set<string>();
   let acceptedStateVersion: string | null = null;
   let targetTurn: ConversationTurn | null = null;
   let targetMessage: ConversationMessage | null = null;
+  let answeredModelDefinitionId: string | undefined;
   let latestQueueOrder: bigint | null = null;
   let cursor: string | undefined;
   do {
@@ -175,6 +180,11 @@ export async function acceptedClientRequest(
           result.messages.find(
             (message) => message.id === turn.userMessageId,
           ) ?? null;
+        answeredModelDefinitionId = readCoreMessageModel(
+          result.messages.find(
+            (message) => message.id === turn.assistantMessageId,
+          )?.model,
+        )?.id;
       }
     }
     const nextCursor = result.historyCursor ?? undefined;
@@ -207,6 +217,9 @@ export async function acceptedClientRequest(
   }
   return {
     isLatest: BigInt(targetTurn.queueOrder) === latestQueueOrder,
+    ...(answeredModelDefinitionId === undefined
+      ? {}
+      : { answeredModelDefinitionId }),
     receipt: {
       protocolVersion: 2,
       sessionId: chat.coreAgentSessionId,
@@ -819,81 +832,66 @@ export async function postOwnedConversationTurn(
   },
   options?: {
     readonly after?: (callback: () => Promise<void>) => void;
-    readonly user?: BrowserFeatureFlagUser & { id: number };
     readonly onEffect?: () => void;
     readonly signal?: AbortSignal;
     readonly keepChatSettings?: boolean;
     readonly secretRequests?: boolean;
     readonly holdCapabilityState?: boolean;
   },
+  conflictedAutoSend?: { readonly onPick: boolean },
 ): Promise<ConversationAcceptedTurn> {
-  await assertV2(chat);
+  const [autoPick] = await Promise.all([
+    savedAutoPick(chat, {
+      clientRequestId: input.clientRequestId,
+      prompt: textOfConversationContent(input.content),
+      cloudAttachments: input.cloudAttachments,
+      fileReferences: input.fileReferences,
+    }),
+    assertV2(chat),
+  ]);
   const workOwner = verifiedWorkOwnerForWorkspace(
     chat.workspaceOwnerOrganization,
   );
   const acceptedRetry =
-    input.retryUncertain === true
+    input.retryUncertain === true || autoPick !== undefined
       ? await acceptedClientRequest(chat, input.clientRequestId)
       : null;
-  if (!acceptedRetry) chat = await prepareChatModelLibraryForTurn(chat);
-  let requestedModelDefinitionId = input.modelDefinitionId;
-  let authoritativeModelSelectionMode: 'auto' | 'manual' =
-    chat.modelSelectionMode === 'auto' ? 'auto' : 'manual';
-  let modelRoutingNotice: string | undefined;
-  let autoRoutedModel: RemoteControlTurnTimerAutoRoutedModel | undefined;
-  if (chat.modelSelectionMode === 'auto') {
-    if (options?.user === undefined) {
-      throw new Error('Auto routing user context is required');
-    }
-    const cloudAttachments = input.cloudAttachments ?? [];
-    const imageCount = cloudAttachments.filter(
-      (item) =>
-        typeof item === 'object' &&
-        item !== null &&
-        'mimeType' in item &&
-        typeof item.mimeType === 'string' &&
-        item.mimeType.startsWith('image/'),
-    ).length;
-    const autoResolution = await resolveCloudAutoModel({
-      user: options.user,
-      chat,
-      policyOwner: workOwner,
-      prompt: textOfConversationContent(input.content),
-      requestId: input.clientRequestId,
-      thinkingLevel:
-        input.thinkingEffort === undefined
-          ? chat.thinkingLevel
-          : input.thinkingEffort,
-      fast: input.fastMode ?? chat.fastMode ?? false,
-      attachmentCounts: {
-        files: cloudAttachments.length + (input.fileReferences?.length ?? 0),
-        images: imageCount,
-        documents: cloudAttachments.length - imageCount,
-      },
-    });
-    requestedModelDefinitionId = autoResolution.modelId;
-    autoRoutedModel = {
-      autoRoutedModel: autoResolution.modelId,
-      autoRoutedModelLabel: autoResolution.modelLabel,
-    };
-    authoritativeModelSelectionMode =
-      autoResolution.modelSelectionMode ?? 'auto';
-    if (autoResolution.fallbackReason !== undefined) {
-      modelRoutingNotice =
-        autoResolution.fallbackReason === 'policy_blocked'
-          ? `Model routing is unavailable for this account, so this chat is now using ${autoResolution.modelLabel}.`
-          : `Model routing couldn’t choose a model, so this message used ${autoResolution.modelLabel}.`;
-    }
-  }
+  if (acceptedRetry === null || input.retryUncertain !== true)
+    await assertCloudWorkOwner(
+      chat.userId,
+      chat.workspaceOwnerOrganization ?? null,
+    );
+  const answeredAutoModel =
+    autoPick === undefined
+      ? undefined
+      : acceptedRetry?.answeredModelDefinitionId;
+  const savedAutoModel =
+    acceptedRetry === null || autoPick === undefined
+      ? undefined
+      : (answeredAutoModel ??
+        (conflictedAutoSend?.onPick === true
+          ? undefined
+          : await autoPickModelDefinitionId(chat, autoPick)));
+  const autoMessageOnChatModel =
+    autoPick !== undefined && savedAutoModel === undefined;
+  const requestedModelDefinitionId =
+    autoPick === undefined
+      ? input.modelDefinitionId
+      : (savedAutoModel ?? chat.modelDefinitionId ?? undefined);
+  const keepChatSettings =
+    options?.keepChatSettings === true ||
+    (autoPick !== undefined && acceptedRetry !== null);
   const modelDefinitionId = await measureCloudLatency(
     'model_policy',
     { chatId: chat.chatId },
     async () => {
+      if (answeredAutoModel !== undefined) return answeredAutoModel;
       const resolved = await resolveEffectiveChatModelDefinitionId(
         chat,
         requestedModelDefinitionId,
       );
       if (
+        autoMessageOnChatModel ||
         requestedModelDefinitionId === undefined ||
         resolved !== requestedModelDefinitionId
       ) {
@@ -950,43 +948,59 @@ export async function postOwnedConversationTurn(
   ];
   const additionalContext =
     combinedContext.length === 0 ? undefined : combinedContext;
-  const result = await postConversationTurn(
-    chat,
-    {
-      clientRequestId: input.clientRequestId,
-      content: input.content,
-      ...(modelDefinitionId === undefined ? {} : { modelDefinitionId }),
-      ...(thinkingEffort === undefined ? {} : { thinkingEffort }),
-      ...(input.fastMode === undefined ? {} : { fastMode: input.fastMode }),
-      ...(additionalContext === undefined ? {} : { additionalContext }),
-      ...(sender === undefined ? {} : { sender }),
-    },
-    acceptedRetry === null &&
-      options?.after === undefined &&
-      options?.onEffect === undefined &&
-      options?.signal === undefined &&
-      options?.keepChatSettings !== true &&
-      options?.secretRequests !== true &&
-      options?.holdCapabilityState !== true
-      ? undefined
-      : {
-          ...(acceptedRetry === null
-            ? {}
-            : { acceptedRetry: { isLatest: acceptedRetry.isLatest } }),
-          ...(options?.after === undefined ? {} : { after: options.after }),
-          ...(options?.onEffect === undefined
-            ? {}
-            : { onEffect: options.onEffect }),
-          ...(options?.signal === undefined ? {} : { signal: options.signal }),
-          ...(options?.keepChatSettings === true
-            ? { keepChatSettings: true }
-            : {}),
-          ...(options?.secretRequests === true ? { secretRequests: true } : {}),
-          ...(options?.holdCapabilityState === true
-            ? { holdCapabilityState: true }
-            : {}),
-        },
-  );
+  let result: Awaited<ReturnType<typeof postConversationTurn>>;
+  try {
+    result = await postConversationTurn(
+      chat,
+      {
+        clientRequestId: input.clientRequestId,
+        content: input.content,
+        ...(modelDefinitionId === undefined ? {} : { modelDefinitionId }),
+        ...(thinkingEffort === undefined ? {} : { thinkingEffort }),
+        ...(input.fastMode === undefined ? {} : { fastMode: input.fastMode }),
+        ...(additionalContext === undefined ? {} : { additionalContext }),
+        ...(sender === undefined ? {} : { sender }),
+      },
+      acceptedRetry === null &&
+        options?.after === undefined &&
+        options?.onEffect === undefined &&
+        options?.signal === undefined &&
+        !keepChatSettings &&
+        options?.secretRequests !== true &&
+        options?.holdCapabilityState !== true
+        ? undefined
+        : {
+            ...(acceptedRetry === null
+              ? {}
+              : { acceptedRetry: { isLatest: acceptedRetry.isLatest } }),
+            ...(options?.after === undefined ? {} : { after: options.after }),
+            ...(options?.onEffect === undefined
+              ? {}
+              : { onEffect: options.onEffect }),
+            ...(options?.signal === undefined
+              ? {}
+              : { signal: options.signal }),
+            ...(keepChatSettings ? { keepChatSettings: true } : {}),
+            ...(options?.secretRequests === true
+              ? { secretRequests: true }
+              : {}),
+            ...(options?.holdCapabilityState === true
+              ? { holdCapabilityState: true }
+              : {}),
+          },
+    );
+  } catch (error) {
+    if (
+      autoPick === undefined ||
+      answeredAutoModel !== undefined ||
+      conflictedAutoSend !== undefined ||
+      !isMessageRequestConflict(error)
+    )
+      throw error;
+    return postOwnedConversationTurn(chat, input, options, {
+      onPick: savedAutoModel !== undefined,
+    });
+  }
   assertResponseBinding(chat, result);
   const prompt = textOfConversationContent(input.content);
   if (
@@ -1009,14 +1023,11 @@ export async function postOwnedConversationTurn(
   }
   return {
     ...result,
-    modelDefinitionId: modelDefinitionId ?? null,
-    modelSelectionMode: authoritativeModelSelectionMode,
+    modelDefinitionId:
+      (savedAutoModel === undefined
+        ? modelDefinitionId
+        : chat.modelDefinitionId) ?? null,
     ...(thinkingEffort === undefined ? {} : { thinkingEffort }),
-    ...(modelRoutingNotice === undefined ? {} : { modelRoutingNotice }),
-    ...(autoRoutedModel !== undefined &&
-    autoRoutedModel.autoRoutedModel === modelDefinitionId
-      ? { autoRouting: autoRoutedModel }
-      : {}),
   };
 }
 

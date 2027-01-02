@@ -233,6 +233,10 @@ export function mergeChatShellStates(
       cloud.fileRootsLoading,
       remoteLeg.fileRootsLoading,
     ),
+    fileRootsFailed: mergeOptionalRecord(
+      cloud.fileRootsFailed,
+      remoteLeg.fileRootsFailed,
+    ),
     filePreviews: { ...cloud.filePreviews, ...remoteLeg.filePreviews },
     fileTree: { ...cloud.fileTree, ...remoteLeg.fileTree },
     fileTreeByScope: mergeOptionalRecord(

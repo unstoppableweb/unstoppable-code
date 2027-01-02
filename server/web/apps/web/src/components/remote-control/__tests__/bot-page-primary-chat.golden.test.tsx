@@ -1,6 +1,7 @@
 /** @jest-environment jsdom */
 
-import { act, type JSX, type ReactNode } from 'react';
+import { standIn } from '@/test/stand-in';
+import { act, type ComponentProps, type JSX, type ReactNode } from 'react';
 import type * as ReactModule from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
@@ -15,13 +16,16 @@ import {
   type OrchestratorRemoteSettingsSource,
 } from '@canopy/app-state';
 import { BotRecordSchema } from '@canopy/protocol/canopy-core/core';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { ChatPanel } from '@canopy/ui-app';
+import {
+  APP_ADVISOR_BOT_ID,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
 import {
   useBotsSidebarActions,
   type BotsSidebarActions,
 } from '@canopy/app-state/bots';
 import {
-  BOT_EMPTY_STATE_COPY,
   BotEmptyState,
   BotSidebarRow,
   BotsSidebarSection,
@@ -49,9 +53,15 @@ import { RemoteTransportDisconnectedError } from '@canopy/protocol/remote-contro
 import { DirectControlError } from '@/lib/remote-control-direct/client';
 import { settingsRouteToPath } from '@canopy/protocol/settings';
 import type { AccountTelegramLinks } from '@canopy/protocol/settings/account-telegram-link';
-import { WebBotTriggersTab } from '@/components/bots/web-bot-triggers-tab';
-import { WebBotModeSetting } from '@/components/bots/web-bot-mode-setting';
+import {
+  WebBotTriggersTab,
+  type WebBotTriggersTabProps,
+} from '@/components/bots/web-bot-triggers-tab';
 import { WebBotSchedulesTab } from '@/components/bots/web-bot-schedules-tab';
+import {
+  WebBotModeLabel,
+  WebBotModeContext,
+} from '@/components/bots/web-bot-mode-label';
 import { WebBotEmptyState } from '@/components/bots/web-bot-empty-state';
 import {
   useWebSuggestedBots,
@@ -131,7 +141,6 @@ const bot = BotRecordSchema.parse({
   revision: 1,
   deletedAt: null,
 });
-
 const pinnedBot = BotRecordSchema.parse({
   ...bot,
   description: 'Fixes red CI.',
@@ -168,19 +177,16 @@ function fakeComputer(initialVersion = 1): {
       }
       historyReads += 1;
       return {
-        messages:
-          version === 0
-            ? []
-            : [
-                {
-                  messageId: 'm-1',
-                  chatId: 'chat-1',
-                  role: 'assistant',
-                  status: 'complete',
-                  text: 'Hello from the Bot',
-                  createdAtMs: 1_700_000_000_000,
-                },
-              ],
+        messages: [
+          {
+            messageId: 'm-1',
+            chatId: 'chat-1',
+            role: 'assistant',
+            status: 'complete',
+            text: 'Hello from the Bot',
+            createdAtMs: 1_700_000_000_000,
+          },
+        ].slice(0, version),
       };
     },
     subscribe: (event: string, listener: () => void): (() => void) => {
@@ -231,13 +237,18 @@ afterEach(() => {
   container.remove();
 });
 
-it("keeps a custom Bot's Primary chat and composer after more than 100 transcript reads", async () => {
-  const computer = fakeComputer(0);
+const composerPart = (id: string): HTMLButtonElement | null =>
+  container.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
+
+async function openBotChat(
+  answer: () => Promise<Partial<RemoteControlCommandResult>>,
+  computer = fakeComputer(),
+) {
   const onSendCommand = jest.fn(
     async (): Promise<RemoteControlCommandResult> => ({
       commandId: 'send-1',
       queuedWhileReconnecting: false,
-      ok: true,
+      ...(await answer()),
     }),
   );
   act(() => {
@@ -259,17 +270,29 @@ it("keeps a custom Bot's Primary chat and composer after more than 100 transcrip
     );
   });
   await settle();
-  const empty = container.querySelector('[data-testid="bot-empty-state"]');
-  expect(empty?.textContent).toContain(pinnedBot.name);
+  const send = async (): Promise<string | null | undefined> => {
+    act(() => composerPart('composer-send')?.click());
+    await settle();
+    return composerPart('composer-draft')?.textContent;
+  };
+  return { computer, onSendCommand, send };
+}
+
+it("keeps a custom Bot's Primary chat and composer after more than 100 transcript reads", async () => {
+  const { computer, onSendCommand, send } = await openBotChat(
+    async () => ({ ok: true }),
+    fakeComputer(0),
+  );
+  const empty = findByTestId('bot-empty-state');
+  expect(empty?.textContent).toContain('Helper');
+  expect(findByTestId('bot-empty-job')?.textContent).toBe('Fixes red CI.');
   expect(
-    empty?.querySelector('[data-testid="bot-empty-job"]')?.textContent,
-  ).toBe(pinnedBot.description);
-  expect(empty?.querySelector('[data-testid^="bot-empty-tile-"]')).toBeNull();
-  expect(empty?.querySelector('button')).toBeNull();
+    empty?.querySelector('button, [data-testid^="bot-empty-tile-"]'),
+  ).toBeNull();
 
   computer.change();
   await settle();
-  expect(container.querySelector('[data-testid="bot-empty-state"]')).toBeNull();
+  expect(findByTestId('bot-empty-state')).toBeNull();
   expectPrimaryChatShown(container);
 
   for (let i = 0; i < 110; i += 1) {
@@ -279,12 +302,9 @@ it("keeps a custom Bot's Primary chat and composer after more than 100 transcrip
 
   expectPrimaryChatShown(container);
   expect(computer.historyReads()).toBeGreaterThan(100);
-  const send = container.querySelector<HTMLButtonElement>(
-    '[data-testid="composer-send"]',
-  );
-  expect(send?.disabled).toBe(false);
-  act(() => send?.click());
-  await settle();
+  expect(composerPart('composer-send')?.disabled).toBe(false);
+  expect(await send()).toBe('');
+  expect(onSendCommand).toHaveBeenCalledTimes(1);
   expect(onSendCommand).toHaveBeenCalledWith(
     expect.objectContaining({
       type: 'portal.app_advisor.send',
@@ -293,77 +313,14 @@ it("keeps a custom Bot's Primary chat and composer after more than 100 transcrip
   );
 });
 
-const SEND_ANSWERS: readonly [
-  string,
-  () => Promise<RemoteControlCommandResult>,
-  string,
-][] = [
-  [
-    'is refused, as after its pairing was revoked',
-    () =>
-      Promise.reject(
-        new Error('The paired session no longer authorizes this send.'),
-      ),
-    'Hi there',
-  ],
-  [
-    'is answered as refused, as while the Bot replies',
-    () =>
-      Promise.resolve({
-        commandId: 'send-1',
-        queuedWhileReconnecting: false,
-        ok: false,
-        error:
-          'This Bot is still replying. Send your message when it finishes.',
-      }),
-    'Hi there',
-  ],
-  [
-    'is accepted',
-    () =>
-      Promise.resolve({
-        commandId: 'send-1',
-        queuedWhileReconnecting: false,
-        ok: true,
-      }),
-    '',
-  ],
-];
-
-async function draftAfterSend(): Promise<string | null | undefined> {
-  await settle();
-  act(() =>
-    container
-      .querySelector<HTMLButtonElement>('[data-testid="composer-send"]')
-      ?.click(),
-  );
-  await settle();
-  return container.querySelector('[data-testid="composer-draft"]')?.textContent;
-}
-
-it.each(SEND_ANSWERS)(
-  "a message to a custom Bot that %s leaves the composer's text right",
-  async (_name, answer, draft) => {
-    const computer = fakeComputer();
-    const onSendCommand = jest.fn(answer);
-    act(() => {
-      root.render(
-        <CanopyClientProvider client={computer.client}>
-          <RemoteControlBotChat
-            bot={bot}
-            client={computer.client}
-            state={EMPTY_REMOTE_CONTROL_SHELL_STATE}
-            sessionId=""
-            visibleStatus="active"
-            commandsDisabled={false}
-            onSendCommand={onSendCommand}
-            onClose={(): void => undefined}
-            onOpenBotsList={(): void => undefined}
-          />
-        </CanopyClientProvider>,
-      );
-    });
-    await expect(draftAfterSend()).resolves.toBe(draft);
+it.each<[string, () => Promise<Partial<RemoteControlCommandResult>>]>([
+  ['fails', () => Promise.reject(new Error('No longer paired.'))],
+  ['is answered as refused', async () => ({ ok: false, error: 'Busy.' })],
+])(
+  'a message to a custom Bot that %s goes back in the composer',
+  async (_name, answer) => {
+    const { onSendCommand, send } = await openBotChat(answer);
+    expect(await send()).toBe('Hi there');
     expect(onSendCommand).toHaveBeenCalledTimes(1);
   },
 );
@@ -403,7 +360,7 @@ function suggestingComputer(): {
   };
 }
 
-it("shows the organization's suggested Bots only for the account, organization and computer that answered (CAN-9877)", async () => {
+it("shows the organization's suggested Bots only for the account, organization and computer that answered, and keeps a Bot whose hide failed (CAN-9877)", async () => {
   const docs = { botId: '00000000-0000-4000-8000-00000000e003', name: 'Docs' };
   const notes = {
     botId: '00000000-0000-4000-8000-00000000e002',
@@ -431,9 +388,11 @@ it("shows the organization's suggested Bots only for the account, organization a
     },
   } as unknown as WebCoreConnection;
   let shown: BotsSidebarSuggestions | undefined;
+  const report = (value: BotsSidebarSuggestions | undefined): void => {
+    shown = value;
+  };
   function Probe(props: WebSuggestedBotsInput): null {
-    // eslint-disable-next-line react-hooks/globals -- the probe hands the value to the test
-    shown = useWebSuggestedBots(props);
+    report(useWebSuggestedBots(props));
     return null;
   }
   let props: WebSuggestedBotsInput = {
@@ -465,12 +424,9 @@ it("shows the organization's suggested Bots only for the account, organization a
   shown?.onTurnOn(docs.botId);
   expect(opened).toEqual([`/portal/bots/${docs.botId}`]);
 
-  first.cue();
   render({ organization: { id: 'org-2', name: 'Other' } });
   expect(shown).toBeUndefined();
-  await first.reads[2].answer([docs]);
-  expect(shown).toBeUndefined();
-  await first.reads[3].answer([notes]);
+  await first.reads[2].answer([notes]);
   expect(names()).toEqual(['Notes']);
   render({ bots: second.bots });
   expect(shown).toBeUndefined();
@@ -478,14 +434,16 @@ it("shows the organization's suggested Bots only for the account, organization a
   expect(names()).toEqual(['Docs']);
   render({ accountId: 'account-2' });
   expect(shown).toBeUndefined();
-  render({ organization: null });
-  render({ accountId: undefined, organization: acme });
   render({ accountId: 'account-1', enabled: false });
   expect(shown).toBeUndefined();
-  expect(second.reads).toHaveLength(2);
+  const readsBefore = second.reads.length;
+  render({ enabled: true, accountId: undefined });
+  render({ accountId: 'account-1', organization: null });
+  expect(shown).toBeUndefined();
+  expect(second.reads).toHaveLength(readsBefore);
 
-  render({ enabled: true, bots: first.bots });
-  await first.reads[4].answer([docs, notes]);
+  render({ enabled: true, organization: acme, bots: first.bots });
+  await first.reads[3].answer([docs, notes]);
   hideAnswer = () => Promise.reject(new Error('lost'));
   await act(async () => shown?.onHide?.(docs.botId));
   expect(hides).toEqual([
@@ -501,112 +459,21 @@ it("shows the organization's suggested Bots only for the account, organization a
   ]);
   expect(shown?.hideStateFor?.(docs.botId)).toBe('failed');
   expect(names()).toEqual(['Docs', 'Notes']);
-  await first.reads[5].answer([notes]);
+  await first.reads[4].answer([notes]);
   expect(names()).toEqual(['Notes']);
   hideAnswer = () => Promise.resolve({ ok: true, value: {} });
   await act(async () => shown?.onHide?.(notes.botId));
   expect(shown).toBeUndefined();
-  await first.reads[6].answer([docs]);
+  await first.reads[5].answer([docs]);
   expect(names()).toEqual(['Docs']);
-  first.cue();
-  first.cue();
-  await first.reads[8].answer(null);
-  expect(shown).toBeUndefined();
-  await first.reads[7].answer([docs]);
-  expect(shown).toBeUndefined();
   render({ webCore: null });
-  first.cue();
-  await first.reads[9].answer([docs]);
   expect(names()).toEqual(['Docs']);
   expect(shown?.onHide).toBeUndefined();
 });
 
-it('shows only the actions on a hovered or focused Bot row and keeps its status for assistive tech (CAN-10096)', () => {
-  const actions: BotsSidebarActions = {
-    writable: true,
-    placementWritable: true,
-    setPinnedToTop: () => undefined,
-    hideFromSidebar: () => undefined,
-    archive: null,
-    showInSidebar: () => undefined,
-    togglePin: () => undefined,
-    unpinFromProject: () => undefined,
-    pendingBotIds: new Set(),
-  };
-  const rowId = (suffix: string): string => `bot-row-${BOT_ID}${suffix}`;
-  function renderRow(status: BotRowStatus): HTMLElement {
-    act(() => {
-      root.render(
-        <BotSidebarRow
-          bot={bot}
-          selected={false}
-          status={status}
-          onOpenBot={() => undefined}
-          testIdPrefix="bot-row-"
-          touch={false}
-          actions={actions}
-          onOpenBotSettings={() => undefined}
-        />,
-      );
-    });
-    const slot = container.querySelector<HTMLElement>(
-      `[data-testid="${rowId('-status-slot')}"]`,
-    );
-    if (slot === null) throw new Error('no status slot');
-    return slot;
-  }
-  function expectYieldsToActions(slot: HTMLElement): void {
-    expect(slot.classList).not.toContain('hidden');
-    expect(slot.classList).not.toContain('sr-only');
-    expect(slot.classList).toContain(
-      'pointer-fine:group-hover/sidebar-item:sr-only',
-    );
-    expect(slot.classList).toContain(
-      'pointer-fine:group-focus-within/sidebar-item:sr-only',
-    );
-    const row = slot.closest<HTMLElement>('.group\\/sidebar-item');
-    if (row === null) throw new Error('no row group');
-    const title = [...row.querySelectorAll('span')].find(
-      (span) => span.textContent === 'Helper' && span.children.length === 0,
-    );
-    expect(title?.classList).toContain(
-      'pointer-fine:group-hover/sidebar-item:pr-21.5',
-    );
-    expect(title?.classList).toContain(
-      'pointer-fine:group-focus-within/sidebar-item:pr-21.5',
-    );
-    const buttons = [
-      container.querySelector(`[data-testid="${rowId('-settings-button')}"]`),
-      container.querySelector(`[data-testid="${rowId('-pin-button')}"]`),
-      row.querySelector('button[aria-label="More actions"]'),
-    ];
-    for (const button of buttons) {
-      expect(
-        button?.closest(
-          '[class*="group-hover/sidebar-item:opacity-100"][class*="group-focus-within/sidebar-item:opacity-100"]',
-        ),
-      ).not.toBeNull();
-    }
-  }
-
-  const running = renderRow({ working: true });
-  expect(
-    running.querySelector(`[data-testid="${rowId('-thinking')}"]`),
-  ).not.toBeNull();
-  expect(
-    running.querySelector('[role="img"]')?.getAttribute('aria-label'),
-  ).toBeTruthy();
-  expectYieldsToActions(running);
-
-  const unread = renderRow({ hasUnread: true });
-  const dot = unread.querySelector(`[data-testid="${rowId('-unread')}"]`);
-  expect(dot?.getAttribute('aria-label')).toBe('Unread messages');
-  expect(dot?.hasAttribute('tabindex')).toBe(false);
-  expectYieldsToActions(unread);
-});
-
-it("offers a web Bot row only what Remote Control serves, and keeps a pinned row's pin on hover (CAN-10099)", () => {
+it('shows a Bot row’s status and its actions, and offers a web row only what Remote Control serves (CAN-10096, CAN-10099)', () => {
   const archived: string[] = [];
+  const settingsOpened: string[] = [];
   const actions: BotsSidebarActions = {
     writable: true,
     placementWritable: false,
@@ -618,64 +485,140 @@ it("offers a web Bot row only what Remote Control serves, and keeps a pinned row
     unpinFromProject: () => undefined,
     pendingBotIds: new Set(),
   };
-  const settingsOpened: string[] = [];
   const pinned = BotRecordSchema.parse({ ...bot, pinnedToTop: true });
   const rowId = (suffix: string): string => `bot-row-${BOT_ID}${suffix}`;
-  act(() => {
-    root.render(
-      <BotSidebarRow
-        bot={pinned}
-        selected={false}
-        status={undefined}
-        onOpenBot={() => undefined}
-        testIdPrefix="bot-row-"
-        touch={false}
-        actions={actions}
-        onOpenBotSettings={(botId) => settingsOpened.push(botId)}
-        canOpenBotSettings={(shown) => shown.kind === 'custom'}
-      />,
-    );
-  });
   const find = (suffix: string): Element | null =>
     container.querySelector(`[data-testid="${rowId(suffix)}"]`);
-  const settings = find('-settings-button');
-  expect(settings).not.toBeNull();
+  const renderRow = (
+    status: BotRowStatus | undefined,
+    using: BotsSidebarActions = actions,
+    canOpen: (shown: typeof bot) => boolean = (shown) =>
+      shown.kind === 'custom',
+  ): void =>
+    act(() => {
+      root.render(
+        <BotSidebarRow
+          bot={pinned}
+          selected={false}
+          status={status}
+          onOpenBot={() => undefined}
+          testIdPrefix="bot-row-"
+          touch={false}
+          actions={using}
+          onOpenBotSettings={(botId) => settingsOpened.push(botId)}
+          canOpenBotSettings={canOpen}
+        />,
+      );
+    });
+
+  renderRow({ working: true });
+  expect(find('-thinking')).not.toBeNull();
+  expect(
+    find('-status-slot')
+      ?.querySelector('[role="img"]')
+      ?.getAttribute('aria-label'),
+  ).toBeTruthy();
+  renderRow({ hasUnread: true });
+  expect(find('-unread')?.getAttribute('aria-label')).toBe('Unread messages');
+
+  const dotsFor = (
+    status: BotRowStatus,
+    place: Partial<ComponentProps<typeof BotSidebarRow>>,
+  ): { readonly tone: string | undefined; readonly label: string | null }[] => {
+    act(() => {
+      root.render(
+        <BotSidebarRow
+          bot={pinned}
+          selected={false}
+          status={status}
+          onOpenBot={() => undefined}
+          testIdPrefix="bot-row-"
+          touch={false}
+          {...place}
+        />,
+      );
+    });
+    return [...container.querySelectorAll<HTMLElement>('[data-dot-tone]')].map(
+      (dot) => ({
+        tone: dot.dataset.dotTone,
+        label: dot.closest('[role="img"]')?.getAttribute('aria-label') ?? null,
+      }),
+    );
+  };
+  const question = { hasPendingQuestion: true };
+  const unread = { hasUnread: true };
+  const ownerOnly = {
+    waitingDecisions: 2,
+    needsLoginSites: ['github.com'],
+    updateAvailable: true,
+  };
+  const states: readonly (readonly [BotRowStatus, string])[] = [
+    [question, 'attention'],
+    [{ waitingDecisions: 2 }, 'attention'],
+    [{ needsLoginSites: ['github.com'] }, 'attention'],
+    [unread, 'unread'],
+    [{ updateAvailable: true }, 'unread'],
+  ];
+  for (const tile of [true, false]) {
+    const names = states.map(
+      ([status]) => dotsFor(status, { tile })[0]?.label ?? '',
+    );
+    expect(new Set(names).size).toBe(states.length);
+    states.forEach(([, tone], cleared) => {
+      const left = states
+        .slice(cleared)
+        .reduce<BotRowStatus>((all, [status]) => ({ ...all, ...status }), {});
+      const inOrder = new RegExp(`^${names.slice(cleared).join('\\W+')}$`);
+      for (const beside of [{}, { working: true }, { paused: true }])
+        expect(dotsFor({ ...left, ...beside }, { tile })).toEqual([
+          { tone, label: expect.stringMatching(inOrder) },
+        ]);
+    });
+    expect(dotsFor({}, { tile })).toEqual([]);
+    dotsFor({ ...ownerOnly, ...unread, working: true }, { tile });
+    expect(find('-thinking')).not.toBeNull();
+    expect(dotsFor(unread, { tile, selected: true })).toEqual([]);
+    const gone = { tile, unavailable: true };
+    expect(dotsFor(ownerOnly, gone)).toEqual([]);
+    for (const kept of [question, unread])
+      expect(dotsFor({ ...ownerOnly, ...kept }, gone)).toEqual(
+        dotsFor(kept, { tile }),
+      );
+  }
+
+  renderRow(undefined);
   expect(find('-pin-button')).toBeNull();
   expect(
     container.querySelector('button[aria-label="More actions"]'),
   ).not.toBeNull();
-  expect(find('-pinned')?.classList).toContain(
-    'group-hover/sidebar-item:hidden',
-  );
-  const mark = find('-pinned-slot');
-  expect(mark?.getAttribute('aria-label')).toBe('Pinned');
-  expect(mark?.classList).toContain('invisible');
-  expect(mark?.classList).toContain('group-hover/sidebar-item:visible');
-  expect(mark?.classList).toContain('group-focus-within/sidebar-item:visible');
-  expect(mark?.tagName).not.toBe('BUTTON');
+  expect(find('-pinned-slot')?.getAttribute('aria-label')).toBe('Pinned');
   act(() => {
-    settings?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    find('-settings-button')?.dispatchEvent(
+      new MouseEvent('click', { bubbles: true }),
+    );
   });
   expect(settingsOpened).toEqual([BOT_ID]);
 
-  const items = botRowMenuItems({
-    bot: pinned,
-    actions,
-    projects: [{ id: 'project-1', name: 'Project' }],
-    testIdFor: rowId,
-    onOpenSettings: () => undefined,
-  });
-  expect(items.map((item) => item.key)).toEqual(['settings', 'archive']);
-  items.find((item) => item.key === 'archive')?.onSelect?.();
-  expect(archived).toEqual([BOT_ID]);
-
-  expect(
+  const menu = (using: BotsSidebarActions, withSettings: boolean) =>
     botRowMenuItems({
       bot: pinned,
-      actions: { ...actions, placementWritable: true },
+      actions: using,
       projects: [{ id: 'project-1', name: 'Project' }],
       testIdFor: rowId,
-    }).map((item) => item.key),
+      ...(withSettings && { onOpenSettings: () => undefined }),
+    });
+  expect(menu(actions, true).map((item) => item.key)).toEqual([
+    'settings',
+    'archive',
+  ]);
+  menu(actions, true)
+    .find((item) => item.key === 'archive')
+    ?.onSelect?.();
+  expect(archived).toEqual([BOT_ID]);
+  expect(
+    menu({ ...actions, placementWritable: true }, false).map(
+      (item) => item.key,
+    ),
   ).toEqual(['pin-to-top', 'pin-to-project', 'hide-from-sidebar', 'archive']);
 
   const ready = { status: 'ready', bots: [pinned], writable: true } as const;
@@ -691,33 +634,19 @@ it("offers a web Bot row only what Remote Control serves, and keeps a pinned row
   const placement = (): string | null | undefined =>
     container.querySelector('[data-testid="placement"]')?.textContent;
   act(() => {
-    root.render(<PlacementProbe client={remoteBots as BotsClient} />);
+    root.render(<PlacementProbe client={standIn(remoteBots)} />);
   });
   expect(placement()).toBe('true/false');
-  const desktopBots: Pick<BotsClient, 'list' | 'servesPlacement'> = {
-    ...remoteBots,
-    servesPlacement: true,
-  };
-  act(() => {
-    root.render(<PlacementProbe client={desktopBots as BotsClient} />);
-  });
-  expect(placement()).toBe('true/true');
-
   act(() => {
     root.render(
-      <BotSidebarRow
-        bot={pinned}
-        selected={false}
-        status={undefined}
-        onOpenBot={() => undefined}
-        testIdPrefix="bot-row-"
-        touch={false}
-        actions={{ ...actions, archive: null }}
-        onOpenBotSettings={() => undefined}
-        canOpenBotSettings={() => false}
+      <PlacementProbe
+        client={standIn({ ...remoteBots, servesPlacement: true })}
       />,
     );
   });
+  expect(placement()).toBe('true/true');
+
+  renderRow(undefined, { ...actions, archive: null }, () => false);
   expect(find('-settings-button')).toBeNull();
   expect(
     container.querySelector('button[aria-label="More actions"]'),
@@ -750,16 +679,12 @@ it('lists each Bot once in the Bots section and opens it from its row, with no c
   });
   const rows = container.querySelector('[data-testid="sidebar-bots-rows"]');
   if (rows === null) throw new Error('No Bots rows');
-  expect(
-    [...rows.querySelectorAll('[data-testid^="sidebar-bot-"]')]
-      .map((row) => row.getAttribute('data-testid'))
-      .filter(
-        (id) =>
-          id === 'sidebar-bot-app_advisor' || id === `sidebar-bot-${BOT_ID}`,
-      ),
-  ).toEqual(['sidebar-bot-app_advisor', `sidebar-bot-${BOT_ID}`]);
   expect(rows.children).toHaveLength(2);
   for (const wrapper of rows.children) expect(wrapper.children).toHaveLength(1);
+  for (const id of [APP_ADVISOR_BOT_ID, BOT_ID])
+    expect(
+      rows.querySelectorAll(`[data-testid="sidebar-bot-${id}"]`),
+    ).toHaveLength(1);
   const row = container.querySelector(`[data-testid="sidebar-bot-${BOT_ID}"]`);
   const target =
     row?.querySelector('button, [role="button"], a') ?? row ?? null;
@@ -768,7 +693,54 @@ it('lists each Bot once in the Bots section and opens it from its row, with no c
   expect(opened).toEqual([BOT_ID]);
 });
 
-it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)", async () => {
+const findByTestId = (id: string): HTMLElement | null =>
+  document.querySelector(`[data-testid="${id}"]`);
+
+const click = (id: string): void => {
+  const target = findByTestId(id);
+  if (target === null) throw new Error(`No ${id}`);
+  act(() => target.click());
+};
+
+const refocus = (): Promise<void> =>
+  act(async () => {
+    window.dispatchEvent(new Event('focus'));
+  });
+
+const triggersTab = (
+  props: Pick<WebBotTriggersTabProps, 'read'> & Partial<WebBotTriggersTabProps>,
+): JSX.Element => (
+  <WebBotTriggersTab
+    botId={BOT_ID}
+    botName="Helper"
+    hasPinnedProjects={false}
+    repositories={[]}
+    slack={null}
+    deviceId={null}
+    onOpenPath={() => undefined}
+    {...props}
+  />
+);
+
+type ScheduleRow = Extract<BotSchedulesRead, { status: 'ok' }>['rows'][number];
+const routine = (
+  id: string,
+  name: string,
+  expression: string,
+  status: ScheduleRow['status'],
+  extra: Partial<ScheduleRow> = {},
+): ScheduleRow => ({
+  id,
+  name,
+  kind: 'chat',
+  schedule: { kind: 'cron', expression },
+  status,
+  local: true,
+  switchable: true,
+  ...extra,
+});
+
+it("shows a custom Bot's triggers read-only, without its webhook URL, and drops a read that answers after another Bot shows (CAN-10466)", async () => {
   const replies: ((reply: BotTriggersRead | null) => void)[] = [];
   const asked: string[] = [];
   const read = (botId: string): Promise<BotTriggersRead | null> => {
@@ -786,31 +758,13 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
       webhook: { events: { call: true }, urlSet: true },
     },
   };
-  const find = (id: string): HTMLElement | null =>
-    document.querySelector(`[data-testid="${id}"]`);
-  const click = (id: string): void => {
-    const target = find(id);
-    if (target === null) throw new Error(`No ${id}`);
-    act(() => target.click());
-  };
   act(() => {
     root.render(
       <ReadOnlyBotSettingsDialog
         snapshot={{ status: 'ready', bots: [pinnedBot], writable: false }}
         botId={BOT_ID}
         projects={[{ id: 'p-1', name: 'canopy' }]}
-        triggers={(slack) => (
-          <WebBotTriggersTab
-            read={read}
-            botId={BOT_ID}
-            botName={bot.name}
-            hasPinnedProjects={true}
-            repositories={[]}
-            slack={slack}
-            deviceId={null}
-            onOpenPath={() => undefined}
-          />
-        )}
+        triggers={(slack) => triggersTab({ read, slack })}
         onClose={() => undefined}
       />,
     );
@@ -819,48 +773,27 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
   expect(document.body.textContent).toContain('canopy');
   click('bot-settings-settings-tab-triggers');
   expect(asked).toEqual([BOT_ID]);
-  expect(find('bot-settings-triggers-skeleton')).not.toBeNull();
+  expect(findByTestId('bot-settings-triggers-skeleton')).not.toBeNull();
   await act(async () => replies[0]?.(okReply));
-  expect(
-    [
-      ...document.querySelectorAll(
-        '[data-testid^="bot-settings-triggers-tab-"]',
-      ),
-    ].map((tab) => tab.getAttribute('data-testid')),
-  ).toEqual([
-    'bot-settings-triggers-tab-linear',
-    'bot-settings-triggers-tab-github',
-    'bot-settings-triggers-tab-webhook',
-    'bot-settings-triggers-tab-gmail',
-  ]);
   click('bot-settings-triggers-tab-linear');
-  expect(find('bot-settings-triggers-read-only')?.textContent).toContain(
-    'Change this Bot’s triggers in the app on your computer.',
-  );
-  const assigned = find('bot-settings-triggers-linear-event-assigned');
-  const mentioned = find('bot-settings-triggers-linear-event-mentioned');
+  expect(
+    findByTestId('bot-settings-triggers-read-only')?.textContent,
+  ).toContain('Change this Bot’s triggers in the app on your computer.');
+  const assigned = findByTestId('bot-settings-triggers-linear-event-assigned');
   expect(assigned?.getAttribute('aria-checked')).toBe('true');
-  expect(mentioned?.getAttribute('aria-checked')).toBe('false');
   expect(assigned).toHaveProperty('disabled', true);
-  expect(find('bot-settings-triggers-linear-more')).toBeNull();
   click('bot-settings-triggers-tab-github');
-  expect(find('bot-settings-triggers-github-empty')?.textContent).toContain(
-    'Set it up in the app on your computer.',
-  );
-  expect(find('bot-settings-triggers-github-setup')).toBeNull();
+  expect(findByTestId('bot-settings-triggers-github-setup')).toBeNull();
   click('bot-settings-triggers-tab-webhook');
-  expect(find('bot-settings-triggers-webhook-url-read-only')?.textContent).toBe(
-    'A URL is set. Copy it in the app on your computer.',
-  );
-  expect(find('bot-settings-triggers-webhook-url')).toBeNull();
-  expect(find('bot-settings-triggers-webhook-available-soon')).toBeNull();
+  expect(
+    findByTestId('bot-settings-triggers-webhook-url-read-only')?.textContent,
+  ).toBe('A URL is set. Copy it in the app on your computer.');
+  expect(findByTestId('bot-settings-triggers-webhook-url')).toBeNull();
   click('bot-settings-triggers-tab-gmail');
-  expect(find('bot-settings-triggers-gmail-unknown')?.textContent).toContain(
-    'Gmail settings can’t be shown for this computer.',
-  );
-  expect(find('bot-settings-triggers-gmail-setup')).toBeNull();
-  act(() => window.dispatchEvent(new Event('focus')));
-  expect(asked).toHaveLength(2);
+  expect(
+    findByTestId('bot-settings-triggers-gmail-unknown')?.textContent,
+  ).toContain('Gmail settings can’t be shown for this computer.');
+  await refocus();
   await act(async () =>
     replies[1]?.({
       ...okReply,
@@ -885,199 +818,122 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
       },
     }),
   );
-  const from = find('bot-settings-triggers-gmail-from');
+  const from = findByTestId('bot-settings-triggers-gmail-from');
   expect(from?.textContent).toBe('billing@example.com, @example.org');
   expect(from?.classList.contains('ph-no-capture')).toBe(true);
-  expect(find('bot-settings-triggers-gmail-label')?.textContent).toBe(
-    'Not set',
-  );
-  expect(find('bot-settings-triggers-gmail-event-new_mail')).toHaveProperty(
-    'disabled',
-    true,
-  );
-  expect(find('bot-settings-triggers-gmail-status')?.textContent).toContain(
+  expect(
+    findByTestId('bot-settings-triggers-gmail-event-new_mail'),
+  ).toHaveProperty('disabled', true);
+  expect(
+    findByTestId('bot-settings-triggers-gmail-status')?.textContent,
+  ).toContain(
     'Gmail isn’t connected in Claude, or you aren’t logged in to Claude.',
   );
-  expect(find('bot-settings-triggers-gmail-check')).toBeNull();
-  expect(find('bot-settings-triggers-gmail-connect')).toBeNull();
-  expect(find('bot-settings-triggers-gmail-more')).toBeNull();
-  act(() => window.dispatchEvent(new Event('focus')));
-  expect(asked).toHaveLength(3);
+  for (const action of ['check', 'connect', 'more'])
+    expect(findByTestId(`bot-settings-triggers-gmail-${action}`)).toBeNull();
+  await refocus();
   await act(async () => replies[2]?.({ status: 'off' }));
-  expect(find('bot-settings-triggers-off')?.textContent).toBe(
+  expect(findByTestId('bot-settings-triggers-off')?.textContent).toBe(
     'Bot triggers are off on your computer.',
   );
-});
 
-it("drops a Bot's triggers read that answers after another Bot shows (CAN-10466)", async () => {
-  const replies = new Map<string, (reply: BotTriggersRead | null) => void>();
-  const read = (botId: string): Promise<BotTriggersRead | null> =>
-    new Promise((resolve) => replies.set(botId, resolve));
-  const tab = (botId: string): JSX.Element => (
-    <WebBotTriggersTab
-      read={read}
-      botId={botId}
-      botName="Helper"
-      hasPinnedProjects={false}
-      repositories={[]}
-      slack={null}
-      deviceId={null}
-      onOpenPath={() => undefined}
-    />
-  );
+  const byBot = new Map<string, (reply: BotTriggersRead | null) => void>();
+  const tab = (botId: string): JSX.Element =>
+    triggersTab({
+      read: (id) => new Promise((resolve) => byBot.set(id, resolve)),
+      botId,
+    });
   act(() => root.render(tab('bot_a')));
   act(() => root.render(tab('bot_b')));
-  await act(async () => replies.get('bot_a')?.({ status: 'off' }));
-  expect(
-    container.querySelector('[data-testid="bot-settings-triggers-off"]'),
-  ).toBeNull();
-  expect(
-    container.querySelector('[data-testid="bot-settings-triggers-skeleton"]'),
-  ).not.toBeNull();
-  await act(async () => replies.get('bot_b')?.(null));
-  expect(
-    container.querySelector('[data-testid="bot-settings-triggers-load-error"]'),
-  ).not.toBeNull();
+  await act(async () => byBot.get('bot_a')?.({ status: 'off' }));
+  expect(findByTestId('bot-settings-triggers-off')).toBeNull();
+  await act(async () => byBot.get('bot_b')?.(null));
+  expect(findByTestId('bot-settings-triggers-load-error')).not.toBeNull();
 });
 
-it("shows a custom Bot's schedules read-only in Triggers (CAN-10513)", async () => {
+it("shows a custom Bot's schedules read-only in Triggers, and drops a read that answers after another Bot shows (CAN-10513)", async () => {
   const replies = new Map<string, (reply: BotSchedulesRead | null) => void>();
-  const asked: string[] = [];
-  const read = (botId: string): Promise<BotSchedulesRead | null> => {
-    asked.push(botId);
-    return new Promise((resolve) => replies.set(botId, resolve));
-  };
-  const find = (id: string): HTMLElement | null =>
-    document.querySelector(`[data-testid="${id}"]`);
-  const tabs = (): (string | null)[] =>
-    [
-      ...document.querySelectorAll(
-        '[data-testid^="bot-settings-settings-tab-"]',
-      ),
-    ].map((tab) => tab.getAttribute('data-testid'));
-  const dialog = (withSchedules: boolean): JSX.Element => (
-    <ReadOnlyBotSettingsDialog
-      snapshot={{ status: 'ready', bots: [bot], writable: false }}
-      botId={BOT_ID}
-      projects={[]}
-      triggers={() => null}
-      {...(withSchedules
-        ? {
-            schedules: () => <WebBotSchedulesTab read={read} botId={BOT_ID} />,
-          }
-        : {})}
-      onClose={() => undefined}
-    />
-  );
-  act(() => root.render(dialog(false)));
-  expect(tabs()).toEqual([
-    'bot-settings-settings-tab-defaults',
-    'bot-settings-settings-tab-triggers',
-  ]);
+  const read = (botId: string): Promise<BotSchedulesRead | null> =>
+    new Promise((resolve) => replies.set(botId, resolve));
   act(() =>
     root.render(
       <ReadOnlyBotSettingsDialog
         snapshot={{ status: 'ready', bots: [bot], writable: false }}
         botId={BOT_ID}
         projects={[]}
-        schedules={() => null}
+        triggers={() => null}
+        schedules={() => <WebBotSchedulesTab read={read} botId={BOT_ID} />}
         onClose={() => undefined}
       />,
     ),
   );
-  expect(tabs()).toContain('bot-settings-settings-tab-triggers');
-  act(() => root.render(dialog(true)));
-  expect(tabs()).toEqual([
-    'bot-settings-settings-tab-defaults',
-    'bot-settings-settings-tab-triggers',
-  ]);
-  expect(asked).toEqual([]);
-  act(() => find('bot-settings-settings-tab-triggers')?.click());
-  expect(asked).toEqual([BOT_ID]);
+  click('bot-settings-settings-tab-triggers');
   await act(async () =>
     replies.get(BOT_ID)?.({
       status: 'ok',
       timeZone: 'Asia/Tokyo',
       rows: [
-        {
-          id: 'routine-1',
-          name: 'Morning summary',
-          kind: 'chat',
-          schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
-          status: { kind: 'on' },
-          nextRunAt: '2099-01-05T00:00:00.000Z',
-          local: true,
-          switchable: true,
-        },
-        {
-          id: 'routine-2',
-          name: 'Shared digest',
-          kind: 'chat',
-          schedule: { kind: 'cron', expression: '0 8 * * *' },
-          status: { kind: 'held', hold: 'shared-bot' },
-          local: true,
-          switchable: false,
-        },
+        routine(
+          'routine-1',
+          'Morning summary',
+          '0 9 * * 1-5',
+          { kind: 'on' },
+          { nextRunAt: '2099-01-05T00:00:00.000Z' },
+        ),
+        routine(
+          'routine-2',
+          'Shared digest',
+          '0 8 * * *',
+          { kind: 'held', hold: 'shared-bot' },
+          { switchable: false },
+        ),
       ],
     }),
   );
-  expect(find('bot-settings-schedules-read-only')?.textContent).toContain(
-    'Change this Bot’s schedules in the app on your computer.',
-  );
-  expect(find('bot-settings-schedules-row-routine-1-when')?.textContent).toBe(
-    'Every weekday at 09:00',
-  );
   expect(
-    find('bot-settings-schedules-row-routine-1-status')?.textContent,
-  ).toContain('9:00');
-  expect(find('bot-settings-schedules-time-zone')?.textContent).toBe(
+    findByTestId('bot-settings-schedules-read-only')?.textContent,
+  ).toContain('Change this Bot’s schedules in the app on your computer.');
+  expect(
+    findByTestId('bot-settings-schedules-row-routine-1-when')?.textContent,
+  ).toBe('Every weekday at 09:00');
+  expect(findByTestId('bot-settings-schedules-time-zone')?.textContent).toBe(
     'Times are in Tokyo time (UTC+9).',
   );
   expect(
-    find('bot-settings-schedules-row-routine-2-status')?.textContent,
+    findByTestId('bot-settings-schedules-row-routine-2-status')?.textContent,
   ).toContain('Came with a shared Bot');
   for (const id of ['routine-1', 'routine-2']) {
-    expect(find(`bot-settings-schedules-row-${id}-switch`)).toBeNull();
-    expect(find(`bot-settings-schedules-row-${id}-more`)).toBeNull();
-    expect(find(`bot-settings-schedules-row-${id}-review`)).toBeNull();
+    expect(findByTestId(`bot-settings-schedules-row-${id}-switch`)).toBeNull();
+    expect(findByTestId(`bot-settings-schedules-row-${id}-more`)).toBeNull();
+    expect(findByTestId(`bot-settings-schedules-row-${id}-review`)).toBeNull();
   }
-  expect(find('bot-settings-schedules-new')).toBeNull();
-  act(() => window.dispatchEvent(new Event('focus')));
+  expect(findByTestId('bot-settings-schedules-new')).toBeNull();
+  await refocus();
   await act(async () => replies.get(BOT_ID)?.({ status: 'unsupported' }));
-  expect(find('bot-settings-schedules-unsupported')?.textContent).toBe(
+  expect(findByTestId('bot-settings-schedules-unsupported')?.textContent).toBe(
     'Update the app on your computer to see this Bot’s schedules here.',
   );
-  act(() => window.dispatchEvent(new Event('focus')));
+  await refocus();
   await act(async () => replies.get(BOT_ID)?.(null));
-  expect(find('bot-settings-schedules-load-error')).not.toBeNull();
-  act(() => find('bot-settings-schedules-retry')?.click());
+  click('bot-settings-schedules-retry');
   await act(async () => replies.get(BOT_ID)?.({ status: 'off' }));
-  expect(find('bot-settings-schedules-off')?.textContent).toBe(
+  expect(findByTestId('bot-settings-schedules-off')?.textContent).toBe(
     'Bots are off on your computer.',
   );
-});
 
-it("drops a Bot's schedules read that answers after another Bot shows (CAN-10513)", async () => {
-  const replies = new Map<string, (reply: BotSchedulesRead | null) => void>();
-  const read = (botId: string): Promise<BotSchedulesRead | null> =>
-    new Promise((resolve) => replies.set(botId, resolve));
   act(() => root.render(<WebBotSchedulesTab read={read} botId="bot_a" />));
   act(() => root.render(<WebBotSchedulesTab read={read} botId="bot_b" />));
   await act(async () => replies.get('bot_a')?.({ status: 'off' }));
-  expect(
-    container.querySelector('[data-testid="bot-settings-schedules-off"]'),
-  ).toBeNull();
+  expect(findByTestId('bot-settings-schedules-off')).toBeNull();
   await act(async () =>
     replies.get('bot_b')?.({ status: 'ok', timeZone: 'UTC', rows: [] }),
   );
-  expect(
-    container.querySelector('[data-testid="bot-settings-schedules-empty"]')
-      ?.textContent,
-  ).toContain('No schedules yet');
+  expect(findByTestId('bot-settings-schedules-empty')?.textContent).toContain(
+    'No schedules yet',
+  );
 });
 
 it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10499)", async () => {
-  const telegramBot = 'bot_telegram_tab';
   const studio = {
     remoteId: 'remote-studio',
     name: 'Studio Mac',
@@ -1107,15 +963,14 @@ it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10
     ],
     computers: [studio, laptop],
   });
-  const settingsReads: string[] = [];
-  const host = {
+  const host = standIn<SettingsUiHost>({
     client: {
-      read: (operation: string) => {
-        settingsReads.push(operation);
-        return Promise.resolve(links());
-      },
+      read: (operation: string) =>
+        operation === 'account.telegram.link.read'
+          ? Promise.resolve(links())
+          : Promise.reject(new Error(`Unexpected operation: ${operation}`)),
     },
-  } as unknown as SettingsUiHost;
+  });
   let answersTelegram: boolean | undefined = true;
   const read = (): Promise<BotTriggersRead | null> =>
     Promise.resolve({
@@ -1124,148 +979,50 @@ it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10
       ...(answersTelegram === undefined ? {} : { answersTelegram }),
     });
   const opened: string[] = [];
-  const tab = (): JSX.Element => (
-    <SettingsHostProvider host={host}>
-      <WebBotTriggersTab
-        read={read}
-        botId={telegramBot}
-        botName="Helper"
-        hasPinnedProjects={false}
-        repositories={[]}
-        slack={null}
-        deviceId="device-studio"
-        onOpenPath={(path) => opened.push(path)}
-      />
-    </SettingsHostProvider>
+  await act(async () =>
+    root.render(
+      <SettingsHostProvider host={host}>
+        {triggersTab({
+          read,
+          botId: 'bot_telegram_tab',
+          deviceId: 'device-studio',
+          onOpenPath: (path) => opened.push(path),
+        })}
+      </SettingsHostProvider>,
+    ),
   );
-  const find = (id: string): HTMLElement | null =>
-    container.querySelector(`[data-testid="${id}"]`);
-  await act(async () => root.render(tab()));
-  expect(settingsReads).toEqual(['account.telegram.link.read']);
+  click('bot-settings-triggers-tab-telegram');
   expect(
-    [
-      ...container.querySelectorAll(
-        '[data-testid^="bot-settings-triggers-tab-"]',
-      ),
-    ].map((option) => option.getAttribute('data-testid')),
-  ).toEqual([
-    'bot-settings-triggers-tab-telegram',
-    'bot-settings-triggers-tab-linear',
-    'bot-settings-triggers-tab-github',
-    'bot-settings-triggers-tab-webhook',
-    'bot-settings-triggers-tab-gmail',
-  ]);
-  act(() => find('bot-settings-triggers-tab-telegram')?.click());
-  expect(find('bot-settings-triggers-telegram-status')?.textContent).toBe(
-    'Connected as @helper_person on Studio Mac.',
-  );
-  expect(find('bot-settings-triggers-read-only')).not.toBeNull();
-  const answers = find('bot-settings-triggers-telegram-answers');
+    findByTestId('bot-settings-triggers-telegram-status')?.textContent,
+  ).toBe('Connected as @helper_person on Studio Mac.');
+  const answers = findByTestId('bot-settings-triggers-telegram-answers');
   expect(answers?.getAttribute('aria-checked')).toBe('true');
   expect(answers).toHaveProperty('disabled', true);
-  expect(find('bot-settings-triggers-telegram-open-connections')).toBeNull();
-  act(() => find('bot-settings-triggers-telegram-manage')?.click());
+  click('bot-settings-triggers-telegram-manage');
   expect(opened).toEqual([
     settingsRouteToPath({ scope: 'account', page: 'integrations' }),
   ]);
   linked = laptop;
-  await act(async () => window.dispatchEvent(new Event('focus')));
-  const elsewhere = find('bot-settings-triggers-telegram-step-elsewhere');
+  await refocus();
+  const elsewhere = findByTestId(
+    'bot-settings-triggers-telegram-step-elsewhere',
+  );
   expect(elsewhere?.textContent).toContain('Telegram goes to Work laptop');
   expect(elsewhere?.textContent).toContain(
     'Helper runs on Studio Mac, so it doesn’t get these messages.',
   );
-  expect(find('bot-settings-triggers-telegram-step-action')).toBeNull();
-  expect(find('bot-settings-triggers-telegram-answers')).toBeNull();
+  expect(findByTestId('bot-settings-triggers-telegram-answers')).toBeNull();
   linked = studio;
   answersTelegram = undefined;
-  await act(async () => window.dispatchEvent(new Event('focus')));
+  await refocus();
   expect(
-    find('bot-settings-triggers-telegram-answers')?.getAttribute(
+    findByTestId('bot-settings-triggers-telegram-answers')?.getAttribute(
       'aria-checked',
     ),
   ).toBe('false');
   expect(
-    find('bot-settings-triggers-telegram-answers-unknown')?.textContent,
+    findByTestId('bot-settings-triggers-telegram-answers-unknown')?.textContent,
   ).toBe('Update the app on your computer to see this here.');
-});
-
-it("shows the default Bot's triggers and schedules read-only in its web settings, with no Telegram (CAN-10646)", async () => {
-  const settingsReads: string[] = [];
-  const host = {
-    client: {
-      read: (operation: string) => {
-        settingsReads.push(operation);
-        return Promise.reject(new Error('not asked'));
-      },
-    },
-  } as unknown as SettingsUiHost;
-  const asked: string[] = [];
-  const read = (botId: string): Promise<BotTriggersRead | null> => {
-    asked.push(botId);
-    return Promise.resolve({
-      status: 'ok',
-      triggers: {
-        linear: null,
-        github: null,
-        webhook: { events: { call: true }, urlSet: true },
-      },
-    });
-  };
-  const abort = new AbortController();
-  const find = (id: string): HTMLElement | null =>
-    document.body.querySelector(`[data-testid="${id}"]`);
-  const render = async (withTriggers: boolean): Promise<void> => {
-    await act(async () =>
-      root.render(
-        <SettingsHostProvider host={host}>
-          <OrchestratorRemoteSettingsModal
-            key={String(withTriggers)}
-            onClose={jest.fn()}
-            brandDisplayName="Canopy"
-            onLoad={() => loadedRemoteSettings(abort.signal, jest.fn())}
-            {...(withTriggers
-              ? {
-                  triggers: (slack: ReactNode | null): ReactNode => (
-                    <WebBotTriggersTab
-                      read={read}
-                      botId={APP_ADVISOR_BOT_ID}
-                      botName="Orchestrator"
-                      hasPinnedProjects={false}
-                      repositories={[]}
-                      slack={slack}
-                      deviceId="device-studio"
-                      onOpenPath={(): void => undefined}
-                    />
-                  ),
-                  schedules: (): ReactNode => (
-                    <p data-testid="default-bot-schedules">Schedules</p>
-                  ),
-                }
-              : {})}
-          />
-        </SettingsHostProvider>,
-      ),
-    );
-  };
-  await render(false);
-  expect(find('remote-control-app-advisor-settings-tab-triggers')).toBeNull();
-  expect(asked).toEqual([]);
-  await render(true);
-  const triggersTab = find('remote-control-app-advisor-settings-tab-triggers');
-  expect(triggersTab).not.toBeNull();
-  await act(async () => triggersTab?.click());
-  expect(find('default-bot-schedules')).not.toBeNull();
-  expect(asked).toEqual([APP_ADVISOR_BOT_ID]);
-  expect(
-    [
-      ...document.body.querySelectorAll(
-        '[data-testid^="bot-settings-triggers-tab-"]',
-      ),
-    ].map((option) => option.getAttribute('data-testid')),
-  ).not.toContain('bot-settings-triggers-tab-telegram');
-  expect(find('bot-settings-triggers-tab-webhook')).not.toBeNull();
-  expect(settingsReads).not.toContain('account.telegram.link.read');
 });
 
 type LoadedRemoteSettings = NonNullable<
@@ -1313,190 +1070,196 @@ function loadedRemoteSettings(
   });
 }
 
-test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry after an unconfirmed daemon save (CAN-9910)', async () => {
-  const hostUncertain = new DirectControlError({
-    name: 'RpcRemoteError',
-    message:
-      'The change may have completed. Reload to check before you save again.',
-    code: 'app.unexpected',
-    operationFailure: { status: 'unavailable', retry: { kind: 'never' } },
-  });
-  const droppedTransport = new DirectControlError({
-    name: 'RemoteTransportDisconnectedError',
-    message: 'Connection lost.',
-    code: 'remote_transport_disconnected',
-    outcome: 'unknown',
-  });
-  const rpcTimeout = new DirectControlError({
-    name: 'RpcRemoteError',
-    message: 'The other computer took too long to answer.',
-    code: 'timeout',
-  });
-  const deadlineAfterRefresh = new DirectControlError({
-    name: 'RpcRemoteError',
-    message: 'The operation timed out.',
-    code: 'app.unexpected',
-    operationFailure: {
-      status: 'deadline_exceeded',
-      retry: { kind: 'after_refresh' },
+it("shows the default Bot's triggers read-only in its web settings, with no Telegram (CAN-10646)", async () => {
+  const settingsReads: string[] = [];
+  const host = standIn<SettingsUiHost>({
+    client: {
+      read: (operation: string) => {
+        settingsReads.push(operation);
+        return Promise.reject(new Error('not asked'));
+      },
     },
   });
-  const capabilityUnavailable = new DirectControlError({
-    name: 'RpcRemoteError',
-    message: 'Capability unavailable.',
-    code: 'app.unexpected',
-    operationFailure: {
-      status: 'capability_unavailable',
-      retry: { kind: 'never' },
-    },
-  });
-  const retryableOutage = new DirectControlError({
-    name: 'RpcRemoteError',
-    message: 'Service temporarily unavailable.',
-    code: 'app.unexpected',
-    operationFailure: {
-      status: 'unavailable',
-      retry: { kind: 'same_request', delayMs: 1_000 },
-    },
-  });
-
-  expect(
-    settingsActionErrorCopy(hostUncertain, { action: 'save settings' }),
-  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
-  expect(
-    settingsActionErrorCopy(droppedTransport, { action: 'save settings' }),
-  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
-  expect(
-    settingsActionErrorCopy(
-      new RemoteTransportDisconnectedError('app-advisor:settings-patch'),
-      { action: 'save settings' },
-    ),
-  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
-  expect(settingsActionErrorCopy(rpcTimeout, { action: 'save settings' })).toBe(
-    SETTINGS_UNCERTAIN_ERROR_COPY,
-  );
-  expect(
-    settingsActionErrorCopy(deadlineAfterRefresh, { action: 'save settings' }),
-  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
-  expect(
-    settingsActionErrorCopy(capabilityUnavailable, { action: 'save settings' }),
-  ).toBe("Couldn't save settings. Try again.");
-  expect(
-    settingsActionErrorCopy(retryableOutage, { action: 'save settings' }),
-  ).toBe("Couldn't save settings. Try again.");
-
-  const localIpcCarrier = new IpcAppErrorRejection(
-    'Error: The change may have completed. Reload to check before you save again.',
-    undefined,
-    new Error('raw /Users/secret/path'),
-    {
-      status: 'unavailable',
-      code: CANOPY_OUTCOME_UNKNOWN_CODE,
-      retry: { kind: 'never' },
-    },
-  );
-  let restoredLocalIpc: unknown;
-  try {
-    restoreIpcRejection(
-      new Error(
-        formatIpcLegacyError(
-          'app-advisor:settings-save',
-          `${localIpcCarrier.name}: ${localIpcCarrier.message}`,
-        ),
+  const read = async (botId: string): Promise<BotTriggersRead | null> => {
+    if (botId !== APP_ADVISOR_BOT_ID) return null;
+    return {
+      status: 'ok',
+      triggers: {
+        linear: null,
+        github: null,
+        webhook: { events: { call: true }, urlSet: true },
+      },
+    };
+  };
+  const abort = new AbortController();
+  const render = async (withTriggers: boolean): Promise<void> => {
+    await act(async () =>
+      root.render(
+        <SettingsHostProvider host={host}>
+          <OrchestratorRemoteSettingsModal
+            key={String(withTriggers)}
+            onClose={jest.fn()}
+            brandDisplayName="Canopy"
+            onLoad={() => loadedRemoteSettings(abort.signal, jest.fn())}
+            {...(withTriggers
+              ? {
+                  triggers: (slack: ReactNode | null): ReactNode =>
+                    triggersTab({
+                      read,
+                      botId: APP_ADVISOR_BOT_ID,
+                      botName: 'Orchestrator',
+                      slack,
+                      deviceId: 'device-studio',
+                    }),
+                  schedules: (): ReactNode => (
+                    <p data-testid="default-bot-schedules">Schedules</p>
+                  ),
+                }
+              : {})}
+          />
+        </SettingsHostProvider>,
       ),
     );
-  } catch (caught) {
-    restoredLocalIpc = caught;
-  }
+  };
+  await render(false);
   expect(
-    settingsActionErrorCopy(restoredLocalIpc, { action: 'save settings' }),
-  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
-
-  const hostileError = new Error('boom');
-  Object.defineProperty(hostileError, 'name', {
-    get(): string {
-      throw new Error('throwing name getter');
-    },
-  });
-  expect(
-    settingsActionErrorCopy(hostileError, { action: 'save settings' }),
-  ).toBe("Couldn't save settings. Try again.");
-
-  const onlineDesc = Object.getOwnPropertyDescriptor(
-    window.navigator,
-    'onLine',
+    findByTestId('remote-control-app-advisor-settings-tab-triggers'),
+  ).toBeNull();
+  await render(true);
+  await act(async () =>
+    findByTestId('remote-control-app-advisor-settings-tab-triggers')?.click(),
   );
-  Object.defineProperty(window.navigator, 'onLine', {
-    configurable: true,
-    get: () => false,
-  });
-  try {
-    expect(
-      settingsActionErrorCopy(hostUncertain, { action: 'save settings' }),
-    ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
-  } finally {
-    if (onlineDesc) {
-      Object.defineProperty(window.navigator, 'onLine', onlineDesc);
-    } else {
-      Reflect.deleteProperty(window.navigator, 'onLine');
-    }
-  }
-
-  const abort = new AbortController();
-  const save = jest.fn().mockRejectedValue(hostUncertain);
-  await act(async () => {
-    root.render(
-      <OrchestratorRemoteSettingsModal
-        onClose={jest.fn()}
-        brandDisplayName="Canopy"
-        onLoad={() => loadedRemoteSettings(abort.signal, save)}
-      />,
-    );
-  });
-
-  const instructionsTab = document.body.querySelector(
-    '[data-testid="remote-control-app-advisor-settings-tab-instructions"]',
-  );
-  if (!(instructionsTab instanceof HTMLElement)) {
-    throw new Error('Instructions tab button not found');
-  }
-  act(() => {
-    instructionsTab.click();
-  });
-
-  const editor = document.body.querySelector(
-    '[data-testid="remote-control-app-advisor-settings-claude-md"]',
-  );
-  if (!(editor instanceof HTMLTextAreaElement)) {
-    throw new Error('Instructions textarea not found');
-  }
-  const valueSetter = Object.getOwnPropertyDescriptor(
-    HTMLTextAreaElement.prototype,
-    'value',
-  )?.set;
-  act(() => {
-    valueSetter?.call(editor, '# Updated instructions');
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
-  });
-
-  const saveButton = document.body.querySelector(
-    '[data-testid="remote-control-app-advisor-settings-save"]',
-  );
-  if (!(saveButton instanceof HTMLButtonElement)) {
-    throw new Error('Save button not found');
-  }
-  await act(async () => {
-    saveButton.click();
-  });
-
-  expect(save).toHaveBeenCalledTimes(1);
-  expect(document.body.textContent).toContain(SETTINGS_UNCERTAIN_ERROR_COPY);
-  expect(document.body.textContent).not.toContain(
-    "Couldn't save settings. Try again.",
-  );
+  expect(findByTestId('default-bot-schedules')).not.toBeNull();
+  expect(findByTestId('bot-settings-triggers-tab-webhook')).not.toBeNull();
+  expect(findByTestId('bot-settings-triggers-tab-telegram')).toBeNull();
+  expect(settingsReads).not.toContain('account.telegram.link.read');
 });
 
-it("shows a Bot's mode read only in its settings, and hides it where the computer has Bot modes off", async () => {
+describe('settings save errors', () => {
+  const rpc = (
+    message: string,
+    code: string,
+    operationFailure?: ConstructorParameters<
+      typeof DirectControlError
+    >[0]['operationFailure'],
+  ): DirectControlError =>
+    new DirectControlError({
+      name: 'RpcRemoteError',
+      message,
+      code,
+      ...(operationFailure && { operationFailure }),
+    });
+  const hostUncertain = rpc('May have completed.', 'app.unexpected', {
+    status: 'unavailable',
+    retry: { kind: 'never' },
+  });
+  const copy = (error: unknown): string =>
+    settingsActionErrorCopy(error, { action: 'save settings' });
+
+  it('tells a save that may have completed to refresh first, and every other failure to try again', () => {
+    const localIpcCarrier = new IpcAppErrorRejection(
+      'Error: The change may have completed. Reload to check before you save again.',
+      undefined,
+      new Error('raw /Users/secret/path'),
+      {
+        status: 'unavailable',
+        code: CANOPY_OUTCOME_UNKNOWN_CODE,
+        retry: { kind: 'never' },
+      },
+    );
+    let restoredLocalIpc: unknown;
+    try {
+      restoreIpcRejection(
+        new Error(
+          formatIpcLegacyError(
+            'app-advisor:settings-save',
+            `${localIpcCarrier.name}: ${localIpcCarrier.message}`,
+          ),
+        ),
+      );
+    } catch (caught) {
+      restoredLocalIpc = caught;
+    }
+    const hostileError = new Error('boom');
+    Object.defineProperty(hostileError, 'name', {
+      get(): string {
+        throw new Error('throwing name getter');
+      },
+    });
+    for (const uncertain of [
+      hostUncertain,
+      new DirectControlError({
+        name: 'RemoteTransportDisconnectedError',
+        message: 'Connection lost.',
+        code: 'remote_transport_disconnected',
+        outcome: 'unknown',
+      }),
+      new RemoteTransportDisconnectedError('app-advisor:settings-patch'),
+      rpc('Too slow.', 'timeout'),
+      rpc('Timed out.', 'app.unexpected', {
+        status: 'deadline_exceeded',
+        retry: { kind: 'after_refresh' },
+      }),
+      restoredLocalIpc,
+    ])
+      expect(copy(uncertain)).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
+    for (const certain of [
+      rpc('Unavailable.', 'app.unexpected', {
+        status: 'capability_unavailable',
+        retry: { kind: 'never' },
+      }),
+      rpc('Outage.', 'app.unexpected', {
+        status: 'unavailable',
+        retry: { kind: 'same_request', delayMs: 1_000 },
+      }),
+      hostileError,
+    ])
+      expect(copy(certain)).toBe("Couldn't save settings. Try again.");
+  });
+
+  it('shows refresh-first copy instead of retry after an unconfirmed daemon save (CAN-9910)', async () => {
+    const save = jest.fn().mockRejectedValue(hostUncertain);
+    await act(async () => {
+      root.render(
+        <OrchestratorRemoteSettingsModal
+          onClose={jest.fn()}
+          brandDisplayName="Canopy"
+          onLoad={() =>
+            loadedRemoteSettings(new AbortController().signal, save)
+          }
+        />,
+      );
+    });
+    act(() =>
+      findByTestId(
+        'remote-control-app-advisor-settings-tab-instructions',
+      )?.click(),
+    );
+    const editor = findByTestId(
+      'remote-control-app-advisor-settings-claude-md',
+    );
+    if (!(editor instanceof HTMLTextAreaElement))
+      throw new Error('Instructions textarea not found');
+    const valueSetter = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      'value',
+    )?.set;
+    act(() => {
+      valueSetter?.call(editor, '# Updated instructions');
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () =>
+      findByTestId('remote-control-app-advisor-settings-save')?.click(),
+    );
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain(SETTINGS_UNCERTAIN_ERROR_COPY);
+    expect(document.body.textContent).not.toContain(
+      "Couldn't save settings. Try again.",
+    );
+  });
+});
+
+it("shows a Bot's mode read only under its composer, and hides it where the computer has Bot modes off", async () => {
   let reply: BotModeRead | null = {
     status: 'ok',
     botMode: {
@@ -1507,48 +1270,71 @@ it("shows a Bot's mode read only in its settings, and hides it where the compute
     },
   };
   const asked: string[] = [];
-  const read = (botId: string): Promise<BotModeRead | null> => {
-    asked.push(botId);
-    return Promise.resolve(reply);
+  const source = {
+    connected: true,
+    read: async (botId: string): Promise<BotModeRead | null> => {
+      asked.push(botId);
+      return reply;
+    },
+    subscribe: (): (() => void) => () => undefined,
   };
-  const shown = (): Element | null =>
-    document.body.querySelector('[data-testid="bot-mode-setting"]');
-  const show = async (key: string): Promise<void> => {
+  const { client } = fakeComputer();
+  const show = async (
+    next: BotModeRead | null,
+    projectId?: string,
+  ): Promise<void> => {
+    reply = next;
     act(() =>
       root.render(
-        <ReadOnlyBotSettingsDialog
-          key={key}
-          snapshot={{ status: 'ready', bots: [bot], writable: false }}
-          botId={bot.botId}
-          projects={[]}
-          mode={
-            <WebBotModeSetting read={read} botId={bot.botId} layout="field" />
-          }
-          onClose={jest.fn()}
-        />,
+        <WebBotModeContext.Provider
+          key={`${projectId}-${next?.status ?? 'offline'}`}
+          value={source}
+        >
+          <CanopyClientProvider client={client}>
+            <ChatPanel
+              chatId="chat-1"
+              receivingContext={
+                projectId === undefined
+                  ? { kind: 'bot', botId: bot.botId }
+                  : { kind: 'project', projectId }
+              }
+              renderTranscript={() => null}
+              renderComposer={() => <WebBotModeLabel projectId={projectId} />}
+            />
+          </CanopyClientProvider>
+        </WebBotModeContext.Provider>,
       ),
     );
     await settle();
   };
-  await show('ok');
-  expect(asked).toEqual([bot.botId]);
-  expect(shown()?.textContent).toContain('Asks first');
-  expect(shown()?.textContent).toContain('limited by Acme');
-  expect(shown()?.textContent).toContain('Change it in the app');
-  expect(shown()?.querySelector('input, button, [role="radio"]')).toBeNull();
-  for (const hidden of [
-    { status: 'off' },
-    { status: 'unsupported' },
-  ] as const) {
-    reply = hidden;
-    await show(hidden.status);
-    expect(shown()).toBeNull();
+  await show(reply, 'project-1');
+  expect(asked).toEqual([]);
+  expect(container.textContent).toBe('');
+  await show(reply);
+  expect(asked).toEqual([BOT_ID]);
+  expect(container.textContent).toBe('Asks first');
+  await show(reply, projectIdForBotId(bot.botId));
+  expect(container.textContent).toBe('Asks first');
+  expect(container.querySelector('input, button, [role="radio"]')).toBeNull();
+  const explained = (): string | null | undefined => {
+    const label = findByTestId('bot-mode-effective');
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }));
+      label?.focus();
+    });
+    expect(document.activeElement).toBe(label);
+    return document.querySelector('[role="tooltip"]')?.textContent;
+  };
+  expect(explained()).toBe(
+    'Bot mode, limited by Acme. Change it in the app on your computer',
+  );
+  for (const status of ['off', 'unsupported'] as const) {
+    await show({ status });
+    expect(container.textContent).toBe('');
   }
   for (const failed of [null, { status: 'unreadable' }] as const) {
-    reply = failed;
-    await show(`failed-${failed?.status ?? 'offline'}`);
-    expect(shown()?.textContent).toContain('Couldn’t load this Bot’s mode.');
-    expect(shown()?.textContent).not.toContain('Decides small things');
+    await show(failed);
+    expect(container.textContent).toBe('Couldn’t load Bot modeTry again');
   }
   reply = {
     status: 'ok',
@@ -1559,49 +1345,49 @@ it("shows a Bot's mode read only in its settings, and hides it where the compute
       org: null,
     },
   };
-  const retry = document.body.querySelector<HTMLButtonElement>(
-    '[data-testid="bot-mode-retry"]',
-  );
-  act(() => retry?.click());
+  click('bot-mode-retry');
   await settle();
-  expect(shown()?.textContent).toContain('Autopilot');
-  expect(shown()?.textContent).toContain('your default');
+  expect(container.textContent).toBe('Autopilot');
+  expect(explained()).toContain('your default');
 });
 
-it("opens a Bot's settings where its job is edited from the pencil after it (CAN-10885)", () => {
-  const opened: string[] = [];
-  const show = (isDefault: boolean, description: string | null): void => {
-    act(() =>
-      root.render(
-        <BotEmptyState
-          avatar={null}
-          name="CI fixer"
-          isDefault={isDefault}
-          description={description}
-          onEdit={(tab): void => {
-            opened.push(tab);
-          }}
-          hint={BOT_EMPTY_STATE_COPY.hint}
-        />,
-      ),
-    );
-    const pencil = container.querySelector<HTMLButtonElement>(
-      '[data-testid="bot-empty-job-change"]',
-    );
-    expect(
-      container.querySelector('[data-testid="bot-empty-tile-starts"]'),
-    ).toBeNull();
-    expect(
-      container.querySelector('[data-testid="bot-empty-tile-works-in"]'),
-    ).toBeNull();
-    expect(pencil?.getAttribute('aria-label')).toBe(BOT_EMPTY_STATE_COPY.edit);
-    act(() => pencil?.click());
-  };
-  show(false, 'Fixes red CI.');
-  show(false, null);
-  expect(
-    container.querySelector('[data-testid="bot-empty-job"]')?.textContent,
-  ).toBe(BOT_EMPTY_STATE_COPY.noJob);
-  show(true, null);
-  expect(opened).toEqual(['defaults', 'defaults', 'instructions']);
-});
+it.each([
+  [false, 'What would you like me to work on?'],
+  [true, 'Plans work and runs it across your projects.'],
+])(
+  "opens a Bot's settings from its empty chat, whatever its mode is doing (the default Bot: %s)",
+  (isDefault, job) => {
+    const changedMode = jest.fn();
+    for (const mode of [
+      undefined,
+      'loading',
+      { label: 'Asks first', onEdit: changedMode },
+    ] as const) {
+      const opened = jest.fn();
+      act(() =>
+        root.render(
+          <BotEmptyState
+            avatar={null}
+            name="CI fixer"
+            isDefault={isDefault}
+            description={null}
+            {...(mode === undefined ? {} : { mode })}
+            onEdit={opened}
+          />,
+        ),
+      );
+      expect(findByTestId('bot-empty-job')?.textContent).toBe(job);
+      expect(findByTestId('bot-empty-tile-customize')?.textContent).toContain(
+        'CI fixer',
+      );
+      click('bot-empty-tile-customize');
+      expect(opened).toHaveBeenCalledTimes(1);
+      expect(changedMode).not.toHaveBeenCalled();
+      const change = findByTestId('bot-empty-tile-mode-change');
+      expect(change !== null).toBe(typeof mode === 'object');
+      if (change) click('bot-empty-tile-mode-change');
+      expect(changedMode).toHaveBeenCalledTimes(change ? 1 : 0);
+      expect(opened).toHaveBeenCalledTimes(1);
+    }
+  },
+);

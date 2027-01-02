@@ -42,6 +42,7 @@ import {
   MarketplaceDetailPageShell,
   useResourceContext,
 } from '@canopy/ui-app/capability';
+import { useBotsLabsEnabled } from '@/components/bots/bots-labs';
 import { useBrand } from '@/components/brand-provider';
 import { OpenInAppCta } from '@/components/share/open-in-app-cta';
 import {
@@ -117,6 +118,7 @@ export function RemoteControlAutomationDetailPage({
   listing,
 }: RemoteControlAutomationDetailPageProps): JSX.Element {
   const brand = useBrand();
+  const botsOn = useBotsLabsEnabled();
   const { personalOrganizationId } = useResourceContext();
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
   const hydrated = useHydrated();
@@ -200,6 +202,7 @@ export function RemoteControlAutomationDetailPage({
         >
           <RemoteControlRelatedProvider subject={tile}>
             <AutomationReadDetail
+              botsOn={botsOn}
               name={tile.name}
               description={tile.description}
               logo={
@@ -309,7 +312,10 @@ export function RemoteControlAutomationDetailPage({
             </div>
           </div>
           <div>
-            <AutomationDefinitionSummary automation={automation} />
+            <AutomationDefinitionSummary
+              automation={automation}
+              botsOn={botsOn}
+            />
           </div>
         </div>
         {sharedByYou && (

@@ -17,6 +17,7 @@ import {
   type DefaultLayoutDescriptor,
   type WorktreePanelLayout,
 } from '@canopy/ui-app/panel-layout-store';
+import { reportWebAppError } from '@/lib/web-app-error';
 
 export interface PanelLayoutStorage {
   getItem(key: string): string | null;
@@ -66,7 +67,27 @@ const FILES_ONLY_PANEL_LAYOUT: DefaultLayoutDescriptor = {
   containerSize: { width: 1200, height: 800 },
 };
 
-const filesOnlyLayouts = new Set<string>();
+const FILES_AND_CHATS_PANEL_LAYOUT: DefaultLayoutDescriptor = {
+  orientation: 'horizontal',
+  groups: [
+    {
+      kind: 'chat',
+      groupId: 'group-chat',
+      panelId: 'panel-chat',
+      instance: { chatTabId: 'current' },
+      size: 864,
+    },
+    {
+      kind: 'file-explorer',
+      groupId: 'group-files',
+      panelId: 'panel-files',
+      size: 336,
+    },
+  ],
+  containerSize: { width: 1200, height: 800 },
+};
+
+const filesOnlyLayouts = new Map<string, string>();
 
 export function remoteControlPanelLayoutStorageKey(
   scope: RemoteControlPanelLayoutScope,
@@ -152,6 +173,28 @@ function browserStorage(): PanelLayoutStorage | null {
   }
 }
 
+const TITLE_FIELD = '"title":';
+
+function withoutTitles(raw: string): string {
+  if (!raw.includes(TITLE_FIELD)) return raw;
+  return JSON.stringify(JSON.parse(raw), (name, value: unknown) =>
+    name === 'title' ? undefined : value,
+  );
+}
+
+function removeSavedTitles(storage: PanelLayoutStorage, key: string): void {
+  try {
+    const raw = storage.getItem(key);
+    if (!raw?.includes(TITLE_FIELD)) return;
+    storage.removeItem(key);
+    storage.setItem(key, withoutTitles(raw));
+  } catch {
+    reportWebAppError(
+      new Error('Could not remove the titles from a saved panel layout.'),
+    );
+  }
+}
+
 export function readRemoteControlPanelLayout(
   scope: RemoteControlPanelLayoutScope,
   storage: PanelLayoutStorage | null = browserStorage(),
@@ -169,11 +212,12 @@ export function readRemoteControlPanelLayout(
 
 export function createRemoteControlPanelLayoutPersistence(
   worktreeScope: RemoteControlPanelLayoutScope,
-  storage: PanelLayoutStorage | null = browserStorage(),
+  layoutStorage: PanelLayoutStorage | null = browserStorage(),
   workspaceType?: ActivityWorkspaceType,
   activitySectionIds?: readonly string[],
   taskSummary?: boolean,
   filesOnly = false,
+  pairedChats = false,
 ): {
   ensureLayout: (worktreeKey: string) => Promise<void>;
   subscribe: (worktreeKey: string) => () => void;
@@ -188,23 +232,46 @@ export function createRemoteControlPanelLayoutPersistence(
     target: 'saved' | 'initial' | { readonly id: string },
   ) => boolean;
 } {
-  const scope = filesOnly
-    ? {
-        ...worktreeScope,
-        worktreeLocalId: `${worktreeScope.worktreeLocalId}:files-only`,
-      }
-    : worktreeScope;
+  const mode = !filesOnly
+    ? undefined
+    : pairedChats
+      ? 'files-and-chats'
+      : 'files-only';
+  const storage =
+    mode === undefined || layoutStorage === null
+      ? layoutStorage
+      : {
+          getItem: (key: string) => layoutStorage.getItem(key),
+          setItem: (key: string, value: string) =>
+            layoutStorage.setItem(key, withoutTitles(value)),
+          removeItem: (key: string) => layoutStorage.removeItem(key),
+        };
+  const scope =
+    mode === undefined
+      ? worktreeScope
+      : {
+          ...worktreeScope,
+          worktreeLocalId: `${worktreeScope.worktreeLocalId}:${mode}`,
+        };
   const liveKey = remoteControlPanelLayoutStorageKey(scope);
   const savedKey = `canopy:portal:saved-panel-layout:v1:${scope.sessionId}:${scope.workspaceLocalId}:${scope.worktreeLocalId}`;
   const initializeDefault = (worktreeKey: string): void => {
     const store = usePanelLayoutStore.getState();
     store.initializeLayout(
       worktreeKey,
-      filesOnly ? FILES_ONLY_PANEL_LAYOUT : REMOTE_CONTROL_DEFAULT_PANEL_LAYOUT,
+      mode === undefined
+        ? REMOTE_CONTROL_DEFAULT_PANEL_LAYOUT
+        : mode === 'files-only'
+          ? FILES_ONLY_PANEL_LAYOUT
+          : FILES_AND_CHATS_PANEL_LAYOUT,
     );
-    store.focusGroup(worktreeKey, filesOnly ? 'group-files' : 'group-chat');
+    store.focusGroup(
+      worktreeKey,
+      mode === 'files-only' ? 'group-files' : 'group-chat',
+    );
   };
-  const named = createNamedPanelLayouts(savedKey + ':named', () => storage);
+  const namedKey = savedKey + ':named';
+  const named = createNamedPanelLayouts(namedKey, () => storage);
   const saveLayout = (worktreeKey: string): boolean => {
     if (!storage) return false;
     const file = usePanelLayoutStore
@@ -305,15 +372,18 @@ export function createRemoteControlPanelLayoutPersistence(
 
   const ensureLayout = async (worktreeKey: string): Promise<void> => {
     const store = usePanelLayoutStore.getState();
-    if (filesOnlyLayouts.has(worktreeKey) !== filesOnly) {
+    if (filesOnlyLayouts.get(worktreeKey) !== mode) {
       store.disposeLayout(worktreeKey);
-      if (filesOnly) filesOnlyLayouts.add(worktreeKey);
+      if (mode !== undefined) filesOnlyLayouts.set(worktreeKey, mode);
       else filesOnlyLayouts.delete(worktreeKey);
     }
     if (getPanelLayoutViewModel(worktreeKey) !== null) {
       if (sanitizeHiddenActivityCards(worktreeKey)) saveLayout(worktreeKey);
       return;
     }
+    if (mode !== undefined && layoutStorage)
+      for (const key of [liveKey, savedKey, namedKey])
+        removeSavedTitles(layoutStorage, key);
     const persisted = readRemoteControlPanelLayout(scope, storage);
     if (persisted !== null && store.restoreLayout(worktreeKey, persisted)) {
       const closedFiles = closeStaleFileTabs(worktreeKey);

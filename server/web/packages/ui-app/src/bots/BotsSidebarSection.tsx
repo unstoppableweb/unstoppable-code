@@ -33,9 +33,12 @@ import {
   RailIconButton,
   RailSectionHeader,
   Tooltip,
+  WORK_ENTRY_QUESTION_DOT,
+  WORK_ENTRY_UNREAD_DOT,
   WorkEntryRow,
   type WorkEntryRowDragBinding,
   type WorkEntryRowMenuContext,
+  type WorkEntryRowStatusDot,
 } from '@canopy/ui-shared/components';
 import { PlusIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -44,9 +47,9 @@ import {
   botsWriteFailureCopy,
   type BotsMenuProject,
 } from './bot-sidebar-menus';
-import { Dot } from '@canopy/ui-shared/primitives/Badge';
 import { SidebarOfflineRow } from '../code/shell/sidebar/SidebarOfflineRow';
 import {
+  BOT_CONVERSATIONS_COPY,
   BOT_PAUSE_COPY,
   BOT_SHARE_COPY,
   BOT_SIGN_IN_COPY,
@@ -87,6 +90,48 @@ export interface BotRowStatus {
   readonly paused?: boolean;
   readonly needsLoginSites?: readonly string[];
   readonly waitingDecisions?: number;
+}
+
+function botRowDot(
+  status: BotRowStatus | undefined,
+  selected: boolean,
+  unavailable: boolean,
+): WorkEntryRowStatusDot | undefined {
+  if (status === undefined) return undefined;
+  const waitingDecisions = unavailable ? 0 : (status.waitingDecisions ?? 0);
+  const needsLoginSites = unavailable ? [] : (status.needsLoginSites ?? []);
+  const states: WorkEntryRowStatusDot[] = [];
+  if (status.hasPendingQuestion)
+    states.push({
+      ...WORK_ENTRY_QUESTION_DOT,
+      label: BOT_CONVERSATIONS_COPY.questionWaiting,
+    });
+  if (waitingDecisions > 0)
+    states.push({
+      tone: 'attention',
+      label: DECISIONS_COPY.waitingCount(waitingDecisions),
+      testIdSuffix: '-decisions',
+    });
+  if (needsLoginSites.length > 0)
+    states.push({
+      tone: 'attention',
+      label: BOT_SIGN_IN_COPY.dot(needsLoginSites),
+      testIdSuffix: '-needs-login',
+    });
+  if (status.hasUnread && !selected) states.push(WORK_ENTRY_UNREAD_DOT);
+  if (status.updateAvailable && !unavailable)
+    states.push({
+      tone: 'unread',
+      label: BOT_SHARE_COPY.updateAvailable,
+      testIdSuffix: '-update',
+    });
+  const [first] = states;
+  return first === undefined
+    ? undefined
+    : {
+        ...first,
+        label: BOTS_COPY.rowStates(states.map((state) => state.label)),
+      };
 }
 
 export interface BotOpenOrigin {
@@ -239,6 +284,7 @@ export const BotSidebarRow = memo(function BotSidebarRow({
     !status.paused &&
     !unavailable &&
     !status.opening;
+  const statusDot = botRowDot(status, selected, unavailable);
   const row = (
     <WorkEntryRow
       title={bot.name}
@@ -259,8 +305,8 @@ export const BotSidebarRow = memo(function BotSidebarRow({
           <BotGlyph
             value={bot.glyph}
             size={tile ? 'md' : 'xs'}
-            emojiTile={false}
-            sidebarBotId={tile ? bot.botId : undefined}
+            botId={bot.botId}
+            standIn
             working={tile && working}
           />
         )
@@ -300,53 +346,11 @@ export const BotSidebarRow = memo(function BotSidebarRow({
                 </span>
               ),
             }
-          : status?.waitingDecisions !== undefined &&
-              status.waitingDecisions > 0
-            ? {
-                creatorSlot: (
-                  <Dot
-                    tone="attention"
-                    label={
-                      status.needsLoginSites !== undefined &&
-                      status.needsLoginSites.length > 0
-                        ? DECISIONS_COPY.waitingAndSignIn(
-                            DECISIONS_COPY.waitingCount(
-                              status.waitingDecisions,
-                            ),
-                            BOT_SIGN_IN_COPY.dot(status.needsLoginSites),
-                          )
-                        : DECISIONS_COPY.waitingCount(status.waitingDecisions)
-                    }
-                    data-testid={`${testIdPrefix}${bot.botId}-decisions`}
-                  />
-                ),
-              }
-            : status?.needsLoginSites !== undefined &&
-                status.needsLoginSites.length > 0
-              ? {
-                  creatorSlot: (
-                    <Dot
-                      tone="attention"
-                      label={BOT_SIGN_IN_COPY.dot(status.needsLoginSites)}
-                      data-testid={`${testIdPrefix}${bot.botId}-needs-login`}
-                    />
-                  ),
-                }
-              : status?.updateAvailable === true
-                ? {
-                    creatorSlot: (
-                      <Dot
-                        tone="unread"
-                        label={BOT_SHARE_COPY.updateAvailable}
-                        data-testid={`${testIdPrefix}${bot.botId}-update`}
-                      />
-                    ),
-                  }
-                : {})}
+          : {})}
       selected={selected}
       working={tile ? working : status?.working === true}
-      hasUnread={!selected && status?.hasUnread === true}
       hasPendingQuestion={status?.hasPendingQuestion === true}
+      {...(statusDot === undefined ? {} : { statusDot })}
       pinnedToTop={bot.pinnedToTop}
       hoverActions="compact"
       onOpen={open}
@@ -600,11 +604,7 @@ export function BotsSidebarSection({
                         testId="sidebar-bot-draft-dashed-avatar"
                       />
                     ) : (
-                      <BotGlyph
-                        value={draftRow.glyph}
-                        size="md"
-                        emojiTile={false}
-                      />
+                      <BotGlyph value={draftRow.glyph} size="md" />
                     )
                   }
                   selected={draftRow.selected}

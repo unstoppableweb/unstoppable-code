@@ -4,10 +4,12 @@ import type { JSX } from 'react';
 import {
   SettingsListItemRow,
   SettingsRowsRow,
-  SettingsRowsSection,
   SettingsRowsValue,
 } from '@canopy/ui-shared/components';
-import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import {
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
 
 export interface BotSavedUploadRule {
   readonly kind: 'upload';
@@ -173,31 +175,40 @@ export function BotSavedRulesSection({
   onRemove,
 }: BotSavedRulesSectionProps): JSX.Element {
   return (
-    <SettingsRowsSection
-      title={BOT_SAVED_RULES_COPY.botSettingsTitle}
-      description={BOT_SAVED_RULES_COPY.botSettingsDescription(botName)}
+    <SettingsRowsRow
+      label={BOT_SAVED_RULES_COPY.botSettingsTitle}
       dataTestId="bot-settings-saved-rules"
+      control={
+        rules === null || rules.length === 0 ? (
+          <SettingsRowsValue>
+            {rules === null
+              ? BOT_SAVED_RULES_COPY.unavailable
+              : BOT_SAVED_RULES_COPY.botSettingsEmpty}
+          </SettingsRowsValue>
+        ) : undefined
+      }
     >
-      {rules === null ? (
-        <SettingsRowsRow label={BOT_SAVED_RULES_COPY.unavailable} />
-      ) : rules.length === 0 ? (
-        <SettingsRowsRow label={BOT_SAVED_RULES_COPY.botSettingsEmpty} />
-      ) : (
-        <BotSavedRuleRows
-          rules={rules}
-          removing={removing}
-          onRemove={onRemove}
-        />
+      {rules === null || rules.length === 0 ? null : (
+        <>
+          <span className={`text-xs fg-secondary ${REPLAY_MASK_CLASS}`}>
+            {BOT_SAVED_RULES_COPY.botSettingsDescription(botName)}
+          </span>
+          <BotSavedRuleRows
+            rules={rules}
+            removing={removing}
+            onRemove={onRemove}
+          />
+        </>
       )}
       {problem !== null ? (
         <span
           role="status"
-          className="text-s fg-secondary"
+          className="text-xs fg-secondary"
           data-testid="bot-settings-saved-rules-problem"
         >
           {problem}
         </span>
       ) : null}
-    </SettingsRowsSection>
+    </SettingsRowsRow>
   );
 }

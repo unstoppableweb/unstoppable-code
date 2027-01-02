@@ -415,7 +415,7 @@ export interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
   readonly variant?: 'field' | 'composer';
   readonly density?: 'default' | 'settings';
   readonly autoGrow?: boolean | 'tall';
-  readonly rowsAsMinimum?: boolean;
+  readonly fill?: boolean;
 }
 
 const SETTINGS_TEXT_AREA_CLASS = `block min-h-7 rounded-row px-2.5 py-1.5 pointer-coarse:min-h-11 ${FIELD_SURFACE_CLASS.replace('text-s ', 'text-xs ')}`;
@@ -427,11 +427,11 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
   function TextArea(
     {
       rows,
-      rowsAsMinimum = false,
       mono = false,
       variant = 'field',
       density = 'default',
       autoGrow = false,
+      fill = false,
       className = '',
       style,
       'aria-describedby': ariaDescribedBy,
@@ -449,7 +449,7 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
     const treatment =
       variant === 'composer'
         ? COMPOSER_TEXT_AREA_CLASS
-        : `${density === 'settings' ? SETTINGS_TEXT_AREA_CLASS : FIELD_CLASS} field-resize-grip resize-y${
+        : `${density === 'settings' ? SETTINGS_TEXT_AREA_CLASS : FIELD_CLASS} ${fill ? 'min-h-0 flex-1 resize-none' : 'field-resize-grip resize-y'}${
             autoGrow === 'tall'
               ? ' field-sizing-content min-h-40 max-h-112'
               : autoGrow
@@ -461,7 +461,7 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
         ref={ref}
         rows={rows ?? (variant === 'composer' ? 1 : 2)}
         className={withPlacement(treatment, className)}
-        style={rowsAsMinimum ? { ...style, minHeight: 'min-content' } : style}
+        style={style}
         aria-describedby={describedBy}
         aria-labelledby={labelledBy}
         spellCheck={mono ? false : undefined}

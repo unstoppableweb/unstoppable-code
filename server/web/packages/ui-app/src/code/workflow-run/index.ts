@@ -1,4 +1,8 @@
-export { WorkflowRunCard, type WorkflowRunCardProps } from './WorkflowRunCard';
+export {
+  WORKFLOW_DETAILS_ELSEWHERE_LABEL,
+  WorkflowRunCard,
+  type WorkflowRunCardProps,
+} from './WorkflowRunCard';
 export {
   WorkflowAgentTranscriptFallback,
   WorkflowRunView,

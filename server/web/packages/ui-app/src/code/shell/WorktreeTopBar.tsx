@@ -24,6 +24,7 @@ import { useCapabilities } from '@canopy/app-state';
 import { isFeatureSurfaceAvailable } from '@canopy/app-core/gating';
 import type { ActivityPanelHostActions } from '../activity/ActivityPanel';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { HEADER_PRIORITY } from '../pull-requests/PullRequestActions';
 import {
   WorktreeTopBarPins,
   type WorktreeTopBarPinnedAction,
@@ -49,6 +50,7 @@ export interface WorktreeTopBarProps {
   readonly baseBranchAccessory?: ReactNode;
 
   readonly workspaceBadge?: ReactNode;
+  readonly workspaceName?: string;
 
   readonly branchLabel?: string;
   readonly baseBranchLabel?: string;
@@ -72,6 +74,14 @@ function isLaunchRunActive(
   return run?.status === 'queued' || run?.status === 'running';
 }
 
+const SHORT_LABEL_LENGTH = 12;
+
+function labelShrink(label: string): string {
+  return label.length <= SHORT_LABEL_LENGTH
+    ? 'min-w-0 shrink'
+    : 'min-w-0 shrink-9999 @[168px]/branch:min-w-10';
+}
+
 export function WorktreeTopBar({
   leadingAccessory,
   statusContent,
@@ -84,6 +94,7 @@ export function WorktreeTopBar({
   primaryAction,
   baseBranchAccessory,
   workspaceBadge,
+  workspaceName,
   branchLabel,
   baseBranchLabel,
   launchScript,
@@ -115,6 +126,8 @@ export function WorktreeTopBar({
   const stopping = launchStopping === true;
   const showStop = isLaunchRunActive(launchRun) || stopping;
   const showLaunch = !showStop && launchScript != null;
+  const showProject = workspaceName != null && workspaceName !== '';
+  const showBranch = branchLabel != null && branchLabel !== '';
 
   return (
     <WorktreeTopBarSurface data-testid="worktree-top-bar">
@@ -126,59 +139,78 @@ export function WorktreeTopBar({
             className="@container/prbar electron-drag min-h-11.5 px-4 py-2.5"
           >
             <div className="flex min-h-6.5 items-center gap-3 text-xs">
-              {branchLabel != null && branchLabel !== '' && (
-                <div className="group/branch electron-no-drag flex items-center gap-1.5 fg-secondary">
-                  <span
-                    className="inline-flex h-5 w-5 shrink-0 items-center justify-center"
-                    data-testid="worktree-top-badge-slot"
-                  >
-                    {workspaceBadge ?? <BranchIcon size="sm" />}
-                  </span>
-                  <span
-                    data-testid="worktree-top-branch"
-                    className="relative min-w-15 max-w-[50cqw] truncate"
-                    style={{ direction: 'rtl' }}
-                    title={branchLabel}
-                  >
-                    <span className={`${REPLAY_MASK_CLASS} fg-primary/80`}>
-                      {'\u200E'}
-                      {branchLabel}
+              {(showProject || showBranch) && (
+                <div className="@container/branch min-w-0 flex-1">
+                  <div className="group/branch electron-no-drag flex items-center gap-1.5 fg-secondary">
+                    <span
+                      className="hidden h-5 w-5 shrink-0 items-center justify-center @[20px]/branch:inline-flex"
+                      data-testid="worktree-top-badge-slot"
+                    >
+                      {workspaceBadge ?? <BranchIcon size="sm" />}
                     </span>
-                  </span>
-                  {baseBranchLabel != null && baseBranchLabel !== '' && (
-                    <>
-                      <span className="shrink-0 fg-secondary/50">
-                        <ChevronRightIcon size="sm" />
-                      </span>
+                    {showProject && (
                       <span
-                        data-testid="worktree-top-base-branch"
-                        className="inline-flex min-w-0 items-center px-0.5"
-                        title={baseBranchLabel}
+                        data-testid="worktree-top-project"
+                        className={`${REPLAY_MASK_CLASS} ${labelShrink(workspaceName)} hidden truncate font-medium fg-primary @[230px]/branch:block`}
+                        title={workspaceName}
                       >
-                        <span
-                          className="max-w-[50cqw] truncate"
-                          style={{ direction: 'rtl' }}
-                        >
+                        {workspaceName}
+                      </span>
+                    )}
+                    {showBranch && (
+                      <span
+                        data-testid="worktree-top-branch"
+                        className={`${labelShrink(branchLabel)} relative hidden truncate @[48px]/branch:block`}
+                        style={{ direction: 'rtl', textAlign: 'left' }}
+                        title={branchLabel}
+                      >
+                        <span className={`${REPLAY_MASK_CLASS} fg-primary/80`}>
                           {'\u200E'}
-                          {baseBranchLabel}
+                          {branchLabel}
                         </span>
                       </span>
-                      {baseBranchAccessory}
-                    </>
-                  )}
+                    )}
+                    {showBranch &&
+                      baseBranchLabel != null &&
+                      baseBranchLabel !== '' && (
+                        <>
+                          <span className="hidden shrink-0 fg-secondary/50 @[168px]/branch:inline">
+                            <ChevronRightIcon size="sm" />
+                          </span>
+                          <span
+                            data-testid="worktree-top-base-branch"
+                            className={`${labelShrink(baseBranchLabel)} hidden items-center px-0.5 @[168px]/branch:inline-flex`}
+                            title={baseBranchLabel}
+                          >
+                            <span
+                              className="truncate"
+                              style={{ direction: 'rtl' }}
+                            >
+                              {'\u200E'}
+                              {baseBranchLabel}
+                            </span>
+                          </span>
+                          <span className="hidden @[80px]/branch:contents">
+                            {baseBranchAccessory}
+                          </span>
+                        </>
+                      )}
+                  </div>
                 </div>
               )}
 
               {statusActions != null && (
                 <div
                   data-testid="worktree-top-status-actions"
-                  className="ml-auto flex min-w-0 items-center gap-1 electron-no-drag"
+                  className={`${HEADER_PRIORITY.badgesSlot} ml-auto flex shrink-0 items-center gap-1 electron-no-drag empty:hidden`}
                 >
                   {statusActions}
                 </div>
               )}
               {primaryAction != null && (
-                <div className="pl-1 flex shrink-0 items-center gap-2 electron-no-drag">
+                <div
+                  className={`${HEADER_PRIORITY.createPrSlot} pl-1 flex shrink-0 items-center gap-2 electron-no-drag empty:hidden`}
+                >
                   {primaryAction}
                 </div>
               )}
@@ -239,6 +271,8 @@ export function WorktreeTopBar({
                 label="Launch"
                 ariaLabel="Launch scripts"
                 variant="primary"
+                iconOnlyWhenNarrow
+                touchArea="expanded"
                 dataTestId="worktree-top-launch"
                 onClick={(): void => {
                   if (launchScript != null && onRunScript != null) {
@@ -251,7 +285,9 @@ export function WorktreeTopBar({
                   onRunScript == null
                 }
                 title={
-                  launchPending === true ? 'Launch in progress' : undefined
+                  launchPending === true
+                    ? 'Launch in progress'
+                    : 'Launch scripts'
                 }
                 icon={<RocketLaunchIcon size="sm" />}
               />

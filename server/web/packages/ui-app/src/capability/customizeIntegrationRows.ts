@@ -61,18 +61,19 @@ export function customizeMcpVersionCopies(
   entry: UnifiedPluginEntry,
   entries: readonly UnifiedPluginEntry[],
 ): UnifiedPluginEntry[] {
-  const key = mcpVersionKey(entry);
-  if (key === undefined) return [];
+  if (!joinsIntegration(entry)) return [];
   const copies = entries.filter(
     (copy) =>
       copy.id !== entry.id &&
-      mcpVersionKey(copy) === key &&
+      joinsIntegration(copy) &&
+      copy.integrationKey === entry.integrationKey &&
       copy.installedEntryId !== entry.id &&
       copy.id !== entry.installedEntryId,
   );
-  return entry.accountProxyMcp || copies.some((copy) => copy.accountProxyMcp)
-    ? copies.map(mcpVersion)
-    : [];
+  if (entry.kind === 'plugin')
+    return copies.filter((copy) => !isPluginCopy(copy));
+  const servers = [entry, ...copies].filter((copy) => !isPluginCopy(copy));
+  return servers.length > 0 ? copies.map(mcpVersion) : [];
 }
 
 const PROVIDER_OF: Record<CustomizeDefaultHarness, 'Claude' | 'Codex'> = {
@@ -102,22 +103,24 @@ export function customizeIntegrationRepresentative(
   members: readonly UnifiedPluginEntry[],
   harness: CustomizeDefaultHarness,
   isInstalled: (entry: UnifiedPluginEntry) => boolean,
+  catalogBeforePlugin = false,
 ): UnifiedPluginEntry | undefined {
   const ranked = members.map((entry, index) => {
     const installed = isInstalled(entry);
+    const pluginLeads = installed || !catalogBeforePlugin;
     return {
       entry,
       index,
       installed: installed ? 0 : 1,
-      plugin: isPluginCopy(entry) ? 0 : 1,
-      attention:
-        isPluginCopy(entry) || !installed
+      plugin: isPluginCopy(entry) === pluginLeads ? 0 : 1,
+      proxy: entry.accountProxyMcp === true ? 0 : 1,
+      attention: !installed
+        ? 0
+        : needsSignIn(entry)
           ? 2
-          : needsSignIn(entry)
-            ? 0
-            : customizeDiscoveryNeedsAttention(entry)
-              ? 1
-              : 2,
+          : customizeDiscoveryNeedsAttention(entry)
+            ? 1
+            : 0,
       native: nativeFor(entry, harness, installed) ? 0 : 1,
       installedAt: installed ? installedAtMs(entry) : -Infinity,
       installable: !installed && entry.browseInstallAvailable === false ? 1 : 0,
@@ -127,8 +130,9 @@ export function customizeIntegrationRepresentative(
     (a, b) =>
       a.installed - b.installed ||
       a.installable - b.installable ||
-      a.plugin - b.plugin ||
       a.attention - b.attention ||
+      a.plugin - b.plugin ||
+      a.proxy - b.proxy ||
       a.native - b.native ||
       (b.installedAt > a.installedAt
         ? 1
@@ -243,7 +247,11 @@ function hiddenAttention(
     representative.installedEntryId ?? representative.id,
     ...(representative.bundledServerRows ?? []).map((row) => row.entryId),
   ]);
+  const leadConnected =
+    (representative.aggregateConnection ?? representative.connection)
+      ?.status === 'connected';
   const hidden = installedMembers.filter((member) => {
+    if (leadConnected && member.ref.type === 'claude-code-mcp') return false;
     const key = member.installedEntryId ?? member.id;
     if (seen.has(key) || seen.has(member.id)) return false;
     seen.add(key);
@@ -307,16 +315,27 @@ export function mergeCustomizeIntegrations(
   entries: readonly UnifiedPluginEntry[],
   harness: CustomizeDefaultHarness,
   states?: InstalledEntryStatusStates,
-  splitMcpCopies = false,
-  installedBeforeProxy = false,
-  splitPluginCopies = false,
+  splitAvailableMcpCopies = false,
+  catalogBeforePlugin = false,
 ): CustomizeIntegrationRows {
+  const isInstalled = (entry: UnifiedPluginEntry): boolean =>
+    marketplaceEntryIsInstalled(entry, states);
+  const installedServices = new Set(
+    entries.flatMap((entry) =>
+      joinsIntegration(entry) && !isPluginCopy(entry) && isInstalled(entry)
+        ? [entry.integrationKey]
+        : [],
+    ),
+  );
   const groups = new Groups();
   const keyOf = (
     entry: UnifiedPluginEntry & { integrationKey: string },
   ): string => {
-    if (splitPluginCopies && isPluginCopy(entry)) return `plugin:${entry.id}`;
-    if (!splitMcpCopies || isPluginCopy(entry))
+    if (
+      !splitAvailableMcpCopies ||
+      isPluginCopy(entry) ||
+      installedServices.has(entry.integrationKey)
+    )
       return `key:${entry.integrationKey}`;
     const versionKey = mcpVersionKey(entry);
     return versionKey !== undefined ? `mcp:${versionKey}` : `entry:${entry.id}`;
@@ -324,10 +343,7 @@ export function mergeCustomizeIntegrations(
   for (const entry of entries) {
     if (!joinsIntegration(entry)) continue;
     groups.find(keyOf(entry));
-    if (
-      entry.marketplaceGroup !== undefined &&
-      !(splitPluginCopies && isPluginCopy(entry))
-    )
+    if (entry.marketplaceGroup !== undefined)
       groups.union(keyOf(entry), `group:${entry.marketplaceGroup}`);
   }
   const copiesByRoot = new Map<string, Map<string, UnifiedPluginEntry>>();
@@ -346,22 +362,17 @@ export function mergeCustomizeIntegrations(
   const membersByRoot = new Map(
     [...copiesByRoot].map(([root, copies]) => [root, [...copies.values()]]),
   );
-  const isInstalled = (entry: UnifiedPluginEntry): boolean =>
-    marketplaceEntryIsInstalled(entry, states);
   const merged = new Map<string, UnifiedPluginEntry>();
   const membersOf = new Map<string, readonly UnifiedPluginEntry[]>();
   const rowIdOf = new Map<string, string>();
   for (const [root, members] of membersByRoot) {
     if (members.length < 2) continue;
-    const proxy =
-      splitMcpCopies && !(installedBeforeProxy && members.some(isInstalled))
-        ? members
-            .filter((member) => member.accountProxyMcp === true)
-            .sort((a, b) => a.id.localeCompare(b.id))[0]
-        : undefined;
-    const representative =
-      proxy ??
-      customizeIntegrationRepresentative(members, harness, isInstalled);
+    const representative = customizeIntegrationRepresentative(
+      members,
+      harness,
+      isInstalled,
+      catalogBeforePlugin,
+    );
     if (representative === undefined) continue;
     const ordered = [
       representative,
@@ -370,26 +381,12 @@ export function mergeCustomizeIntegrations(
     const installedMembers = members.filter(isInstalled);
     const attention = hiddenAttention(representative, installedMembers);
     const harnessInstalls = mergedHarnessInstalls(installedMembers);
-    if (splitMcpCopies && mcpVersionKey(representative) !== undefined) {
-      const recovery: Partial<UnifiedPluginEntry> =
-        installedBeforeProxy && isInstalled(representative)
-          ? {
-              ...attention.fields,
-              ...(harnessInstalls !== undefined ? { harnessInstalls } : {}),
-              ...(attention.copyId !== undefined
-                ? {
-                    integrationCopies: {
-                      memberIds: ordered.map((member) => member.id),
-                      attentionCopyId: attention.copyId,
-                    },
-                  }
-                : {}),
-            }
-          : {};
-      merged.set(
-        root,
-        withCopiesIdentity({ ...representative, ...recovery }, members),
-      );
+    if (
+      splitAvailableMcpCopies &&
+      installedMembers.length === 0 &&
+      mcpVersionKey(representative) !== undefined
+    ) {
+      merged.set(root, withCopiesIdentity(representative, members));
       membersOf.set(representative.id, ordered);
       for (const member of members) rowIdOf.set(member.id, representative.id);
       continue;

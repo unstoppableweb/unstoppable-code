@@ -79,7 +79,6 @@ import {
   PinFilledIcon,
   GitPullRequestClosedIcon,
   GitPullRequestIcon,
-  GraphIcon,
   HookIcon,
   PipelineIcon,
   QuestionMarkIcon,
@@ -120,8 +119,6 @@ export type WorktreeTerminalStatus = 'running' | 'unseen' | 'unseen-failure';
 export type WorktreeScriptStatus = 'running';
 
 export type WorktreeHookStatus = 'running';
-
-export type WorktreeGraphBuildStatus = 'building';
 
 export type WorktreeSplitStatus = 'active' | 'review' | 'done';
 
@@ -220,7 +217,6 @@ export interface WorktreeRowProps {
   terminalStatus?: WorktreeTerminalStatus;
   scriptStatus?: WorktreeScriptStatus;
   hookStatus?: WorktreeHookStatus;
-  graphBuildStatus?: WorktreeGraphBuildStatus;
   splitStatus?: WorktreeSplitStatus;
   splitStatusMessage?: string;
   awaitingApproval?: boolean;
@@ -1445,10 +1441,6 @@ function SplitStatusTooltip({
   );
 }
 
-const GRAPH_TOOLTIP = (
-  <div className="text-xs fg-primary">Updating project graph…</div>
-);
-
 export function buildDepthBadgeAriaLabel(badge: WorktreeRowDepthBadge): string {
   return `Depth ${badge.depth} under top-most parent ${badge.topMost.branchName}`;
 }
@@ -1528,7 +1520,6 @@ function WorktreeRowImpl(
     terminalStatus: terminalStatusProp,
     scriptStatus: scriptStatusProp,
     hookStatus: hookStatusProp,
-    graphBuildStatus: graphBuildStatusProp,
     splitStatus: splitStatusProp,
     splitStatusMessage,
     awaitingApproval = false,
@@ -1673,7 +1664,6 @@ function WorktreeRowImpl(
   const terminalStatus = focusedStatus ? undefined : terminalStatusProp;
   const scriptStatus = focusedStatus ? undefined : scriptStatusProp;
   const hookStatus = focusedStatus ? undefined : hookStatusProp;
-  const graphBuildStatus = focusedStatus ? undefined : graphBuildStatusProp;
   const splitStatus =
     focusedStatus && splitStatusProp === 'done' ? undefined : splitStatusProp;
   const hasIdleWatcherChats = focusedStatus ? false : hasIdleWatcherChatsProp;
@@ -1929,15 +1919,6 @@ function WorktreeRowImpl(
     >
       <SplitPrIcon size={16} />
     </RowStatusBadge>
-  ) : graphBuildStatus === 'building' ? (
-    <RowStatusBadge
-      label="Updating project graph…"
-      className="shrink-0 rounded-sm"
-      testId={withTestIdSuffix('worktree-row-graph-badge', testIdSuffix)}
-      tooltip={GRAPH_TOOLTIP}
-    >
-      <GraphIcon size={16} />
-    </RowStatusBadge>
   ) : null;
 
   const prNeedsAttention =
@@ -2009,8 +1990,6 @@ function WorktreeRowImpl(
       <OperationalStatusLoader label={scriptStatusAriaLabel()} />
     ) : hookStatus === 'running' ? (
       <OperationalStatusLoader label={hookStatusAriaLabel()} />
-    ) : graphBuildStatus === 'building' ? (
-      <OperationalStatusLoader label="Updating project graph" />
     ) : splitStatus === 'active' ? (
       <OperationalStatusLoader label={splitStatusAriaLabel(splitStatus)} />
     ) : isDiscovering ? (
@@ -2149,7 +2128,6 @@ function WorktreeRowImpl(
       ],
       [scriptStatus !== undefined, scriptStatusAriaLabel()],
       [hookStatus !== undefined, hookStatusAriaLabel()],
-      [graphBuildStatus === 'building', 'Updating project graph'],
       [
         splitStatus !== undefined,
         splitStatusMessage ??
@@ -2398,7 +2376,6 @@ function WorktreeRowImpl(
       | 'script'
       | 'hook'
       | 'terminal'
-      | 'graph'
       | null =
       classicApprovalShield ||
       classicQuestionGlyph ||
@@ -2419,9 +2396,7 @@ function WorktreeRowImpl(
                   ? 'hook'
                   : terminalStatus !== undefined
                     ? 'terminal'
-                    : graphBuildStatus === 'building'
-                      ? 'graph'
-                      : null;
+                    : null;
     const classicIndicator = (
       <WorktreeRowPrimaryIndicator
         testIdSuffix={testIdSuffix}
@@ -2607,7 +2582,6 @@ function WorktreeRowImpl(
       pipelineStatus === 'running' ||
       splitStatus === 'active' ||
       hookStatusProp === 'running' ||
-      graphBuildStatusProp === 'building' ||
       isCreatingPr;
     const focusedRowStatus:
       | 'needs-input'
@@ -2697,7 +2671,6 @@ function WorktreeRowImpl(
       (scriptStatus && classicLeadingFallback !== 'script') ||
       (hookStatus && classicLeadingFallback !== 'hook') ||
       (splitStatus && classicLeadingFallback !== 'split' && !focusedStatus) ||
-      (graphBuildStatus === 'building' && classicLeadingFallback !== 'graph') ||
       (!focusedStatus && runStatusSlot) ||
       (hasIdleWatcherChats && classicLeadingFallback !== 'watchers') ||
       (hasScheduledMessages && classicLeadingFallback !== 'scheduled') ||
@@ -2991,21 +2964,6 @@ function WorktreeRowImpl(
               </span>
               {classicDragOverlay}
             </RowStatusBadge>
-          ) : classicLeadingFallback === 'graph' ? (
-            <RowStatusBadge
-              label="Updating project graph…"
-              className={CLASSIC_LEADING_GLYPH_CLASS}
-              testId={withTestIdSuffix(
-                'worktree-row-graph-badge',
-                testIdSuffix,
-              )}
-              tooltip={GRAPH_TOOLTIP}
-            >
-              <span className="inline-flex h-4 w-4 items-center justify-center">
-                <GraphIcon size="sm" aria-hidden="true" />
-              </span>
-              {classicDragOverlay}
-            </RowStatusBadge>
           ) : (
             <span className="relative inline-flex items-center justify-center">
               {classicIndicator}
@@ -3198,21 +3156,6 @@ function WorktreeRowImpl(
                     }
                   >
                     <SplitPrIcon size={12} />
-                  </RowStatusBadge>
-                )}
-
-              {graphBuildStatus === 'building' &&
-                classicLeadingFallback !== 'graph' && (
-                  <RowStatusBadge
-                    label="Updating project graph…"
-                    className={`shrink-0 rounded-sm ${SUBTITLE_BADGE_HIT_AREA}`}
-                    testId={withTestIdSuffix(
-                      'worktree-row-graph-badge',
-                      testIdSuffix,
-                    )}
-                    tooltip={GRAPH_TOOLTIP}
-                  >
-                    <GraphIcon size={12} />
                   </RowStatusBadge>
                 )}
 
@@ -3789,8 +3732,6 @@ function WorktreeRowPreviewIndicators({
     add('scripts', scriptStatusAriaLabel(), <RocketLaunchIcon size={14} />);
   if (row.hookStatus)
     add('hooks', hookStatusAriaLabel(), <HookIcon size={14} />);
-  if (row.graphBuildStatus)
-    add('graph', 'Updating project graph', <GraphIcon size={14} />);
   if (row.splitStatus)
     add(
       'split',

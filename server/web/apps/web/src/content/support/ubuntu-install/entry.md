@@ -2,7 +2,7 @@
 title: 'Install and troubleshoot the app on Ubuntu'
 description: 'Verify and install Unstoppable Code on Ubuntu, trust its signing key, get updates through APT, and solve common installation problems.'
 date: 2026-11-05
-updated: 2026-11-25
+updated: 2027-01-04
 author: anna-nhan
 category: getting-started
 keywords:
@@ -251,7 +251,8 @@ rest of your system using Ubuntu's Software Updater, or update only the app:
 sudo -k && sudo -k apt update && sudo -k apt install --only-upgrade unstoppable-code-desktop
 ```
 
-After the package is upgraded while the app runs, select **Relaunch to finish**.
+If the app is open during the update and you're running version 1.27.0 or
+later, select **Relaunch to finish**.
 You can relaunch now or wait until your agents are idle. Save or discard any
 workflow edits and wait for updates running in an app terminal to finish first.
 When **On this computer** notifications are on and no app window is focused, a
@@ -407,6 +408,7 @@ Removing the app does not delete this file, so delete it yourself.
 | `apt update` reports `NO_PUBKEY` or "not signed" for the Unstoppable Code repository | Download, verify, and reinstall the current stable `.deb` to restore its signing keyring, then run `sudo apt update` again. If the error remains, contact support; do not bypass signature checks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | APT still shows an older version after a release                                     | Run `sudo apt update` to refresh the repository index, then `sudo apt upgrade`. If the installed `.deb` predates 1.19.0, install the current `.deb` once more first.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Sign-in cannot save your details                                                     | Install GNOME Keyring if needed, sign out and back in, and unlock it in **Passwords and Keys**.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| The window stays minimized after you open a link                                     | On Ubuntu 24.04 with GNOME on Wayland, this happens when you use the command line or Alt+F2 (for example, `xdg-open`). Open the window from the dock. The running app has already opened the linked page. Links from a browser or the app menu bring the window forward.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | A sandbox error prevents launch                                                      | Do not disable the sandbox; contact support instead.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
 If you still need help, use [Contact support](/support/troubleshooting/contact-support).

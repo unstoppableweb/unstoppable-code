@@ -47,9 +47,11 @@ export function releaseNotesWorkflowIdentity(
         ) &&
           payload.job_workflow_ref ===
             `${repository}/.github/workflows/draft-release-notes.yml@refs/heads/develop`)
-      : standalone(
-          operation === 'approve' ? 'publish-release-notes.yml' : 'release.yml',
-        );
+      : operation === 'approve'
+        ? standalone('publish-release-notes.yml')
+        : operation === 'release' &&
+          (standalone('release.yml') ||
+            standalone('record-stable-release.yml'));
   if (
     payload.repository_id !== repositoryId ||
     payload.repository_owner_id !== repositoryOwnerId ||

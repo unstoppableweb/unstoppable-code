@@ -1,11 +1,16 @@
 'use client';
 import { useState, type JSX, type ReactNode } from 'react';
-import { Button, EmptyStateRow } from '@canopy/ui-shared/components';
+import {
+  Button,
+  EmptyStateRow,
+  ErrorBanner,
+} from '@canopy/ui-shared/components';
 import { CloudSandboxStatusLine } from '@canopy/ui-app/cloud-sandbox-status';
 import type { RemoteControlFileTree } from './use-remote-control-file-tree';
 
 export interface RemoteControlFilesStatus {
   readonly statusBar: ReactNode | undefined;
+  readonly notice: ReactNode | undefined;
   readonly emptyState: ReactNode | undefined;
 }
 export const SAVED_COPY_EXPLANATION =
@@ -23,6 +28,7 @@ export function renderRemoteControlFilesStatus(
   )
     return {
       statusBar: undefined,
+      notice: undefined,
       emptyState: (
         <span data-testid="remote-control-files-no-sandbox">
           Files appear after the first turn.
@@ -35,6 +41,18 @@ export function renderRemoteControlFilesStatus(
     tree.relativeDir.startsWith('deliverables/');
   const statusBar = offline ? (
     <RemoteControlFilesStatusLine key={tree.fileRootLocalId} tree={tree} />
+  ) : undefined;
+  const notice = tree.rootsStale ? (
+    <div className="px-2 py-1">
+      <ErrorBanner
+        className=""
+        errorSource="portal-files-roots-refresh"
+        error="Couldn’t refresh the folder list. It may be out of date."
+        testId="remote-control-files-roots-stale"
+        onRetry={tree.onRetryRoots}
+        retrying={tree.rootsPending}
+      />
+    </div>
   ) : undefined;
   let emptyState: ReactNode | undefined;
   if (
@@ -62,6 +80,19 @@ export function renderRemoteControlFilesStatus(
     emptyState = undefined;
   } else if (offline && !tree.hasSavedCopies) {
     emptyState = <EmptyStateRow title="No saved files yet." />;
+  } else if (tree.rootsError) {
+    emptyState = (
+      <div className="flex flex-col items-center gap-2">
+        <span>Couldn’t load files.</span>
+        <Button
+          size="compact"
+          data-testid="remote-control-files-retry-roots"
+          onClick={tree.onRetryRoots}
+        >
+          Try again
+        </Button>
+      </div>
+    );
   } else if (tree.directoryUnavailable) {
     emptyState = (
       <div className="flex flex-col items-center gap-2">
@@ -90,7 +121,7 @@ export function renderRemoteControlFilesStatus(
       </div>
     );
   }
-  return { statusBar, emptyState };
+  return { statusBar, notice, emptyState };
 }
 
 function RemoteControlFilesStatusLine({

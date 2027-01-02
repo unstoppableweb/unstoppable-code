@@ -52,9 +52,12 @@ const refusedForGood = ({ kind, code, retry }: CoreCallError): boolean =>
   code !== REMOTE_CORE_GATE_CODES.deliveryExpired;
 
 const EndFrameSchema = z.object({ kind: z.literal('end') });
+const StartsAtCursorSchema = z.object({
+  cursor: z.object({ sequence: z.number() }),
+});
 
 export class CoreStreams {
-  private readonly streams = new Map<string, CoreStream>();
+  private readonly streams = new Map<string | symbol, CoreStream>();
   private session: CoreStreamSession | null = null;
   private lastKey = 0;
 
@@ -69,7 +72,11 @@ export class CoreStreams {
     params: unknown,
     listener: CoreStreamListener,
   ): () => void {
-    const identity = stableStringify([operation, version, params]);
+    const missesEventsWhenShared =
+      StartsAtCursorSchema.safeParse(params).success;
+    const identity = missesEventsWhenShared
+      ? Symbol(operation)
+      : stableStringify([operation, version, params]);
     const stream: CoreStream = this.streams.get(identity) ?? {
       operation,
       version,

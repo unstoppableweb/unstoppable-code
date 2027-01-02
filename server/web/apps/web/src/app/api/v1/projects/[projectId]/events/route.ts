@@ -1,4 +1,4 @@
-import { parseCloudProjectEventCursor } from '@canopy/protocol/memory-sync';
+import { parseCloudProjectEventCursor } from '@canopy/protocol/project-identity';
 import { v1Route } from '@/lib/observability/api-route';
 import { jsonError } from '@/lib/tracked-workspaces/bearer-support';
 import {

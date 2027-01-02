@@ -73,6 +73,7 @@ export const RETIRED_FLAG_KEYS: ReadonlySet<string> = new Set([
   'canopy-shared-multiple-ai-gateways',
   'canopy-desktop-shared-containers',
   'canopy-shared-container-external-sharing',
+  'canopy-shared-auto-model-routing',
 ]);
 
 export class FlagsFileError extends Error {

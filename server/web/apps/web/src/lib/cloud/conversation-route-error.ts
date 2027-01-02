@@ -17,12 +17,7 @@ import {
 import { GuestModelUnavailableError } from '@/lib/cloud/guest-model-error';
 import { maybeParseConversationCoreError } from './conversation-v2-wire';
 import { ModelPolicyDeniedError } from '@/lib/model-policy/model-policy-service';
-import { CloudAutoModelReplayUnavailableError } from '@/lib/cloud/auto-model-routing';
 import { WorkOwnerRefusedError } from '@/lib/work-owner/verified-work-owner';
-import {
-  ModelRoutingDigestConflictError,
-  ModelRoutingInProgressError,
-} from '@/lib/model-routing/model-routing-service';
 import { INSTRUMENTED_ERROR_CODE_HEADER } from '@/lib/observability/instrumented-route';
 import {
   ChatSendSupersededError,
@@ -88,30 +83,12 @@ export function conversationRouteError(error: unknown): Response | undefined {
       },
     );
   }
-  if (error instanceof ModelRoutingDigestConflictError) {
-    return Response.json({ error: error.message }, { status: 409 });
-  }
-  if (error instanceof CloudAutoModelReplayUnavailableError) {
-    return Response.json(
-      { error: { code: error.code, message: error.message } },
-      { status: 409 },
-    );
-  }
   if (error instanceof WorkOwnerRefusedError) {
     return Response.json(
       { error: { code: error.code, message: error.message } },
       {
         status: error.status,
         headers: { [INSTRUMENTED_ERROR_CODE_HEADER]: error.code },
-      },
-    );
-  }
-  if (error instanceof ModelRoutingInProgressError) {
-    return Response.json(
-      { error: { code: error.code, message: error.message } },
-      {
-        status: 409,
-        headers: { 'Retry-After': String(error.retryAfterSeconds) },
       },
     );
   }

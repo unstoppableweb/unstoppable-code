@@ -4,13 +4,18 @@ Hosts own values, saving and history; these components only display and report.
 
 - Import `@canopy/ui-shared/components/BotGlyph` when you need only the tile, so that
   the picker and emoji data are left out of the bundle.
-- `BotGlyphPicker` shows shapes and colors first, including any saved custom color.
-  More opens the full library and custom color editor.
+- `BotGlyphPicker` offers 29 bitmap portraits from `bitmap-avatars.json`.
+  A preset uses the existing icon name and color fields. Keep its ID stable
+  and its PNG background transparent. Passing `generateAvatar` adds a plus
+  button after the portraits. Use combines the generated portrait and
+  selected background into a PNG. All three tabs share 12 color swatches.
+  `BotGlyph` also displays saved images, shapes and retired portraits.
 - `BotIdentityDirectory` is the one source of a Bot's glyph, name and tint. An
   archived Bot keeps its name on old messages, but marks about its current activity
   render nothing.
 - Get colors from `deriveBotColors(color, theme)` with the theme's resolved tokens. It
-  solves for 4.5:1 ink. A custom hex is user data: never put it into CSS directly.
+  solves for text contrast separately from the avatar background and
+  validates custom colors. Never put a custom hex into CSS directly.
 - `BotProposalCard` shows the proposal record's own state, so a reopened chat is
   correct. Without `onAnswer` it is read-only.
 

@@ -2,7 +2,7 @@
 title: 'Find your way around the app'
 description: 'A tour of the desktop app sidebar: the context switcher, New task, Orchestrator and Bots, Workflows, Customize, your projects, the account menu, and shortcuts.'
 date: 2026-11-03
-updated: 2026-12-28
+updated: 2027-01-01
 author: drew-steadman
 category: getting-started
 keywords:
@@ -32,7 +32,7 @@ When you're signed in, the switcher also lists actions for the selected context,
 
 Two buttons sit beside the switcher:
 
-- **Activity** (the bell) switches the sidebar to a list of chats to come back to. Select the bell again to return to your projects. In version 1.36.1, the list has **Unread**, **Drafts**, and **Unreplied** sections. In versions after 1.36.1, it groups chats by status. **Needs your attention** shows questions, approval requests, and failures first. **Unread** and **Working** follow. Only **Idle** starts collapsed. Select any heading to collapse or expand that section. Activity remembers which sections you left open, even after you restart the app.
+- **Activity** (the bell) switches the sidebar to a list of chats to come back to. Select the bell again to return to your projects. In version 1.36.x, the list has **Unread**, **Drafts**, and **Unreplied** sections. In versions after 1.36.x, it groups chats by status. **Needs your attention** shows questions, approval requests, and failures first. **Unread** and **Working** follow. Only **Idle** starts collapsed. Select any heading to collapse or expand that section. Activity remembers which sections you left open, even after you restart the app.
 - **Search** (the magnifying glass) opens the command palette, where you can find past chats and run commands. See [Find past chats and files](/support/work-without-code/find-past-chats-and-files).
 
 ## New task and the main items

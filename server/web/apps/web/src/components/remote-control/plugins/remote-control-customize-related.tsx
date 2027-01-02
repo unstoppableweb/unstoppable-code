@@ -17,6 +17,7 @@ import {
 } from '@canopy/ui-shared/components';
 import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import {
+  CustomizeOtherVersionsSection,
   CustomizeRelatedSection,
   useResourceContext,
   type CustomizeRelatedSubject,
@@ -140,18 +141,29 @@ export function useRemoteControlRelatedSection(
         <ComponentSection title="Related">{failure}</ComponentSection>
       </div>
     ) : null;
+  const open = (entryId: string): void => {
+    const path = listed.paths.get(entryId);
+    if (path) router.push(path);
+  };
   return (
-    <CustomizeRelatedSection
-      subject={shown}
-      entries={listed.entries}
-      McpServerLogoComponent={WebMcpServerLogo}
-      loading={pending}
-      {...(failure ? { failure } : {})}
-      onOpenEntry={(entry) => {
-        const path = listed.paths.get(entry.id);
-        if (path) router.push(path);
-      }}
-    />
+    <>
+      {'ref' in shown && (
+        <CustomizeOtherVersionsSection
+          entry={shown}
+          entries={listed.entries}
+          onOpenEntryId={open}
+          canOpenEntry={(copy) => listed.paths.has(copy.id)}
+        />
+      )}
+      <CustomizeRelatedSection
+        subject={shown}
+        entries={listed.entries}
+        McpServerLogoComponent={WebMcpServerLogo}
+        loading={pending}
+        {...(failure ? { failure } : {})}
+        onOpenEntry={(entry) => open(entry.id)}
+      />
+    </>
   );
 }
 

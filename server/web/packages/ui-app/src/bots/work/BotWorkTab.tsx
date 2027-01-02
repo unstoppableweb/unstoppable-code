@@ -3,7 +3,7 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
+  useId,
   useRef,
   useState,
   type JSX,
@@ -16,8 +16,6 @@ import {
   ErrorState,
   Heading,
   ListRow,
-  Notice,
-  NoticeButton,
   OverlayScrollArea,
   SearchEmptyState,
   SegmentedControl,
@@ -37,15 +35,16 @@ import {
 } from './BotWorkItemView';
 import { usePanelVisible } from '../../code/panels/panel-contexts';
 import type { BotWorkPanelConnectedProps } from './BotWorkPanelConnected';
-import type { BotWorkPanelState } from './BotWorkPanel';
-import { BotWorkQuestionDialog } from './BotWorkQuestionDialog';
+import type { BotWorkDecisionEntry, BotWorkPanelState } from './BotWorkPanel';
+import { BotWorkDecisionLine } from './BotWorkDecisionLink';
 import { useBotWorkController } from './bot-work-controller';
 import { BOT_WORK_COPY as copy } from './bot-work-copy';
 import {
   BOT_WORK_FILTERS,
   botWorkStatusView,
-  filterBotWork,
-  groupBotWorkByDay,
+  botWorkWaitsForDecision,
+  formatBotWorkDay,
+  groupBotWork,
   type BotWorkFilter,
 } from './bot-work-model';
 
@@ -57,15 +56,20 @@ function rowTestId(prefix: string, itemId: string): string {
 
 function BotWorkRow({
   item,
+  now,
   focusOnMount,
   onSelect,
   testIdPrefix,
-}: {
+  decisionWaits,
+  onOpenDecision,
+}: BotWorkDecisionEntry & {
   readonly item: BotWorkItem;
+  readonly now: number;
   readonly focusOnMount: boolean;
   readonly onSelect: () => void;
   readonly testIdPrefix: string;
 }): JSX.Element {
+  const titleId = useId();
   const rowRef = useRef<HTMLButtonElement>(null);
   const focusRef = useRef(focusOnMount);
   useEffect(() => {
@@ -73,25 +77,37 @@ function BotWorkRow({
     focusRef.current = false;
   }, []);
   const status = botWorkStatusView(item.status);
-  return (
+  const waits = botWorkWaitsForDecision(item, decisionWaits);
+  const word = waits && item.status === 'needs_you' ? null : status.word;
+  const row = (
     <ListRow
       ref={rowRef}
       size="md"
       focusInset
-      icon={<StatusGlyph state={status.glyph} size={14} />}
+      icon={<StatusGlyph state={status.glyph} label={status.word} size={14} />}
       description={
-        <span className="truncate">
-          <span>{status.word}</span>
-          {item.summary !== null ? (
-            <span className={REPLAY_BLOCK_CLASS}> · {item.summary}</span>
-          ) : null}
-        </span>
+        word === null && item.summary === null ? undefined : (
+          <span className="truncate">
+            {word}
+            {word !== null && item.summary !== null ? ' · ' : null}
+            {item.summary !== null ? (
+              <span className={REPLAY_BLOCK_CLASS}>{item.summary}</span>
+            ) : null}
+          </span>
+        )
+      }
+      trailing={
+        isBotWorkItemOpen(item)
+          ? undefined
+          : formatBotWorkDay(item.updatedAt, now)
       }
       onClick={onSelect}
       data-testid={rowTestId(testIdPrefix, item.itemId)}
     >
       <span className="flex min-w-0 items-center gap-1">
-        <span className={`truncate ${REPLAY_BLOCK_CLASS}`}>{item.title}</span>
+        <span id={titleId} className={`truncate ${REPLAY_BLOCK_CLASS}`}>
+          {item.title}
+        </span>
         {item.repeats ? (
           <RepeatIcon
             size={14}
@@ -102,6 +118,21 @@ function BotWorkRow({
         ) : null}
       </span>
     </ListRow>
+  );
+  if (!waits) return row;
+  return (
+    <div role="group" aria-labelledby={titleId}>
+      {row}
+      <BotWorkDecisionLine
+        indent="md"
+        onOpen={
+          onOpenDecision === undefined
+            ? undefined
+            : (): void => onOpenDecision(item.itemId)
+        }
+        testId={`${testIdPrefix}-decision-${item.itemId}`}
+      />
+    </div>
   );
 }
 
@@ -114,7 +145,9 @@ function BotWorkList({
   onSelect,
   onRetry,
   testIdPrefix,
-}: {
+  decisionWaits,
+  onOpenDecision,
+}: BotWorkDecisionEntry & {
   readonly state: BotWorkPanelState;
   readonly filter: BotWorkFilter;
   readonly onFilter: (filter: BotWorkFilter) => void;
@@ -129,10 +162,6 @@ function BotWorkList({
   useEffect(() => {
     onFocusSettled();
   }, [onFocusSettled]);
-  const filtered = useMemo(
-    () => (items === null ? [] : filterBotWork(items, filter)),
-    [filter, items],
-  );
   if (state.status === 'failed')
     return (
       <ErrorState
@@ -163,6 +192,7 @@ function BotWorkList({
         testId={`${testIdPrefix}-empty`}
       />
     );
+  const groups = groupBotWork(items, filter);
   const options: SegmentedControlOption<BotWorkFilter>[] = BOT_WORK_FILTERS.map(
     (value) => ({
       value,
@@ -186,7 +216,7 @@ function BotWorkList({
           className="flex flex-col px-1.5 pb-1.5"
           data-testid={`${testIdPrefix}-list`}
         >
-          {filtered.length === 0 ? (
+          {groups.length === 0 ? (
             <SearchEmptyState
               title={copy.emptyFiltered[filter]}
               actionLabel={copy.clearFilter}
@@ -194,10 +224,14 @@ function BotWorkList({
               testId={`${testIdPrefix}-no-matches`}
             />
           ) : (
-            groupBotWorkByDay(filtered, now).map((group) => (
-              <section key={group.label} aria-label={group.label}>
+            groups.map((group) => (
+              <section
+                key={group.key}
+                aria-label={copy.filters[group.key]}
+                data-testid={`${testIdPrefix}-section-${group.key}`}
+              >
                 <div className="px-1.5 pt-2 pb-1 text-xs fg-tertiary">
-                  {group.label}
+                  {copy.filters[group.key]}
                 </div>
                 {group.items.map((item) => (
                   <BotWorkRow
@@ -206,6 +240,11 @@ function BotWorkList({
                     focusOnMount={focusItemId === item.itemId}
                     onSelect={(): void => onSelect(item.itemId)}
                     testIdPrefix={testIdPrefix}
+                    now={now}
+                    {...(decisionWaits === undefined ? {} : { decisionWaits })}
+                    {...(onOpenDecision === undefined
+                      ? {}
+                      : { onOpenDecision })}
                   />
                 ))}
               </section>
@@ -252,12 +291,11 @@ function BackToList({
 export function BotWorkTab({
   bots,
   botId,
-  questions,
-  onAnswer,
   record,
+  decisionWaits,
+  onOpenDecision,
   selectedItemId,
   onSelectItem,
-  offline = false,
   originLabel,
   onOpenLink,
   onOpenOrigin,
@@ -266,28 +304,34 @@ export function BotWorkTab({
 }: BotWorkTabProps): JSX.Element {
   const [filter, setFilter] = useState<BotWorkFilter>('all');
   const visible = usePanelVisible();
-  const dialogScope = `${selectedItemId ?? ''}/${String(visible)}`;
-  const [answering, setAnswering] = useState<string | null>(null);
-  const [answeringScope, setAnsweringScope] = useState(dialogScope);
-  if (answeringScope !== dialogScope) {
-    setAnsweringScope(dialogScope);
-    setAnswering(null);
-  }
+  const menuScope = `${selectedItemId ?? ''}/${String(visible)}`;
+  const decisions: BotWorkDecisionEntry = {
+    ...(decisionWaits === undefined ? {} : { decisionWaits }),
+    ...(onOpenDecision === undefined ? {} : { onOpenDecision }),
+  };
   const [focusItemId, setFocusItemId] = useState<string | null>(null);
   const settleFocus = useCallback((): void => setFocusItemId(null), []);
   const { state, refresh } = record;
-  const { item, actions, busy, problem, pending, canCompleteUnlinked } =
-    useBotWorkController({
-      bots,
-      botId,
-      questions,
-      canAnswer: onAnswer !== undefined,
-      record,
-      selectedItemId,
-      onSelectItem,
-      offline,
-      onChanged,
-    });
+  const panelRef = useRef<HTMLElement>(null);
+  const closeItem = (itemId: string | null): void => {
+    const panel = panelRef.current;
+    const focused = panel?.ownerDocument.activeElement ?? null;
+    onSelectItem(itemId);
+    if (
+      focused === null ||
+      focused === panel?.ownerDocument.body ||
+      panel?.contains(focused)
+    )
+      panel?.focus();
+  };
+  const { item, actions, busy, problem } = useBotWorkController({
+    bots,
+    botId,
+    record,
+    selectedItemId,
+    onSelectItem: closeItem,
+    onChanged,
+  });
   const back = (): void => {
     setFocusItemId(selectedItemId);
     onSelectItem(null);
@@ -304,8 +348,10 @@ export function BotWorkTab({
   const now = Date.now();
   return (
     <section
+      ref={panelRef}
+      tabIndex={-1}
       aria-label={copy.title}
-      className="flex min-h-0 flex-1 flex-col"
+      className="flex min-h-0 flex-1 flex-col outline-none"
       data-testid={`${testIdPrefix}-panel`}
     >
       {selectedItemId === null || state.status !== 'ready' ? (
@@ -321,6 +367,7 @@ export function BotWorkTab({
           }}
           onRetry={refresh}
           testIdPrefix={testIdPrefix}
+          {...decisions}
         />
       ) : item === undefined ? (
         <>
@@ -338,8 +385,7 @@ export function BotWorkTab({
             {backToList}
             {actions !== undefined && (
               <BotWorkItemMenu
-                key={dialogScope}
-                showComplete={canCompleteUnlinked}
+                key={menuScope}
                 item={item}
                 actions={actions}
                 busy={busy}
@@ -359,6 +405,7 @@ export function BotWorkTab({
                       item={item}
                       now={now}
                       testIdPrefix={testIdPrefix}
+                      {...decisions}
                     />
                   </div>
                 </Stack>
@@ -380,35 +427,6 @@ export function BotWorkTab({
                   {...(onOpenOrigin
                     ? { onOpenOrigin: (): void => onOpenOrigin(item) }
                     : {})}
-                  {...(pending
-                    ? {
-                        question: (
-                          <Notice
-                            intent="attention"
-                            role="none"
-                            actionsPlacement="below"
-                            data-testid={`${testIdPrefix}-pending-question`}
-                            actions={
-                              <NoticeButton
-                                variant="primary"
-                                onClick={(): void =>
-                                  setAnswering(pending.requestId)
-                                }
-                                data-testid={`${testIdPrefix}-answer`}
-                              >
-                                {copy.answer}
-                              </NoticeButton>
-                            }
-                          >
-                            <span
-                              className={`whitespace-pre-wrap wrap-anywhere ${REPLAY_BLOCK_CLASS}`}
-                            >
-                              {pending.question.question}
-                            </span>
-                          </Notice>
-                        ),
-                      }
-                    : {})}
                   testIdPrefix={testIdPrefix}
                 />
               </Stack>
@@ -423,24 +441,6 @@ export function BotWorkTab({
                 testIdPrefix={testIdPrefix}
               />
             </div>
-          )}
-          {pending && onAnswer && answering === pending.requestId && (
-            <BotWorkQuestionDialog
-              key={pending.chatId + '/' + pending.requestId}
-              offline={offline}
-              pending={pending}
-              {...(actions ? { actions } : {})}
-              taskBusy={busy}
-              problem={problem}
-              testIdPrefix={`${testIdPrefix}-question`}
-              item={item}
-              onAnswer={onAnswer}
-              onLateReply={refresh}
-              onClose={(): void => {
-                setAnswering(null);
-                refresh();
-              }}
-            />
           )}
         </>
       )}

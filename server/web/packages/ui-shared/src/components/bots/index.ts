@@ -61,10 +61,12 @@ export {
 } from './work-start-tool-call';
 export {
   BotIdentityDirectoryProvider,
+  BotImagesWithheldProvider,
   botTintColor,
   createBotIdentityDirectory,
   useBotColors,
   useBotIdentity,
+  useBotImagesWithheld,
   useBotIdentityDirectory,
   type BotIdentity,
   type BotIdentityDirectory,

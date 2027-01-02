@@ -51,7 +51,7 @@ export function editBotPins(
   return next;
 }
 
-function singleLineDescription(text: string): string {
+export function singleLineDescription(text: string): string {
   return text.replace(/[ \t]*[\r\n]+[ \t]*/g, ' ').trim();
 }
 

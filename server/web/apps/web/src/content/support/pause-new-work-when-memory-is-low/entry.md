@@ -2,7 +2,7 @@
 title: 'Pause new work when your computer is low on memory'
 description: 'Unstoppable Code can hold new chat turns and workflow runs while memory is high. Turn the pause on or off, and see how it works in your version.'
 date: 2026-12-09
-updated: 2026-12-28
+updated: 2027-01-01
 author: mike-standing
 category: troubleshooting
 keywords:
@@ -18,17 +18,17 @@ draft: false
 
 When its memory use runs high, Unstoppable Code can hold new chat turns and workflow runs until memory frees up. Chats that are already running keep going.
 
-The pause changed after version 1.36.1. To see which version you have, open **Settings** and select **About**.
+The pause changes after version 1.36.x, which means 1.36.2 and any other version that starts with 1.36. To see which version you have, open **Settings** and select **About**.
 
-- [Version 1.36.1](#version-1361): the pause is off until you turn it on, and you choose the level where it starts.
-- [Versions after 1.36.1](#versions-after-1361): the pause is on by default, and held work starts on its own.
+- [Version 1.36.x](#version-136x): the pause is off until you turn it on, and you choose the level where it starts.
+- [Versions after 1.36.x](#versions-after-136x): the pause is on by default, and held work starts on its own.
 
 ## Before you start
 
 - **Desktop app only.** The pause watches memory on the computer where the desktop app runs, and holds only work that starts there. Workflows scheduled in the cloud aren't affected.
 - Open **Settings** and select **Advanced** in the sidebar. The switch is in the **Limits** section of that page.
 
-## Version 1.36.1
+## Version 1.36.x
 
 1. Scroll to the **Limits** section.
 2. Turn on **Pause new work when memory is low**. Its description reads "Stop new chat turns and workflow runs from starting until memory frees up."
@@ -43,7 +43,7 @@ When memory use reaches **Pause at**, the composer shows "Sending paused" with "
 
 **Close idle Codex servers early at the pause point** is on by default. After a Codex chat turn ends, the app keeps a helper running so your next message starts faster. With this switch on, idle Codex helpers close as soon as memory use reaches **Pause at**.
 
-## Versions after 1.36.1
+## Versions after 1.36.x
 
 When the memory of the app or its background service runs high, the app holds new chat turns, queued messages, and scheduled runs. Nothing you send is lost. Held work starts on its own, in order, once memory drops. When the app is closed, the background service still watches its own memory.
 

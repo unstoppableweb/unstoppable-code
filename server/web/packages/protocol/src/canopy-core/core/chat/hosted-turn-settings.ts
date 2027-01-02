@@ -165,6 +165,8 @@ export const CORE_CHAT_FORK_TOOL_RESULTS_REVISION = 6;
 export const CORE_CHAT_FORK_TOOL_RESULTS_LIMIT = 256;
 export const CORE_CHAT_FORK_TOOL_RESULT_MAX_CHARS = 1_024;
 
+export const CORE_CHAT_HOSTED_TURN_ARCHIVED_REVISION = 18;
+
 export const CORE_CHAT_HOSTED_TURN_MESSAGES_REVISION = 3;
 export const CORE_CHAT_HOSTED_TURN_MESSAGES_MAX_BYTES = 128 * 1024 * 1024;
 
@@ -188,11 +190,13 @@ export const CoreChatHostedTurnSettingsGetParamsSchema = z.strictObject({
     })
     .optional(),
   checkCopilotTurn: z.literal(true).optional(),
+  includeArchived: z.literal(true).optional(),
 });
 
 export const CoreChatHostedTurnSettingsGetResultSchema = z.strictObject({
   chat: z
     .strictObject({
+      archived: z.literal(true).optional(),
       settings: CoreChatHostedTurnSettingsSchema,
       personalTurn: z.boolean().optional(),
       terminalPlanDeliveries: z

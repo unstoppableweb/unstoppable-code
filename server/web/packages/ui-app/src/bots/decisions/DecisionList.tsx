@@ -1,10 +1,14 @@
 'use client';
 
 import type { JSX } from 'react';
-import type { BotDecisionView } from '@canopy/protocol/canopy-core';
+import type {
+  BotDecisionAnswer,
+  BotDecisionView,
+} from '@canopy/protocol/canopy-core';
 import {
   Badge,
   BotGlyph,
+  EmptyState,
   EmptyStateRow,
   Heading,
   Inline,
@@ -22,7 +26,6 @@ import { DECISIONS_COPY } from './decisions-copy';
 import {
   formatDuration,
   hasUndeliveredAnswer,
-  latestAnswer,
   ticketLabel,
   waitedMsNow,
   type DecisionTab,
@@ -45,9 +48,13 @@ export interface DecisionListProps {
   readonly botFilter: string | null;
   readonly onBotFilterChange: (botId: string | null) => void;
   readonly botName: (botId: string) => string;
+  readonly answerKind: (
+    decision: BotDecisionView,
+  ) => BotDecisionAnswer['kind'] | null;
   readonly now: number;
   readonly emptyTitle: string;
   readonly emptyBody: string | null;
+  readonly fillsPage: boolean;
 }
 
 const ALL_BOTS = '__all__';
@@ -57,11 +64,13 @@ function DecisionRowLabel({
   now,
   tab,
   botName,
+  answerKind,
 }: {
   readonly decision: BotDecisionView;
   readonly now: number;
   readonly tab: DecisionTab;
   readonly botName: string;
+  readonly answerKind: BotDecisionAnswer['kind'] | null;
 }): JSX.Element | null {
   if (tab === 'answered') {
     if (hasUndeliveredAnswer(decision))
@@ -74,10 +83,9 @@ function DecisionRowLabel({
       return <Badge size="compact">{DECISIONS_COPY.withdrawn}</Badge>;
     if (decision.state === 'replaced')
       return <Badge size="compact">{DECISIONS_COPY.replaced}</Badge>;
-    const entry = latestAnswer(decision);
-    return entry === null ? null : (
+    return answerKind === null ? null : (
       <Badge tone="success" size="compact">
-        {DECISIONS_COPY.answerKinds[entry.answer.kind]}
+        {DECISIONS_COPY.answerKinds[answerKind]}
       </Badge>
     );
   }
@@ -96,12 +104,14 @@ function DecisionRow({
   decision,
   selected,
   onSelect,
+  answerKind,
   now,
   tab,
 }: {
   readonly decision: BotDecisionView;
   readonly selected: boolean;
   readonly onSelect: (decisionId: string) => void;
+  readonly answerKind: BotDecisionAnswer['kind'] | null;
   readonly now: number;
   readonly tab: DecisionTab;
 }): JSX.Element {
@@ -120,7 +130,7 @@ function DecisionRow({
       data-testid={`decisions-row-${decision.decisionId}`}
       icon={
         identity === null ? undefined : (
-          <BotGlyph value={identity.glyph} size="xs" />
+          <BotGlyph value={identity.glyph} botId={identity.botId} size="xs" />
         )
       }
       trailing={
@@ -129,6 +139,7 @@ function DecisionRow({
           now={now}
           tab={tab}
           botName={name}
+          answerKind={answerKind}
         />
       }
       description={
@@ -156,9 +167,11 @@ export function DecisionList({
   botFilter,
   onBotFilterChange,
   botName,
+  answerKind,
   now,
   emptyTitle,
   emptyBody,
+  fillsPage,
 }: DecisionListProps): JSX.Element {
   const empty = sections.every((section) => section.decisions.length === 0);
   return (
@@ -217,52 +230,63 @@ export function DecisionList({
           </Inline>
         ) : null}
       </Surface>
-      <OverlayScrollArea className="min-h-0 flex-1">
-        <div className="px-2 pb-4">
-          {empty ? (
-            <div className="px-2 py-4">
-              <Stack gap="tight">
-                <Heading level={2} variant="title">
-                  {emptyTitle}
-                </Heading>
-                {emptyBody === null ? null : (
-                  <EmptyStateRow title={emptyBody} />
-                )}
-              </Stack>
-            </div>
-          ) : (
-            sections.map((section) =>
-              section.decisions.length === 0 ? null : (
-                <section
-                  key={section.key}
-                  aria-label={section.label ?? undefined}
-                  data-testid={`decisions-section-${section.key}`}
-                >
-                  {section.label === null ? null : (
-                    <div className="px-2 pt-3 pb-1">
-                      <Heading level={2} variant="label">
-                        {section.label}
-                      </Heading>
-                    </div>
-                  )}
-                  <Stack gap="tight" as="div">
-                    {section.decisions.map((decision) => (
-                      <DecisionRow
-                        key={decision.decisionId}
-                        decision={decision}
-                        selected={decision.decisionId === selectedId}
-                        onSelect={onSelect}
-                        now={now}
-                        tab={tab}
-                      />
-                    ))}
-                  </Stack>
-                </section>
-              ),
-            )
-          )}
+      {fillsPage ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <EmptyState
+            title={emptyTitle}
+            subtitle={emptyBody ?? undefined}
+            testId="decisions-empty"
+          />
         </div>
-      </OverlayScrollArea>
+      ) : (
+        <OverlayScrollArea className="min-h-0 flex-1">
+          <div className="px-2 pb-4">
+            {empty ? (
+              <div className="px-2 py-4">
+                <Stack gap="tight">
+                  <Heading level={2} variant="title">
+                    {emptyTitle}
+                  </Heading>
+                  {emptyBody === null ? null : (
+                    <EmptyStateRow title={emptyBody} />
+                  )}
+                </Stack>
+              </div>
+            ) : (
+              sections.map((section) =>
+                section.decisions.length === 0 ? null : (
+                  <section
+                    key={section.key}
+                    aria-label={section.label ?? undefined}
+                    data-testid={`decisions-section-${section.key}`}
+                  >
+                    {section.label === null ? null : (
+                      <div className="px-2 pt-3 pb-1">
+                        <Heading level={2} variant="label">
+                          {section.label}
+                        </Heading>
+                      </div>
+                    )}
+                    <Stack gap="tight" as="div">
+                      {section.decisions.map((decision) => (
+                        <DecisionRow
+                          key={decision.decisionId}
+                          decision={decision}
+                          selected={decision.decisionId === selectedId}
+                          onSelect={onSelect}
+                          answerKind={answerKind(decision)}
+                          now={now}
+                          tab={tab}
+                        />
+                      ))}
+                    </Stack>
+                  </section>
+                ),
+              )
+            )}
+          </div>
+        </OverlayScrollArea>
+      )}
     </div>
   );
 }

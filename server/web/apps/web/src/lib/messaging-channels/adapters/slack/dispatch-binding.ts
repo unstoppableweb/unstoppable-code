@@ -1,6 +1,8 @@
 import 'server-only';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   HOSTED_SLACK_RELEVANCE_TEXT_MAX,
+  HOSTED_SLACK_THREAD_MESSAGE_MAX,
   SLACK_AMBIENT_MESSAGE_ID_PREFIX,
 } from '@canopy/protocol/remote-control/channels';
 import type { ChannelMessageKind } from '@/lib/messaging-channels/core/contract';
@@ -16,6 +18,7 @@ import {
   type RelevanceCandidate,
 } from '@/lib/messaging-channels/core/relevance';
 import type {
+  ChannelAgentThread,
   ChannelAmbientOwner,
   ChannelDispatchRow,
   ChannelSetupNotice,
@@ -35,8 +38,10 @@ import {
   slackDirectMessageText,
   slackSessionTitle,
 } from '@/lib/slack/direct-message-copy';
+import type { SlackAgentThreadPost } from '@/lib/slack/agent-thread-store';
 import type { SlackDispatchDeps } from '@/lib/slack/dispatch';
 import {
+  busyStatusText,
   desktopRefusedStatusText,
   gaveUpStatusText,
   greetingText,
@@ -46,6 +51,7 @@ import {
   threadRefusedStatusText,
 } from '@/lib/slack/dispatch-copy';
 import {
+  slackAgentThreadChatId,
   slackDispatchCommandId,
   slackTabChatId,
   slackUserMessageId,
@@ -110,6 +116,95 @@ function ownerOf(row: SlackDispatchEventRow): {
   return {
     userId: row.senderUserId,
     teamId: row.senderTeamId ?? row.teamId,
+  };
+}
+
+function threadChatId(row: SlackDispatchEventRow): string {
+  return slackTabChatId({
+    teamId: row.teamId,
+    channelId: row.channelId,
+    threadTs: row.threadTs,
+    senderUserId: ownerOf(row).userId,
+  });
+}
+
+function agentPostText(
+  deps: SlackDispatchDeps,
+  row: SlackDispatchEventRow,
+  post: SlackAgentThreadPost,
+): string {
+  if (post.textEnc === null || post.keyVersion === null) return '';
+  try {
+    return deps.decryptAgentPost({
+      userId: post.userId,
+      keyHash: post.keyHash,
+      textEnc: post.textEnc,
+      keyVersion: post.keyVersion,
+    });
+  } catch (error) {
+    deps.logger.warn('slack.agent_thread.text_unreadable', {
+      teamId: row.teamId,
+      appId: row.appId,
+      eventId: row.eventId,
+      errorName: error instanceof Error ? error.name : 'unknown',
+    });
+    return '';
+  }
+}
+
+async function slackAgentThreadOf(
+  deps: SlackDispatchDeps,
+  row: SlackDispatchEventRow,
+  kind: ChannelMessageKind,
+  userId: number,
+): Promise<ChannelAgentThread | null> {
+  if (kind === 'direct_message') return null;
+  const ownerUserId = ownerOf(row).userId;
+  const owner = { ...conversationOf(row), senderUserId: ownerUserId };
+  const post = await deps.agentThreads.findStarter(
+    owner,
+    userId,
+    row.messageTs,
+  );
+  const started = await deps.agentThreads.findOwnerChat(owner, row.messageTs);
+  const botId = post?.botId ?? APP_ADVISOR_BOT_ID;
+  if (kind === 'ambient') {
+    const chatId = threadChatId(row);
+    return post === null || started === chatId
+      ? null
+      : { chatId, thread: { botId } };
+  }
+  const agentChatId =
+    post === null
+      ? null
+      : slackAgentThreadChatId({
+          teamId: row.teamId,
+          channelId: row.channelId,
+          threadTs: row.threadTs,
+          ownerUserId,
+          sourceChatId: post.sourceChatId,
+        });
+  if (
+    post === null ||
+    agentChatId === null ||
+    (started !== null && started !== agentChatId)
+  ) {
+    return started === null ? null : { chatId: started, thread: null };
+  }
+  const message = agentPostText(deps, row, post);
+  return {
+    chatId: agentChatId,
+    thread: {
+      botId,
+      source: {
+        projectId: post.sourceProjectId,
+        worktreeId: post.sourceWorktreeId,
+        chatId: post.sourceChatId,
+        ...(message === ''
+          ? {}
+          : { message: message.slice(0, HOSTED_SLACK_THREAD_MESSAGE_MAX) }),
+      },
+    },
   };
 }
 
@@ -416,6 +511,8 @@ export function slackDispatchBinding(
         deps.events.markSendStarted(key, token, now),
       reserveStatusPost: (key, token, now) =>
         deps.events.reserveStatusPost(key, token, now),
+      reserveBusyStatusPost: (key, token, now) =>
+        deps.events.reserveBusyStatusPost(key, token, now),
       clearStatusPost: (key, token, stampedAt) =>
         deps.events.clearStatusPost(key, token, stampedAt),
       complete: (key, token, outcome, now) =>
@@ -496,6 +593,13 @@ export function slackDispatchBinding(
           now,
         ),
     },
+    agentThreads: {
+      find: (row, kind, userId) => slackAgentThreadOf(deps, row, kind, userId),
+      reserveOfflineNote: (row, now) =>
+        deps.agentThreads.reserveOfflineNote(conversationOf(row), now),
+      revertOfflineNote: (row, notedAt) =>
+        deps.agentThreads.revertOfflineNote(conversationOf(row), notedAt),
+    },
     resolve: (row) => {
       const owner = ownerOf(row.native);
       return deps.resolve({
@@ -516,13 +620,8 @@ export function slackDispatchBinding(
     prepareText: (raw, credential) =>
       prepareSlackMentionText(raw, credential.botUserId),
     isStopCommand: isChannelStopCommand,
-    tab: (row) => ({
-      chatId: slackTabChatId({
-        teamId: row.native.teamId,
-        channelId: row.native.channelId,
-        threadTs: row.native.threadTs,
-        senderUserId: ownerOf(row.native).userId,
-      }),
+    tab: (row, agentChatId) => ({
+      chatId: agentChatId ?? threadChatId(row.native),
       userMessageId: `${
         slackMessageKindOf(row.native.eventType) === 'ambient'
           ? SLACK_AMBIENT_MESSAGE_ID_PREFIX
@@ -549,6 +648,7 @@ export function slackDispatchBinding(
       offline: (name, surface) => offlineStatusText(deps.copy, name, surface),
       threadRefused: threadRefusedStatusText,
       desktopRefused: (surface) => desktopRefusedStatusText(deps.copy, surface),
+      busy: busyStatusText,
       gaveUp: gaveUpStatusText,
       greeting: (row) => greetingText(row.native.eventId),
       setupNotice: (notice, surface) =>

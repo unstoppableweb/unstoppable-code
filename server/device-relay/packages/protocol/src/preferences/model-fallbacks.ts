@@ -7,8 +7,7 @@ export type ModelFallbackRow =
   | 'codeReview'
   | 'gitWriting'
   | 'orchestrator'
-  | 'defaultBot'
-  | 'workflowMonitor';
+  | 'defaultBot';
 
 export type ModelFallbackStatus = 'unavailable' | 'checking';
 

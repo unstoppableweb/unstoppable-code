@@ -1,20 +1,32 @@
 import { useMemo, type JSX } from 'react';
 import { SIDEBAR_ITEM_GROUP_COLORS } from '@canopy/protocol/sidebar';
-import type { BotColor } from '@canopy/protocol/bot-glyph';
+import { BOT_AVATAR_ACCENTS, type BotColor } from '@canopy/protocol/bot-glyph';
 import {
   deriveBotColors,
   normalizeBotHex,
   type BotColorTheme,
 } from '../../lib/bot-colors';
-import { ColorSwatchPicker } from '../ColorSwatchPicker';
-import { WORKSPACE_COLOR_PALETTE } from '../workspace-color-palette';
+import {
+  ColorSwatchPicker,
+  type ColorSwatchOption,
+} from '../ColorSwatchPicker';
 
-const presets = [
-  WORKSPACE_COLOR_PALETTE[3],
-  WORKSPACE_COLOR_PALETTE[8],
-  WORKSPACE_COLOR_PALETTE[5],
-  WORKSPACE_COLOR_PALETTE[7],
-].map((hex) => hex.toLowerCase());
+interface AvatarSwatch extends ColorSwatchOption {
+  readonly choice: BotColor;
+  readonly hue: number | null;
+  readonly order: number;
+}
+
+const presets: readonly BotColor[] = [
+  ...SIDEBAR_ITEM_GROUP_COLORS.map((key): BotColor => ({ kind: 'theme', key })),
+  ...BOT_AVATAR_ACCENTS.map(({ hex }): BotColor => ({ kind: 'custom', hex })),
+];
+
+function hueDistance(left: number | null, right: number | null): number {
+  if (left === null || right === null) return left === right ? 0 : Infinity;
+  const difference = Math.abs(left - right);
+  return Math.min(difference, 360 - difference);
+}
 
 function keyOf(color: BotColor): string {
   return color.kind === 'theme'
@@ -36,42 +48,47 @@ export function BotAvatarColors({
   readonly onChange: (color: BotColor) => void;
 }): JSX.Element {
   const options = useMemo(() => {
-    const saved = custom && normalizeBotHex(custom);
-    const extras =
-      saved && !presets.includes(saved)
-        ? [saved, ...presets.slice(1)]
-        : presets;
-    const colors: BotColor[] = [
-      ...SIDEBAR_ITEM_GROUP_COLORS.map((key): BotColor => ({
-        kind: 'theme',
-        key,
-      })),
-      ...extras.map((hex): BotColor => ({ kind: 'custom', hex })),
-    ];
-    return colors.map((choice, index) => {
+    const swatch = (choice: BotColor): AvatarSwatch => {
       const resolved = theme && deriveBotColors(choice, theme);
+      const hue = resolved?.swatchHue ?? null;
       return {
         choice,
+        hue,
+        order: hue === null ? -1 : hue < 15 ? hue + 360 : hue,
         value: keyOf(choice),
-        label: index === 0 ? 'Neutral' : `Color ${index}`,
+        label: hue === null ? 'Neutral' : 'Color',
         color: resolved?.swatch ?? 'var(--fg-secondary)',
-        ink: resolved?.swatchInk,
       };
-    });
+    };
+    const palette = presets.map(swatch);
+    const saved = custom && normalizeBotHex(custom);
+    if (saved && !palette.some((option) => option.value === saved)) {
+      const selected = swatch({ kind: 'custom', hex: saved });
+      let closest = Infinity;
+      let index = palette.findIndex((option) => option.value !== 'neutral');
+      palette.forEach((option, i) => {
+        if (option.value === 'neutral') return;
+        const distance = hueDistance(option.hue, selected.hue);
+        if (distance < closest) {
+          closest = distance;
+          index = i;
+        }
+      });
+      palette[index] = selected;
+    }
+    return palette.sort((a, b) => a.order - b.order);
   }, [theme, custom]);
   return (
-    <div className="mx-auto w-64 max-w-full px-3 py-5 pointer-coarse:w-72">
-      <ColorSwatchPicker
-        label="Avatar color"
-        size="avatar"
-        disabled={disabled}
-        value={keyOf(color)}
-        palette={options}
-        onChange={(key): void => {
-          const selected = options.find((option) => option.value === key);
-          if (selected) onChange(selected.choice);
-        }}
-      />
-    </div>
+    <ColorSwatchPicker
+      label="Avatar color"
+      size="avatar"
+      disabled={disabled}
+      value={keyOf(color)}
+      palette={options}
+      onChange={(key): void => {
+        const selected = options.find((option) => option.value === key);
+        if (selected) onChange(selected.choice);
+      }}
+    />
   );
 }

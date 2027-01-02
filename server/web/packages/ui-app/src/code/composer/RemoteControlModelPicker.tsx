@@ -4,8 +4,6 @@ import { useCallback, useMemo, type JSX, type RefObject } from 'react';
 import {
   COMPOSER_MODEL_PICKER_LAYOUT,
   getModelCatalogProviderLabel,
-  MODEL_PICKER_AUTO_REASONS,
-  managedOpenCodeAutoUnavailableReason,
   ModelPickerMenu,
   modelLibraryRowLock,
   modelPickerHarnessSetupReason,
@@ -14,7 +12,6 @@ import {
   type ModelCatalog,
   type ModelCatalogOption,
   type ModelCatalogProvider,
-  type ModelPickerAutoOption,
   type ModelPickerGatewayTab,
   type ModelPickerManagedHarness,
   type ModelPickerMenuProps,
@@ -57,7 +54,6 @@ export interface RemoteControlModelPickerProps {
   readonly capturedHarness?: AgentExecutionHarness;
   readonly selectedHarness?: AgentExecutionHarness;
   readonly brandDisplayName?: string;
-  readonly autoOption?: ModelPickerAutoOption;
   readonly modelLibrary?: {
     readonly access: ModelLibraryAccess;
     readonly onUnlock: (
@@ -183,7 +179,6 @@ export function RemoteControlModelPicker({
   capturedHarness,
   selectedHarness = capturedHarness,
   brandDisplayName,
-  autoOption,
   modelLibrary,
   libraryAccess,
   hideBilling = false,
@@ -253,7 +248,6 @@ export function RemoteControlModelPicker({
     };
   }, [catalog, currentModel, selectedMetadata]);
   const rowLock = modelLibraryRowLock(modelLibrary?.access);
-  const unlockHint = rowLock?.hint;
   const onUnlock = modelLibrary?.onUnlock;
   const modelRoutes = useMemo(() => {
     const optionsById = new Map(catalog.map((option) => [option.id, option]));
@@ -724,95 +718,6 @@ export function RemoteControlModelPicker({
     currentModel: selectedModelId,
     builtInRunnable,
   });
-  const effectiveAutoOption = useMemo<ModelPickerAutoOption | undefined>(() => {
-    if (!autoOption || autoOption.unavailableReason) return autoOption;
-    if (readOnlyReason !== undefined) {
-      return {
-        ...autoOption,
-        unavailableReason: readOnlyReason,
-        unavailableAction: undefined,
-      };
-    }
-    if (
-      (selectedHarness ?? selectedRuntimeOption?.harness ?? providerType) ===
-      'opencode'
-    ) {
-      const reason = managedOpenCodeAutoUnavailableReason(
-        selectedMetadata.metadataRow ??
-          catalog.find((option) => option.id === rawSelectedModelId),
-        catalog.filter((option) => {
-          const state = getRouteState(
-            resolveModelCatalogHarnessChoice(option, 'opencode'),
-          );
-          return !state.disabled && !state.locked;
-        }),
-      );
-      return {
-        ...autoOption,
-        unavailableReason: unlockHint ?? reason,
-        unavailableAction: undefined,
-      };
-    }
-    if (unlockHint !== undefined && onUnlock) {
-      return {
-        selected: autoOption.selected,
-        onSelect: autoOption.onSelect,
-        unavailableReason: unlockHint,
-        unavailableAction: (): void => onUnlock(),
-        ...(autoOption.hideWhenUnavailable
-          ? { hideWhenUnavailable: true }
-          : {}),
-      };
-    }
-    const selectedSource = selectedOption
-      ? optionSource(presentRoute(selectedOption))
-      : undefined;
-    const eligibleCount = catalog.filter((option) => {
-      if (
-        option.kind === 'agent' ||
-        !option.available ||
-        !option.description?.trim()
-      )
-        return false;
-      const harness = optionHarness(option);
-      if (harness !== 'claude' && harness !== 'codex') return false;
-      const source = optionSource(option);
-      if (source !== 'claude' && source !== 'codex' && source !== 'ai-gateway')
-        return false;
-      const state = getRouteState(option);
-      if (state.disabled || state.locked) return false;
-      if (selectedSource === 'ai-gateway') return source === 'ai-gateway';
-      if (selectedSource !== undefined) {
-        return source !== 'ai-gateway';
-      }
-      return true;
-    }).length;
-    return eligibleCount >= 2
-      ? autoOption
-      : {
-          selected: autoOption.selected,
-          onSelect: autoOption.onSelect,
-          unavailableReason: MODEL_PICKER_AUTO_REASONS.tooFewCandidates,
-          ...(autoOption.hideWhenUnavailable
-            ? { hideWhenUnavailable: true }
-            : {}),
-        };
-  }, [
-    autoOption,
-    readOnlyReason,
-    selectedHarness,
-    rawSelectedModelId,
-    providerType,
-    catalog,
-    getRouteState,
-    onUnlock,
-    presentRoute,
-    selectedMetadata,
-    selectedOption,
-    selectedRuntimeOption,
-    unlockHint,
-  ]);
-
   const runnable = (
     [
       'claude',
@@ -892,7 +797,6 @@ export function RemoteControlModelPicker({
       getOptionState={getOptionState}
       getOptionPresentation={presentRoute}
       vendorLabels={vendorLabels}
-      autoOption={effectiveAutoOption}
       variant="capsule"
       menuId="remote-control-chat-model-menu"
       testIdPrefix="remote-control-chat-model"

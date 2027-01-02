@@ -48,7 +48,6 @@ The app's own helper jobs, such as naming chats and writing summaries, commit me
 
 Even when your chats go straight to the provider, these features send some content to Unstoppable servers:
 
-- **Auto** model choice. When a chat's model is **Auto**, the app sends your message (up to 8,000 characters), the last several messages in the chat, including the agent's replies, how many files and images you attached, and the chat's mode and settings, so Unstoppable servers can pick a model for the turn. The chat then runs on one of the routes above.
 - **Use organization memory.** In an organization's projects, when organization memory is available to you, the app sends your message, your recent messages in that chat, the worktree summary, and the branch and repository names to find related knowledge from past sessions. It's on unless you turn it off in **Settings** under **Memory**. Personal work sends nothing.
 - **Messaging apps, webhooks, and External agents.** When you start work from Slack, Telegram, Discord, a webhook, or an AI agent you connected under **External agents**, Unstoppable servers carry the messages and results between that service and your computer, and can read them.
 - **Account connections.** Tool calls to an MCP server saved to your Unstoppable Code account go through Unstoppable servers.

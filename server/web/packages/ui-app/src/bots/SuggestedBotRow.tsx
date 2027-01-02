@@ -52,7 +52,7 @@ export const SuggestedBotRow = memo(function SuggestedBotRow({
   const source = SUGGESTED_BOT_COPY.suggestedBy(organizationName);
   const glyph = (
     <span className="flex shrink-0 opacity-60" aria-hidden="true">
-      <BotGlyph value={{ kind: 'default' }} size="xs" emojiTile={false} />
+      <BotGlyph value={{ kind: 'default' }} size="xs" />
     </span>
   );
   const name = (

@@ -10,6 +10,7 @@ export {
   recommendedOptionLabel,
   waitingDecisionWorktreeLinks,
   waitingDecisionCount,
+  type DecisionChat,
   type DecisionGroups,
   type DecisionTab,
   type DecisionWorktreeLink,
@@ -26,10 +27,13 @@ export {
   type DecisionsSnapshot,
   type DecisionsStore,
 } from './decisions-store';
+export { hasUnsentAnswer } from './decision-drafts';
 export { requestDecisionFocus } from './decision-focus';
 export {
+  useBotWorkDecisions,
   useWaitingDecisionWorktreeLinks,
   useWaitingDecisionsByBot,
+  type BotWorkDecisions,
 } from './decision-entry-hooks';
 export { splitDecisionScreens, type DecisionScreen } from './decision-screens';
 export { DecisionsPage, type DecisionsPageProps } from './DecisionsPage';
@@ -40,6 +44,15 @@ export {
   type ConnectedDecisionChatCardProps,
   type DecisionChatCardProps,
 } from './DecisionChatCard';
+export {
+  ConnectedDecisionChatPrompt,
+  type ConnectedDecisionChatPromptProps,
+} from './DecisionChatPrompt';
+export {
+  DecisionPromptCard,
+  type DecisionPromptCardProps,
+} from './DecisionPromptCard';
+export { DecisionResultRow } from './DecisionResultRow';
 export {
   DecisionsWaitingButton,
   type DecisionsWaitingButtonProps,

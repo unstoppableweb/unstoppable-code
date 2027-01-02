@@ -1,4 +1,3 @@
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type {
   WorkflowChange,
@@ -8,6 +7,7 @@ import type {
   WorkflowHistoryView,
   WorkflowSystemReason,
 } from '@canopy/protocol/pipelines';
+import { botTargetName } from '@canopy/protocol/ui-labels';
 import { formatRunStarted } from './workflow-time';
 
 export type WorkflowHistoryRowActor =
@@ -40,6 +40,7 @@ export interface WorkflowHistoryModel {
 
 export interface WorkflowHistoryNames {
   readonly projectName: (projectId: string) => string | undefined;
+  readonly botName: (botId: string) => string | undefined;
   readonly scheduleName: (scheduleId: string) => string | undefined;
 }
 
@@ -100,8 +101,9 @@ function rowActor(
       return {
         kind: 'bot',
         name:
-          actor.name ??
-          (actor.botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : 'A Bot'),
+          actor.botId === APP_ADVISOR_BOT_ID
+            ? botTargetName(actor.botId, names.botName)
+            : (actor.name ?? 'A Bot'),
         deleted: actor.deleted === true,
       };
     case 'agent':

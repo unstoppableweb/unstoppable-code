@@ -1,6 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useRef } from 'react';
+import {
+  useCallback,
+  useContext,
+  useDeferredValue,
+  useEffect,
+  useRef,
+} from 'react';
+import { PairedChatsContext } from '@/components/chat/paired-chat-thread';
 import {
   getPanelLayoutViewModel,
   usePanelLayoutStore,
@@ -129,23 +136,46 @@ export function useRemoteControlChatPanels({
 
   const layoutInventory = usePanelLayoutStore((s) =>
     (s.layouts[worktreeKey]?.viewModel.groups ?? [])
-      .map((g) => `${g.groupId}:${g.tabs.map((t) => t.panelId).join(',')}`)
+      .map((g) => {
+        const tabs = g.tabs.map((t) => {
+          const untitled = t.kind === 'chat' && t.title === t.kind;
+          return untitled ? `${t.panelId}:untitled` : t.panelId;
+        });
+        return `${g.groupId}:${tabs.join(',')}`;
+      })
       .join('|'),
   );
+
+  const paired = useContext(PairedChatsContext)?.chats;
+  const pairedEmpty =
+    paired?.read === true &&
+    paired.failure === null &&
+    paired.summaries.length === 0;
+  const shownWorktreeKey = useDeferredValue<string | null>(worktreeKey, null);
+  const pairedChatsGone = pairedEmpty && shownWorktreeKey === worktreeKey;
 
   useEffect(() => {
     if (chats.length === 0) {
       const previous = previousChatsRef.current;
       const closing = closingChatIdsRef.current;
-      if (
-        !worktreeListed ||
-        previous?.worktreeKey !== worktreeKey ||
-        previous.chatIds.length === 0 ||
-        !previous.chatIds.every((chatId) => closing.has(chatId))
-      ) {
-        return;
-      }
       const emptied = getPanelLayoutViewModel(worktreeKey);
+      const restored = pairedChatsGone
+        ? (emptied?.groups ?? []).flatMap((group) =>
+            group.tabs.flatMap(
+              (tab) =>
+                (tab.kind === 'chat' &&
+                  remoteControlChatIdFromInstance(tab.instance)) ||
+                [],
+            ),
+          )
+        : [];
+      const goneBefore =
+        previous?.worktreeKey === worktreeKey &&
+        previous.chatIds.every((chatId) => closing.has(chatId))
+          ? previous.chatIds
+          : [];
+      const gone = restored.length > 0 ? restored : goneBefore;
+      if (!worktreeListed || gone.length === 0) return;
       if (!emptied) return;
       previousChatsRef.current = { worktreeKey, chatIds: [] };
       const closed = emptied.groups.flatMap((group) =>
@@ -154,7 +184,7 @@ export function useRemoteControlChatPanels({
             tab.kind === 'chat'
               ? remoteControlChatIdFromInstance(tab.instance)
               : undefined;
-          return chatId !== undefined && previous.chatIds.includes(chatId)
+          return chatId !== undefined && gone.includes(chatId)
             ? [{ groupId: group.groupId, panelId: tab.panelId, chatId }]
             : [];
         }),
@@ -171,7 +201,7 @@ export function useRemoteControlChatPanels({
         first !== undefined &&
         emptied.groups.length > 1 &&
         closing.get(first.chatId) === first.groupId;
-      for (const chatId of previous.chatIds) closing.delete(chatId);
+      for (const chatId of gone) closing.delete(chatId);
       const replaced =
         first !== undefined &&
         !closingPanel &&
@@ -193,10 +223,7 @@ export function useRemoteControlChatPanels({
       for (const [groupId, panelIds] of byGroup) {
         closeTabs(worktreeKey, groupId, panelIds);
       }
-      if (
-        activeChatId !== undefined &&
-        previous.chatIds.includes(activeChatId)
-      ) {
+      if (activeChatId !== undefined && gone.includes(activeChatId)) {
         onChatActivated(undefined, { automatic: true });
       }
       return;
@@ -410,6 +437,7 @@ export function useRemoteControlChatPanels({
     activeChatId,
     requestedChatId,
     layoutInventory,
+    pairedChatsGone,
     addTab,
     closeTabs,
     selectTab,

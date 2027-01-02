@@ -2,6 +2,7 @@ import { MARKETPLACE_PUBLIC_SHARE_PREFIXES } from '../marketplace';
 import type { ResourceOwner } from '../resource-owner';
 import type { PublicShareVersion, ShareRemoteMetadata } from '../sharing';
 export * from './dependencies';
+export * from './first-iteration';
 export * from './package';
 export * from './package-manifest-text';
 export * from './shared-pipeline-id';

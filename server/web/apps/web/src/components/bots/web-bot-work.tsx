@@ -4,12 +4,10 @@ import { useState, type JSX, type ReactNode } from 'react';
 import type { CanopyClient } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import { BotGlyph } from '@canopy/ui-shared/components';
-import type { RemoteControlAppAdvisorChatSummary } from '@canopy/protocol/remote-control/shell';
 import {
   BotActivityHeader,
   BotActivityCard,
   BotWorkPanelConnected,
-  type BotWorkPanelConnectedProps,
   BotWorkTrigger,
   botWorkNeedsYou,
   useBotWorkRecord,
@@ -26,8 +24,6 @@ export function useWebBotWork(
   client: CanopyClient,
   bot: BotRecord,
   panelId: string,
-  chats: readonly RemoteControlAppAdvisorChatSummary[] | undefined,
-  commandsDisabled: boolean,
   onOpenSettings: (() => void) | undefined,
   onOpenBotsList: () => void,
 ): WebBotWork {
@@ -43,7 +39,10 @@ export function useWebBotWork(
   const activityAction = (
     <BotWorkTrigger
       open={open}
-      needsYou={state.status === 'ready' && botWorkNeedsYou(state.items)}
+      needsYou={
+        state.status === 'ready' &&
+        botWorkNeedsYou(state.items, state.decisionWaits)
+      }
       onToggle={(): void => {
         setSelectedItemId(null);
         setOpen((current) => !current);
@@ -54,33 +53,6 @@ export function useWebBotWork(
       Activity
     </BotWorkTrigger>
   );
-  const replies: Pick<BotWorkPanelConnectedProps, 'questions' | 'onAnswer'> =
-    open && client.capabilities.appAdvisorChats === true
-      ? {
-          questions: (chats ?? []).flatMap(({ chatId, pendingQuestions }) =>
-            (pendingQuestions ?? []).flatMap(
-              ({ requestId, answered, questions }) => {
-                const question = questions[0];
-                return !answered && questions.length === 1 && question
-                  ? [{ chatId, requestId, question }]
-                  : [];
-              },
-            ),
-          ),
-          onAnswer: async (pending, answer): Promise<boolean> => {
-            if (commandsDisabled || !chats) return false;
-            const receipt = await client.command('appAdvisor.answerQuestion', {
-              payload: {
-                botId,
-                chatId: pending.chatId,
-                requestId: pending.requestId,
-                answers: [answer],
-              },
-            });
-            return receipt.ok === true && !receipt.error;
-          },
-        }
-      : {};
   const aside: JSX.Element | null = open ? (
     <div
       id={panelId}
@@ -92,10 +64,11 @@ export function useWebBotWork(
         bots={read}
         botId={botId}
         selectedItemId={selectedItemId}
-        {...replies}
+        {...(state.status === 'ready' && state.decisionWaits !== undefined
+          ? { decisionWaits: state.decisionWaits }
+          : {})}
         onSelectItem={setSelectedItemId}
         record={record}
-        offline={commandsDisabled || chats === undefined}
         testIdPrefix={TEST_ID_PREFIX}
       >
         {(work) => (
@@ -107,7 +80,7 @@ export function useWebBotWork(
                 testIdPrefix="remote-control-bot"
                 name={bot.name}
                 glyph={
-                  <BotGlyph value={bot.glyph} sidebarBotId={botId} size="xs" />
+                  <BotGlyph value={bot.glyph} botId={botId} size="xs" standIn />
                 }
                 {...(onOpenSettings
                   ? {

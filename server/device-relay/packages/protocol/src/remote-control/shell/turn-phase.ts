@@ -17,12 +17,14 @@ export type QueuedMessageWaitingReason =
   | 'settings_variables'
   | 'gateway_settings'
   | 'sign_in_check'
+  | 'worktree_setup'
   | 'model_needed'
   | 'terminal_view'
   | 'terminal_turn'
   | 'plan_mode'
   | 'usage_limit'
   | 'memory'
+  | 'turn_limit'
   | 'billing_check';
 
 export const QUEUED_MESSAGE_STALL_REASONS = [

@@ -49,5 +49,7 @@ export function unifiedEntryIdForRef(ref: UnifiedEntryRef): string | null {
       return `automation:curated:${ref.key}`;
     case 'provider-connector':
       return `provider-connector:${ref.displayName}`;
+    case 'claude-code-mcp':
+      return `mcp-claude-code:${ref.serverName}`;
   }
 }

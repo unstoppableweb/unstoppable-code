@@ -23,7 +23,6 @@ import {
 } from 'react';
 import {
   readRemoteControlChatVoiceTurn,
-  readTurnTimerAutoRoutedModelLabel,
   type RemoteControlAskUserQuestionAnswer,
   type RemoteControlAskUserQuestionState,
   type RemoteControlChatPart,
@@ -569,7 +568,6 @@ const TOOL_FAMILY_FLAGS: Record<RemoteControlChatToolFamily, true> = {
   claude: true,
   watcher: true,
   canopy: true,
-  graph: true,
   'app-advisor': true,
   'pipeline-editor': true,
   'computer-use': true,
@@ -1065,7 +1063,6 @@ function ChatPartContent({
         data,
         'accumulatedPausedDurationMs',
       );
-      const autoRoutedModelLabel = readTurnTimerAutoRoutedModelLabel(data);
       const endReason = readString(data, 'endReason');
       const timerStatus = resolveTurnCompletionStatus({
         settled: completedAt != null,
@@ -1111,9 +1108,6 @@ function ChatPartContent({
             : {})}
           {...(turnTimerPlanCopy !== undefined
             ? { planCopy: turnTimerPlanCopy }
-            : {})}
-          {...(autoRoutedModelLabel !== undefined
-            ? { modelLabel: autoRoutedModelLabel }
             : {})}
           hostTurnGap={turnTimerHostTurnGap}
           completionStatus={timerStatus}

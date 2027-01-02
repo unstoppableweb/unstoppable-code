@@ -134,16 +134,13 @@ const queueEditPayload = queueEntryPayload.extend({ text: z.string().min(1) });
 const queueSteerPayload = queueEntryPayload.extend({
   entryRevision: z.number().int().nonnegative().optional(),
 });
-const setModelPayload = z.union([
-  z.strictObject({
-    ...chatAddress,
-    model: id,
-    providerType: id,
-    executionHarness: id.optional(),
-    selectionMode: z.literal('manual'),
-  }),
-  z.strictObject({ ...chatAddress, selectionMode: z.literal('auto') }),
-]);
+const setModelPayload = z.strictObject({
+  ...chatAddress,
+  model: id,
+  providerType: id,
+  executionHarness: id.optional(),
+  selectionMode: z.literal('manual'),
+});
 const setThinkingLevelPayload = z.strictObject({
   ...chatAddress,
   thinkingLevel: id,
@@ -585,14 +582,6 @@ export async function sendDirectWriteCommand(
       case 'portal.chat.set_model': {
         const payload = setModelPayload.parse(input.payload);
         const target = chatTarget(commandId, payload);
-        if (payload.selectionMode === 'auto') {
-          return chatReply(
-            await session.chat.patchTabSettings(target, {
-              chatId: payload.chatId,
-              patch: { modelSelectionMode: 'auto' },
-            }),
-          );
-        }
         return chatReply(
           await session.chat.setModel(target, {
             chatId: payload.chatId,

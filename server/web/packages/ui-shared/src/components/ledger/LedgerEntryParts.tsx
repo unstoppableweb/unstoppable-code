@@ -220,7 +220,7 @@ function rowOrigin(
   const contextLabel = (
     <span
       data-testid="ledger-entry-row-context"
-      className="min-w-0 truncate"
+      className={`min-w-0 truncate ${REPLAY_MASK_CLASS}`}
       title={context}
     >
       {context}

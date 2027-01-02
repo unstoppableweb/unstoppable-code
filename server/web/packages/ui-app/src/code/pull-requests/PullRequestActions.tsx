@@ -75,7 +75,9 @@ export const HEADER_PRIORITY = {
     'canopy-shed flex min-w-0 invisible w-0 -ms-2 overflow-clip opacity-0 @[560px]/topbar:overflow-visible @[560px]/topbar:visible @[560px]/topbar:w-auto @[560px]/topbar:ms-0 @[560px]/topbar:opacity-100',
   createPr:
     'canopy-shed flex min-w-0 invisible w-0 -ms-2 overflow-clip opacity-0 @[480px]/topbar:overflow-visible @[480px]/topbar:visible @[480px]/topbar:w-auto @[480px]/topbar:ms-0 @[480px]/topbar:opacity-100',
+  createPrSlot: '@max-[480px]/topbar:has-[>*>.canopy-shed:only-child]:hidden',
   badges: 'hidden @[420px]/topbar:flex',
+  badgesSlot: '@max-[420px]/topbar:has-[>.hidden:only-child]:hidden',
   openIn:
     'canopy-shed flex min-w-0 invisible w-0 -ms-2 overflow-clip opacity-0 @[360px]/topbar:overflow-visible @[360px]/topbar:visible @[360px]/topbar:w-auto @[360px]/topbar:ms-0 @[360px]/topbar:opacity-100',
   pinLabels: 'hidden @[760px]/topbar:flex',

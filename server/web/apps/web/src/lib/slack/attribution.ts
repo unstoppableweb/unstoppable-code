@@ -25,6 +25,7 @@ const IMAGE_ALT_TEXT = 'Profile picture';
 const CODE_FENCE = '```';
 
 export interface SlackAttribution {
+  readonly name: string;
   readonly text: string;
   readonly imageUrl: string | null;
 }
@@ -115,11 +116,15 @@ function agentLabel(agent: ChannelPostAgent): string {
   return /\bbots?$/i.test(name) ? name : `${name} bot`;
 }
 
+function slackAgentName(ownerName: string, agent: ChannelPostAgent): string {
+  return `${oneLine(ownerName)}'s ${agentLabel(agent)}`;
+}
+
 export function slackAttributionText(
   ownerName: string,
   agent: ChannelPostAgent,
 ): string {
-  return escapeSlackText(`${oneLine(ownerName)}'s ${agentLabel(agent)}`);
+  return escapeSlackText(slackAgentName(ownerName, agent));
 }
 
 function keyOf(owner: SlackAttributionOwner): string {
@@ -195,6 +200,7 @@ export function createSlackAttributionResolver(
   ): SlackAttribution | null {
     if (found.name === '') return null;
     return {
+      name: slackAgentName(found.name, agent),
       text: slackAttributionText(found.name, agent),
       imageUrl: pictureOf(key, found, agent),
     };

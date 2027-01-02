@@ -2,34 +2,23 @@
 
 import type { JSX, ReactNode } from 'react';
 import type { BotsClient } from '@canopy/app-core';
-import type {
-  BotWorkItem,
-  BotWorkLink,
-  BotWorkQuestion,
-} from '@canopy/protocol/canopy-core';
-import {
-  BotWorkQuestionDialog,
-  type AnswerBotWorkQuestion,
-} from './BotWorkQuestionDialog';
+import type { BotWorkItem, BotWorkLink } from '@canopy/protocol/canopy-core';
 import {
   useBotWorkController,
   type BotWorkChange,
   type useBotWorkRecord,
 } from './bot-work-controller';
-import { botWorkSection } from './BotWorkPanel';
+import { botWorkSection, type BotWorkDecisionEntry } from './BotWorkPanel';
 import type { ActivityCardRow } from '../../code/activity/ActivityCardView';
 import { BotWorkItemView } from './BotWorkItemView';
 
-export interface BotWorkPanelConnectedProps {
+export interface BotWorkPanelConnectedProps extends BotWorkDecisionEntry {
   readonly bots: BotsClient | undefined;
   readonly botId: string;
-  readonly questions?: readonly BotWorkQuestion[];
-  readonly onAnswer?: AnswerBotWorkQuestion;
   readonly record: ReturnType<typeof useBotWorkRecord>;
   readonly selectedItemId: string | null;
   readonly onSelectItem: (itemId: string | null) => void;
   readonly children: (work: ActivityCardRow | undefined) => ReactNode;
-  readonly offline?: boolean;
   readonly originLabel?: (item: BotWorkItem) => string | null;
   readonly onOpenLink?: (item: BotWorkItem, link: BotWorkLink) => void;
   readonly onOpenOrigin?: (item: BotWorkItem) => void;
@@ -40,31 +29,30 @@ export interface BotWorkPanelConnectedProps {
 export function BotWorkPanelConnected({
   bots,
   botId,
-  questions,
-  onAnswer,
   record,
+  decisionWaits,
+  onOpenDecision,
   selectedItemId,
   onSelectItem,
   children,
-  offline = false,
   originLabel,
   onOpenLink,
   onOpenOrigin,
   onChanged,
   testIdPrefix = 'bot-work',
 }: BotWorkPanelConnectedProps): JSX.Element {
-  const { item, actions, busy, problem, pending, canCompleteUnlinked } =
-    useBotWorkController({
-      bots,
-      botId,
-      questions,
-      canAnswer: onAnswer !== undefined,
-      record,
-      selectedItemId,
-      onSelectItem,
-      offline,
-      onChanged,
-    });
+  const { item, actions, busy, problem } = useBotWorkController({
+    bots,
+    botId,
+    record,
+    selectedItemId,
+    onSelectItem,
+    onChanged,
+  });
+  const decisions: BotWorkDecisionEntry = {
+    ...(decisionWaits === undefined ? {} : { decisionWaits }),
+    ...(onOpenDecision === undefined ? {} : { onOpenDecision }),
+  };
   const { state, refresh } = record;
 
   const dismiss = (): void => onSelectItem(null);
@@ -72,22 +60,33 @@ export function BotWorkPanelConnected({
     <>
       {children(
         bots?.botWork
-          ? botWorkSection(state, onSelectItem, refresh, testIdPrefix)
+          ? botWorkSection(
+              state,
+              onSelectItem,
+              refresh,
+              testIdPrefix,
+              decisions,
+            )
           : undefined,
       )}
-      {!pending && item && state.status === 'ready' && (
+      {item && state.status === 'ready' && (
         <BotWorkItemView
           key={item.itemId}
           item={item}
           now={Date.now()}
           checkInsEnabled={state.checkIns.enabled}
-          canCompleteUnlinked={canCompleteUnlinked}
+          {...decisions}
           {...(actions ? { actions } : {})}
           busy={busy}
           problem={problem}
           originLabel={originLabel?.(item) ?? null}
           {...(onOpenLink
-            ? { onOpenLink: (link: BotWorkLink) => onOpenLink(item, link) }
+            ? {
+                onOpenLink: (link: BotWorkLink) => {
+                  if (link.kind === 'chat') dismiss();
+                  onOpenLink(item, link);
+                },
+              }
             : {})}
           {...(onOpenOrigin
             ? {
@@ -99,24 +98,6 @@ export function BotWorkPanelConnected({
             : {})}
           onClose={dismiss}
           testIdPrefix={testIdPrefix}
-        />
-      )}
-      {pending && item && onAnswer && (
-        <BotWorkQuestionDialog
-          key={pending.chatId + '/' + pending.requestId}
-          offline={offline}
-          pending={pending}
-          {...(actions ? { actions } : {})}
-          taskBusy={busy}
-          problem={problem}
-          testIdPrefix={testIdPrefix}
-          item={item}
-          onAnswer={onAnswer}
-          onLateReply={refresh}
-          onClose={() => {
-            onSelectItem(null);
-            refresh();
-          }}
         />
       )}
     </>

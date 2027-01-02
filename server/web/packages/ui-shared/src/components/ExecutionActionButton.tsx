@@ -117,7 +117,7 @@ export function ExecutionActionButton({
           size="compact"
           iconOnly
           contentWidth
-          touchArea="contained"
+          touchArea={touchArea}
           aria-label={ariaLabel}
           className={`electron-no-drag ${className}`}
         >

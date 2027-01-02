@@ -4,8 +4,8 @@ import {
   GatewayHttpError,
   GatewayRequestTimeoutError,
   GatewayTransportError,
-} from '@/lib/memory/gateway';
-import { LlmCompletionError, type LlmUsage } from '@/lib/memory/llm';
+} from '@/lib/ai-gateway/gateway';
+import { LlmCompletionError, type LlmUsage } from '@/lib/ai-gateway/llm';
 import { digestLlmMaxModels, digestLlmTotalTimeoutMs } from './config';
 import {
   buildDigestNarrativePrompt,

@@ -7,7 +7,6 @@ import {
 } from '@/lib/telemetry/billed-cost';
 import {
   getActiveSubscriptionAccountMonths,
-  getAutoRoutingSavings,
   getCostByModelByBucket,
   getCostByProviderByBucket,
   getOpenedPullRequestCount,
@@ -25,7 +24,6 @@ import {
   type TelemetryRollupScope,
   type TokenKeyBucket,
 } from '@/lib/telemetry/telemetry-rollup';
-import { isModelRoutingEnabledForBrowserUser } from '@/lib/feature-flags/model-routing';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
 import {
   computeUserImpactBuckets,
@@ -155,18 +153,12 @@ const HEADLINE_TRIM_ORDER: readonly string[] = ['totalTokens', 'worktrees'];
 function selectHeadlineCards(
   candidates: readonly TelemetryHeadlineCard[],
 ): TelemetryHeadlineCard[] {
-  const hasAutoSavings = candidates.some(
-    (card) => card.key === 'autoRoutingSavingsUsd',
-  );
-  const cards = hasAutoSavings
-    ? candidates.filter((card) => card.key !== 'savingsUsd')
-    : [...candidates];
   const dropped = new Set<string>();
   for (const key of HEADLINE_TRIM_ORDER) {
-    if ((cards.length - dropped.size) % HEADLINE_GRID_COLUMNS === 0) break;
-    if (cards.some((card) => card.key === key)) dropped.add(key);
+    if ((candidates.length - dropped.size) % HEADLINE_GRID_COLUMNS === 0) break;
+    if (candidates.some((card) => card.key === key)) dropped.add(key);
   }
-  return cards.filter((card) => !dropped.has(card.key));
+  return candidates.filter((card) => !dropped.has(card.key));
 }
 
 export async function getTeamUsage(
@@ -191,14 +183,6 @@ export async function getTeamUsage(
       'You do not have permission to view usage statistics',
     );
   }
-
-  const autoRoutingEnabled =
-    typeof user.email === 'string' && user.email.length > 0
-      ? await isModelRoutingEnabledForBrowserUser({
-          ...user,
-          email: user.email,
-        })
-      : false;
 
   const requestedStart = new Date(params.startIso);
   const requestedEnd = new Date(params.endIso);
@@ -263,8 +247,6 @@ export async function getTeamUsage(
     currentAccountMonths,
     priorAccountMonths,
     planPriceOverrideRows,
-    currentAutoRoutingSavings,
-    priorAutoRoutingSavings,
   ] = await Promise.all([
     gate.run(() => getTurnTotals(scope, start, end, filter)),
     gate.run(() => getTurnTotals(scope, priorStart, start, filter)),
@@ -313,12 +295,6 @@ export async function getTeamUsage(
             select: { planKey: true, monthlyPriceUsd: true },
           }),
         ),
-    autoRoutingEnabled
-      ? gate.run(() => getAutoRoutingSavings(scope, start, end, filter))
-      : Promise.resolve(null),
-    autoRoutingEnabled
-      ? gate.run(() => getAutoRoutingSavings(scope, priorStart, start, filter))
-      : Promise.resolve(null),
   ]);
 
   const planPriceOverrides = new Map<string, number>(
@@ -405,35 +381,6 @@ export async function getTeamUsage(
       ]
     : [];
 
-  const clampSavings = (value: number | null | undefined): number | null =>
-    value == null ? null : Math.max(0, value);
-  const autoRoutingSavings: TeamUsageResponse['autoRoutingSavings'] =
-    currentAutoRoutingSavings !== null &&
-    currentAutoRoutingSavings.autoTurnCount > 0
-      ? {
-          ...currentAutoRoutingSavings,
-          netEstimatedSavingsUsd: clampSavings(
-            currentAutoRoutingSavings.netEstimatedSavingsUsd,
-          ),
-          previousNetEstimatedSavingsUsd: clampSavings(
-            priorAutoRoutingSavings?.netEstimatedSavingsUsd,
-          ),
-        }
-      : undefined;
-
-  const autoRoutingHeadlineCards: TelemetryHeadlineCard[] =
-    autoRoutingSavings?.netEstimatedSavingsUsd != null
-      ? [
-          {
-            key: 'autoRoutingSavingsUsd',
-            label: 'Model routing savings (est.)',
-            value: autoRoutingSavings.netEstimatedSavingsUsd,
-            previousValue: autoRoutingSavings.previousNetEstimatedSavingsUsd,
-            unit: 'currency',
-          },
-        ]
-      : [];
-
   const candidateHeadline: TelemetryHeadlineCard[] = [
     {
       key: 'totalCostUsd',
@@ -443,7 +390,6 @@ export async function getTeamUsage(
       unit: 'currency',
     },
     ...billedHeadlineCards,
-    ...autoRoutingHeadlineCards,
     {
       key: 'totalTokens',
       label: 'Total tokens',
@@ -532,7 +478,6 @@ export async function getTeamUsage(
       inputTokens: run.inputTokens,
       outputTokens: run.outputTokens,
     })),
-    ...(autoRoutingSavings ? { autoRoutingSavings } : {}),
     ...(billedCost ? { billedCost } : {}),
   };
 }

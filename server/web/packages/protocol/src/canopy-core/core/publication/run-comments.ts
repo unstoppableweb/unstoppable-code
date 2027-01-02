@@ -5,6 +5,7 @@ import {
   MAX_SHARED_RUN_COMMENT_BODY_LENGTH,
   MAX_SHARED_RUN_COMMENT_THREADS,
   MAX_SHARED_RUN_COMMENTS_PER_THREAD,
+  RUN_SHARE_SCOPES,
 } from '../../../runs';
 import {
   CanopyStreamCursorSchema,
@@ -320,6 +321,65 @@ export type PublicationRunUnshareResult = z.output<
   typeof PublicationRunUnshareResultSchema
 >;
 
+export const PublicationRunShareParamsSchema = z.strictObject({
+  ...ChatParams,
+  shareScope: z.enum(RUN_SHARE_SCOPES),
+  teamId: z.string().min(1).max(256).optional(),
+  organizationId: z.string().min(1).max(256).optional(),
+  selectedOrganizationId: z.string().min(1).max(256).nullable(),
+  preserveExistingOwner: z.boolean().optional(),
+});
+export type PublicationRunShareParams = z.output<
+  typeof PublicationRunShareParamsSchema
+>;
+
+const RetentionDaysSchema = z.number().int().min(1).max(365);
+const OrganizationNamesSchema = z.array(z.string().max(256)).max(64);
+
+export const PublicationRunShareResultSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('shared'),
+    externalId: z.string().min(1).max(512),
+  }),
+  z.strictObject({
+    status: z.literal('no-activity'),
+    auditRetentionDays: RetentionDaysSchema,
+  }),
+  z.strictObject({
+    status: z.enum(['blocked-by-org-policy', 'blocked-by-org-billing']),
+    auditRetentionDays: RetentionDaysSchema,
+    organizationNames: OrganizationNamesSchema,
+  }),
+]);
+export type PublicationRunShareResult = z.output<
+  typeof PublicationRunShareResultSchema
+>;
+
+export const PublicationRunShareFailureSchema = z.strictObject({
+  writeSent: z.boolean(),
+  cloud: z
+    .strictObject({
+      code: z.enum([
+        'missing-api-key',
+        'network-error',
+        'http-error',
+        'invalid-response',
+        'unsupported-capability',
+      ]),
+      message: z.string().max(4_096),
+      status: z.number().int().optional(),
+      serverCode: z.string().max(256).optional(),
+      serverReason: z.string().max(256).optional(),
+      requestId: z.string().max(256).optional(),
+      retryAfterMs: z.number().nonnegative().optional(),
+      validated: z.boolean(),
+    })
+    .optional(),
+});
+export type PublicationRunShareFailure = z.output<
+  typeof PublicationRunShareFailureSchema
+>;
+
 export const CORE_PUBLICATION_COMMENT_WATCH_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.publication.comment.watch': defineCanopyInstruction({
@@ -342,6 +402,14 @@ export const CORE_PUBLICATION_COMMENT_WATCH_INSTRUCTION_DEFINITIONS =
       ...comment,
       params: z.strictObject({}),
       result: z.strictObject({ started: z.boolean() }),
+      error: WatchErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [PUBLICATION_GRANTS.write],
+    }),
+    'core.publication.run.share': defineCanopyInstruction({
+      ...comment,
+      params: PublicationRunShareParamsSchema,
+      result: PublicationRunShareResultSchema,
       error: WatchErrorSchema,
       idempotency: 'inherent',
       requiredGrants: [PUBLICATION_GRANTS.write],

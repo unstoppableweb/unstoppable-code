@@ -79,7 +79,6 @@ export function useChatAttentionAlerts(
         reason: signal.kind,
         chatLabel: getUnreadChatLabel(chat.title),
         worktreeName: chat.workspaceName,
-        isAppAdvisor: false,
       });
       const open = (): void => hostRef.current.openChat(chatId);
       raised.set(interactionId, {

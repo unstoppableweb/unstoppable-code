@@ -34,15 +34,6 @@ export const HARNESS_ENV_SETTINGS = {
   CANOPY_PORTAL_E2E_MCP_ALLOW_LOCAL_UPSTREAM: harness(
     'Harness allows local MCP upstreams.',
   ),
-  CANOPY_PORTAL_E2E_MODEL_ROUTING_GATEWAY_API_KEY: harness(
-    'Harness model routing gateway key.',
-  ),
-  CANOPY_PORTAL_E2E_MODEL_ROUTING_GATEWAY_BASE_URL: harness(
-    'Harness model routing gateway URL.',
-  ),
-  CANOPY_PORTAL_E2E_MODEL_ROUTING_SCENARIOS: harness(
-    'Harness model routing scenarios.',
-  ),
   CANOPY_PORTAL_E2E_SIGNED_OUT_COMPOSER: harness(
     'Harness opt-in for the signed-out composer.',
   ),

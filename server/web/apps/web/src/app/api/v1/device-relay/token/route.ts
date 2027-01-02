@@ -69,14 +69,13 @@ export const POST = v1Route(
       );
     const { installId, liveShare, ...tokenRequest } = parsed.data;
     const kind = deviceKindOrDefault(tokenRequest);
-    if (liveShare !== undefined && kind === 'browser')
+    if (liveShare !== undefined && kind !== 'desktop')
       return errorResponse(
         400,
         'invalid_request',
         'Invalid device token request.',
       );
     let userId: string;
-    let viewerUserId: number | null = null;
     let desktopUserId: number | null = null;
     let desktopApiKeyId: number | null = null;
     if (kind === 'desktop') {
@@ -92,7 +91,6 @@ export const POST = v1Route(
       userId = result.user.externalId;
       desktopUserId = result.user.id;
       desktopApiKeyId = result.user.apiKeyId;
-      viewerUserId = result.user.id;
     } else {
       if (kind === 'browser' && !isRemoteControlRequestOriginTrusted(request))
         return errorResponse(
@@ -140,9 +138,7 @@ export const POST = v1Route(
         sessionUser = result.user;
       }
       const entitlement =
-        liveShare === undefined
-          ? await checkRemoteControlAdmissionEntitlement(sessionUser)
-          : 'allowed';
+        await checkRemoteControlAdmissionEntitlement(sessionUser);
       if (entitlement === 'unavailable')
         return errorResponse(
           503,
@@ -156,7 +152,6 @@ export const POST = v1Route(
           "Remote control isn't available for this account.",
         );
       userId = sessionUser.externalId;
-      if (kind === 'mobile') viewerUserId = sessionUser.id;
     }
     const config = readDeviceRelayConfig();
     if (!config)
@@ -175,10 +170,10 @@ export const POST = v1Route(
       now = await readMintTime();
     } else {
       const live =
-        viewerUserId === null
+        desktopUserId === null
           ? null
           : await liveShareGrantForMint(
-              viewerUserId,
+              desktopUserId,
               liveShare.grantId,
               readMintTime,
             );

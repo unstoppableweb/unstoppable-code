@@ -15,13 +15,13 @@ import {
   isMemoryAutoCalibrationEnabled,
 } from './config';
 import { getMemoryEngine } from './engine';
-import { gatewayHttpStatus } from './gateway';
+import { gatewayHttpStatus } from '@/lib/ai-gateway/gateway';
 import {
   judgeCandidateWithVotes,
   MEMORY_JUDGE_RUBRIC_VERSION,
   type InjectionJudgeLlm,
 } from './injection-judge';
-import { GatewayLlmJson } from './llm';
+import { GatewayLlmJson } from '@/lib/ai-gateway/llm';
 import { messageOf } from './log-safe';
 import { MEMORY_RETRIEVAL_REGIME } from './retrieval-regime';
 

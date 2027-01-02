@@ -13,11 +13,12 @@ export function useOrchestratorName(): string {
   return orchestratorDisplayName(useBotIdentity(APP_ADVISOR_BOT_ID)?.name);
 }
 
+export function useOrchestratorNameMask(): string {
+  return useOrchestratorName() === ORCHESTRATOR_LABEL ? '' : REPLAY_MASK_CLASS;
+}
+
 export function OrchestratorName(): JSX.Element {
   const name = useOrchestratorName();
-  return name === ORCHESTRATOR_LABEL ? (
-    <>{name}</>
-  ) : (
-    <span className={REPLAY_MASK_CLASS}>{name}</span>
-  );
+  const mask = useOrchestratorNameMask();
+  return mask === '' ? <>{name}</> : <span className={mask}>{name}</span>;
 }

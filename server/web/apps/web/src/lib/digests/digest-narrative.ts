@@ -26,7 +26,7 @@ import {
 } from './digest-headline';
 export { stripModelAuthoredLinks } from './model-text';
 import { stripModelAuthoredLinks } from './model-text';
-import { LlmCompletionError, type LlmUsage } from '@/lib/memory/llm';
+import { LlmCompletionError, type LlmUsage } from '@/lib/ai-gateway/llm';
 import {
   planDigestNarrative,
   planDigestNarrativeForModel,

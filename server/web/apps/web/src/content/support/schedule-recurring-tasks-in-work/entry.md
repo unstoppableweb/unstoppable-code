@@ -2,7 +2,7 @@
 title: 'Schedule recurring tasks in Work'
 description: 'Have an agent run a Work task on a schedule, such as a daily summary, a weekly research digest, or a reminder, with a scheduled workflow.'
 date: 2026-10-22
-updated: 2026-12-28
+updated: 2027-01-01
 author: drew-steadman
 category: work-without-code
 keywords:
@@ -49,7 +49,7 @@ Schedules start only while the app is open. When run times passed while it was c
 - The task runs once, for the oldest missed time. When more than one time was missed, the **Runs** tab shows that run as started by **Catch-up**.
 - The other missed times show as **Missed**, with "The app was not running". On the **Runs** tab, a day's runs of one schedule share a row, so open that row to see them. Nothing runs for the missed times.
 - A **One-time** task whose time passed usually runs once when you open the app, then turns off.
-- When you quit the app, its background service can keep working for a while, for example on a workflow run. If it's still working about 2 minutes later, due times start to show as **Skipped**. They aren't caught up. In version 1.36.1, a **One-time** task skipped this way turns off without running. Set a new time and make sure it's on, or select **Run now**.
+- When you quit the app, its background service can keep working for a while, for example on a workflow run. If it's still working about 2 minutes later, due times start to show as **Skipped**. They aren't caught up. In version 1.36.x, a **One-time** task skipped this way turns off without running. Set a new time and make sure it's on, or select **Run now**.
 
 A schedule doesn't wait for its last run to finish. If that run is still going when the next time comes, another one usually starts beside it.
 

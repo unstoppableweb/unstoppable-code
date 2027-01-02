@@ -146,11 +146,10 @@ const originSchema = z.strictObject({
   clientVerified: z.boolean(),
   requestId: z.string().min(1),
 });
-const firstChatSchema = z.strictObject({
+const firstChatSchema = z.object({
   externalId: z.uuid(),
   title: z.string().max(256).optional(),
   modelDefinitionId: z.string().min(1).max(256).optional(),
-  modelSelectionMode: z.literal('auto').optional(),
   thinkingLevel: z
     .custom<CoreThinkingUpdate>(
       (value): value is CoreThinkingUpdate =>

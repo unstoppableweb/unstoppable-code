@@ -3,7 +3,7 @@ import { creditsFromUsd, getBalance } from '@/lib/billing/ledger-service';
 import { isMemorySyncEnabledForUserId } from '@/lib/feature-flags/memory-sync';
 import { resolveScopedOrgPool } from '@/lib/llm-proxy/billing-source';
 import type { WebLogger } from '@/lib/logger';
-import { GatewayLlmJson, LlmCompletionError } from '@/lib/memory/llm';
+import { GatewayLlmJson, LlmCompletionError } from '@/lib/ai-gateway/llm';
 import {
   CloudConsolidationModelError,
   type CloudConsolidationDependencies,

@@ -225,6 +225,47 @@ export type BackgroundServiceLaunchFacts = z.infer<
   typeof BackgroundServiceLaunchFactsSchema
 >;
 
+const START_REASON_EXITS = [
+  { reason: 'bad_arguments', exitCode: 64 },
+  { reason: 'endpoint_repair_required', exitCode: 69 },
+  { reason: 'data_folder_scope_mismatch', exitCode: 71 },
+  { reason: 'data_folder_invalid_evidence', exitCode: 72 },
+  { reason: 'app_setup_required', exitCode: 73 },
+  { reason: 'records_backup_failed', exitCode: 74 },
+  { reason: 'commit_log_timeout', exitCode: 75 },
+  { reason: 'build_storage_refused', exitCode: 76 },
+  { reason: 'local_identity_error', exitCode: 77 },
+  { reason: 'recovery_platform_unsupported', exitCode: 80 },
+  { reason: 'recovery_invalid_request', exitCode: 81 },
+  { reason: 'recovery_runtime_unavailable', exitCode: 82 },
+  { reason: 'recovery_identity_unprovable', exitCode: 83 },
+  { reason: 'recovery_claim_held', exitCode: 84 },
+  { reason: 'recovery_claim_ambiguous', exitCode: 85 },
+  { reason: 'recovery_endpoint_unavailable', exitCode: 86 },
+  { reason: 'recovery_claim_lost', exitCode: 87 },
+  { reason: 'recovery_release_uncertain', exitCode: 88 },
+  { reason: 'recovery_writer_exit_unconfirmed', exitCode: 89 },
+] as const;
+export type BackgroundServiceStartReason =
+  | (typeof START_REASON_EXITS)[number]['reason']
+  | 'unknown';
+
+export const BACKGROUND_SERVICE_START_REASONS: readonly BackgroundServiceStartReason[] =
+  [...START_REASON_EXITS.map(({ reason }) => reason), 'unknown'];
+
+export function backgroundServiceStartReason(
+  launch:
+    | Pick<BackgroundServiceLaunchFacts, 'exitCode' | 'refusal'>
+    | undefined,
+): BackgroundServiceStartReason {
+  if (launch?.refusal === 'endpoint_repair_required')
+    return 'endpoint_repair_required';
+  return (
+    START_REASON_EXITS.find(({ exitCode }) => exitCode === launch?.exitCode)
+      ?.reason ?? 'unknown'
+  );
+}
+
 const BACKGROUND_SERVICE_STATUS_SHAPE = {
   state: z.enum(['ok', 'reconnecting', 'unavailable']),
   reason: z.enum(BACKGROUND_SERVICE_UNREACHABLE_REASONS).optional(),

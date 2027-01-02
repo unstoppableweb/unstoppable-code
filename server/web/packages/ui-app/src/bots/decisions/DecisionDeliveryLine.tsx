@@ -33,6 +33,7 @@ export function DecisionDeliveryLine({
   pending,
   outcome,
   botName,
+  actionsFirst = false,
   onUndo,
   onSendNow,
 }: {
@@ -40,6 +41,7 @@ export function DecisionDeliveryLine({
   readonly pending: PendingDecisionAnswer | undefined;
   readonly outcome: DecisionSendOutcome | undefined;
   readonly botName: string;
+  readonly actionsFirst?: boolean;
   readonly onUndo: () => void;
   readonly onSendNow: () => void;
 }): JSX.Element | null {
@@ -51,7 +53,7 @@ export function DecisionDeliveryLine({
         wrap
         data-testid="decisions-delivery-holding"
       >
-        <HoldCountdown sendsAt={pending.sendsAt} />
+        {actionsFirst ? null : <HoldCountdown sendsAt={pending.sendsAt} />}
         <Button
           variant="secondary"
           size="sm"
@@ -68,6 +70,7 @@ export function DecisionDeliveryLine({
         >
           {DECISIONS_COPY.sendNow}
         </Button>
+        {actionsFirst ? <HoldCountdown sendsAt={pending.sendsAt} /> : null}
       </Inline>
     );
   }

@@ -2,7 +2,7 @@
 title: 'Cap how many chats and workflow runs run at once'
 description: 'Set a ceiling on active chat turns and workflow runs, and stop idle agent processes, in Settings > Advanced > Limits.'
 date: 2026-12-09
-updated: 2026-12-28
+updated: 2027-01-01
 author: michael-campagnolo
 category: troubleshooting
 keywords:
@@ -33,17 +33,22 @@ When several chats and workflows run at the same time, your computer has to shar
 
 ## What you see at the cap
 
-When the chat cap is reached, the composer shows "Sending paused" and you can't send until a turn finishes. With the default cap, the message reads: "Unstoppable Code is at its limit of 10 concurrent chat turns, so wait for one to finish before sending another." The number matches your cap. When a running turn finishes, you can send again.
+In version 1.36.x, the composer shows "Sending paused" when the chat cap is reached, and you can't send until a turn finishes. With the default cap, the message reads: "Unstoppable Code is at its limit of 10 concurrent chat turns, so wait for one to finish before sending another." The number matches your cap. When a running turn finishes, you can send again.
+
+In versions after 1.36.x, the composer shows "Sending paused" at the chat cap and keeps your draft, unless this chat is already working. A message that is already in a chat's queue waits there with "Waiting because the maximum number of chats is running. Sends by itself when one finishes." It starts on its own, once, when a turn finishes, when you raise the cap, or when you clear the field. To take back a waiting message, remove it from the queue.
+
+In those versions, schedules, and messages from a phone or another agent to a project chat, wait the same way. A message that a workflow sends isn't added to the chat until there is room. Some messages can't wait in the queue, such as one from a phone or an agent to a Bot. At the cap, they aren't sent, and the sender is told. A message from Slack or another connected channel to a Bot that isn't busy starts right away and counts toward the cap. An automatic retry starts right away and counts toward the cap. Agents that a chat delegates work to aren't counted.
 
 Items already running when you lower a cap keep going. The new cap applies to the next item that tries to start.
 
-High memory use can also hold new messages. In version 1.36.1, that happens only if you turned on **Pause new work when memory is low**. "Sending paused" then says "Memory pressure is high, so sends resume when active work finishes." You see the same message at the chat cap if memory use is high, even with the pause off. In versions after 1.36.1, the composer says messages are waiting for memory. See [Pause new work when your computer is low on memory](/support/troubleshooting/pause-new-work-when-memory-is-low).
+High memory use can also hold new messages. In version 1.36.x, that happens only if you turned on **Pause new work when memory is low**. "Sending paused" then says "Memory pressure is high, so sends resume when active work finishes." You see the same message at the chat cap if memory use is high, even with the pause off. In versions after 1.36.x, the composer says messages are waiting for memory. See [Pause new work when your computer is low on memory](/support/troubleshooting/pause-new-work-when-memory-is-low).
 
 Workflows behave differently at the cap, depending on how they start:
 
 - A workflow you start yourself is refused. The app says, for example, "Unstoppable Code is already running 5 workflow executions. Wait for one to finish before starting another workflow." The number matches your cap.
 - A workflow a hook starts waits in line by default, whenever any other workflow is running, and starts when it finishes. If the hook has **Allow workflow concurrency** turned on, it starts right away instead, so at the cap it fails to start.
-- A scheduled run that can't start shows as **Failed** on the **Runs** tab in **Workflows**, with "Couldn't start: too many workflows were running at once". Select **Edit limit** on that run to open this setting. If the workflow ran more than once that day, open its row first.
+- In versions after 1.36.x, a scheduled run waits for a free place and starts when another workflow finishes or you raise the cap. Until then, the schedule stays on and the app shows "Waiting for other workflows to finish". Several waiting runs start in the order they were due.
+- In version 1.36.x, a scheduled run that can't start shows as **Failed** on the **Runs** tab in **Workflows**, with "Couldn't start: too many workflows were running at once". Select **Edit limit** on that run to open this setting. If the workflow ran more than once that day, open its row first.
 
 ## Stop idle agent processes
 

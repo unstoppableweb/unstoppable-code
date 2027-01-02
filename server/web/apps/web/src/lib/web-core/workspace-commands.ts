@@ -280,7 +280,11 @@ export const DEFAULT_DEPS: WebCoreWorkspaceCommandDeps = {
 export function keyed<Result extends ZodType>(
   deps: Pick<WebCoreWorkspaceCommandDeps, 'withIdempotency'>,
   session: Pick<WebCoreSession, 'principalId'>,
-  operation: { readonly name: string; readonly result: Result },
+  operation: {
+    readonly name: string;
+    readonly result: Result;
+    readonly earlierParams?: readonly unknown[];
+  },
   params: { readonly _meta: { readonly idempotencyKey: string } },
   run: () => Promise<z.output<Result>>,
 ): Promise<z.output<Result>> {

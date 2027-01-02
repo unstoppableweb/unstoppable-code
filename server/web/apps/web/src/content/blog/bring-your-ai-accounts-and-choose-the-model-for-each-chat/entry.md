@@ -17,6 +17,8 @@ heroImage: /blog/bring-your-ai-accounts-and-choose-the-model-for-each-chat/hero.
 draft: false
 ---
 
+**Update (2026-12-29):** Auto has since been removed from Unstoppable Code, so choose the model for each chat yourself. The other features work as described.
+
 Most people who try an agentic integrated development environment (IDE) already have an artificial intelligence (AI) coding setup. They pay for a Claude or ChatGPT plan, perhaps a GitHub Copilot seat, and they have a set of repositories they have worked in with Claude Code or Codex. The Unstoppable desktop app is built to run on that setup rather than replace it: your projects come in from your existing history, your chats run on the accounts you already pay for, and you decide which model handles each piece of work.
 
 Four features cover that path, from a new install to a chat running on the right model:

@@ -31,7 +31,10 @@ export interface AutomationDefinitionSummaryProps {
   automation: SharedAutomationDocument;
   distributionMode?: PipelineDistributionMode;
   resolvedTargetContexts?: readonly TargetContext[];
+  botsOn?: boolean;
 }
+
+const INSTALLER_BOT_LABEL = 'the installer’s default Bot';
 
 const TARGET_CONTEXT_LABELS: Record<TargetContext, string> = {
   cowork: `a ${CHAT_LABEL} project`,
@@ -103,9 +106,11 @@ export function automationPipelineDestinationLabel(
 export function AutomationTargetRequirementLine({
   automation,
   resolvedTargetContexts,
+  botsOn = false,
 }: {
   automation: SharedAutomationDocument;
   resolvedTargetContexts?: readonly TargetContext[];
+  botsOn?: boolean;
 }): JSX.Element {
   const destination = automationPipelineDestinationLabel(automation.action);
   if (destination !== undefined)
@@ -127,6 +132,7 @@ export function AutomationTargetRequirementLine({
     <AutomationTargetContextsLine
       contexts={display.contexts}
       verified={display.verified}
+      botsOn={botsOn}
     />
   );
 }
@@ -135,10 +141,12 @@ export function AutomationTargetContextsLine({
   contexts,
   verified,
   botName,
+  botsOn = false,
 }: {
   contexts: readonly TargetContext[];
   verified: boolean;
   botName?: string;
+  botsOn?: boolean;
 }): JSX.Element {
   return (
     <Stack gap="tight" data-testid="automation-summary-runs-in">
@@ -151,7 +159,10 @@ export function AutomationTargetContextsLine({
             <span
               className={botName === undefined ? undefined : REPLAY_MASK_CLASS}
             >
-              {formatAutomationTargetContexts(contexts, botName)}
+              {formatAutomationTargetContexts(
+                contexts,
+                botName ?? (botsOn ? INSTALLER_BOT_LABEL : undefined),
+              )}
             </span>
           </>
         )}
@@ -172,10 +183,12 @@ function pluginLabel(ref: ShareablePluginRef): string {
   return ref.type === 'skill' ? ref.skill_name : ref.plugin_name;
 }
 
-function actionLabel(action: SharedAutomationAction): string {
+function actionLabel(action: SharedAutomationAction, botsOn: boolean): string {
   switch (action.type) {
     case 'app_advisor_prompt':
-      return `Sends a prompt to ${ORCHESTRATOR_LABEL}`;
+      return botsOn
+        ? `Sends a prompt to ${INSTALLER_BOT_LABEL}`
+        : `Sends a prompt to ${ORCHESTRATOR_LABEL}`;
     case 'standalone_prompt':
       return `Sends a prompt in a ${CHAT_LABEL} project the installer picks`;
     case 'worktree_prompt':
@@ -230,6 +243,7 @@ export function AutomationDefinitionSummary({
   automation,
   distributionMode,
   resolvedTargetContexts,
+  botsOn = false,
 }: AutomationDefinitionSummaryProps): JSX.Element {
   const { action } = automation;
   const plugins = action.type === 'worktree_pipeline' ? [] : action.plugins;
@@ -252,10 +266,11 @@ export function AutomationDefinitionSummary({
         <Surface variant="base" corner="16" padding="default">
           <div className="flex flex-col gap-3 text-s">
             <Stack gap="tight">
-              <p className="font-medium">{actionLabel(action)}</p>
+              <p className="font-medium">{actionLabel(action, botsOn)}</p>
               <div>
                 <AutomationTargetRequirementLine
                   automation={automation}
+                  botsOn={botsOn}
                   {...(resolvedTargetContexts !== undefined
                     ? { resolvedTargetContexts }
                     : {})}

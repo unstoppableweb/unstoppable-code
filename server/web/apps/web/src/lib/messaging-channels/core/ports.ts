@@ -1,3 +1,4 @@
+import type { HostedSlackThread } from '@canopy/protocol/remote-control/channels';
 import type {
   ChannelId,
   ChannelLinkFlow,
@@ -74,6 +75,15 @@ export type ChannelDispatchClaimResult =
       readonly remainingMs: number;
     };
 
+export type ChannelStatusReservation =
+  | 'reserved'
+  | 'already_posted'
+  | 'claim_lost';
+
+export type ChannelBusyStatusReservation =
+  | ChannelStatusReservation
+  | 'suppressed';
+
 export interface ChannelDispatchEventStore<K, N> {
   load(key: K): Promise<ChannelDispatchRow<N> | null>;
   claim(
@@ -91,7 +101,12 @@ export interface ChannelDispatchEventStore<K, N> {
     key: K,
     token: string,
     now: Date,
-  ): Promise<'reserved' | 'already_posted' | 'claim_lost'>;
+  ): Promise<ChannelStatusReservation>;
+  reserveBusyStatusPost?(
+    key: K,
+    token: string,
+    now: Date,
+  ): Promise<ChannelBusyStatusReservation>;
   clearStatusPost(key: K, token: string, stampedAt: Date): Promise<void>;
   complete(
     key: K,
@@ -170,6 +185,21 @@ export interface ChannelFollowUpStore<N> {
     claimToken: string,
   ): Promise<ChannelAmbientOwner<N>>;
   stopConversation(row: N, now: Date): Promise<void>;
+}
+
+export interface ChannelAgentThread {
+  readonly chatId: string;
+  readonly thread: HostedSlackThread | null;
+}
+
+export interface ChannelAgentThreadStore<N> {
+  find(
+    row: N,
+    kind: ChannelMessageKind,
+    userId: number,
+  ): Promise<ChannelAgentThread | null>;
+  reserveOfflineNote(row: N, now: Date): Promise<boolean>;
+  revertOfflineNote(row: N, notedAt: Date): Promise<void>;
 }
 
 export type ChannelReplyFinalKind =

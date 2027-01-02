@@ -7,6 +7,7 @@ import {
   Tooltip,
   TitlebarIconButton,
 } from '@canopy/ui-shared/components';
+import { useOrchestratorName } from './OrchestratorName';
 import {
   BackIcon,
   PlusMediumIcon,
@@ -32,9 +33,11 @@ export function OrchestratorNavControls({
   onBack,
   onToggleCollapsed,
   onOpenSettings,
-  settingsLabel = DEFAULT_SETTINGS_LABEL,
+  settingsLabel: givenSettingsLabel,
   onCreateWorkEntry,
 }: OrchestratorNavControlsProps): JSX.Element {
+  const orchestratorName = useOrchestratorName();
+  const settingsLabel = givenSettingsLabel ?? `${orchestratorName} settings`;
   const settingsMask =
     settingsLabel === DEFAULT_SETTINGS_LABEL ? '' : REPLAY_MASK_CLASS;
   if (presentation === 'titlebar') {

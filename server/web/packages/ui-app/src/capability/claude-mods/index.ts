@@ -14,6 +14,10 @@ export {
 export { ClaudeModsKillSwitch } from './ClaudeModsKillSwitch';
 export { ClaudeProjectServersAnswers } from './ClaudeProjectServersAnswers';
 export {
+  AgentSettingsNotice,
+  type AgentSettingsNoticeProps,
+} from './AgentSettingsNotice';
+export {
   ClaudeProjectServersNotice,
   type ClaudeProjectServersNoticeProps,
 } from './ClaudeProjectServersNotice';

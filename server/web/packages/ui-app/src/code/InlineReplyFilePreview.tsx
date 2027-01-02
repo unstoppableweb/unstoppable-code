@@ -15,6 +15,7 @@ import { recordSurfacedError } from '@canopy/ui-shared/lib';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { parseCsvTableContent } from './file/FileCsvPreview';
 import { fileExtension } from './file/file-kind';
+import { fileLinkTargetOrNull } from '../file-link-status/file-link-status';
 
 export interface InlineReplyPreviewContent extends Pick<
   RemoteControlFilePreview,
@@ -117,12 +118,14 @@ export function InlineReplyFilePreview({
         return;
       }
       if (!client) return;
-      const target = await client.query('file.resolveLink', {
-        projectId,
-        worktreeId,
-        href: turnFileHref(path),
-        ...(chatId ? { chatId } : {}),
-      });
+      const target = await fileLinkTargetOrNull(
+        client.query('file.resolveLink', {
+          projectId,
+          worktreeId,
+          href: turnFileHref(path),
+          ...(chatId ? { chatId } : {}),
+        }),
+      );
       if (signal.aborted) return;
       if (!target) {
         setResult({ scopeKey, preview: null });

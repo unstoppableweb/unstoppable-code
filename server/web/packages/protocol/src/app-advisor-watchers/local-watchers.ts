@@ -45,6 +45,8 @@ export interface LocalWatcherRuntimeState {
   };
 }
 
+export const WATCHER_MESSAGE_MAY_ARRIVE =
+  'If its message is already being sent, it may still arrive.';
 export const WATCHER_DELETED_CHAT_NOT_TOLD =
   "The watcher was deleted, but its chat couldn't be told.";
 export const WATCHER_STOPPED_REMOVAL_QUEUED =

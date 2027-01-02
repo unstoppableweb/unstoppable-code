@@ -17,6 +17,8 @@ export const SKIPPED_PICK_PLACES = [
 ] as const;
 export type SkippedPickPlace = (typeof SKIPPED_PICK_PLACES)[number];
 
+export const SKIPPED_PICK_CAUSES = ['login'] as const;
+
 export const SKIPPED_PICKS_MAX = 50;
 export const SKIPPED_PICK_SOURCES_MAX = 16;
 export const SKIPPED_PICK_NAME_MAX = 200;
@@ -36,6 +38,7 @@ export const SkippedPickNoticeSchema = z.strictObject({
   kind: z.enum(SKIPPED_PICK_KINDS),
   name: name.optional(),
   from: z.array(SkippedPickSourceSchema).min(1).max(SKIPPED_PICK_SOURCES_MAX),
+  cause: z.enum(SKIPPED_PICK_CAUSES).optional(),
 });
 export type SkippedPickNotice = z.output<typeof SkippedPickNoticeSchema>;
 
@@ -51,8 +54,9 @@ export const isOwnPick = ({ from }: SkippedPickNotice): boolean =>
 export const withoutPickNames = (
   picks: readonly SkippedPickNotice[],
 ): SkippedPickNotice[] =>
-  picks.map(({ kind, from }) => ({
+  picks.map(({ kind, from, cause }) => ({
     kind,
+    ...(cause && { cause }),
     from: from.map(({ place, collection }) => ({
       place,
       ...(collection && { collection: { id: collection.id } }),
@@ -97,9 +101,15 @@ function andList(parts: readonly string[]): string {
 const placesText = ({ from }: SkippedPickNotice): string =>
   andList(Array.from(new Set(from.map(placeText))));
 
+const needsLogin = ({ cause }: SkippedPickNotice): boolean => cause === 'login';
+
 function skippedPickText(pick: SkippedPickNotice): string {
   const { kind, name: shown } = pick;
-  const item = shown ? `${KIND_NAMES[kind]} "${shown}"` : NAMELESS[kind];
+  const item = shown
+    ? `${KIND_NAMES[kind]} "${shown}"`
+    : needsLogin(pick)
+      ? 'An MCP server from your account'
+      : NAMELESS[kind];
   return `${item}, selected in ${placesText(pick)}`;
 }
 
@@ -109,12 +119,35 @@ const goneItems = ({ length }: readonly SkippedPickNotice[]): string =>
 const stopNotice = ({ length }: readonly SkippedPickNotice[]): string =>
   `Remove ${length === 1 ? 'it' : 'them'} there to stop this notice.`;
 
+const pickLines = (picks: readonly SkippedPickNotice[]): string =>
+  picks.map((pick) => `- ${skippedPickText(pick)}`).join('\n');
+
+const loginItems = ({ length }: readonly SkippedPickNotice[]): string =>
+  length === 1
+    ? 'an MCP server that needs you to log in again'
+    : 'MCP servers that need you to log in again';
+
+const loginNotice = ({ length }: readonly SkippedPickNotice[]): string =>
+  `Log in again in MCP Servers to use ${length === 1 ? 'it' : 'them'}.`;
+
 export function skippedPicksText(
   picks: readonly SkippedPickNotice[],
 ): string | undefined {
-  if (picks.length === 0) return undefined;
-  const lines = picks.map((pick) => `- ${skippedPickText(pick)}`);
-  return `This message ran without ${goneItems(picks)}:\n${lines.join('\n')}\n\n${stopNotice(picks)}`;
+  const expired = picks.filter(needsLogin);
+  const gone = picks.filter((pick) => !needsLogin(pick));
+  const parts = [
+    ...(gone.length > 0
+      ? [
+          `This message ran without ${goneItems(gone)}:\n${pickLines(gone)}\n\n${stopNotice(gone)}`,
+        ]
+      : []),
+    ...(expired.length > 0
+      ? [
+          `This message ran without ${loginItems(expired)}:\n${pickLines(expired)}\n\n${loginNotice(expired)}`,
+        ]
+      : []),
+  ];
+  return parts.length > 0 ? parts.join('\n\n') : undefined;
 }
 
 const SHORT_KIND_NAMES: Readonly<Record<SkippedPickKind, string>> = {

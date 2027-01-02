@@ -1,4 +1,3 @@
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { ComponentType, SVGProps } from 'react';
 import {
   AgentIcon,
@@ -9,7 +8,6 @@ import {
   DocumentIcon,
   DocumentSearchIcon,
   GlobeIcon,
-  GraphIcon,
   MagnifyingGlassIcon,
   MonitorIcon,
   PipelineIcon,
@@ -41,7 +39,6 @@ export type RemoteControlChatToolFamily =
   | 'claude'
   | 'watcher'
   | 'canopy'
-  | 'graph'
   | 'app-advisor'
   | 'pipeline-editor'
   | 'computer-use'
@@ -75,8 +72,7 @@ const TOOL_FAMILY_REGISTRY: Record<
   claude: { Icon: ClaudeLogo, label: 'Claude' },
   watcher: { Icon: AppAdvisorWatcherIcon, label: 'Watcher' },
   canopy: { Icon: WrenchIcon, label: 'App' },
-  graph: { Icon: GraphIcon, label: 'Code Graph' },
-  'app-advisor': { Icon: AppAdvisorIcon, label: ORCHESTRATOR_LABEL },
+  'app-advisor': { Icon: AppAdvisorIcon, label: 'Bots' },
   'pipeline-editor': { Icon: PipelineIcon, label: 'Workflow editor' },
   'computer-use': { Icon: PickIcon, label: 'Computer use' },
   unknown: { Icon: WrenchIcon, label: 'Tool' },

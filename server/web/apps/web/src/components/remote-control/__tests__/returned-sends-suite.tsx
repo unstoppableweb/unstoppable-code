@@ -199,21 +199,6 @@ export function registerReturnedSendsSuite({
     );
 
     it(
-      'once to a box that stayed empty',
-      async () => {
-        const open = await openPanel();
-        await type('chat-a', FIRST);
-        await send();
-        await open.refuse();
-        expect(box()).toBe(FIRST);
-        await send();
-        expect(open.sent.map(([text]) => text)).toEqual([FIRST, FIRST]);
-        expect(box()).toBe('');
-      },
-      LIMIT,
-    );
-
-    it(
       'when its chat is opened again, and in no other chat',
       async () => {
         const open = await openPanel();
@@ -570,9 +555,11 @@ export function registerReturnedSendsSuite({
       function Page({
         computer,
         chatId,
+        replying,
       }: {
         computer: CanopyClient;
         chatId: ChatId | null;
+        replying: boolean;
       }): ReactNode {
         const [client] = useState(() =>
           createWorkspacesCanopyClient({
@@ -610,7 +597,9 @@ export function registerReturnedSendsSuite({
                         {...view}
                         state={{
                           ...emptyRemoteControlShellState('active'),
-                          ...inWorktree,
+                          chatSummaries: (inWorktree.chatSummaries ?? []).map(
+                            (chat) => ({ ...chat, turnActive: replying }),
+                          ),
                         }}
                         target={WORKTREE}
                         selectedWorktreeChat={{
@@ -634,6 +623,19 @@ export function registerReturnedSendsSuite({
                             title: 'Solo',
                           },
                         ],
+                        chatMessages: replying
+                          ? [
+                              {
+                                scope: 'standalone',
+                                localChatId: chatId,
+                                localMessageId: 'reply',
+                                role: 'assistant',
+                                status: 'streaming',
+                                content: 'Working on it',
+                                occurredAt: '2026-01-01T00:00:00.000Z',
+                              },
+                            ]
+                          : [],
                       }}
                       target={{
                         kind: 'standalone-chat',
@@ -652,6 +654,8 @@ export function registerReturnedSendsSuite({
         readonly answer: PromiseWithResolvers<ShellCommandReceipt>;
         readonly sent: string[];
         reconnect(sharesOnlyFiles: boolean): void;
+        readonly failStops: (() => void)[];
+        startReply(): Promise<void>;
         openChat(): Promise<void>;
         closeChat(): Promise<void>;
         leave(): Promise<void>;
@@ -660,10 +664,22 @@ export function registerReturnedSendsSuite({
       function openPage(chatId: ChatId): OpenPage {
         const answer = Promise.withResolvers<ShellCommandReceipt>();
         const sent: string[] = [];
+        const failStops: (() => void)[] = [];
         const command = (name: string): Promise<unknown> => {
           if (name === 'chat.send' || name === 'standaloneChat.send') {
             sent.push(name);
             return answer.promise;
+          }
+          if (name === 'chat.cancel' || name === 'standaloneChat.cancel') {
+            const stop = Promise.withResolvers<ShellCommandReceipt>();
+            failStops.push(() =>
+              stop.reject(
+                name === 'chat.cancel'
+                  ? new RemoteTransportDisconnectedError(name)
+                  : new Error(REFUSED),
+              ),
+            );
+            return stop.promise;
           }
           return Promise.resolve(
             name === 'chat.attachments.upload'
@@ -693,6 +709,7 @@ export function registerReturnedSendsSuite({
           });
         };
         let computer = connected(false);
+        let replying = false;
         const root = createRoot(
           host.appendChild(document.createElement('div')),
         );
@@ -700,7 +717,9 @@ export function registerReturnedSendsSuite({
         const draw = async (shown: ChatId | null): Promise<void> => {
           for (let turn = 0; turn < 2; turn += 1)
             await settle(() =>
-              root.render(<Page computer={computer} chatId={shown} />),
+              root.render(
+                <Page computer={computer} chatId={shown} replying={replying} />,
+              ),
             );
         };
         return {
@@ -708,6 +727,11 @@ export function registerReturnedSendsSuite({
           sent,
           reconnect: (sharesOnlyFiles) => {
             computer = connected(sharesOnlyFiles);
+          },
+          failStops,
+          startReply: () => {
+            replying = true;
+            return draw(chatId);
           },
           openChat: () => draw(chatId),
           closeChat: () => draw(null),
@@ -786,7 +810,7 @@ export function registerReturnedSendsSuite({
       );
 
       it.each(CHATS)(
-        'but not in $chat when the computer took it',
+        'but not in $chat when the computer took it, and a Stop that fails there can be pressed again',
         async ({ chatId, files }) => {
           const page = openPage(chatId);
           await sendFirst(page, chatId, files);
@@ -795,6 +819,24 @@ export function registerReturnedSendsSuite({
           await page.openChat();
           expect([box(), attachedIn(host)]).toEqual(['', []]);
           expect(page.sent).toHaveLength(1);
+          await page.startReply();
+          const stop = (): HTMLButtonElement => {
+            const button = host.querySelector<HTMLButtonElement>(
+              '[data-testid="remote-control-chat-stop"]',
+            );
+            if (!button) throw new Error('No Stop button');
+            return button;
+          };
+          const ready = stop().getAttribute('aria-label');
+          const isReady = (): boolean =>
+            stop().getAttribute('aria-label') === ready;
+          for (let press = 0; press < 2; press += 1)
+            await settle(() => stop().click());
+          expect(page.failStops).toHaveLength(2);
+          await settle(page.failStops[0]);
+          expect(isReady()).toBe(false);
+          await settle(page.failStops[1]);
+          expect(isReady()).toBe(true);
         },
         LIMIT,
       );

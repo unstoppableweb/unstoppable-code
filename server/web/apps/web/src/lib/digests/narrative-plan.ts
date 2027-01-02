@@ -1,4 +1,4 @@
-import { MEMORY_CONSTANTS } from '@canopy/memory-engine';
+import { LLM_MAX_CONCURRENCY } from '@/lib/ai-gateway/constants';
 import {
   DEFAULT_DIGEST_LLM_MAX_REQUESTS_PER_MODEL,
   digestDefaultModel,
@@ -81,10 +81,7 @@ function chunkedPlan(
 ): DigestNarrativePlan {
   const concurrency = Math.max(
     1,
-    Math.min(
-      digestNarrativeChunkConcurrency(env),
-      MEMORY_CONSTANTS.LLM_MAX_CONCURRENCY - 1,
-    ),
+    Math.min(digestNarrativeChunkConcurrency(env), LLM_MAX_CONCURRENCY - 1),
   );
   const reduceFanIn = digestNarrativeReduceFanIn(env);
   const requestTimeoutMs = digestLlmChunkedRequestTimeoutMs(env);

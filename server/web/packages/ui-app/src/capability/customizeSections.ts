@@ -696,9 +696,8 @@ export function buildCustomizeTabModel(
         matchingCopies,
         input.defaultHarness ?? DEFAULT_CUSTOMIZE_HARNESS,
         input.installedStatusStates,
-        splitMcpCopies,
-        discovery && input.tab === 'app',
-        splitSearchResults,
+        splitMcpCopies && !searchActive,
+        searchActive,
       )
     : undefined;
   const integrationRows =

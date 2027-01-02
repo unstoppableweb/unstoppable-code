@@ -1,16 +1,16 @@
 import { useCallback, useId, useRef, type JSX } from 'react';
 import { useContinuousMotion } from '../../lib/continuous-motion';
-import type { ShapeChoice } from './bot-shapes';
+import { BOT_GLYPH_STROKE, type BotShape } from './bot-shapes';
 
-const traces = new WeakMap<ShapeChoice['shape'], Keyframe[]>();
+const traces = new WeakMap<BotShape, Keyframe[]>();
 
-interface BotShapeMarkProps extends ShapeChoice {
+interface BotShapeMarkProps {
+  readonly shape: BotShape;
   readonly working?: boolean;
 }
 
 export function BotShapeMark({
   shape,
-  stroke,
   working = false,
 }: BotShapeMarkProps): JSX.Element {
   const gradient = useId();
@@ -42,11 +42,11 @@ export function BotShapeMark({
   return (
     <span ref={motion} className="inline-flex size-full" aria-hidden="true">
       <svg
-        viewBox="-20 -20 40 40"
+        viewBox="-28 -28 56 56"
         className="size-full"
         data-bot-shape={shape.label.toLowerCase()}
         fill="none"
-        strokeWidth={stroke * 1.25}
+        strokeWidth={BOT_GLYPH_STROKE * (56 / 32)}
         strokeLinecap="round"
         strokeLinejoin="round"
       >

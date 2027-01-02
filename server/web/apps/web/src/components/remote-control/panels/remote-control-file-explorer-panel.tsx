@@ -8,16 +8,14 @@ import {
   type JSX,
 } from 'react';
 import { useCanopyClient, useFileViewerStoreApi } from '@canopy/app-state';
-import {
-  classifyCloudFileRootId,
-  cloudSandboxWorkspacePath,
-} from '@canopy/protocol/cloud-session';
+import { cloudSandboxWorkspacePath } from '@canopy/protocol/cloud-session';
 import { FilesTab } from '@canopy/ui-app';
 import { usePanelHostState } from '@canopy/ui-app/panel-contexts';
 import type {
   RemoteControlCodeViewerSelection,
   RemoteControlFileReadPayload,
 } from '@canopy/protocol/remote-control/shell';
+import { cloudFileRootOf } from '../remote-control-file-tree-helpers';
 import { renderRemoteControlFilesStatus } from '../remote-control-files-status';
 import { useRemoteControlFileTree } from '../use-remote-control-file-tree';
 import { useShowWorktreeFiles } from './worktree-files-shown';
@@ -84,12 +82,13 @@ export function RemoteControlFileExplorerPanel({
     selectedChatId,
     onRenamed: followRename,
   });
-  const sandboxRoot =
-    fileTree.fileRootLocalId !== undefined &&
-    classifyCloudFileRootId(fileTree.fileRootLocalId)?.kind === 'sandbox';
+  const cloudRoot = cloudFileRootOf(
+    target.workspaceLocalId,
+    fileTree.fileRootLocalId,
+  );
+  const sandboxRoot = cloudRoot?.kind === 'sandbox';
   const remoteRoot =
-    fileTree.fileRootLocalId !== undefined &&
-    classifyCloudFileRootId(fileTree.fileRootLocalId) === null;
+    fileTree.fileRootLocalId !== undefined && cloudRoot === null;
   const mentionScope = JSON.stringify([
     target.workspaceLocalId,
     target.worktreeLocalId,
@@ -189,7 +188,8 @@ export function RemoteControlFileExplorerPanel({
       mentionScope,
     ],
   );
-  const { emptyState, statusBar } = renderRemoteControlFilesStatus(fileTree);
+  const { emptyState, notice, statusBar } =
+    renderRemoteControlFilesStatus(fileTree);
   const entries = fileTree.entries;
   return (
     <div
@@ -259,6 +259,7 @@ export function RemoteControlFileExplorerPanel({
         currentDir={fileTree.relativeDir}
         emptyState={emptyState}
         statusBar={statusBar}
+        notice={notice}
         downloadNotice={fileTree.downloadNotice ?? undefined}
         truncated={
           fileTree.cacheKey !== undefined &&

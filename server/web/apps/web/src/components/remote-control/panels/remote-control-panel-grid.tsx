@@ -23,10 +23,11 @@ import {
   type ActivityWorkspaceType,
 } from '@canopy/app-state';
 import {
-  FILES_ONLY_CHAT_MESSAGE,
   FILES_ONLY_EXCLUDED_KINDS,
   FILES_ONLY_PANE_MESSAGE,
 } from '@/lib/remote-control/files-only-computer';
+import { PairedChatNotice } from '@/components/chat/paired-chat-notice';
+import { useRunningPairedChatIds } from '@/components/chat/paired-chat-thread';
 import { useFilesOnlyTarget } from './use-files-only-target';
 import type { PanelTabModel } from '@canopy/ui-shared/panels';
 import {
@@ -707,21 +708,21 @@ export function RemoteControlPanelGrid({
   readonly tabStripAccessory?: ReactNode;
   readonly hostVisible: boolean;
 }): JSX.Element {
-  const { live, layout: filesOnly } = useFilesOnlyTarget(hostContext);
+  const {
+    live,
+    layout: filesOnly,
+    chats: pairedChats,
+  } = useFilesOnlyTarget(hostContext);
   const context = useMemo<RemoteControlPanelRegistryContext>(
     () =>
       live
         ? {
             ...hostContext,
             commandsDisabled: true,
-            composerNotice: () => (
-              <Notice composerRank="files-only-computer">
-                {FILES_ONLY_CHAT_MESSAGE}
-              </Notice>
-            ),
+            composerNotice: () => <PairedChatNotice readsChats={pairedChats} />,
           }
         : hostContext,
-    [hostContext, live],
+    [hostContext, live, pairedChats],
   );
   const workspaceType = context.state.workspaces.find(
     (workspace) => workspace.localId === context.target.workspaceLocalId,
@@ -741,6 +742,7 @@ export function RemoteControlPanelGrid({
         layoutSectionIds,
         taskSummary,
         filesOnly,
+        pairedChats,
       ),
     [
       context.sessionId,
@@ -750,6 +752,7 @@ export function RemoteControlPanelGrid({
       layoutSectionIds,
       taskSummary,
       filesOnly,
+      pairedChats,
     ],
   );
   const noteWorktreeChatCreated = useOnboardingTipsStore(
@@ -839,7 +842,7 @@ export function RemoteControlPanelGrid({
   }
 
   const chatPanelsWithPending = useMemo(() => {
-    if (filesOnly) return [];
+    if (filesOnly && !pairedChats) return [];
     if (!pendingCreatedChat || pendingCreatedChat.worktreeKey !== worktreeKey) {
       return chatPanelSummaries;
     }
@@ -852,7 +855,13 @@ export function RemoteControlPanelGrid({
       ...chatPanelSummaries,
       { chatId: pendingCreatedChat.chatId, title: pendingCreatedChat.title },
     ];
-  }, [chatPanelSummaries, filesOnly, pendingCreatedChat, worktreeKey]);
+  }, [
+    chatPanelSummaries,
+    filesOnly,
+    pairedChats,
+    pendingCreatedChat,
+    worktreeKey,
+  ]);
   const worktreeListed = context.state.worktrees.some(
     (worktree) =>
       worktree.localId === context.target.worktreeLocalId &&
@@ -876,8 +885,9 @@ export function RemoteControlPanelGrid({
     return byId;
   }, [context.state.chatSummaries]);
 
+  const runningPairedChatIds = useRunningPairedChatIds();
   const streamingChatIds = useMemo(() => {
-    const streaming = new Set<string>();
+    const streaming = new Set<string>(runningPairedChatIds);
     for (const message of context.state.chatMessages) {
       if (
         message.scope === 'worktree' &&
@@ -888,7 +898,11 @@ export function RemoteControlPanelGrid({
       }
     }
     return streaming;
-  }, [context.state.chatMessages, context.target.worktreeLocalId]);
+  }, [
+    context.state.chatMessages,
+    context.target.worktreeLocalId,
+    runningPairedChatIds,
+  ]);
 
   const backgroundTasksByChatId = useMemo(() => {
     const byId = new Map<string, number>();

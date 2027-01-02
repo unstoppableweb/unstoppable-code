@@ -1,25 +1,19 @@
 'use client';
 
 import { useId, type JSX } from 'react';
-import type { BotsWriteFailureReason } from '@canopy/app-core';
 import {
   defaultBotActiveHours,
   type BotActiveHours,
   type BotSuggestionsPerDay,
 } from '@canopy/protocol/canopy-core';
 import {
-  DelayedLoadingPlaceholder,
-  ErrorState,
-  FormField,
-  Notice,
   SettingsMultiSelect,
+  SettingsRowsRow,
   SettingsSelect,
-  Skeleton,
   ToggleSwitch,
   type SettingsMultiSelectOption,
   type SettingsSelectOption,
 } from '@canopy/ui-shared/components';
-import { botSettingsFailureCopy } from '../BotSettingsDialog';
 import { BOT_CHECK_IN_SETTINGS_COPY } from './bot-work-copy';
 import {
   formatBotActiveDays,
@@ -37,13 +31,7 @@ export interface BotCheckInSettingsValue {
 
 export interface BotCheckInSettingsProps {
   readonly value: BotCheckInSettingsValue | null;
-  readonly saving: boolean;
-  readonly failure: BotsWriteFailureReason | null;
-  readonly loadFailed: boolean;
-  readonly onRetry: () => void;
-  readonly onCheckInsChange: (enabled: boolean) => void;
-  readonly onActiveHoursChange: (hours: BotActiveHours | null) => void;
-  readonly onSuggestionsChange: (perDay: BotSuggestionsPerDay) => void;
+  readonly onChange: (value: BotCheckInSettingsValue) => void;
   readonly locale?: string;
 }
 
@@ -70,22 +58,16 @@ const CLOCK_TIMES: readonly string[] = Array.from({ length: 48 }, (_, step) => {
 
 const DAYS: readonly number[] = [1, 2, 3, 4, 5, 6, 0];
 
-function failureCopy(reason: BotsWriteFailureReason): string {
-  return reason === 'settings_unreadable'
-    ? COPY.unreadable
-    : botSettingsFailureCopy(reason);
-}
-
-function ActiveHoursRow({
+function ActiveHoursRows({
   hours,
+  loading,
   disabled,
-  busy,
   onChange,
   locale,
 }: {
   readonly hours: BotActiveHours | null;
+  readonly loading: boolean;
   readonly disabled: boolean;
-  readonly busy: boolean;
   readonly onChange: (hours: BotActiveHours | null) => void;
   readonly locale: string | undefined;
 }): JSX.Element {
@@ -120,195 +102,157 @@ function ActiveHoursRow({
       label: formatBotClockTime(time, locale),
     }));
   return (
-    <FormField
-      label={COPY.activeHours}
-      id={id}
-      description={COPY.activeHoursDescription}
-      dataTestId="bot-settings-active-hours-field"
-    >
-      <div className="flex flex-col gap-2">
-        <SettingsSelect<'any' | 'hours'>
-          id={id}
-          width="wide"
-          options={modeOptions}
-          value={hours === null ? 'any' : 'hours'}
-          onValueChange={(next): void => {
-            if (next === 'any' && hours !== null) onChange(null);
-            else if (next === 'hours' && hours === null)
-              onChange(defaultBotActiveHours());
-          }}
-          disabled={disabled}
-          busy={busy}
-          data-testid="bot-settings-active-hours"
-        />
-        {hours === null ? null : (
-          <div className="flex flex-wrap items-center gap-2">
-            <SettingsMultiSelect<string>
-              aria-label={COPY.days}
-              options={dayOptions}
-              values={hours.days.map(String)}
-              summary={(): string => formatBotActiveDays(hours.days, locale)}
-              onValuesChange={(values): void => {
-                const days = DAYS.filter((day) => values.includes(String(day)));
-                if (days.length > 0) onChange({ ...hours, days });
-              }}
-              disabled={disabled}
-              data-testid="bot-settings-active-hours-days"
-            />
-            <SettingsSelect<string>
-              aria-label={COPY.start}
-              width="fit"
-              options={timeOptions(
-                CLOCK_TIMES.filter((time) => time < hours.end),
-              )}
-              value={hours.start}
-              onValueChange={(start): void => {
-                if (start !== hours.start) onChange({ ...hours, start });
-              }}
-              disabled={disabled}
-              data-testid="bot-settings-active-hours-start"
-            />
-            <span className="text-s fg-secondary">{COPY.to}</span>
-            <SettingsSelect<string>
-              aria-label={COPY.end}
-              width="fit"
-              options={timeOptions(
-                CLOCK_TIMES.filter((time) => time > hours.start),
-              )}
-              value={hours.end}
-              onValueChange={(end): void => {
-                if (end !== hours.end) onChange({ ...hours, end });
-              }}
-              disabled={disabled}
-              data-testid="bot-settings-active-hours-end"
-            />
-          </div>
-        )}
-      </div>
-    </FormField>
+    <>
+      <SettingsRowsRow
+        label={COPY.activeHours}
+        htmlFor={id}
+        dataTestId="bot-settings-active-hours-field"
+        controlLoading={loading}
+        control={
+          <SettingsSelect<'any' | 'hours'>
+            id={id}
+            width="wide"
+            options={modeOptions}
+            value={hours === null ? 'any' : 'hours'}
+            onValueChange={(next): void => {
+              if (next === 'any' && hours !== null) onChange(null);
+              else if (next === 'hours' && hours === null)
+                onChange(defaultBotActiveHours());
+            }}
+            disabled={disabled}
+            data-testid="bot-settings-active-hours"
+          />
+        }
+      />
+      {hours === null ? null : (
+        <>
+          <SettingsRowsRow
+            label={COPY.days}
+            control={
+              <div className="w-72 max-w-full">
+                <SettingsMultiSelect<string>
+                  fill
+                  aria-label={COPY.days}
+                  options={dayOptions}
+                  values={hours.days.map(String)}
+                  summary={(): string =>
+                    formatBotActiveDays(hours.days, locale)
+                  }
+                  onValuesChange={(values): void => {
+                    const days = DAYS.filter((day) =>
+                      values.includes(String(day)),
+                    );
+                    if (days.length > 0) onChange({ ...hours, days });
+                  }}
+                  disabled={disabled}
+                  data-testid="bot-settings-active-hours-days"
+                />
+              </div>
+            }
+          />
+          <SettingsRowsRow
+            label={COPY.times}
+            control={
+              <div className="flex w-72 max-w-full items-center gap-2">
+                <span className="inline-flex min-w-0 flex-1">
+                  <SettingsSelect<string>
+                    aria-label={COPY.start}
+                    width="fill"
+                    options={timeOptions(
+                      CLOCK_TIMES.filter((time) => time < hours.end),
+                    )}
+                    value={hours.start}
+                    onValueChange={(start): void =>
+                      onChange({ ...hours, start })
+                    }
+                    disabled={disabled}
+                    data-testid="bot-settings-active-hours-start"
+                  />
+                </span>
+                <span className="text-xs fg-secondary">{COPY.to}</span>
+                <span className="inline-flex min-w-0 flex-1">
+                  <SettingsSelect<string>
+                    aria-label={COPY.end}
+                    width="fill"
+                    options={timeOptions(
+                      CLOCK_TIMES.filter((time) => time > hours.start),
+                    )}
+                    value={hours.end}
+                    onValueChange={(end): void => onChange({ ...hours, end })}
+                    disabled={disabled}
+                    data-testid="bot-settings-active-hours-end"
+                  />
+                </span>
+              </div>
+            }
+          />
+        </>
+      )}
+    </>
   );
 }
 
 export function BotCheckInSettings({
   value,
-  saving,
-  failure,
-  loadFailed,
-  onRetry,
-  onCheckInsChange,
-  onActiveHoursChange,
-  onSuggestionsChange,
+  onChange,
   locale,
 }: BotCheckInSettingsProps): JSX.Element {
   const checkInsId = useId();
   const suggestionsId = useId();
-  if (value === null && !loadFailed) {
-    return (
-      <DelayedLoadingPlaceholder>
-        <Skeleton
-          loading
-          label={COPY.loading}
-          testId="bot-settings-check-ins-skeleton"
-        >
-          <FormField
-            label={COPY.checkIns}
-            id={checkInsId}
-            description={COPY.checkInsDescription}
-          >
-            {(control) => (
-              <ToggleSwitch
-                id={control.id}
-                label={COPY.checkIns}
-                checked={false}
-                disabled
-                onChange={(): void => undefined}
-              />
-            )}
-          </FormField>
-        </Skeleton>
-      </DelayedLoadingPlaceholder>
-    );
-  }
-  const disabled = value === null || saving;
+  const off = value === null;
   return (
-    <div
-      className="flex flex-col gap-4"
-      data-testid="bot-settings-check-ins-group"
-    >
-      <FormField
+    <>
+      <SettingsRowsRow
         label={COPY.checkIns}
-        id={checkInsId}
-        description={COPY.checkInsDescription}
+        htmlFor={checkInsId}
         dataTestId="bot-settings-check-ins-field"
-      >
-        {(control) => (
+        controlLoading={value === null}
+        control={
           <ToggleSwitch
-            id={control.id}
+            id={checkInsId}
+            size="sm"
             label={COPY.checkIns}
             checked={value?.checkIns === true}
-            busy={saving}
-            disabled={disabled}
-            onChange={(next): void => {
-              if (value !== null && next !== value.checkIns)
-                onCheckInsChange(next);
+            disabled={off}
+            onChange={(checkIns): void => {
+              if (value !== null) onChange({ ...value, checkIns });
             }}
             dataTestId="bot-settings-check-ins"
           />
-        )}
-      </FormField>
-      {value === null ? null : (
-        <ActiveHoursRow
-          hours={value.activeHours}
-          disabled={disabled}
-          busy={saving}
-          onChange={onActiveHoursChange}
-          locale={locale}
-        />
-      )}
-      <FormField
+        }
+      />
+      <SettingsRowsRow
         label={COPY.suggestions}
-        id={suggestionsId}
-        description={COPY.suggestionsDescription}
+        htmlFor={suggestionsId}
         dataTestId="bot-settings-suggestions-field"
-      >
-        <SettingsSelect<string>
-          id={suggestionsId}
-          options={SUGGESTION_OPTIONS}
-          value={value === null ? '' : String(value.suggestionsPerDay)}
-          onValueChange={(next): void => {
-            const choice = SUGGESTIONS.find(
-              (option) => String(option.value) === next,
-            );
-            if (
-              value !== null &&
-              choice !== undefined &&
-              choice.value !== value.suggestionsPerDay
-            )
-              onSuggestionsChange(choice.value);
-          }}
-          disabled={disabled}
-          busy={saving}
-          data-testid="bot-settings-suggestions"
-        />
-      </FormField>
-      {failure === null ? null : (
-        <Notice
-          intent="attention"
-          announcement="assertive"
-          data-testid="bot-settings-check-ins-failure"
-        >
-          {failureCopy(failure)}
-        </Notice>
-      )}
-      {loadFailed ? (
-        <ErrorState
-          space="panel"
-          message={COPY.loadFailed}
-          onRetry={onRetry}
-          testId="bot-settings-check-ins-load-error"
-          retryTestId="bot-settings-check-ins-retry"
-        />
-      ) : null}
-    </div>
+        controlLoading={value === null}
+        control={
+          <SettingsSelect<string>
+            id={suggestionsId}
+            width="wide"
+            options={SUGGESTION_OPTIONS}
+            value={String(value?.suggestionsPerDay ?? 0)}
+            onValueChange={(next): void => {
+              const choice = SUGGESTIONS.find(
+                (option) => String(option.value) === next,
+              );
+              if (value !== null && choice !== undefined)
+                onChange({ ...value, suggestionsPerDay: choice.value });
+            }}
+            disabled={off}
+            data-testid="bot-settings-suggestions"
+          />
+        }
+      />
+      <ActiveHoursRows
+        hours={value?.activeHours ?? null}
+        loading={value === null}
+        disabled={off}
+        onChange={(activeHours): void => {
+          if (value !== null) onChange({ ...value, activeHours });
+        }}
+        locale={locale}
+      />
+    </>
   );
 }

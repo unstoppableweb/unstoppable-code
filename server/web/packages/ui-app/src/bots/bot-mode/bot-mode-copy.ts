@@ -14,25 +14,30 @@ import {
 
 export interface BotModeLevelCopy {
   readonly label: string;
+  readonly summary: string;
   readonly description: string;
 }
 
 export const BOT_MODE_COPY: Readonly<Record<BotMode, BotModeLevelCopy>> = {
   'read-only': {
     label: 'Read-only',
+    summary: 'Looks and advises, changes nothing',
     description: 'Looks and advises. Changes nothing.',
   },
   'asks-first': {
     label: 'Asks first',
+    summary: 'Asks before anything leaves your Mac',
     description: 'Works on what you ask. Asks before anything leaves your Mac.',
   },
   'decides-small-things': {
     label: 'Decides small things',
+    summary: 'Asks before big steps, like merging',
     description:
       'Decides the obvious and tells you “decided: …, override?”. Asks before merging, messaging or sharing.',
   },
   autopilot: {
     label: 'Autopilot',
+    summary: 'Never asks, even for risky steps',
     description:
       'Approves everything itself, risky steps too. Never waits for you.',
   },

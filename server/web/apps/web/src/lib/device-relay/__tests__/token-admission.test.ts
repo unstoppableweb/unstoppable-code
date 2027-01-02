@@ -474,6 +474,31 @@ describe('minting a token', () => {
     expect(refused.status).toBe(401);
   });
 
+  it.each([
+    {
+      reason: 'an anonymous account',
+      session: {
+        ok: true,
+        user: { id: 1, externalId: 'account-1', isAnonymous: true },
+      },
+      status: 403,
+      code: 'personal_account_required',
+    },
+    {
+      reason: 'a rejected session',
+      session: { ok: false, response: new Response(null, { status: 401 }) },
+      status: 401,
+      code: 'unauthorized',
+    },
+  ])('refuses a phone with $reason', async ({ session, status, code }) => {
+    mockDb.session.mockReturnValue(session);
+    const refused = await POST(
+      post({ deviceId, kind: 'mobile' }, { authorization: 'Bearer session' }),
+    );
+    expect(refused.status).toBe(status);
+    expect(await refused.json()).toMatchObject({ code });
+  });
+
   it('gives a hosted device a hosted token', async () => {
     const minted = await mintHostedDeviceRelayToken(addKey(2), deviceId);
     if (!minted.ok) throw new Error(minted.code);

@@ -12,11 +12,7 @@ import {
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { botModeLimitCopy, type BotModeOrgScope } from './bot-mode-copy';
 import { BotModeChoices, BotModeChoicesSkeleton } from './BotModeChoices';
-import {
-  BotModeInForce,
-  BotModeSettingFrame,
-  type BotModeSettingLayout,
-} from './BotModeSettingFrame';
+import { BotModeInForce } from './BotModeInForce';
 
 export interface BotModeView {
   readonly effective: EffectiveBotMode;
@@ -33,22 +29,6 @@ export interface BotModeSettingProps {
   readonly onRetry: () => void;
   readonly onChange: (mode: BotMode | null) => void;
   readonly context?: ReactNode;
-}
-
-export function BotModeSetting({
-  layout = 'field',
-  ...props
-}: BotModeSettingProps & {
-  readonly layout?: BotModeSettingLayout;
-}): JSX.Element {
-  return (
-    <BotModeSettingFrame
-      layout={layout}
-      description="How much this Bot does on its own. A change saves right away. Choosing Autopilot asks you to confirm first."
-    >
-      <BotModeControls {...props} />
-    </BotModeSettingFrame>
-  );
 }
 
 export interface BotModeDialogProps extends BotModeSettingProps {
@@ -160,7 +140,10 @@ function BotModeControls({
   );
 }
 
-function botModeChoiceWrites(view: BotModeView, mode: BotMode | null): boolean {
+export function botModeChoiceWrites(
+  view: BotModeView,
+  mode: BotMode | null,
+): boolean {
   if (mode === view.override) return false;
   return view.override !== null || mode !== view.effective.mode;
 }

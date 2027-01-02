@@ -51,7 +51,7 @@ export const REMOTE_EVENTS = {
   tunnelReset: 'tunnel.reset',
 } as const;
 
-export const REMOTE_PROTOCOL_VERSION = 36;
+export const REMOTE_PROTOCOL_VERSION = 40;
 
 export const DELIVERY_EDIT_TOKEN_PROTOCOL_VERSION = 31;
 
@@ -318,6 +318,7 @@ export const HelloParamsSchema = z.object({
   webPreview: z.object({ version: z.number().int().positive() }).optional(),
   expiries: z.boolean().optional(),
   coreCalls: z.boolean().optional(),
+  chatStateOutputAppends: z.boolean().optional(),
 });
 export type HelloParams = z.infer<typeof HelloParamsSchema>;
 
@@ -592,6 +593,7 @@ export const HelloResultSchema = z.object({
       chatWorkflowRuns: z.boolean().optional(),
       chatWorkflowAgentTranscripts: z.boolean().optional(),
       slackInterestTerms: z.boolean().optional(),
+      slackAgentThreads: z.boolean().optional(),
       planApprovalRevision: z.boolean().optional(),
       rootRelativeFiles: z.boolean().optional(),
       rootRelativeReferences: z.boolean().optional(),
@@ -618,6 +620,7 @@ export const HelloResultSchema = z.object({
         })
         .optional(),
       mcpSignIn: z.boolean().optional(),
+      chatStateOutputAppends: z.boolean().optional(),
       filesOnly: RemoteFilesOnlyFeatureSchema.optional(),
     })
     .optional(),

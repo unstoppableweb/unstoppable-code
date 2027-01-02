@@ -14,8 +14,12 @@ import {
   type ProviderStatusDotTone,
   SETTINGS_CONTROL_WIDTH_CLASS,
   SettingsMarkLabel,
+  type SettingsRowFailure,
+  SettingsRowFailureActions,
+  SettingsRowFailureText,
   SettingsRowsRow,
   TextInput,
+  TRY_AGAIN_LABEL,
 } from '@canopy/ui-shared/components';
 import { EyeIcon, EyeOffIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { IssueTrackerIcon } from '@canopy/ui-shared/icons';
@@ -180,6 +184,12 @@ export function IssueTrackerKeyRowView({
   );
 }
 
+export interface IssueTrackerAgentAccessStarter {
+  readonly prompt: string;
+  readonly busy: boolean;
+  readonly onStart: () => void;
+}
+
 export interface IssueTrackerAgentAccessRowViewProps {
   readonly provider: Pick<IssueTrackerProviderDescriptor, 'id'>;
   readonly serverName: string;
@@ -187,6 +197,11 @@ export interface IssueTrackerAgentAccessRowViewProps {
   readonly description: string;
   readonly action: string;
   readonly onOpen: () => void;
+  readonly opening?: boolean;
+  readonly openFailure?: SettingsRowFailure | null;
+  readonly starter?: IssueTrackerAgentAccessStarter;
+  readonly loginEnded?: SettingsRowFailure | null;
+  readonly failure?: SettingsRowFailure | null;
 }
 
 export function IssueTrackerAgentAccessRowView({
@@ -196,32 +211,84 @@ export function IssueTrackerAgentAccessRowView({
   description,
   action,
   onOpen,
+  opening = false,
+  openFailure = null,
+  starter,
+  loginEnded = null,
+  failure = null,
 }: IssueTrackerAgentAccessRowViewProps): JSX.Element {
   const testId = `settings-${provider.id}-agent-access`;
+  const accessFailure = openFailure ?? loginEnded;
   return (
-    <SettingsRowsRow
-      dataTestId={testId}
-      label={
-        <ProviderRowLabel
-          name={`${serverName} MCP server`}
-          status={
-            tone ? (
-              <ProviderStatusDot tone={tone} data-testid={`${testId}-status`} />
-            ) : undefined
+    <>
+      <SettingsRowsRow
+        dataTestId={testId}
+        label={
+          <ProviderRowLabel
+            name={`${serverName} MCP server`}
+            status={
+              tone ? (
+                <ProviderStatusDot
+                  tone={tone}
+                  data-testid={`${testId}-status`}
+                />
+              ) : undefined
+            }
+          />
+        }
+        description={
+          accessFailure ? (
+            <SettingsRowFailureText failure={accessFailure} />
+          ) : (
+            description
+          )
+        }
+        control={
+          <>
+            {openFailure ? (
+              <SettingsRowFailureActions failure={openFailure} />
+            ) : null}
+            <Button
+              size="compact"
+              variant="secondary"
+              onClick={onOpen}
+              loading={opening}
+              loadingSpinnerOnly
+              data-testid={`${testId}-open`}
+            >
+              {openFailure ? TRY_AGAIN_LABEL : action}
+            </Button>
+          </>
+        }
+      />
+      {starter ? (
+        <SettingsRowsRow
+          dataTestId={`${testId}-starter`}
+          label="Ask an agent"
+          description={
+            failure ? (
+              <SettingsRowFailureText failure={failure} />
+            ) : (
+              `Start a chat with “${starter.prompt}”.`
+            )
+          }
+          control={
+            <>
+              {failure ? <SettingsRowFailureActions failure={failure} /> : null}
+              <Button
+                size="compact"
+                variant="primary"
+                onClick={starter.onStart}
+                loading={starter.busy}
+                loadingLabel="Starting chat…"
+                data-testid={`${testId}-start`}
+              >
+                Start chat
+              </Button>
+            </>
           }
         />
-      }
-      description={description}
-      control={
-        <Button
-          size="compact"
-          variant="secondary"
-          onClick={onOpen}
-          data-testid={`${testId}-open`}
-        >
-          {action}
-        </Button>
-      }
-    />
+      ) : null}
+    </>
   );
 }

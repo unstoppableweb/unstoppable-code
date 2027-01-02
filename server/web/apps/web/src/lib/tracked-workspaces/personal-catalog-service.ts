@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { RepoFingerprint } from '@canopy/protocol/memory-sync';
+import type { RepoFingerprint } from '@canopy/protocol/project-identity';
 import type { PersonalCatalogRegistration } from '@canopy/protocol/org-projects';
 import { resolveRelayDeviceIds } from '@/lib/device-relay/install-binding';
 import { loggerFor } from '@/lib/logger';

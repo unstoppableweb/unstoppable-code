@@ -293,15 +293,17 @@ export function useVoiceModeIdentity(
 ): VoiceModeIdentity {
   const botId = target === null ? null : botIdForProjectId(target.projectId);
   const identity = useBotIdentity(botId ?? undefined);
-  if (
-    identity === null ||
-    (botId === APP_ADVISOR_BOT_ID && identity.glyph.kind === 'default')
-  ) {
-    return renderProductMark
-      ? { kind: 'product', renderMark: renderProductMark }
-      : { kind: 'product' };
-  }
-  return { kind: 'bot', glyph: identity.glyph };
+  const product = {
+    kind: 'product',
+    ...(renderProductMark ? { renderMark: renderProductMark } : {}),
+  } as const;
+  if (identity === null) return product;
+  return {
+    kind: 'bot',
+    glyph: identity.glyph,
+    botId: identity.botId,
+    ...(botId === APP_ADVISOR_BOT_ID ? { unset: product } : {}),
+  };
 }
 
 const viewClaims = new WeakMap<VoiceModeClient, Map<string, symbol[]>>();

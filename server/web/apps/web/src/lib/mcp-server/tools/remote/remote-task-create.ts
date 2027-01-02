@@ -72,11 +72,9 @@ import { connectedReceipt } from './connected-receipt';
 import { chatParentNamespace, loadConnectedTask } from './projection';
 import {
   connectedChatCreateSettingsRefusal,
-  connectedChatSettingsToFirstChat,
   connectedChatSettingsToSend,
   connectedProviderType,
   type ConnectedFirstChatSettings,
-  type ConnectedSendSettings,
 } from './chat-settings';
 import {
   readConnectedPluginCatalog,
@@ -851,7 +849,7 @@ function sendPayload(
   localChatId: string,
   context: ServerAuthorizedToolContext,
   input: HostTaskCreateInput,
-  settings: ConnectedSendSettings,
+  settings: ConnectedFirstChatSettings,
 ): Record<string, unknown> {
   const chat = input.chat;
   if (chat === undefined) return {};
@@ -1452,13 +1450,6 @@ async function runCreate(
       return releaseBeforeExecution(outcomeUnknown(receipt));
     }
   }
-  const firstChatTranslation = connectedChatSettingsToFirstChat(
-    settings,
-    pluginSelections,
-  );
-  if (!firstChatTranslation.ok) {
-    return releaseBeforeExecution(firstChatTranslation.error);
-  }
   const sendSettingsTranslation = connectedChatSettingsToSend(
     settings,
     pluginSelections,
@@ -1466,7 +1457,6 @@ async function runCreate(
   if (!sendSettingsTranslation.ok) {
     return releaseBeforeExecution(sendSettingsTranslation.error);
   }
-  const firstChatSettings = firstChatTranslation.value;
   const sendSettings = sendSettingsTranslation.value;
   if (!context.openFeatureGates.has('remote:control')) {
     return releaseBeforeExecution(
@@ -1503,7 +1493,7 @@ async function runCreate(
       }
       const initialChat =
         saved.path === 'work_entry_first_chat'
-          ? firstChat(context, input, chatLocalId, firstChatSettings)
+          ? firstChat(context, input, chatLocalId, sendSettings)
           : null;
       const result = await runConnectedWriteCommandStep(
         context,
@@ -1618,7 +1608,7 @@ async function runCreate(
         context,
         input,
         saved.localChatId ?? '',
-        firstChatSettings,
+        sendSettings,
       );
       const combined = saved.path === 'worktree_first_chat';
       const result = await runConnectedWriteCommandStep(
@@ -1847,9 +1837,9 @@ async function runCreate(
             ...(settings?.planMode === undefined
               ? {}
               : { planMode: settings.planMode }),
-            ...(firstChatSettings.pluginSelections === undefined
+            ...(sendSettings.pluginSelections === undefined
               ? {}
-              : { pluginSelections: firstChatSettings.pluginSelections }),
+              : { pluginSelections: sendSettings.pluginSelections }),
           },
           deadline,
         });

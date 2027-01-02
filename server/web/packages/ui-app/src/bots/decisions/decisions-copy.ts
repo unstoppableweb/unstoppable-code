@@ -6,8 +6,6 @@ export const DECISIONS_COPY = {
     count === 1
       ? '1 decision waiting for you'
       : `${String(count)} decisions waiting for you`,
-  waitingAndSignIn: (waiting: string, signIn: string): string =>
-    `${waiting}. ${signIn}`,
   tabs: { open: 'Open', answered: 'Answered' },
   botFilterLabel: 'Bot',
   allBots: 'All Bots',
@@ -20,7 +18,8 @@ export const DECISIONS_COPY = {
   loadFailed: "Couldn't load decisions.",
   retry: 'Try again',
   unavailable: "Decisions come from Bots, which aren't available right now",
-  emptyOpenTitle: 'Nothing to decide',
+  emptyOpenTitle: "You're all caught up",
+  restInList: 'Decisions on hold or snoozed are still in the list.',
   emptyOpenBody:
     'When a Bot needs your call to keep going, the decision shows here with its context and a suggested answer.',
   emptyAnsweredTitle: 'No answers yet',
@@ -43,6 +42,7 @@ export const DECISIONS_COPY = {
   links: 'Links',
   openChat: 'Open Bot chat',
   openWorktree: 'Open worktree',
+  openWork: 'Open work',
   openTicket: (label: string): string => `Open ${label}`,
   openPullRequest: (label: string): string => `Open ${label}`,
   preview: (label: string): string => `Preview ${label}`,
@@ -110,13 +110,35 @@ export const DECISIONS_COPY = {
   replaced: 'Replaced by a newer decision',
   replacedBody: 'The Bot opened a newer decision in place of this one.',
   openReplacement: 'Open the newer decision',
+  status: {
+    label: 'Your latest answers',
+    answered: {
+      approve_recommended: (subject: string): string => `Approved ${subject}`,
+      approve_with_changes: (subject: string): string =>
+        `Approved ${subject} with your changes`,
+      hold: (subject: string): string => `Put ${subject} on hold`,
+      snooze: (subject: string): string => `Snoozed ${subject}`,
+    },
+    changed: (subject: string): string =>
+      `${subject} changed before your answer was sent`,
+    refused: (subject: string): string =>
+      `Your answer to ${subject} can't be accepted`,
+    failed: (subject: string): string =>
+      `Your answer to ${subject} wasn't sent`,
+    unconfirmed: (subject: string): string =>
+      `Your answer to ${subject} may not have been sent`,
+    unconfirmedBody: "Couldn't confirm that it reached the Bot.",
+    undeliverable: (subject: string): string =>
+      `Your answer to ${subject} didn't reach the Bot`,
+    review: 'Review',
+  },
   changedTitle: 'This decision changed before your answer was sent',
   changedBody: 'Review it and answer again.',
   refusedTitle: "This answer can't be accepted",
   refusedBody:
     'A snooze must end in the future, and a decision can be held or snoozed only a few times. Choose another answer.',
   failedTitle: "Your answer wasn't sent",
-  failedBody: 'Nothing reached the Bot. Try again.',
+  failedBody: 'Nothing reached the Bot.',
   unconfirmedBody:
     "Couldn't confirm that your answer reached the Bot. Try again.",
   dismiss: 'Dismiss',
@@ -143,6 +165,22 @@ export const DECISIONS_COPY = {
       count === 1 ? '1 file attached' : `${String(count)} files attached`,
     open: 'Open in Decisions',
     shared: 'Answering here or in Decisions answers both.',
+  },
+  chat: {
+    goesTo: (botName: string): string =>
+      `Your answer goes to ${botName}. Answering here or in Decisions answers both.`,
+    position: (index: number, count: number): string =>
+      `Decision ${String(index)} of ${String(count)}`,
+    previous: 'Previous decision',
+    fold: 'Hide the question',
+    unfold: 'Show the question',
+    background: 'Suggested approach and context',
+    arrived: (botName: string, title: string): string =>
+      `${botName} needs a decision: ${title}`,
+    withdrawn: (botName: string, subject: string): string =>
+      `${botName} withdrew ${subject}`,
+    replaced: (botName: string, subject: string): string =>
+      `${botName} replaced ${subject} with a newer decision`,
   },
   notification: {
     title: (botName: string): string => `${botName} needs a decision`,

@@ -7,19 +7,12 @@ import {
   isTerminalOperationStatus,
   type CanopyJsonValue,
   type CanopyStreamCursor,
-  type CorePipelineArtifactReadParams,
-  type CorePipelineArtifactReadResult,
-  type CorePipelineStepLogReadParams,
-  type CorePipelineStepLogReadResult,
   type OperationCancellation,
   type OperationOwner,
   type OperationStatus,
   type WorkerPipelineArtifact,
   type WorkerPipelineExecution,
   type WorkerPipelineExecutionDetail,
-  type WorkerPipelineExecutionGetParams,
-  type WorkerPipelineExecutionListParams,
-  type WorkerPipelineExecutionListResult,
   type WorkerPipelineExecutionView,
 } from '@canopy/protocol/canopy-core';
 import type { WebCoreSession } from '../connections';
@@ -45,7 +38,7 @@ import { outcome, webCoreTestSession } from './outcome';
 export const ORG = '00000000-0000-4000-8000-00000000000a';
 export const OTHER_ORG = '00000000-0000-4000-8000-00000000000b';
 export const AT = '2026-11-10T10:00:00.000Z';
-export const DOCUMENT = `name: Nightly
+const DOCUMENT = `name: Nightly
 scope: global
 on: dispatch
 jobs:
@@ -72,17 +65,10 @@ export function session(
   };
 }
 
-export interface Watcher {
-  wake(): void;
-}
-
-function childKindOf(startParams: CanopyJsonValue | null): unknown {
-  if (typeof startParams !== 'object' || startParams === null) return undefined;
-  if (Array.isArray(startParams)) return undefined;
-  const child = startParams.child;
-  if (typeof child !== 'object' || child === null || Array.isArray(child))
-    return undefined;
-  return child.kind;
+function field(value: unknown, name: string): unknown {
+  return typeof value === 'object' && value !== null
+    ? Object.getOwnPropertyDescriptor(value, name)?.value
+    : undefined;
 }
 
 export class MemoryRuns implements CloudRunReadStore {
@@ -94,7 +80,7 @@ export class MemoryRuns implements CloudRunReadStore {
     { operationId: string; record: WebCoreExecutionArtifactRecord }
   >();
   readonly objects = new Map<string, Uint8Array>();
-  readonly watchers = new Map<string, Set<Watcher>>();
+  private readonly watchers = new Map<string, Set<() => void>>();
   private clock = Date.parse(AT);
 
   tick(): string {
@@ -200,9 +186,10 @@ export class MemoryRuns implements CloudRunReadStore {
       sourceRuntime: 'runner-1',
       sourceEventId: `event-${String(log.length + 1)}`,
       type,
-      jobId: extra.jobId ?? null,
-      stepId: extra.stepId ?? null,
-      stepLogIndex: extra.stepLogIndex ?? null,
+      jobId: null,
+      stepId: null,
+      stepLogIndex: null,
+      ...extra,
       payload,
       occurredAt: this.tick(),
     };
@@ -283,26 +270,24 @@ export class MemoryRuns implements CloudRunReadStore {
   }
 
   wake(operationId: string): void {
-    this.watchers.get(operationId)?.forEach((watcher) => watcher.wake());
+    this.watchers.get(operationId)?.forEach((wake) => wake());
   }
 
   watch(operationId: string): CloudRunWatcher {
     let pending = false;
     let resolve: (() => void) | null = null;
-    const watcher: Watcher = {
-      wake: () => {
-        pending = true;
-        resolve?.();
-      },
+    const wake = (): void => {
+      pending = true;
+      resolve?.();
     };
     const set = this.watchers.get(operationId) ?? new Set();
-    set.add(watcher);
-    this.watchers.set(operationId, set);
+    this.watchers.set(operationId, set.add(wake));
     return {
       next: async (signal) => {
         if (!pending && !signal.aborted)
           await new Promise<void>((done) => {
             const finish = (): void => {
+              signal.removeEventListener('abort', finish);
               resolve = null;
               done();
             };
@@ -311,7 +296,7 @@ export class MemoryRuns implements CloudRunReadStore {
           });
         pending = false;
       },
-      close: () => set.delete(watcher),
+      close: () => set.delete(wake),
     };
   }
 
@@ -321,47 +306,37 @@ export class MemoryRuns implements CloudRunReadStore {
 
   async listRuns(query: Parameters<CloudRunReadStore['listRuns']>[0]) {
     const sorted = [...this.runs.values()]
-      .filter((run) =>
-        query.owners.some(
-          (owner) =>
-            owner.kind === run.record.owner.kind &&
-            owner.id === run.record.owner.id,
-        ),
-      )
       .filter(
-        (run) =>
-          query.statuses === undefined ||
-          query.statuses.includes(run.record.status),
+        ({ record, startParams }) =>
+          query.owners.some(
+            ({ kind, id }) =>
+              kind === record.owner.kind && id === record.owner.id,
+          ) &&
+          (query.statuses?.includes(record.status) ?? true) &&
+          (query.definitionId === undefined ||
+            [
+              field(startParams, 'definitionId'),
+              field(startParams, 'pipelineId'),
+            ].includes(query.definitionId)),
       )
-      .filter(
-        (run) =>
-          query.definitionId === undefined ||
-          (run.startParams as { definitionId?: string; pipelineId?: string })
-            .definitionId === query.definitionId ||
-          (run.startParams as { pipelineId?: string }).pipelineId ===
-            query.definitionId,
-      )
-      .sort((a, b) =>
-        a.record.createdAt === b.record.createdAt
-          ? b.record.operationId.localeCompare(a.record.operationId)
-          : b.record.createdAt.localeCompare(a.record.createdAt),
+      .sort(
+        ({ record: a }, { record: b }) =>
+          b.createdAt.localeCompare(a.createdAt) ||
+          b.operationId.localeCompare(a.operationId),
       );
-    const after = query.after;
     const start =
-      after === undefined
-        ? 0
-        : sorted.findIndex(
-            (run) => run.record.operationId === after.operationId,
-          ) + 1;
+      sorted.findIndex(
+        (run) => run.record.operationId === query.after?.operationId,
+      ) + 1;
     return sorted.slice(start, start + query.limit);
   }
 
   private newest(operationId: string, types: readonly string[] | null) {
-    const log = this.log.get(operationId) ?? [];
     return (
-      [...log]
-        .reverse()
-        .find((event) => types === null || types.includes(event.type)) ?? null
+      this.log
+        .get(operationId)
+        ?.findLast((event) => types === null || types.includes(event.type)) ??
+      null
     );
   }
 
@@ -409,7 +384,7 @@ export class MemoryRuns implements CloudRunReadStore {
       .filter(
         (run) =>
           run.record.parentOperationId === query.parentOperationId &&
-          childKindOf(run.startParams) === 'job',
+          field(field(run.startParams, 'child'), 'kind') === 'job',
       )
       .sort((a, b) => a.record.createdAt.localeCompare(b.record.createdAt))
       .map((view) => ({
@@ -613,14 +588,17 @@ export function reported(
 }
 
 export function runnerDetail(): WorkerPipelineExecutionDetail {
-  const step = {
-    stepId: 'ask',
-    name: 'Ask',
+  const paused = {
     status: 'paused' as const,
     conclusion: null,
     outcome: null,
     startedAt: AT,
     completedAt: null,
+  };
+  const step = {
+    ...paused,
+    stepId: 'ask',
+    name: 'Ask',
     exitCode: null,
     error: null,
     recoveryCount: 0,
@@ -653,24 +631,16 @@ export function runnerDetail(): WorkerPipelineExecutionDetail {
         jobId: 'build',
         name: 'build',
         kind: 'single',
-        status: 'paused',
-        conclusion: null,
-        outcome: null,
+        ...paused,
         needs: [],
         expansion: 'expanded',
         expansionError: null,
-        startedAt: AT,
-        completedAt: null,
         maxParallel: null,
         variants: [
           {
             jobId: 'build',
             name: 'build',
-            status: 'paused',
-            conclusion: null,
-            outcome: null,
-            startedAt: AT,
-            completedAt: null,
+            ...paused,
             attempt: 0,
             iteration: 1,
             matrix: null,
@@ -699,88 +669,63 @@ export function runnerDetail(): WorkerPipelineExecutionDetail {
   };
 }
 
-export interface CloudRunWire {
-  get(
-    who: WebCoreSession,
-    params: WorkerPipelineExecutionGetParams,
-  ): Promise<WorkerPipelineExecutionView>;
-  list(
-    who: WebCoreSession,
-    params: WorkerPipelineExecutionListParams,
-  ): Promise<WorkerPipelineExecutionListResult>;
-  stepLog(
-    who: WebCoreSession,
-    params: CorePipelineStepLogReadParams,
-  ): Promise<CorePipelineStepLogReadResult>;
-  artifact(
-    who: WebCoreSession,
-    params: CorePipelineArtifactReadParams,
-  ): Promise<CorePipelineArtifactReadResult>;
-  cancel(
-    who: WebCoreSession,
-    params: { readonly executionId: string; readonly idempotencyKey: string },
-  ): Promise<{ readonly execution: WorkerPipelineExecution }>;
-}
-
-function wireOf(reads: CloudRunReads): CloudRunWire {
+function wireOf(reads: CloudRunReads) {
   const operations = cloudRunReadOperations(
     () => Promise.resolve(reads),
     (_session, _key, _params, run) => run(),
   );
-  const call = async <Result>(
-    name: keyof typeof operations,
-    schema: { parse(value: unknown): Result },
-    who: WebCoreSession,
-    params: unknown,
-  ): Promise<Result> =>
-    schema.parse(await operations[name].handle({ session: who, params }));
+  const call =
+    <Params, Result>(
+      name: keyof typeof operations,
+      {
+        result,
+      }: {
+        readonly params: { parse(value: unknown): Params };
+        readonly result: { parse(value: unknown): Result };
+      },
+    ) =>
+    async (who: WebCoreSession, params: Params): Promise<Result> =>
+      result.parse(await operations[name].handle({ session: who, params }));
   const queries = WORKER_PIPELINE_QUERY_DEFINITIONS;
-  const reads_ = CORE_PIPELINE_RUN_READ_QUERY_DEFINITIONS;
+  const runReads = CORE_PIPELINE_RUN_READ_QUERY_DEFINITIONS;
+  const cancel = call(
+    'worker.pipeline.execution.cancel',
+    WORKER_PIPELINE_INSTRUCTION_DEFINITIONS['worker.pipeline.execution.cancel'],
+  );
   return {
-    get: (who, params) =>
-      call(
-        'worker.pipeline.execution.get',
-        queries['worker.pipeline.execution.get'].result,
-        who,
-        params,
-      ),
-    list: (who, params) =>
-      call(
-        'worker.pipeline.execution.list',
-        queries['worker.pipeline.execution.list'].result,
-        who,
-        params,
-      ),
-    stepLog: (who, params) =>
-      call(
-        'core.pipeline.execution.stepLog.read',
-        reads_['core.pipeline.execution.stepLog.read'].result,
-        who,
-        params,
-      ),
-    artifact: (who, params) =>
-      call(
-        'core.pipeline.execution.artifact.read',
-        reads_['core.pipeline.execution.artifact.read'].result,
-        who,
-        params,
-      ),
-    cancel: (who, { executionId, idempotencyKey }) =>
-      call(
-        'worker.pipeline.execution.cancel',
-        WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
-          'worker.pipeline.execution.cancel'
-        ].result,
-        who,
-        { executionId, _meta: { idempotencyKey } },
-      ),
+    get: call(
+      'worker.pipeline.execution.get',
+      queries['worker.pipeline.execution.get'],
+    ),
+    list: call(
+      'worker.pipeline.execution.list',
+      queries['worker.pipeline.execution.list'],
+    ),
+    stepLog: call(
+      'core.pipeline.execution.stepLog.read',
+      runReads['core.pipeline.execution.stepLog.read'],
+    ),
+    artifact: call(
+      'core.pipeline.execution.artifact.read',
+      runReads['core.pipeline.execution.artifact.read'],
+    ),
+    cancel: (
+      who: WebCoreSession,
+      {
+        idempotencyKey,
+        ...run
+      }: { readonly executionId: string; readonly idempotencyKey: string },
+    ) => {
+      const params = { ...run, _meta: { idempotencyKey } };
+      return cancel(who, params);
+    },
   };
 }
 
 export interface Harness {
   readonly store: MemoryRuns;
   readonly reads: CloudRunReads;
-  readonly wire: CloudRunWire;
+  readonly wire: ReturnType<typeof wireOf>;
   readonly runners: Map<string, CloudRunRunner>;
   readonly released: string[];
   readonly removed: Set<string>;
@@ -792,7 +737,7 @@ export function harness(): Harness {
   const runners = new Map<string, CloudRunRunner>();
   const released: string[] = [];
   const state: Harness = {
-    get wire(): CloudRunWire {
+    get wire() {
       return wireOf(state.reads);
     },
     store,

@@ -1,1704 +1,1199 @@
 import { createHmac } from 'node:crypto';
 import { inspect } from 'node:util';
 import type { PublishResult } from '@canopy/pubsub';
+import type { SlackInterestTerm } from '@canopy/protocol/canopy-core';
+import { prepareInterestTerms } from '@/lib/messaging-channels/core/interest-match';
 import type {
   SlackBotInstallDisabledReason,
   SlackBotInstallRow,
-  SlackBotInstallStore,
 } from '@/lib/slack/bot-installs';
+import type { SlackMemberRead } from '@/lib/slack/channel-members';
+import { readSlackEventsForwardConfig } from '@/lib/slack/config';
 import type { SlackDispatchJob } from '@/lib/slack/dispatch-publisher';
 import {
+  createSlackEventForwarder,
+  type SlackEventForwarder,
+} from '@/lib/slack/event-forward';
+import {
   decryptSlackEventText,
-  type ClaimedSlackEvent,
   type SlackEventRecord,
   type SlackEventStore,
 } from '@/lib/slack/event-store';
 import { sweepSlackEvents } from '@/lib/slack/event-sweep';
-import { readSlackEventsForwardConfig } from '@/lib/slack/config';
-import { createSlackEventForwarder } from '@/lib/slack/event-forward';
 import { receiveSlackEvent, type SlackEventDeps } from '@/lib/slack/events';
-import type {
-  SlackConversationRef,
-  SlackMemberRead,
-} from '@/lib/slack/channel-members';
-import type { SlackInterestProfileForMatch } from '@/lib/slack/interest-profiles';
-import { prepareInterestTerms } from '@/lib/messaging-channels/core/interest-match';
-import type { SlackInterestTerm } from '@canopy/protocol/canopy-core';
 import {
   slackThreadReplyRouteOf,
-  type SlackFollowUpReactionStop,
   type SlackTaggedPeople,
-  type SlackThreadKey,
-  type SlackThreadReply,
   type SlackThreadReplyRoute,
 } from '@/lib/slack/follow-up-store';
+import type { SlackInterestProfileForMatch } from '@/lib/slack/interest-profiles';
 
-const logs: { level: string; message: string; meta: unknown }[] = [];
+const logs: unknown[] = [];
 
 jest.mock('@/lib/logger', () => {
-  const make = (): Record<string, unknown> => {
-    const record =
-      (level: string) =>
-      (message: string, meta?: unknown): void => {
-        logs.push({ level, message, meta });
-      };
-    return {
-      warn: record('warn'),
-      info: record('info'),
-      error: record('error'),
-      debug: record('debug'),
-      child: () => make(),
-    };
+  const record = (...line: unknown[]): void => {
+    logs.push(line);
   };
-  return { loggerFor: () => make(), logger: make() };
+  const make = (): Record<string, unknown> => ({
+    warn: record,
+    info: record,
+    error: record,
+    debug: record,
+    child: make,
+  });
+  return { loggerFor: make, logger: make() };
 });
 
-const SIGNING_SECRET = 'sentinel-signing-secret-0000000000';
+const SECRET = 'sentinel-signing-secret-0000000000';
 const TEXT = 'sentinel mention text please deploy';
 const CHALLENGE = 'sentinel-challenge-3eZbrw1aBm2rZgRNFdxV2595E9CY';
-const RAW_ERROR = 'sentinel raw error message with U0SENDER01';
-const VERIFICATION_TOKEN = 'sentinel-verification-token';
-const TEAM_A = 'T0TESTAAAA';
+const TOKEN = 'sentinel-verification-token';
+const RAW_ERROR = 'sentinel raw error message';
+const STAGING = 'https://staging-sentinel.example.test/agent/v1/slack/events';
+const TEAM = 'T0TESTAAAA';
 const TEAM_B = 'T0TESTBBBB';
+const TEAM_FWD = 'T0TESTFWD1';
 const APP = 'A0TEST0001';
-const BOT_USER = 'U0TESTBOT1';
+const BOT = 'U0TESTBOT1';
 const SENDER = 'U0SENDER01';
-const CHANNEL = 'C0TESTCHAN';
-const EVENT_ID = 'Ev0PV52K21';
-const MESSAGE_TS = '1763900000.000100';
-const ROOT_TS = '1763899000.000200';
-const REPLY_TS = '1763900100.000300';
 const AARON = 'U0AARON001';
 const BEA = 'U0BEA00001';
-const START = new Date('2026-11-23T12:00:00.000Z');
-const TEAM_FWD = 'T0TESTFWD1';
-const FORWARD_HOST = 'staging-sentinel.example.test';
-const FORWARD_URL = `https://${FORWARD_HOST}/agent/v1/slack/events`;
-const STAGING_BODY = 'sentinel-staging-response-body';
+const CHANNEL = 'C0TESTCHAN';
+const DM = 'D0TESTDM01';
+const TS = '1763900000.000100';
+const REPLY_TS = '1763900100.000300';
+const ROOT_TS = '1763899000.000200';
+const QUESTION = 'anyone know why #12544 is red on main';
+const NEVER_LOGGED = [
+  SECRET,
+  TEXT,
+  CHALLENGE,
+  TOKEN,
+  RAW_ERROR,
+  'staging-sentinel',
+  'sentinel-bad-entry',
+  SENDER,
+  AARON,
+  BEA,
+  CHANNEL,
+  DM,
+  TS,
+  REPLY_TS,
+  ROOT_TS,
+  '#12544',
+];
+const HOUR = 60 * 60_000;
 
-interface EventRow extends SlackEventRecord {
+type Fields = Record<string, unknown>;
+type Headers = Record<string, string | undefined>;
+interface Row extends SlackEventRecord {
   publishedAt: Date | null;
-  publishAttempts: number;
-  lastPublishAttemptAt: Date | null;
-  abandonedAt: Date | null;
-}
-
-const pending = (row: EventRow): boolean =>
-  row.publishedAt === null && row.abandonedAt === null;
-
-function memoryEventStore(): SlackEventStore & {
-  rows: EventRow[];
-  failInsert: boolean;
-} {
-  const rows: EventRow[] = [];
-  const claims = new Map<string, string>();
-  const keyOf = (r: {
-    teamId: string;
-    appId: string;
-    eventId: string;
-  }): string => `${r.teamId}/${r.appId}/${r.eventId}`;
-  const store = {
-    rows,
-    failInsert: false,
-    insert: (record: SlackEventRecord): Promise<'inserted' | 'duplicate'> => {
-      if (store.failInsert) return Promise.reject(new Error(RAW_ERROR));
-      if (rows.some((row) => keyOf(row) === keyOf(record))) {
-        return Promise.resolve('duplicate');
-      }
-      if (record.claim !== undefined) {
-        const claimKey = `${record.teamId}/${record.appId}/${record.channelId}/${record.messageTs}`;
-        const held = claims.get(claimKey);
-        if (held !== undefined && record.claim !== 'mention') {
-          return Promise.resolve('duplicate');
-        }
-        if (held === undefined || held !== 'mention') {
-          claims.set(claimKey, record.claim);
-        }
-      }
-      rows.push({
-        ...record,
-        publishedAt: null,
-        publishAttempts: 0,
-        lastPublishAttemptAt: null,
-        abandonedAt: null,
-      });
-      return Promise.resolve('inserted');
-    },
-    markPublished: (
-      key: { teamId: string; appId: string; eventId: string },
-      publishedAt: Date,
-    ): Promise<void> => {
-      const row = rows.find((r) => keyOf(r) === keyOf(key));
-      if (row && row.publishedAt === null) row.publishedAt = publishedAt;
-      return Promise.resolve();
-    },
-    claimPending: (options: {
-      now: Date;
-      createdAtOrBefore: Date;
-      createdAfter: Date;
-      leaseExpiredAtOrBefore: Date;
-      limit: number;
-    }): Promise<readonly ClaimedSlackEvent[]> => {
-      const claimed = rows
-        .filter(
-          (row) =>
-            pending(row) &&
-            row.createdAt <= options.createdAtOrBefore &&
-            row.createdAt > options.createdAfter &&
-            (row.lastPublishAttemptAt === null ||
-              row.lastPublishAttemptAt <= options.leaseExpiredAtOrBefore),
-        )
-        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-        .slice(0, options.limit);
-      for (const row of claimed) {
-        row.lastPublishAttemptAt = options.now;
-        row.publishAttempts += 1;
-      }
-      return Promise.resolve(
-        claimed.map((row) => ({
-          teamId: row.teamId,
-          appId: row.appId,
-          eventId: row.eventId,
-          eventType: row.eventType,
-        })),
-      );
-    },
-    abandonStale: async () => 0,
-    clearText: (createdBefore: Date, limit: number): Promise<number> => {
-      const due = rows
-        .filter(
-          (row) =>
-            row.createdAt < createdBefore &&
-            (row.textEnc !== null || row.keyVersion !== null),
-        )
-        .slice(0, limit);
-      for (const row of due) {
-        Object.assign(row, { textEnc: null, keyVersion: null });
-      }
-      return Promise.resolve(due.length);
-    },
-    deleteExpired: (createdBefore: Date, limit: number): Promise<number> => {
-      let deleted = 0;
-      for (let i = rows.length - 1; i >= 0 && deleted < limit; i -= 1) {
-        if (rows[i].createdAt < createdBefore) {
-          rows.splice(i, 1);
-          deleted += 1;
-        }
-      }
-      return Promise.resolve(deleted);
-    },
-  };
-  return store;
-}
-
-interface InstallRow extends SlackBotInstallRow {
-  disabledReason: SlackBotInstallDisabledReason | null;
-}
-
-function memoryInstallStore(): SlackBotInstallStore & {
-  rows: Map<string, InstallRow>;
-  failRead: boolean;
-} {
-  const rows = new Map<string, InstallRow>();
-  const store = {
-    rows,
-    failRead: false,
-    read: (
-      teamId: string,
-      appId: string,
-    ): Promise<SlackBotInstallRow | null> => {
-      if (store.failRead) return Promise.reject(new Error(RAW_ERROR));
-      const row = rows.get(`${teamId}/${appId}`);
-      return Promise.resolve(row ? { ...row } : null);
-    },
-    upsert: (): Promise<void> => Promise.reject(new Error('not used')),
-    disable: (
-      teamId: string,
-      appId: string,
-      reason: SlackBotInstallDisabledReason,
-      disabledAt: Date,
-    ): Promise<void> => {
-      const row = rows.get(`${teamId}/${appId}`);
-      if (row && row.disabledAt === null) {
-        rows.set(`${teamId}/${appId}`, {
-          ...row,
-          botTokenEnc: null,
-          refreshTokenEnc: null,
-          keyVersion: null,
-          tokenExpiresAt: null,
-          disabledAt,
-          disabledReason: reason,
-        });
-      }
-      return Promise.resolve();
-    },
-    withRefreshLock: (): Promise<never> =>
-      Promise.reject(new Error('not used')),
-  };
-  return store;
-}
-
-function installRow(): InstallRow {
-  return {
-    botUserId: BOT_USER,
-    botTokenEnc: 'enc-bot',
-    refreshTokenEnc: null,
-    keyVersion: '1',
-    tokenExpiresAt: null,
-    scopes: ['app_mentions:read'],
-    disabledAt: null,
-    disabledReason: null,
-  };
-}
-
-function scopedInstallRow(): InstallRow {
-  return {
-    ...installRow(),
-    scopes: ['app_mentions:read', 'users:read', 'channels:read', 'groups:read'],
-  };
+  claimedAt: Date | null;
+  abandoned: boolean;
 }
 
 let clock: Date;
-let events: ReturnType<typeof memoryEventStore>;
-let installs: ReturnType<typeof memoryInstallStore>;
+let rows: Row[];
 let jobs: SlackDispatchJob[];
-let publishImpl: (job: SlackDispatchJob) => Promise<PublishResult>;
-let flagImpl: (teamId: string) => Promise<boolean>;
-let flagReads: number;
-let installReads: number;
-let routeReads: SlackThreadReply[];
-let routeImpl: () => Promise<SlackThreadReplyRoute>;
-let humanNotes: {
-  thread: SlackThreadKey;
-  messageTs: string;
-  senderUserId: string;
-}[];
-let reactionStops: SlackFollowUpReactionStop[];
-let linkedReads: SlackTaggedPeople[];
-let threadOpens: {
-  thread: SlackThreadKey;
-  messageTs: string;
-  senderUserId: string;
-}[];
-let memberWrites: {
-  change: 'joined' | 'left' | 'invalidated';
-  ref: SlackConversationRef;
-  userId?: string;
-  eventTime?: Date;
-}[];
-let memberImpl: () => Promise<void>;
-let memberReads: { ref: SlackConversationRef; userIds: readonly string[] }[];
-let memberReadImpl: () => Promise<SlackMemberRead>;
-let interestReads: {
-  teamId: string;
-  appId: string;
-  exceptSlackUserId: string;
-}[];
-let interestImpl: () => Promise<readonly SlackInterestProfileForMatch[]>;
+let calls: unknown[][];
+let nextEvent: number;
+let installs: Map<
+  string,
+  SlackBotInstallRow & { reason?: SlackBotInstallDisabledReason }
+>;
 
-const publish = (job: SlackDispatchJob): Promise<PublishResult> =>
-  publishImpl(job);
-const published = (job: SlackDispatchJob): Promise<PublishResult> => {
-  jobs.push(job);
-  return Promise.resolve({
-    status: 'published',
-    eventId: job.eventId,
-    messageId: `m${jobs.length}`,
-  });
+const failing = (): Promise<never> => Promise.reject(new Error(RAW_ERROR));
+const done = (): Promise<void> => Promise.resolve();
+const outside = () => ({
+  flag: (teamId: string): Promise<boolean> => Promise.resolve(teamId !== ''),
+  publish: (job: SlackDispatchJob): Promise<PublishResult> => {
+    jobs.push(job);
+    return Promise.resolve({
+      status: 'published',
+      eventId: job.eventId,
+      messageId: 'm',
+    });
+  },
+  route: (): Promise<SlackThreadReplyRoute> =>
+    Promise.resolve({ kind: 'follow_up' }),
+  linked: (tagged: SlackTaggedPeople): Promise<readonly string[]> =>
+    Promise.resolve(tagged.userIds),
+  members: (): Promise<SlackMemberRead> => Promise.resolve({ kind: 'stale' }),
+  interests: (): Promise<readonly SlackInterestProfileForMatch[]> =>
+    Promise.resolve([]),
+  installRead: done,
+  insert: done,
+  stamp: done,
+  note: done,
+  stop: done,
+  open: done,
+  member: done,
+});
+let on: ReturnType<typeof outside>;
+
+const install = (scopes: string[]): SlackBotInstallRow => ({
+  botUserId: BOT,
+  botTokenEnc: 'enc-bot',
+  refreshTokenEnc: null,
+  keyVersion: '1',
+  tokenExpiresAt: null,
+  scopes,
+  disabledAt: null,
+});
+type Key = Pick<Row, 'teamId' | 'appId' | 'eventId'>;
+const sameEvent = (a: Key, b: Key): boolean =>
+  a.teamId === b.teamId && a.appId === b.appId && a.eventId === b.eventId;
+const pending = (row: Row): boolean => !row.publishedAt && !row.abandoned;
+
+const store: SlackEventStore = {
+  insert: async (record) => {
+    await on.insert();
+    if (rows.some((row) => sameEvent(row, record))) return 'duplicate';
+    rows.push({
+      ...record,
+      publishedAt: null,
+      claimedAt: null,
+      abandoned: false,
+    });
+    return 'inserted';
+  },
+  markPublished: async (key, publishedAt) => {
+    await on.stamp();
+    for (const row of rows)
+      if (sameEvent(row, key)) row.publishedAt = publishedAt;
+  },
+  claimPending: async (options) => {
+    const claimed = rows.filter(
+      (row) =>
+        pending(row) &&
+        row.createdAt <= options.createdAtOrBefore &&
+        row.createdAt > options.createdAfter &&
+        (!row.claimedAt || row.claimedAt <= options.leaseExpiredAtOrBefore),
+    );
+    for (const row of claimed) row.claimedAt = options.now;
+    return claimed;
+  },
+  abandonStale: async (before) => {
+    const stale = rows.filter((row) => pending(row) && row.createdAt < before);
+    for (const row of stale) row.abandoned = true;
+    return stale.length;
+  },
+  clearText: async (before) => {
+    const due = rows.filter((row) => row.createdAt < before && row.textEnc);
+    for (const row of due) Object.assign(row, { textEnc: null });
+    return due.length;
+  },
+  deleteExpired: async (before) => {
+    const kept = rows.filter((row) => row.createdAt >= before);
+    const deleted = rows.length - kept.length;
+    rows = kept;
+    return deleted;
+  },
 };
 
-function deps(
-  overrides: Partial<SlackEventDeps> = {},
-): Partial<SlackEventDeps> {
-  return {
-    events,
-    installs: {
-      ...installs,
-      read: (teamId, appId) => {
-        installReads += 1;
-        return installs.read(teamId, appId);
-      },
-    },
-    publish,
-    followUps: {
-      routeThreadReply: (reply) => {
-        routeReads.push(reply);
-        return routeImpl();
-      },
-      noteHumanMessage: (thread, messageTs, senderUserId) => {
-        humanNotes.push({ thread, messageTs, senderUserId });
-        return Promise.resolve();
-      },
-      stopByReaction: (input) => {
-        reactionStops.push(input);
-        return Promise.resolve();
-      },
-      linkedPeople: (tagged) => {
-        linkedReads.push(tagged);
-        return Promise.resolve(tagged.userIds);
-      },
-      openThread: (thread, messageTs, senderUserId) => {
-        threadOpens.push({ thread, messageTs, senderUserId });
-        return Promise.resolve();
-      },
-    },
-    members: {
-      noteJoined: (ref, userId, eventTime) => {
-        memberWrites.push({ change: 'joined', ref, userId, eventTime });
-        return memberImpl();
-      },
-      noteLeft: (ref, userId, eventTime) => {
-        memberWrites.push({ change: 'left', ref, userId, eventTime });
-        return memberImpl();
-      },
-      invalidate: (ref) => {
-        memberWrites.push({ change: 'invalidated', ref });
-        return memberImpl();
-      },
-      readMembers: (ref, userIds) => {
-        memberReads.push({ ref, userIds });
-        return memberReadImpl();
-      },
-    },
-    interests: {
-      linkedProfiles: (input) => {
-        interestReads.push({ ...input });
-        return interestImpl();
-      },
-    },
-    isMentionIngressEnabled: (teamId) => {
-      flagReads += 1;
-      return flagImpl(teamId);
-    },
-    signingSecret: () => SIGNING_SECRET,
-    now: () => clock,
-    forwardedTeamIds: () => new Set<string>(),
-    forwardConfig: () => null,
-    ...overrides,
+const noting =
+  <A extends unknown[], R>(name: string, answer: (...args: A) => R) =>
+  (...args: A): R => {
+    calls.push([name, ...args]);
+    return answer(...args);
   };
-}
+const deps = (): Partial<SlackEventDeps> => ({
+  events: store,
+  installs: {
+    read: async (teamId, appId) => {
+      await on.installRead();
+      return installs.get(`${teamId}/${appId}`) ?? null;
+    },
+    disable: async (teamId, appId, reason, disabledAt) => {
+      const row = installs.get(`${teamId}/${appId}`);
+      if (row)
+        installs.set(`${teamId}/${appId}`, { ...row, disabledAt, reason });
+    },
+    upsert: failing,
+    withRefreshLock: failing,
+  },
+  publish: (job) => on.publish(job),
+  followUps: {
+    routeThreadReply: noting('route', () => on.route()),
+    noteHumanMessage: noting('note', () => on.note()),
+    stopByReaction: noting('stop', () => on.stop()),
+    linkedPeople: noting('linked', (tagged: SlackTaggedPeople) =>
+      on.linked(tagged),
+    ),
+    openThread: noting('open', () => on.open()),
+  },
+  members: {
+    noteJoined: noting('joined', () => on.member()),
+    noteLeft: noting('left', () => on.member()),
+    invalidate: noting('invalidated', () => on.member()),
+    readMembers: () => on.members(),
+  },
+  interests: { linkedProfiles: noting('interests', () => on.interests()) },
+  isMentionIngressEnabled: (teamId) => on.flag(teamId),
+  now: () => clock,
+});
 
-const nowSeconds = (): number => Math.floor(clock.getTime() / 1000);
+const seconds = (): number => Math.floor(clock.getTime() / 1000);
+const advance = (ms: number): void => {
+  clock = new Date(clock.getTime() + ms);
+};
+const sign = (
+  body: string | Uint8Array,
+  timestamp = seconds(),
+  secret = SECRET,
+): string =>
+  `v0=${createHmac('sha256', secret).update(`v0:${timestamp}:`).update(body).digest('hex')}`;
 
-function sign(
-  body: string,
-  timestamp: number,
-  secret = SIGNING_SECRET,
-): string {
-  return `v0=${createHmac('sha256', secret)
-    .update(`v0:${timestamp}:${body}`)
-    .digest('hex')}`;
-}
-
-function slackRequest(
+async function receive(
   payload: unknown,
-  options: {
-    body?: string;
-    timestamp?: number;
-    signature?: string | null;
-    timestampHeader?: string | null;
-    headers?: Record<string, string>;
-  } = {},
-): Request {
-  const body = options.body ?? JSON.stringify(payload);
-  const timestamp = options.timestamp ?? nowSeconds();
-  const headers: Record<string, string> = {
-    'content-type': 'application/json',
-    ...options.headers,
-  };
-  const timestampHeader =
-    options.timestampHeader === undefined
-      ? String(timestamp)
-      : options.timestampHeader;
-  if (timestampHeader !== null) {
-    headers['x-slack-request-timestamp'] = timestampHeader;
-  }
-  const signature =
-    options.signature === undefined ? sign(body, timestamp) : options.signature;
-  if (signature !== null) headers['x-slack-signature'] = signature;
-  return new Request('https://example.test/api/v1/slack/events', {
+  headers: Headers = {},
+  overrides: Partial<SlackEventDeps> = {},
+): Promise<Response> {
+  const body =
+    payload instanceof Uint8Array
+      ? new Uint8Array(payload)
+      : typeof payload === 'string'
+        ? payload
+        : JSON.stringify(payload);
+  const request = new Request('https://example.test/api/v1/slack/events', {
     method: 'POST',
-    headers,
     body,
   });
+  for (const [name, value] of Object.entries({
+    'x-slack-request-timestamp': String(seconds()),
+    'x-slack-signature': sign(body),
+    ...headers,
+  }))
+    if (value !== undefined) request.headers.set(name, value);
+  return receiveSlackEvent(request, { ...deps(), ...overrides });
 }
+const send = async (...args: Parameters<typeof receive>): Promise<number> =>
+  (await receive(...args)).status;
 
-function envelope(
-  event: Record<string, unknown>,
-  overrides: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return {
-    token: VERIFICATION_TOKEN,
-    team_id: TEAM_A,
-    api_app_id: APP,
-    type: 'event_callback',
-    event_id: EVENT_ID,
-    event_time: nowSeconds(),
-    authorizations: [{ team_id: TEAM_A, user_id: BOT_USER, is_bot: true }],
-    is_ext_shared_channel: false,
-    event_context: '4-sentinelcontext',
-    event,
-    ...overrides,
-  };
-}
-
-function mention(
-  overrides: Record<string, unknown> = {},
-  envelopeOverrides: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return envelope(
-    {
-      type: 'app_mention',
-      user: SENDER,
-      text: `<@${BOT_USER}> ${TEXT}`,
-      ts: MESSAGE_TS,
-      channel: CHANNEL,
-      event_ts: MESSAGE_TS,
-      ...overrides,
-    },
-    envelopeOverrides,
-  );
-}
-
-const channelMessage = (
-  overrides: Record<string, unknown> = {},
-  envelopeOverrides: Record<string, unknown> = {},
-): Record<string, unknown> =>
+const envelope = (event: Fields, outer: Fields = {}): Fields => ({
+  token: TOKEN,
+  team_id: TEAM,
+  api_app_id: APP,
+  type: 'event_callback',
+  event_id: `Ev0TEST${(nextEvent += 1)}`,
+  event_time: seconds(),
+  authorizations: [{ team_id: TEAM, user_id: BOT, is_bot: true }],
+  is_ext_shared_channel: false,
+  event,
+  ...outer,
+});
+const post = (fields: Fields = {}, outer?: Fields): Fields =>
   envelope(
     {
       type: 'message',
       channel_type: 'channel',
       user: SENDER,
       text: TEXT,
-      ts: MESSAGE_TS,
+      ts: TS,
       channel: CHANNEL,
-      event_ts: MESSAGE_TS,
-      ...overrides,
+      ...fields,
     },
-    envelopeOverrides,
+    outer,
   );
+const mention = (fields: Fields = {}, outer?: Fields): Fields =>
+  post({ type: 'app_mention', channel_type: undefined, ...fields }, outer);
+const reply = (fields: Fields = {}, outer?: Fields): Fields =>
+  post({ ts: REPLY_TS, thread_ts: ROOT_TS, ...fields }, outer);
+const dm = (fields: Fields = {}, outer?: Fields): Fields =>
+  post({ channel_type: 'im', channel: DM, ...fields }, outer);
+const hand = (fields: Fields = {}): Fields =>
+  envelope({
+    type: 'reaction_added',
+    user: SENDER,
+    reaction: 'raised_hand',
+    item_user: BOT,
+    item: { type: 'message', channel: CHANNEL, ts: REPLY_TS },
+    ...fields,
+  });
+const member = (type: string, fields: Fields = {}, outer?: Fields): Fields =>
+  envelope({ type, user: AARON, channel: CHANNEL, ...fields }, outer);
 
-const threadReply = (
-  overrides: Record<string, unknown> = {},
-  envelopeOverrides: Record<string, unknown> = {},
-): Record<string, unknown> =>
-  channelMessage(
-    { ts: REPLY_TS, thread_ts: ROOT_TS, event_ts: REPLY_TS, ...overrides },
-    envelopeOverrides,
-  );
-
-const handled = () =>
-  logs
-    .filter((line) => line.message === 'Slack event handled')
-    .map((line) => ({
-      level: line.level,
-      outcome: (line.meta as { outcome?: unknown }).outcome,
-    }));
-const outcomes = (): unknown[] => handled().map((line) => line.outcome);
-const nothingStored = (): void => {
-  expect(events.rows).toEqual([]);
-  expect(jobs).toEqual([]);
-};
-const expectNotLogged = (...sentinels: string[]): void => {
-  const recorded = inspect(logs, { depth: 8 });
-  for (const sentinel of sentinels) expect(recorded).not.toContain(sentinel);
-};
-const scoped = (): void => {
-  installs.rows.set(`${TEAM_A}/${APP}`, scopedInstallRow());
-};
-
-function depsFromEnvironment(): Partial<SlackEventDeps> {
-  return {
-    events,
-    installs,
-    publish,
-    isMentionIngressEnabled: (teamId) => flagImpl(teamId),
-    now: () => clock,
-  };
-}
-
-async function send(
-  request: Request,
-  overrides: Partial<SlackEventDeps> = {},
-): Promise<Response> {
-  return receiveSlackEvent(request, deps(overrides));
-}
-
-const sweepDeps = (enabled = true): Parameters<typeof sweepSlackEvents>[1] => ({
-  store: events,
-  publish,
-  isPublishingEnabled: () => Promise.resolve(enabled),
-  notices: { prune: () => Promise.resolve(0) },
-  deleteExpiredProfiles: () => Promise.resolve(0),
+const channel = { teamId: TEAM, appId: APP, channelId: CHANNEL };
+const thread = (threadTs: string) => ({ ...channel, threadTs });
+const interest = (
+  slackUserId: string,
+  ...terms: SlackInterestTerm[]
+): SlackInterestProfileForMatch => ({
+  slackUserId,
+  terms: prepareInterestTerms(terms),
 });
-
+const worksOnIt = (person: string): SlackInterestProfileForMatch =>
+  interest(person, { text: '#12544', kind: 'id' });
 const sweep = (enabled = true): ReturnType<typeof sweepSlackEvents> =>
-  sweepSlackEvents({ now: () => clock }, sweepDeps(enabled));
+  sweepSlackEvents(
+    { now: () => clock },
+    {
+      store,
+      publish: (job) => on.publish(job),
+      isPublishingEnabled: () => Promise.resolve(enabled),
+      notices: { prune: () => Promise.resolve(0) },
+      deleteExpiredProfiles: () => Promise.resolve(0),
+    },
+  );
 
-const advance = (ms: number): void => {
-  clock = new Date(clock.getTime() + ms);
+const lastLogged = (field: string): unknown => {
+  const last = logs.at(-1);
+  return Array.isArray(last) ? Reflect.get(Object(last[1]), field) : null;
 };
+const lastOutcome = (): unknown => lastLogged('outcome');
 
-const ENV_KEYS = [
-  'SECRET_ENCRYPTION_KEY_V1',
-  'SECRET_ENCRYPTION_ACTIVE_VERSION',
-  'SLACK_APP_SIGNING_SECRET',
-  'SLACK_EVENTS_FORWARD_TEAM_IDS',
-  'SLACK_EVENTS_FORWARD_URL',
-];
-const savedEnv = new Map<string, string | undefined>();
-
+const savedEnv = { ...process.env };
 beforeEach(() => {
   logs.length = 0;
-  for (const name of ENV_KEYS) savedEnv.set(name, process.env[name]);
-  process.env.SECRET_ENCRYPTION_KEY_V1 = Buffer.alloc(32, 1).toString('base64');
-  process.env.SECRET_ENCRYPTION_ACTIVE_VERSION = '1';
-  delete process.env.SLACK_APP_SIGNING_SECRET;
-  delete process.env.SLACK_EVENTS_FORWARD_TEAM_IDS;
-  delete process.env.SLACK_EVENTS_FORWARD_URL;
-  clock = START;
-  events = memoryEventStore();
-  installs = memoryInstallStore();
-  installs.rows.set(`${TEAM_A}/${APP}`, installRow());
-  installs.rows.set(`${TEAM_B}/${APP}`, installRow());
+  Object.assign(process.env, {
+    SECRET_ENCRYPTION_KEY_V1: Buffer.alloc(32, 1).toString('base64'),
+    SECRET_ENCRYPTION_ACTIVE_VERSION: '1',
+    SLACK_APP_SIGNING_SECRET: `  ${SECRET}\n`,
+    SLACK_EVENTS_FORWARD_TEAM_IDS: `${TEAM_FWD},sentinel-bad-entry`,
+    SLACK_EVENTS_FORWARD_URL: STAGING,
+  });
+  on = outside();
+  clock = new Date('2026-11-23T12:00:00.000Z');
+  rows = [];
   jobs = [];
-  publishImpl = published;
-  flagImpl = () => Promise.resolve(true);
-  flagReads = 0;
-  installReads = 0;
-  routeReads = [];
-  routeImpl = () => Promise.resolve({ kind: 'follow_up' });
-  humanNotes = [];
-  reactionStops = [];
-  linkedReads = [];
-  threadOpens = [];
-  memberWrites = [];
-  memberImpl = () => Promise.resolve();
-  memberReads = [];
-  memberReadImpl = () => Promise.resolve({ kind: 'stale' });
-  interestReads = [];
-  interestImpl = () => Promise.resolve([]);
+  calls = [];
+  nextEvent = 0;
+  installs = new Map(
+    [TEAM, TEAM_B, TEAM_FWD].map((team) => [
+      `${team}/${APP}`,
+      install(['app_mentions:read', 'channels:read', 'groups:read']),
+    ]),
+  );
 });
-
 afterEach(() => {
   jest.useRealTimers();
-  for (const [name, value] of savedEnv) {
-    if (value === undefined) delete process.env[name];
-    else process.env[name] = value;
-  }
-  const recorded = inspect(logs, { depth: 8 });
-  for (const sentinel of [
-    TEXT,
-    SIGNING_SECRET,
-    CHALLENGE,
-    SENDER,
-    RAW_ERROR,
-    VERIFICATION_TOKEN,
-    FORWARD_HOST,
-    STAGING_BODY,
-  ]) {
-    expect(recorded).not.toContain(sentinel);
-  }
-  expect(recorded).not.toMatch(/v0=[0-9a-f]{64}/);
+  process.env = { ...savedEnv };
+  const logged = inspect(logs, { depth: 8 });
+  for (const secret of NEVER_LOGGED) expect(logged).not.toContain(secret);
+  expect(logged).not.toMatch(/v0=[0-9a-f]{64}/);
 });
 
-describe('authentication', () => {
-  it.each([
-    ['missing signature', { signature: null }],
-    ['missing timestamp', { timestampHeader: null }],
-    ['malformed signature', { signature: 'v0=nothex' }],
-    ['malformed timestamp', { timestampHeader: '12.5' }],
-    ['mismatched signature', { signature: `v0=${'a'.repeat(64)}` }],
-  ])('a %s answers 401 and records nothing', async (_label, options) => {
-    const response = await send(slackRequest(mention(), options));
-    expect(response.status).toBe(401);
-    expect(await response.text()).toBe('');
-    expect(events.rows).toHaveLength(0);
-    expect(jobs).toHaveLength(0);
-  });
-
-  it('accepts a timestamp exactly 300 seconds old, rejects 301 either way', async () => {
-    const past300 = await send(
-      slackRequest(mention(), { timestamp: nowSeconds() - 300 }),
-    );
-    expect(past300.status).toBe(200);
-    expect(events.rows).toHaveLength(1);
-
-    for (const timestamp of [nowSeconds() - 301, nowSeconds() + 301]) {
-      const response = await send(
-        slackRequest(mention({}, { event_id: 'Ev0OTHER01' }), { timestamp }),
-      );
-      expect(response.status).toBe(401);
+it('takes only fresh requests signed by Slack, and passes no others on', async () => {
+  const forward = jest.fn();
+  for (const team_id of [TEAM, TEAM_FWD]) {
+    const body = JSON.stringify(mention({}, { team_id }));
+    const at = (offset: number): Headers => ({
+      'x-slack-request-timestamp': String(seconds() + offset),
+      'x-slack-signature': sign(body, seconds() + offset),
+    });
+    for (const headers of [
+      { 'x-slack-signature': undefined },
+      { 'x-slack-request-timestamp': undefined },
+      { 'x-slack-signature': 'v0=nothex' },
+      { 'x-slack-request-timestamp': '12.5' },
+      { 'x-slack-signature': sign(body, seconds(), 'another-secret') },
+      { 'x-slack-signature': sign(`${body} `) },
+      at(-301),
+      at(301),
+    ])
+      expect([
+        headers,
+        await send(body, headers, { forwarder: { forward } }),
+      ]).toEqual([headers, 401]);
+    const huge = mention({ text: 'x'.repeat(300 * 1024) }, { team_id });
+    expect(await send(huge, {}, { forwarder: { forward } })).toBe(413);
+    if (team_id === TEAM) {
+      expect(rows).toEqual([]);
+      expect(await send(body, at(-300))).toBe(200);
     }
-    expect(events.rows).toHaveLength(1);
-  });
-
-  it('a valid signature over a different body answers 401', async () => {
-    const signedBody = JSON.stringify(mention());
-    const response = await send(
-      slackRequest(null, {
-        body: JSON.stringify(mention({ text: 'swapped' })),
-        signature: sign(signedBody, nowSeconds()),
-      }),
-    );
-    expect(response.status).toBe(401);
-    expect(events.rows).toHaveLength(0);
-  });
-
-  it('a signature under another secret answers 401', async () => {
-    const body = JSON.stringify(mention());
-    const response = await send(
-      slackRequest(null, {
-        body,
-        signature: sign(body, nowSeconds(), 'another-secret'),
-      }),
-    );
-    expect(response.status).toBe(401);
-  });
-
-  it('no signing secret answers 404; reads it from the environment', async () => {
-    const response = await receiveSlackEvent(
-      slackRequest(mention()),
-      depsFromEnvironment(),
-    );
-    expect(response.status).toBe(404);
-    expect(events.rows).toHaveLength(0);
-
-    process.env.SLACK_APP_SIGNING_SECRET = `  ${SIGNING_SECRET}\n`;
-    const configured = await receiveSlackEvent(
-      slackRequest(mention()),
-      depsFromEnvironment(),
-    );
-    expect(configured.status).toBe(200);
-    expect(events.rows).toHaveLength(1);
-  });
-
-  it('an oversized body answers 413', async () => {
-    const response = await send(
-      slackRequest(mention({ text: 'x'.repeat(300 * 1024) })),
-    );
-    expect(response.status).toBe(413);
-    expect(events.rows).toHaveLength(0);
-  });
+  }
+  expect(rows).toHaveLength(1);
+  expect(forward).not.toHaveBeenCalled();
+  delete process.env.SLACK_APP_SIGNING_SECRET;
+  expect(await send(mention())).toBe(404);
 });
 
-describe('protocol', () => {
-  it('url_verification echoes the challenge with no install and the flag off', async () => {
-    installs.rows.clear();
-    flagImpl = () => Promise.resolve(false);
-    const response = await send(
-      slackRequest({
-        token: VERIFICATION_TOKEN,
-        challenge: CHALLENGE,
-        type: 'url_verification',
-      }),
-    );
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ challenge: CHALLENGE });
+it('answers the URL check, and shrugs off anything it does not know', async () => {
+  installs.clear();
+  const answer = await receive({
+    token: TOKEN,
+    type: 'url_verification',
+    challenge: CHALLENGE,
   });
+  expect(await answer.json()).toEqual({ challenge: CHALLENGE });
+  for (const payload of [
+    'not json {',
+    { type: 'app_rate_limited', team_id: TEAM },
+    { type: 'url_verification' },
+    mention({}, { event_id: 'nope' }),
+  ])
+    expect(await send(payload)).toBe(200);
+  expect(rows).toEqual([]);
 });
 
-describe('mentions', () => {
-  it('records once and publishes once with the IDs-only job; a retry adds nothing', async () => {
-    const first = await send(slackRequest(mention()));
-    expect(first.status).toBe(200);
-    expect(events.rows).toHaveLength(1);
-    expect(jobs).toEqual([
-      {
-        schemaVersion: 1,
-        teamId: TEAM_A,
-        appId: APP,
-        eventId: EVENT_ID,
-        eventType: 'app_mention',
-      },
-    ]);
-    const row = events.rows[0];
-    expect(row).toMatchObject({
-      teamId: TEAM_A,
-      appId: APP,
-      eventId: EVENT_ID,
-      eventType: 'app_mention',
-      channelId: CHANNEL,
-      senderUserId: SENDER,
-      messageTs: MESSAGE_TS,
-      threadTs: MESSAGE_TS,
-      senderTeamId: null,
-      enterpriseId: null,
-      publishedAt: clock,
-    });
-    expect(row.textEnc).not.toBeNull();
-    expect(row.textEnc).not.toContain(TEXT);
-    expect(
-      decryptSlackEventText(
-        { teamId: TEAM_A, appId: APP, eventId: EVENT_ID },
-        row.textEnc ?? '',
-        row.keyVersion ?? '',
-      ),
-    ).toBe(`<@${BOT_USER}> ${TEXT}`);
-    expect(() =>
-      decryptSlackEventText(
-        { teamId: TEAM_B, appId: APP, eventId: EVENT_ID },
-        row.textEnc ?? '',
-        row.keyVersion ?? '',
-      ),
-    ).toThrow();
-
-    const retry = await send(
-      slackRequest(mention(), {
-        headers: {
-          'x-slack-retry-num': '1',
-          'x-slack-retry-reason': 'http_timeout',
-        },
-      }),
-    );
-    expect(retry.status).toBe(200);
-    expect(events.rows).toHaveLength(1);
-    expect(jobs).toHaveLength(1);
-  });
-
-  it("captures the sender's own team and the Enterprise Grid id for the resolver", async () => {
-    await send(
-      slackRequest(
-        mention({ user_team: TEAM_B }, { enterprise_id: 'E0123ABCD' }),
-      ),
-    );
-    expect(events.rows[0]).toMatchObject({
-      teamId: TEAM_A,
-      senderTeamId: TEAM_B,
-      enterpriseId: 'E0123ABCD',
-    });
-  });
-
-  it('records the same event id under another team as its own row', async () => {
-    await send(slackRequest(mention()));
-    await send(slackRequest(mention({}, { team_id: TEAM_B })));
-    expect(events.rows.map((row) => row.teamId)).toEqual([TEAM_A, TEAM_B]);
-    expect(jobs).toHaveLength(2);
-  });
-
-  it('drops a mention while the flag is off or throws, keyed on the workspace', async () => {
-    const asked: string[] = [];
-    flagImpl = (teamId) => {
-      asked.push(teamId);
-      return Promise.resolve(false);
-    };
-    expect((await send(slackRequest(mention()))).status).toBe(200);
-    flagImpl = () => Promise.reject(new Error(RAW_ERROR));
-    expect((await send(slackRequest(mention()))).status).toBe(200);
-    expect(asked).toEqual([TEAM_A]);
-    expect(events.rows).toHaveLength(0);
-  });
-
-  it('drops a mention for an unknown or disabled install', async () => {
-    installs.rows.delete(`${TEAM_A}/${APP}`);
-    expect((await send(slackRequest(mention()))).status).toBe(200);
-    installs.rows.set(`${TEAM_A}/${APP}`, {
-      ...installRow(),
-      disabledAt: START,
-      disabledReason: 'app_uninstalled',
-    });
-    expect((await send(slackRequest(mention()))).status).toBe(200);
-    expect(events.rows).toHaveLength(0);
-  });
-
-  it('answers 500 for a failed install read or insert', async () => {
-    installs.failRead = true;
-    expect((await send(slackRequest(mention()))).status).toBe(500);
-    installs.failRead = false;
-    events.failInsert = true;
-    expect((await send(slackRequest(mention()))).status).toBe(500);
-    expect(jobs).toHaveLength(0);
-  });
-});
-
-describe('publish and sweep', () => {
-  it('a failed publish answers 200, leaves the row pending, and one sweep publishes it', async () => {
-    publishImpl = (job) =>
-      Promise.resolve({ status: 'failed', eventId: job.eventId });
-    expect((await send(slackRequest(mention()))).status).toBe(200);
-    expect(events.rows[0].publishedAt).toBeNull();
-
-    publishImpl = published;
-    advance(31_000);
-    const result = await sweep();
-    expect(result.republished).toBe(1);
-    expect(jobs).toHaveLength(1);
-    expect(events.rows[0].publishedAt).not.toBeNull();
-    expect((await sweep()).republished).toBe(0);
-    expect(jobs).toHaveLength(1);
-  });
-
-  it('a publish that never settles answers 200; overlapping sweeps publish once', async () => {
-    jest.useFakeTimers();
-    publishImpl = () => new Promise<PublishResult>(() => undefined);
-    const responding = send(slackRequest(mention()));
-    await jest.advanceTimersByTimeAsync(1_500);
-    expect((await responding).status).toBe(200);
-    expect(events.rows[0].publishedAt).toBeNull();
-    jest.useRealTimers();
-
-    publishImpl = published;
-    advance(31_000);
-    const [a, b] = await Promise.all([sweep(), sweep()]);
-    expect(a.republished + b.republished).toBe(1);
-    expect(jobs).toHaveLength(1);
-    expect(events.rows[0].publishAttempts).toBe(1);
-  });
-
-  it('clears text at 24 hours and deletes the row at 7 days', async () => {
-    await send(slackRequest(mention()));
-    advance(24 * 60 * 60_000 + 1);
-    expect((await sweep()).cleared).toBe(1);
-    expect(events.rows[0]).toMatchObject({ textEnc: null, keyVersion: null });
-    advance(6 * 24 * 60 * 60_000);
-    expect((await sweep()).deleted).toBe(1);
-    expect(events.rows).toHaveLength(0);
-  });
-});
-
-describe('thread follow-ups', () => {
-  const OTHER_USER = 'U0OTHERUS1';
-  const handRaised = (
-    overrides: Record<string, unknown> = {},
-  ): Record<string, unknown> =>
-    envelope({
-      type: 'reaction_added',
-      user: SENDER,
-      reaction: 'raised_hand',
-      item_user: BOT_USER,
-      item: { type: 'message', channel: CHANNEL, ts: REPLY_TS },
-      event_ts: '1763900200.000400',
-      ...overrides,
-    });
-  afterEach(() => expectNotLogged(CHANNEL, REPLY_TS, ROOT_TS, OTHER_USER));
-
-  it('records an eligible follow-up once under its root thread; a retry adds nothing', async () => {
-    expect((await send(slackRequest(threadReply()))).status).toBe(200);
-    expect(routeReads).toEqual([
-      {
-        teamId: TEAM_A,
-        appId: APP,
-        channelId: CHANNEL,
-        threadTs: ROOT_TS,
-        senderUserId: SENDER,
-        messageTs: REPLY_TS,
-        eventTime: clock,
-        ambientAllowed: true,
-      },
-    ]);
-    expect(events.rows).toHaveLength(1);
-    expect(events.rows[0]).toMatchObject({
+type Arrange = Partial<ReturnType<typeof outside>>;
+it.each<[string, typeof post, Fields, Fields, unknown[][], Arrange]>([
+  [
+    'a mention, for its sender',
+    mention,
+    { text: `<@${BOT}> ${TEXT}` },
+    { eventType: 'app_mention', claim: 'mention' },
+    [],
+    {},
+  ],
+  [
+    'a mention in a thread',
+    mention,
+    { thread_ts: ROOT_TS },
+    { eventType: 'app_mention', threadTs: ROOT_TS },
+    [],
+    {},
+  ],
+  [
+    "a follow-up in the sender's own conversation",
+    reply,
+    {},
+    {
       eventType: 'message',
-      messageTs: REPLY_TS,
-      threadTs: ROOT_TS,
-      senderUserId: SENDER,
       claim: 'follow_up',
-      publishedAt: clock,
-    });
-    expect(events.rows[0]?.owner).toBeUndefined();
-    expect(events.rows[0]?.textEnc).not.toContain(TEXT);
-    expect(jobs).toEqual([
-      {
-        schemaVersion: 1,
-        teamId: TEAM_A,
-        appId: APP,
-        eventId: EVENT_ID,
-        eventType: 'message',
-      },
-    ]);
-    await send(slackRequest(threadReply()));
-    expect(events.rows).toHaveLength(1);
-    expect(jobs).toHaveLength(1);
-  });
-
-  it('drops a follow-up that mentions someone else, or a sender with no live conversation, storing nothing', async () => {
-    for (const text of [
-      `<@${OTHER_USER}> what do you think?`,
-      `<@${OTHER_USER}|someone> over to you`,
-      '<!here> heads up',
-      '<!subteam^S0TEAM0001> please look',
-    ]) {
-      await send(slackRequest(threadReply({ text })));
-    }
-    expect(routeReads).toEqual([]);
-    expect(humanNotes).toHaveLength(4);
-    expect(humanNotes[0]).toEqual({
-      thread: {
-        teamId: TEAM_A,
-        appId: APP,
-        channelId: CHANNEL,
-        threadTs: ROOT_TS,
-      },
-      messageTs: REPLY_TS,
-      senderUserId: SENDER,
-    });
-    routeImpl = () => Promise.resolve({ kind: 'none' });
-    await send(slackRequest(threadReply()));
-    nothingStored();
-    expect(handled().map((line) => line.outcome)).toEqual([
-      'ignored:mentions_other',
-      'ignored:mentions_other',
-      'ignored:mentions_other',
-      'ignored:mentions_other',
-      'ignored:not_follow_up',
-    ]);
-    expect(handled().every((line) => line.level === 'info')).toBe(true);
-  });
-
-  it('CAN-10212: a reply that mentions the bot twice records one row and publishes one job; its `message` copy and a retry add nothing', async () => {
-    const twice = `<@${BOT_USER}> first ask\n<@${BOT_USER}> second ask`;
-    const asMention = mention(
-      { ts: REPLY_TS, thread_ts: ROOT_TS, text: twice },
-      { event_id: 'Ev0PV52K23' },
-    );
-    await send(slackRequest(asMention));
-    await send(slackRequest(threadReply({ text: twice })));
-    await send(slackRequest(asMention));
-    expect(events.rows).toHaveLength(1);
-    expect(jobs).toHaveLength(1);
-    expect(handled().map((line) => line.outcome)).toEqual([
-      'published',
-      'ignored:mentions_bot',
-      'duplicate',
-    ]);
-  });
-
-  it("only a ✋ on the bot's own message, by someone else than the bot, writes a stop; nothing is stored", async () => {
-    await send(slackRequest(handRaised({ item_user: OTHER_USER })));
-    await send(slackRequest(handRaised({ user: BOT_USER })));
-    expect(reactionStops).toEqual([]);
-    for (const reaction of [
-      'raised_hand',
-      'hand',
-      'raised_hand::skin-tone-3',
-    ]) {
-      await send(slackRequest(handRaised({ reaction })));
-    }
-    await send(slackRequest(handRaised({ user: OTHER_USER })));
-    expect(reactionStops).toHaveLength(4);
-    expect(reactionStops[0]).toEqual({
-      teamId: TEAM_A,
-      appId: APP,
-      channelId: CHANNEL,
-      replyTs: REPLY_TS,
-      reactorUserId: SENDER,
-      eventTime: clock,
-      now: clock,
-    });
-    expect(reactionStops[3]?.reactorUserId).toBe(OTHER_USER);
-    nothingStored();
-    expect(handled().map((line) => line.outcome)).toEqual([
-      'ignored:reaction',
-      'ignored:reaction',
-      'reaction:stop',
-      'reaction:stop',
-      'reaction:stop',
-      'reaction:stop',
-    ]);
-  });
-});
-
-describe('ambient thread replies (CAN-9801)', () => {
-  const OWNER = 'U0OWNER001';
-  const OWNER_TEAM = 'T0OWNTEAM1';
-  const OTHER_EVENT = 'Ev0PV52K29';
-  afterEach(() =>
-    expectNotLogged(OWNER, OWNER_TEAM, CHANNEL, REPLY_TS, ROOT_TS),
-  );
-
-  it("records Carol's untagged reply for the agent of Aaron, who replied in the thread", async () => {
-    routeImpl = () =>
-      Promise.resolve({
-        kind: 'ambient',
-        owner: { userId: OWNER, teamId: OWNER_TEAM },
-      });
-    expect((await send(slackRequest(threadReply()))).status).toBe(200);
-    expect(events.rows).toHaveLength(1);
-    expect(events.rows[0]).toMatchObject({
-      eventType: 'ambient',
-      senderUserId: SENDER,
-      owner: { userId: OWNER, teamId: OWNER_TEAM },
-      claim: 'ambient',
       messageTs: REPLY_TS,
       threadTs: ROOT_TS,
-    });
-    expect(events.rows[0]?.textEnc).not.toContain(TEXT);
-    expect(jobs.map((job) => job.eventType)).toEqual(['ambient']);
-    expect(outcomes()).toEqual(['published']);
-  });
-
-  it('never lets a Slack Connect channel, or an envelope that does not say, reach someone else', async () => {
-    await send(slackRequest(threadReply({}, { is_ext_shared_channel: true })));
-    await send(
-      slackRequest(
-        threadReply(
-          {},
-          { is_ext_shared_channel: undefined, event_id: OTHER_EVENT },
-        ),
-      ),
-    );
-    await send(
-      slackRequest(
-        threadReply(
-          {},
-          { is_ext_shared_channel: 'false', event_id: 'Ev0PV52K31' },
-        ),
-      ),
-    );
-    expect(routeReads.map((read) => read.ambientAllowed)).toEqual([
-      false,
-      false,
-      false,
-    ]);
-  });
-
-  it('claims each message once: a second untagged path is dropped, a mention still takes it', async () => {
-    routeImpl = () =>
-      Promise.resolve({
-        kind: 'ambient',
-        owner: { userId: OWNER, teamId: null },
-      });
-    await send(slackRequest(threadReply()));
-    await send(slackRequest(threadReply({}, { event_id: OTHER_EVENT })));
-    expect(events.rows.map((row) => row.eventId)).toEqual([EVENT_ID]);
-    expect(jobs).toHaveLength(1);
-    await send(
-      slackRequest(
-        mention(
-          { ts: REPLY_TS, thread_ts: ROOT_TS },
-          { event_id: 'Ev0PV52K30' },
-        ),
-      ),
-    );
-    expect(events.rows.map((row) => [row.eventType, row.claim])).toEqual([
-      ['ambient', 'ambient'],
-      ['app_mention', 'mention'],
-    ]);
-    expect(outcomes()).toEqual(['published', 'duplicate', 'published']);
-  });
-
-  describe('the routing rule', () => {
-    const at = (minutes: number, seconds = 0): Date =>
-      new Date(START.getTime() + minutes * 60_000 + seconds * 1000);
-    const reply = { eventTime: at(30), ambientAllowed: true };
-    const none = {
-      own: { open: null, anchor: null },
-      ambientOwner: null,
-      ambientAnchor: null,
-      threadStopped: false,
-    };
-    const aaron = { userId: OWNER, teamId: null };
-
-    it('answers replies for 24 hours after the last post, and none later or once stopped', () => {
-      const lastPost = at(0);
-      const inside = at(24 * 60);
-      const outside = at(24 * 60, 1);
-      const ownThread = { ...none, own: { open: true, anchor: lastPost } };
-      const stopped = { ...none, own: { open: false, anchor: lastPost } };
-      const aaronsThread = {
-        ...none,
-        ambientOwner: aaron,
-        ambientAnchor: lastPost,
-      };
-      const followUp = { kind: 'follow_up' };
-      const ambient = { kind: 'ambient', owner: aaron };
-      const ignored = { kind: 'none' };
-      for (const [read, eventTime, route] of [
-        [ownThread, inside, followUp],
-        [ownThread, outside, ignored],
-        [stopped, at(1), ignored],
-        [aaronsThread, inside, ambient],
-        [aaronsThread, outside, ignored],
-      ] as const) {
-        expect(slackThreadReplyRouteOf(read, { ...reply, eventTime })).toEqual(
-          route,
-        );
-      }
-    });
-
-    it('never in a Slack Connect channel or a thread whose ambient replies were stopped', () => {
-      const read = { ...none, ambientOwner: aaron, ambientAnchor: at(1) };
-      expect(
-        slackThreadReplyRouteOf(read, { ...reply, ambientAllowed: false }),
-      ).toEqual({ kind: 'none' });
-      expect(
-        slackThreadReplyRouteOf({ ...read, threadStopped: true }, reply),
-      ).toEqual({ kind: 'none' });
-    });
-  });
-});
-
-describe('tagged people (CAN-9802)', () => {
-  const OTHER_EVENT = 'Ev0PV52K40';
-  const post = (
-    overrides: Record<string, unknown> = {},
-    envelopeOverrides: Record<string, unknown> = {},
-  ): Record<string, unknown> =>
-    channelMessage(
-      { text: `<@${AARON}> ${TEXT}`, ...overrides },
-      envelopeOverrides,
-    );
-
-  afterEach(() => expectNotLogged(AARON, BEA, CHANNEL, MESSAGE_TS, REPLY_TS));
-
-  it("records a top-level post that tags Aaron for Aaron's agent, in a thread under the post", async () => {
-    scoped();
-    expect((await send(slackRequest(post()))).status).toBe(200);
-    expect(linkedReads).toEqual([
-      { teamId: TEAM_A, appId: APP, userIds: [AARON] },
-    ]);
-    expect(events.rows).toHaveLength(1);
-    expect(events.rows[0]).toMatchObject({
-      eventType: 'tagged',
-      senderUserId: SENDER,
-      owner: { userId: AARON, teamId: TEAM_A },
-      ownerCandidates: [AARON],
-      claim: 'ambient',
-      messageTs: MESSAGE_TS,
-      threadTs: MESSAGE_TS,
-    });
-    expect(events.rows[0]?.textEnc).not.toContain(TEXT);
-    expect(jobs.map((job) => job.eventType)).toEqual(['tagged']);
-    expect(humanNotes).toEqual([]);
-    expect(routeReads).toEqual([]);
-    expect(outcomes()).toEqual(['published']);
-  });
-
-  it('never in a Slack Connect channel, or one whose envelope does not say', async () => {
-    scoped();
-    await send(slackRequest(post({}, { is_ext_shared_channel: true })));
-    await send(
-      slackRequest(
-        post({}, { is_ext_shared_channel: undefined, event_id: OTHER_EVENT }),
-      ),
-    );
-    expect(linkedReads).toEqual([]);
-    expect(events.rows).toEqual([]);
-  });
-
-  it('membership events keep the cached member list current whatever the flag says', async () => {
-    flagImpl = () => Promise.resolve(false);
-    const member = (
-      type: string,
-      overrides: Record<string, unknown> = {},
-      envelopeOverrides: Record<string, unknown> = {},
-    ) =>
-      envelope(
-        {
-          type,
-          user: AARON,
-          channel: CHANNEL,
-          channel_type: 'G',
-          team: TEAM_A,
-          ...overrides,
-        },
-        envelopeOverrides,
-      );
-    const earlier = nowSeconds() - 30;
-    await send(slackRequest(member('member_joined_channel')));
-    await send(
-      slackRequest(member('member_left_channel', {}, { event_time: earlier })),
-    );
-    await send(slackRequest(member('member_left_channel', { user: 7 })));
-    await send(
-      slackRequest(
-        member('member_left_channel', {}, { event_time: 'yesterday' }),
-      ),
-    );
-    await send(
-      slackRequest(member('member_joined_channel', { user: BOT_USER })),
-    );
-    const ref = { teamId: TEAM_A, appId: APP, channelId: CHANNEL };
-    expect(memberWrites).toEqual([
-      { change: 'joined', ref, userId: AARON, eventTime: clock },
-      {
-        change: 'left',
-        ref,
-        userId: AARON,
-        eventTime: new Date(earlier * 1000),
-      },
-      { change: 'invalidated', ref },
-    ]);
-    memberImpl = () => Promise.reject(new Error(RAW_ERROR));
-    expect(
-      (await send(slackRequest(member('member_left_channel')))).status,
-    ).toBe(500);
-    expect(flagReads).toBe(0);
-    expect(outcomes()).toEqual([
-      'member:joined',
-      'member:left',
-      'ignored:malformed',
-      'ignored:malformed',
-      'member:joined',
-    ]);
-  });
-});
-
-describe('direct messages (CAN-8124)', () => {
-  const DM_CHANNEL = 'D0TESTDM01';
-  const OTHER_BOT = 'U0OTHERBOT';
-  const dm = (
-    overrides: Record<string, unknown> = {},
-    envelopeOverrides: Record<string, unknown> = {},
-  ): Record<string, unknown> =>
-    channelMessage(
-      { channel_type: 'im', channel: DM_CHANNEL, ...overrides },
-      envelopeOverrides,
-    );
-
-  afterEach(() => expectNotLogged(DM_CHANNEL, MESSAGE_TS, REPLY_TS, ROOT_TS));
-
-  it('drops what can never count before the install read; the bot guard at warn', async () => {
-    const debugCases: [Record<string, unknown>, string][] = [
-      [dm({ bot_id: 'B0BOT00001', user: BOT_USER }), 'ignored:bot'],
+    },
+    [
       [
-        dm({ bot_id: 'B0BOT00001', user: BOT_USER, thread_ts: ROOT_TS }),
-        'ignored:bot',
+        'route',
+        {
+          ...thread(ROOT_TS),
+          senderUserId: SENDER,
+          messageTs: REPLY_TS,
+          eventTime: expect.any(Date),
+          ambientAllowed: true,
+        },
       ],
-      [dm({ edited: { user: SENDER, ts: MESSAGE_TS } }), 'ignored:edit'],
-      [dm({ subtype: 'message_changed' }), 'ignored:edit'],
-      [dm({ subtype: 'channel_join' }), 'ignored:subtype'],
-      [dm({ text: '   ' }), 'ignored:empty'],
-      [dm({ text: undefined }), 'ignored:empty'],
-      [dm({ thread_ts: 'nope' }), 'ignored:malformed'],
-      [dm({ user: 'not-an-id' }), 'ignored:malformed'],
-    ];
-    const guardCases: Record<string, unknown>[] = [
-      dm({}, { authorizations: [{ user_id: BOT_USER, is_bot: false }] }),
-      dm({}, { authorizations: undefined }),
-      dm({}, { authorizations: 'nope' }),
-      dm({}, { authorizations: [] }),
-      dm({}, { authorizations: [{ user_id: BOT_USER, is_bot: 'true' }] }),
-    ];
-    for (const [payload] of debugCases) {
-      expect((await send(slackRequest(payload))).status).toBe(200);
-    }
-    for (const payload of guardCases) {
-      expect((await send(slackRequest(payload))).status).toBe(200);
-    }
-    expect(installReads).toBe(0);
-    expect(flagReads).toBe(0);
-    nothingStored();
-    expect(handled()).toEqual([
-      ...debugCases.map(([, outcome]) => ({ level: 'debug', outcome })),
-      ...guardCases.map(() => ({
-        level: 'warn',
-        outcome: 'ignored:not_bot_dm',
-      })),
-    ]);
-    for (const line of logs.filter((entry) => entry.level === 'warn')) {
-      expect(line.meta).toEqual({
-        outcome: 'ignored:not_bot_dm',
-        teamId: TEAM_A,
-        appId: APP,
-        eventId: EVENT_ID,
-      });
-    }
-  });
-
-  it('drops a group DM before the install read', async () => {
-    await send(
-      slackRequest(dm({ channel_type: 'mpim', channel: 'G0GROUPDM1' })),
-    );
-    expect(installReads).toBe(0);
-    nothingStored();
-    expect(handled()).toEqual([
-      { level: 'debug', outcome: 'ignored:event_type' },
-    ]);
-  });
-
-  it('records a top-level DM once as the root of its own thread; a retry adds nothing', async () => {
-    expect((await send(slackRequest(dm()))).status).toBe(200);
-    expect(events.rows).toHaveLength(1);
-    expect(events.rows[0]).toMatchObject({
-      eventType: 'direct_message',
-      channelId: DM_CHANNEL,
-      messageTs: MESSAGE_TS,
-      threadTs: MESSAGE_TS,
-      senderUserId: SENDER,
-      publishedAt: clock,
-    });
-    expect(events.rows[0]?.textEnc).not.toBeNull();
-    expect(events.rows[0]?.textEnc).not.toContain(TEXT);
-    expect(jobs).toEqual([
+    ],
+    {},
+  ],
+  [
+    'an untagged reply, for the person whose agent is in the thread',
+    reply,
+    {},
+    {
+      eventType: 'ambient',
+      claim: 'ambient',
+      owner: { userId: AARON, teamId: TEAM_B },
+      messageTs: REPLY_TS,
+      threadTs: ROOT_TS,
+    },
+    [['route', expect.anything()]],
+    {
+      route: () =>
+        Promise.resolve({
+          kind: 'ambient',
+          owner: { userId: AARON, teamId: TEAM_B },
+        }),
+    },
+  ],
+  [
+    'a post that tags people, for the first linked one',
+    post,
+    { text: `<@${SENDER}> <@U0NOBODY1> <@${AARON}|a> <@${BEA}> <@${BEA}>` },
+    {
+      eventType: 'tagged',
+      claim: 'ambient',
+      owner: { userId: AARON, teamId: TEAM },
+      ownerCandidates: [AARON, BEA],
+    },
+    [
+      [
+        'linked',
+        { teamId: TEAM, appId: APP, userIds: ['U0NOBODY1', AARON, BEA] },
+      ],
+      ['open', thread(TS), TS, SENDER],
+    ],
+    { linked: () => Promise.resolve([AARON, BEA]) },
+  ],
+  [
+    'a tag in a thread',
+    reply,
+    { text: `<@${AARON}> look` },
+    {
+      eventType: 'tagged',
+      owner: { userId: AARON, teamId: TEAM },
+      messageTs: REPLY_TS,
+      threadTs: ROOT_TS,
+    },
+    [
+      ['note', thread(ROOT_TS), REPLY_TS, SENDER],
+      ['linked', { teamId: TEAM, appId: APP, userIds: [AARON] }],
+      ['open', thread(ROOT_TS), REPLY_TS, SENDER],
+    ],
+    {},
+  ],
+  [
+    'a post about something a person works on',
+    post,
+    { text: QUESTION },
+    {
+      eventType: 'topic',
+      claim: 'ambient',
+      owner: { userId: AARON, teamId: TEAM },
+      ownerCandidates: [AARON],
+      ownerCandidateWeights: [1],
+    },
+    [
+      ['interests', { teamId: TEAM, appId: APP, exceptSlackUserId: SENDER }],
+      ['open', thread(TS), TS, SENDER],
+    ],
+    {
+      interests: () =>
+        Promise.resolve([
+          interest(BEA, { text: 'billing', kind: 'name' }),
+          worksOnIt(AARON),
+        ]),
+    },
+  ],
+  [
+    'a direct message',
+    dm,
+    {},
+    { eventType: 'direct_message', channelId: DM },
+    [],
+    {},
+  ],
+  [
+    'a direct message in a thread',
+    dm,
+    { thread_ts: ROOT_TS },
+    { eventType: 'direct_message', channelId: DM, threadTs: ROOT_TS },
+    [],
+    {},
+  ],
+])(
+  'records %s once, encrypted, however often Slack retries',
+  async (_what, make, fields, expected, reached, arrange) => {
+    Object.assign(on, arrange);
+    const key = { teamId: TEAM, appId: APP, eventId: 'Ev0ONCE' };
+    const text = String(fields.text ?? TEXT);
+    const payload = make(
       {
-        schemaVersion: 1,
-        teamId: TEAM_A,
-        appId: APP,
-        eventId: EVENT_ID,
-        eventType: 'direct_message',
+        subtype: 'file_share',
+        files: [{ id: 'F1' }, { id: 'F2' }],
+        user_team: TEAM_B,
+        added_later: {},
+        ...fields,
       },
+      { event_id: key.eventId, enterprise_id: 'E0123ABCD', added_later: {} },
+    );
+    expect(await send(payload)).toBe(200);
+    expect(lastOutcome()).toBe('published');
+    expect(calls).toEqual(reached);
+    expect(await send(payload, { 'x-slack-retry-num': '1' })).toBe(200);
+    expect(rows).toEqual([
+      expect.objectContaining({
+        ...key,
+        channelId: CHANNEL,
+        senderUserId: SENDER,
+        senderTeamId: TEAM_B,
+        enterpriseId: 'E0123ABCD',
+        messageTs: TS,
+        threadTs: TS,
+        fileCount: 2,
+        eventTime: clock,
+        publishedAt: clock,
+        ...expected,
+      }),
     ]);
-    await send(slackRequest(dm()));
-    expect(events.rows).toHaveLength(1);
-    expect(jobs).toHaveLength(1);
-    expect(handled().map((line) => line.outcome)).toEqual([
-      'published',
-      'duplicate',
+    const [{ textEnc, keyVersion, owner }] = rows;
+    expect(owner).toEqual(expected.owner);
+    expect(jobs).toEqual([
+      { schemaVersion: 1, ...key, eventType: expected.eventType },
     ]);
-  });
+    const readAs = (teamId: string): string =>
+      decryptSlackEventText(
+        { ...key, teamId },
+        textEnc ?? '',
+        keyVersion ?? '',
+      );
+    expect(textEnc).not.toContain(text);
+    expect(readAs(TEAM)).toBe(text);
+    expect(() => readAs(TEAM_B)).toThrow();
+  },
+);
 
-  it("after the install read, refuses another bot's authorization at warn and drops the bot's own user", async () => {
-    await send(
-      slackRequest(
-        dm({}, { authorizations: [{ user_id: OTHER_BOT, is_bot: true }] }),
-      ),
-    );
-    await send(slackRequest(dm({ user: BOT_USER }), {}));
-    expect(installReads).toBe(2);
-    expect(flagReads).toBe(0);
-    nothingStored();
-    expect(handled()).toEqual([
-      { level: 'warn', outcome: 'ignored:not_bot_dm' },
-      { level: 'info', outcome: 'ignored:bot' },
-    ]);
-  });
-
-  it('drops an app_mention in a D channel before the flag; a G channel is still recorded', async () => {
-    await send(slackRequest(mention({ channel: DM_CHANNEL })));
-    expect(flagReads).toBe(0);
-    nothingStored();
-    await send(
-      slackRequest(
-        mention({ channel: 'G0PRIVATE1' }, { event_id: 'Ev0PV52K22' }),
-      ),
-    );
-    expect(events.rows.map((row) => row.channelId)).toEqual(['G0PRIVATE1']);
-    expect(handled().map((line) => line.outcome)).toEqual([
-      'ignored:event_type',
-      'published',
-    ]);
-  });
-});
-
-describe('lifecycle', () => {
-  const disabledReason = (): SlackBotInstallDisabledReason | null =>
-    installs.rows.get(`${TEAM_A}/${APP}`)?.disabledReason ?? null;
-
-  it('app_uninstalled disables the install with the flag off', async () => {
-    flagImpl = () => Promise.resolve(false);
-    const response = await send(
-      slackRequest(envelope({ type: 'app_uninstalled' })),
-    );
-    expect(response.status).toBe(200);
-    expect(disabledReason()).toBe('app_uninstalled');
-
-    await send(
-      slackRequest(
-        envelope({ type: 'tokens_revoked', tokens: { bot: [BOT_USER] } }),
-      ),
-    );
-    expect(disabledReason()).toBe('app_uninstalled');
-    expect(events.rows).toHaveLength(0);
-  });
-
-  it('tokens_revoked disables only for the bot token', async () => {
-    flagImpl = () => Promise.resolve(false);
-    await send(
-      slackRequest(
-        envelope({ type: 'tokens_revoked', tokens: { oauth: [SENDER] } }),
-      ),
-    );
-    expect(disabledReason()).toBeNull();
-    await send(
-      slackRequest(
-        envelope({ type: 'tokens_revoked', tokens: { bot: [BOT_USER] } }),
-      ),
-    );
-    expect(disabledReason()).toBe('tokens_revoked');
-  });
-});
-
-describe('topic posts (CAN-9803)', () => {
-  const PULL_REQUEST = '#12544';
-  const QUESTION = 'anyone know why #12544 is red on main';
-  const profile = (
-    slackUserId: string,
-    terms: readonly SlackInterestTerm[],
-  ): SlackInterestProfileForMatch => ({
-    slackUserId,
-    terms: prepareInterestTerms(terms),
-  });
-  const AARON_PROFILE = profile(AARON, [
-    { text: PULL_REQUEST, kind: 'id' },
-    { text: 'canopy', kind: 'name' },
-    { text: 'Answer untagged Slack posts', kind: 'phrase' },
-  ]);
-  const BEA_PROFILE = profile(BEA, [{ text: 'billing-service', kind: 'name' }]);
-  const post = (
-    overrides: Record<string, unknown> = {},
-    envelopeOverrides: Record<string, unknown> = {},
-  ): Record<string, unknown> =>
-    channelMessage({ text: QUESTION, ...overrides }, envelopeOverrides);
-
-  afterEach(() =>
-    expectNotLogged(
-      AARON,
-      BEA,
-      PULL_REQUEST,
-      'canopy',
-      'billing-service',
-      CHANNEL,
-      MESSAGE_TS,
+it('keeps workspaces apart, and records what a message lacks as missing', async () => {
+  const event_id = 'Ev0SAME';
+  await send(mention({ text: '' }, { event_id }));
+  await send(
+    mention(
+      { user_team: 'not a team', files: 'not a list' },
+      { event_id, team_id: TEAM_B, enterprise_id: 42, authorizations: 'nope' },
     ),
   );
-
-  it('a post that matches nobody stores no row and reaches no computer', async () => {
-    scoped();
-    interestImpl = () => Promise.resolve([AARON_PROFILE, BEA_PROFILE]);
-    await send(slackRequest(post({ text: 'lunch at noon anyone?' })));
-    expect(events.rows).toEqual([]);
-    expect(jobs).toEqual([]);
-    expect(threadOpens).toEqual([]);
-    expect(memberReads).toEqual([]);
-    expect(outcomes()).toEqual(['ignored:no_topic']);
-  });
-
-  it('a stale member list keeps every candidate for the dispatch worker; nobody a member records nothing', async () => {
-    scoped();
-    interestImpl = () => Promise.resolve([AARON_PROFILE]);
-    await send(slackRequest(post()));
-    expect(events.rows[0]?.ownerCandidates).toEqual([AARON]);
-    memberReadImpl = () =>
-      Promise.resolve({ kind: 'fresh', members: new Set([BEA]) });
-    await send(slackRequest(post({}, { event_id: 'Ev0PV52K43' })));
-    expect(events.rows).toHaveLength(1);
-    expect(outcomes()).toEqual(['published', 'ignored:no_topic']);
-  });
-
-  it('never reaches the prefilter in a Slack Connect channel, for an install without the membership scopes, or for a thread reply', async () => {
-    interestImpl = () => Promise.resolve([AARON_PROFILE]);
-    await send(slackRequest(post()));
-    scoped();
-    await send(slackRequest(post({}, { is_ext_shared_channel: true })));
-    await send(slackRequest(post({}, { is_ext_shared_channel: undefined })));
-    expect(interestReads).toEqual([]);
-    routeImpl = () => Promise.resolve({ kind: 'none' });
-    await send(
-      slackRequest(
-        post({
-          ts: '1763900100.000300',
-          thread_ts: ROOT_TS,
-          event_ts: '1763900100.000300',
-        }),
-      ),
-    );
-    expect(interestReads).toEqual([]);
-    expect(routeReads).toHaveLength(1);
-    expect(events.rows).toEqual([]);
-  });
+  await send(dm({ subtype: 'file_share', text: '', files: [{}] }));
+  await send(mention({ subtype: 'thread_broadcast', channel: 'G0PRIVATE1' }));
+  expect(rows).toMatchObject([
+    { teamId: TEAM, textEnc: null, keyVersion: null, fileCount: 0 },
+    { teamId: TEAM_B, senderTeamId: null, enterpriseId: null, fileCount: 0 },
+    { textEnc: null, fileCount: 1 },
+    { channelId: 'G0PRIVATE1' },
+  ]);
 });
 
-describe('forwarding to staging (CAN-7905)', () => {
-  interface ForwardCall {
-    readonly url: string;
-    readonly init: RequestInit;
-    readonly body: Uint8Array | null;
-    readonly headers: Headers;
+it.each<[string, () => Fields[], number?]>([
+  [
+    'from the bot, edited or malformed',
+    () =>
+      [mention, reply].flatMap((make) => [
+        make({ bot_id: 'B0TESTBOT1' }),
+        make({ user: BOT }),
+        make({ edited: { user: SENDER, ts: TS } }),
+        make({ subtype: 'message_changed' }),
+        make({ subtype: 'channel_join' }),
+        make({ subtype: 7 }),
+        make({ user: 'not-an-id' }),
+        make({ channel: undefined }),
+        make({ ts: 'yesterday' }),
+        make({ thread_ts: 'yesterday' }),
+        make({ text: 7 }),
+        make({}, { event_time: 'soon' }),
+      ]),
+  ],
+  [
+    'with nothing in them, or in a group DM',
+    () => [
+      reply({ text: '   ' }),
+      reply({ thread_ts: REPLY_TS }),
+      post({ text: '  ' }),
+      reply({ channel_type: 'mpim' }),
+      mention({ channel: DM }),
+    ],
+  ],
+  [
+    'from the bot or addressed to another bot in a DM',
+    (): Fields[] => [
+      dm({ user: BOT }),
+      dm({}, { authorizations: [{ user_id: 'U0OTHERBOT', is_bot: true }] }),
+    ],
+    2,
+  ],
+  [
+    'that cannot be direct messages to the bot',
+    (): Fields[] => [
+      dm({ bot_id: 'B0TESTBOT1' }),
+      dm({ subtype: 7 }),
+      dm({ channel: undefined }),
+      dm({ ts: 'yesterday' }),
+      dm({ text: 7 }),
+      dm({}, { event_time: 'soon' }),
+      dm({ edited: { user: SENDER, ts: TS } }),
+      dm({ subtype: 'message_changed' }),
+      dm({ subtype: 'channel_join' }),
+      dm({ text: '   ' }),
+      dm({ text: undefined }),
+      dm({ thread_ts: 'nope' }),
+      dm({ user: 'not-an-id' }),
+      dm({ channel_type: 'mpim', channel: 'G0GROUPDM1' }),
+      ...[
+        [{ user_id: BOT, is_bot: false }],
+        [{ user_id: BOT, is_bot: 'true' }],
+        [],
+        'nope',
+        undefined,
+      ].map((authorizations): Fields => dm({}, { authorizations })),
+    ],
+    0,
+  ],
+  [
+    'reacted to with anything but a ✋ on what the bot said',
+    () => [
+      hand({ reaction: 'thumbsup' }),
+      hand({ item: { type: 'file', channel: CHANNEL, ts: REPLY_TS } }),
+      hand({ item_user: AARON }),
+      hand({ user: BOT }),
+    ],
+  ],
+])('ignores messages %s', async (...row): Promise<void> => {
+  const [, payloads, reads] = row;
+  const installRead = jest.fn(done);
+  const flag = jest.fn(on.flag);
+  Object.assign(on, { installRead, flag });
+  for (const payload of payloads()) expect(await send(payload)).toBe(200);
+  if (reads !== undefined) {
+    expect(installRead).toHaveBeenCalledTimes(reads);
+    expect(flag).not.toHaveBeenCalled();
   }
+  expect(rows).toEqual([]);
+  expect(calls).toEqual([]);
+});
 
-  let forwardCalls: ForwardCall[];
+it('leaves a message to the bot to its mention event, and notes that a person spoke in the thread', async () => {
+  const text = `<@${BOT}> <@${AARON}> look at #12544`;
+  await send(reply({ text }));
+  on.note = failing;
+  for (const other of ['<!here>', '<!subteam^S0TEAM0001>'])
+    expect(await send(reply({ text: other }))).toBe(200);
+  await send(post({ text }));
+  expect(calls).toEqual(
+    Array(3).fill(['note', thread(ROOT_TS), REPLY_TS, SENDER]),
+  );
+  expect(rows).toEqual([]);
+});
 
-  const urlOf = (input: string | URL | Request): string =>
-    typeof input === 'string'
-      ? input
-      : input instanceof URL
-        ? input.href
-        : input.url;
-  const bytesOf = (call: ForwardCall): Buffer =>
-    Buffer.from(call.body ?? new Uint8Array(0));
-
-  const fakeFetch: typeof fetch = (input, init = {}) => {
-    const call: ForwardCall = {
-      url: urlOf(input),
-      init,
-      body: init.body instanceof Uint8Array ? init.body : null,
-      headers: new Headers(init.headers),
-    };
-    forwardCalls.push(call);
-    return Promise.resolve(new Response(STAGING_BODY, { status: 200 }));
-  };
-
-  const listed = (): Partial<SlackEventDeps> => ({
-    forwardedTeamIds: () => new Set([TEAM_FWD]),
-    forwardConfig: () => ({ teamIds: new Set([TEAM_FWD]), url: FORWARD_URL }),
-    forwarder: createSlackEventForwarder({
-      fetch: fakeFetch,
-      now: () => clock,
-    }),
+it("never wakes someone else's agent from a shared channel, without the membership scopes, or when nobody fits", async () => {
+  Object.assign(on, {
+    interests: () => Promise.resolve([worksOnIt(AARON)]),
+    route: () => Promise.resolve({ kind: 'none' }),
   });
+  const tagged = { text: `<@${AARON}> look` };
+  const topic = { text: QUESTION };
+  for (const is_ext_shared_channel of [true, undefined, 'false'])
+    for (const payload of [post(tagged), post(topic), reply()])
+      await send({ ...payload, is_ext_shared_channel });
+  expect(calls).toEqual(
+    Array(3).fill([
+      'route',
+      expect.objectContaining({ ambientAllowed: false }),
+    ]),
+  );
+  calls = [];
+  installs.set(
+    `${TEAM}/${APP}`,
+    install(['app_mentions:read', 'channels:read']),
+  );
+  await send(post(tagged));
+  await send(post(topic));
+  expect(calls).toEqual([]);
 
-  const sendListed = (
-    request: Request,
-    overrides: Partial<SlackEventDeps> = {},
-  ): Promise<Response> => send(request, { ...listed(), ...overrides });
+  installs.set(`${TEAM}/${APP}`, install(['channels:read', 'groups:read']));
+  on.linked = () => Promise.resolve([]);
+  await send(post(tagged));
+  await send(post({ text: 'lunch at noon anyone?' }));
+  on.members = () =>
+    Promise.resolve({ kind: 'fresh', members: new Set([BEA]) });
+  await send(post(topic));
+  on.interests = failing;
+  expect(await send(post(topic))).toBe(200);
+  expect(calls.map(([name]) => name)).not.toContain('open');
+  expect(rows).toEqual([]);
+});
 
-  const fwdMention = (
-    overrides: Record<string, unknown> = {},
-    envelopeOverrides: Record<string, unknown> = {},
-  ): Record<string, unknown> =>
-    mention(overrides, { team_id: TEAM_FWD, ...envelopeOverrides });
+it('offers a topic to the best ten members of the channel, in an order a retry repeats', async () => {
+  const people = Array.from({ length: 12 }, (_, i) => `U0PERSON${i + 10}`);
+  const outsiders = people.map((person) => `${person}X`);
+  on.interests = () =>
+    Promise.resolve([
+      ...people.map(worksOnIt),
+      ...outsiders.map((person) =>
+        interest(
+          person,
+          { text: '#12544', kind: 'id' },
+          { text: 'main', kind: 'name' },
+        ),
+      ),
+    ]);
+  on.members = () =>
+    Promise.resolve({ kind: 'fresh', members: new Set(people) });
+  const payload = post({ text: QUESTION });
+  await send(payload);
+  const chosen = rows[0].ownerCandidates ?? [];
+  expect(chosen).toHaveLength(10);
+  expect(people).toEqual(expect.arrayContaining([...chosen]));
+  rows = [];
+  await send(payload);
+  expect(rows[0].ownerCandidates).toEqual(chosen);
+  on.members = failing;
+  await send(post({ text: QUESTION }));
+  expect(outsiders).toContain(rows[1].owner?.userId);
+  const everyone = outsiders.map((person) => `<@${person}>`).join(' ');
+  await send(post({ text: everyone }));
+  expect(rows[2].ownerCandidates).toEqual(outsiders.slice(0, 10));
+});
 
-  const handledLines = (): { level: string; meta: unknown }[] =>
-    logs.filter(
-      (line) =>
-        line.message === 'Slack event handled' ||
-        line.message === 'Slack event rejected',
-    );
-  const lastHandled = (): { level: string; meta: unknown } => {
-    const lines = handledLines();
-    return lines[lines.length - 1];
+it("routes an untagged reply to the sender's live conversation, then to the agent that posted in the last 24 hours", () => {
+  const at = (minutes: number): Date => new Date(minutes * 60_000);
+  const route = (read: object, ambientAllowed = true): string =>
+    slackThreadReplyRouteOf(
+      {
+        own: { open: null, anchor: null },
+        ambientOwner: { userId: AARON, teamId: null },
+        ambientAnchor: at(0),
+        threadStopped: false,
+        ...read,
+      },
+      { eventTime: at(24 * 60), ambientAllowed },
+    ).kind;
+  const own = { open: true, anchor: at(0) };
+  expect(route({ own, threadStopped: true })).toBe('follow_up');
+  expect(route({ own: { ...own, anchor: at(-1) } })).toBe('ambient');
+  expect(route({ own: { ...own, open: false } })).toBe('ambient');
+  expect(route({ ambientAnchor: at(-0.1) })).toBe('none');
+  expect(route({ threadStopped: true })).toBe('none');
+  expect(route({ ambientOwner: null })).toBe('none');
+  expect(route({}, false)).toBe('none');
+});
+
+it('stops a conversation on a ✋ on a reply of the bot, or one Slack names no author for', async () => {
+  for (const reaction of ['raised_hand', 'hand', 'raised_hand::skin-tone-3'])
+    await send(hand({ reaction }));
+  await send(hand({ item_user: undefined }));
+  expect(calls).toEqual(
+    Array(4).fill([
+      'stop',
+      {
+        ...channel,
+        replyTs: REPLY_TS,
+        reactorUserId: SENDER,
+        eventTime: clock,
+        now: clock,
+      },
+    ]),
+  );
+  expect(rows).toEqual([]);
+});
+
+it('does nothing for a workspace that is switched off, unknown or disconnected', async () => {
+  const everyKind = async (): Promise<void> => {
+    for (const payload of [
+      mention(),
+      reply(),
+      reply({ text: `<@${AARON}>` }),
+      post({ text: QUESTION }),
+      dm(),
+      hand(),
+    ])
+      expect(await send(payload)).toBe(200);
   };
-  const lastOutcome = (): unknown => outcomes().at(-1);
+  on.flag = (team) => Promise.resolve(team !== TEAM);
+  await everyKind();
+  on.flag = failing;
+  await everyKind();
+  jest.useFakeTimers();
+  on.flag = () => new Promise(() => undefined);
+  const unanswered = send(mention());
+  await jest.advanceTimersByTimeAsync(500);
+  expect(await unanswered).toBe(200);
+  on = outside();
+  installs.set(`${TEAM}/${APP}`, { ...install([]), disabledAt: clock });
+  await everyKind();
+  installs.clear();
+  await everyKind();
+  expect(rows).toEqual([]);
+  expect(calls).toEqual([]);
+});
+
+it('asks Slack to retry when something it needs is down', async () => {
+  const tagged = post({ text: `<@${AARON}>` });
+  const topic = post({ text: QUESTION });
+  const cases: [keyof ReturnType<typeof outside>, Fields[]][] = [
+    ['installRead', [mention()]],
+    ['insert', [mention(), reply(), tagged, topic, dm()]],
+    ['route', [reply()]],
+    ['stop', [hand()]],
+    ['linked', [tagged]],
+    ['open', [tagged, topic]],
+    ['member', [member('member_left_channel')]],
+  ];
+  for (const [part, payloads] of cases) {
+    on = {
+      ...outside(),
+      interests: () => Promise.resolve([worksOnIt(AARON)]),
+      [part]: failing,
+    };
+    for (const payload of payloads)
+      expect([part, await send(payload)]).toEqual([part, 500]);
+  }
+  expect(rows).toEqual([]);
+  expect(jobs).toEqual([]);
+});
+
+it('keeps the channel member list current, even while switched off', async () => {
+  on.flag = () => Promise.resolve(false);
+  const event_time = seconds() - 30;
+  await send(member('member_joined_channel'));
+  await send(member('member_left_channel', {}, { event_time }));
+  await send(member('member_left_channel', { user: 7 }));
+  await send(member('member_left_channel', {}, { event_time: 'yesterday' }));
+  await send(member('member_joined_channel', { user: BOT }));
+  expect(calls).toEqual([
+    ['joined', channel, AARON, clock],
+    ['left', channel, AARON, new Date(event_time * 1000)],
+    ['invalidated', channel],
+  ]);
+});
+
+it('disconnects a workspace that uninstalls the app or revokes the bot token', async () => {
+  on.flag = () => Promise.resolve(false);
+  const reason = (team: string): unknown =>
+    installs.get(`${team}/${APP}`)?.reason;
+  const revoked = (tokens: Fields): Fields =>
+    envelope({ type: 'tokens_revoked', tokens });
+  await send(revoked({ oauth: [SENDER] }));
+  await send(revoked({ bot: ['U0OTHERBOT'] }));
+  expect(reason(TEAM)).toBeUndefined();
+  await send(revoked({ bot: [BOT] }));
+  expect(reason(TEAM)).toBe('tokens_revoked');
+  await send(envelope({ type: 'app_uninstalled' }, { team_id: TEAM_B }));
+  expect(reason(TEAM_B)).toBe('app_uninstalled');
+  const unknown = { team_id: 'T0UNKNOWN1' };
+  expect(await send(envelope({ type: 'app_uninstalled' }, unknown))).toBe(200);
+});
+
+it('delivers a message whose publish failed, stalled or went unrecorded on a later sweep, once', async () => {
+  on.publish = (job) =>
+    Promise.resolve({ status: 'failed', eventId: job.eventId });
+  const payload = mention();
+  expect(await send(payload)).toBe(200);
+  on = outside();
+  await send(payload);
+  expect(jobs).toEqual([]);
+  advance(10_000);
+  expect((await sweep()).republished).toBe(0);
+  advance(21_000);
+  expect((await sweep(false)).republished).toBe(0);
+  const both = await Promise.all([sweep(), sweep()]);
+  expect(both[0].republished + both[1].republished).toBe(1);
+  advance(HOUR / 2);
+  await sweep();
+  expect(jobs).toHaveLength(1);
+
+  on.stamp = failing;
+  expect(await send(mention())).toBe(200);
+  on = outside();
+  jest.useFakeTimers();
+  let late = (): void => undefined;
+  on.publish = (job) =>
+    new Promise((resolve) => {
+      late = () =>
+        resolve({ status: 'published', eventId: job.eventId, messageId: 'l' });
+    });
+  const stalled = send(mention());
+  await jest.advanceTimersByTimeAsync(1_500);
+  expect(await stalled).toBe(200);
+  expect(lastOutcome()).toBe('publish_deferred');
+  late();
+  await jest.advanceTimersByTimeAsync(0);
+  on = outside();
+  advance(31_000);
+  expect((await sweep()).republished).toBe(1);
+  expect(rows).toHaveLength(3);
+  expect(jobs.at(-1)?.eventId).toBe(rows[1].eventId);
+});
+
+it('gives up on a message after an hour, forgets its text after a day and the rest after a week', async () => {
+  on.publish = failing;
+  await send(mention());
+  on = outside();
+  advance(HOUR + 1);
+  expect(await sweep()).toMatchObject({ abandoned: 1, republished: 0 });
+  expect(rows[0].textEnc).not.toBeNull();
+  advance(23 * HOUR);
+  expect(await sweep()).toMatchObject({ cleared: 1, deleted: 0 });
+  expect(rows[0].textEnc).toBeNull();
+  advance(6 * 24 * HOUR);
+  expect((await sweep()).deleted).toBe(1);
+  expect(jobs).toEqual([]);
+});
+
+describe('workspaces handed over to staging', () => {
+  let forwarded: Request[];
+  let staging: (request: Request) => Promise<Response>;
+  let forwarder: SlackEventForwarder;
+  const answer = (status: number) => () =>
+    Promise.resolve(
+      new Response('staging-sentinel body', {
+        status,
+        headers: { 'set-cookie': 'a=b' },
+      }),
+    );
+  const theirs = (fields?: Fields, outer?: Fields): Fields =>
+    mention(fields, { team_id: TEAM_FWD, ...outer });
+  const handOver = (
+    payload: unknown = theirs(),
+    headers: Headers = {},
+  ): Promise<Response> => receive(payload, headers, { forwarder });
+  const connect = (timeoutMs?: number): SlackEventForwarder =>
+    createSlackEventForwarder({
+      now: () => clock,
+      timeoutMs,
+      fetch: (input, init) => {
+        expect(init).toMatchObject({ redirect: 'error', cache: 'no-store' });
+        const sent = new Request(input, init);
+        forwarded.push(sent.clone());
+        return staging(sent);
+      },
+    });
 
   beforeEach(() => {
-    forwardCalls = [];
-    installs.rows.set(`${TEAM_FWD}/${APP}`, installRow());
+    forwarded = [];
+    staging = answer(200);
+    forwarder = connect();
   });
 
-  describe('bytes and signature', () => {
-    it('forwards the exact signed bytes, including non-ASCII text', async () => {
-      const body = JSON.stringify(fwdMention({ text: 'héllo ✋ 日本 🚀' }));
-      const request = slackRequest(null, { body });
-      const signature = request.headers.get('x-slack-signature');
-      const response = await sendListed(request);
-      expect(response.status).toBe(200);
-      expect(forwardCalls).toHaveLength(1);
-      expect(bytesOf(forwardCalls[0])).toEqual(Buffer.from(body, 'utf8'));
-      expect(forwardCalls[0].headers.get('x-slack-signature')).toBe(signature);
-      expect(lastOutcome()).toBe('forwarded');
-    });
-  });
-
-  it('nothing unverified is forwarded', async () => {
-    const bad = await sendListed(
-      slackRequest(fwdMention(), { signature: `v0=${'a'.repeat(64)}` }),
-    );
-    const stale = await sendListed(
-      slackRequest(fwdMention(), { timestamp: nowSeconds() - 301 }),
-    );
-    const oversized = await sendListed(
-      slackRequest(fwdMention({ text: 'x'.repeat(300 * 1024) })),
-    );
-    expect([bad.status, stale.status, oversized.status]).toEqual([
-      401, 401, 413,
+  it('passes the exact signed bytes on, so staging can verify and record them, and keeps nothing here', async () => {
+    const flag = jest.fn(on.flag);
+    const installRead = jest.fn(done);
+    Object.assign(on, { flag, installRead });
+    const body = new Uint8Array([
+      0xef,
+      0xbb,
+      0xbf,
+      ...Buffer.from(JSON.stringify(theirs({ text: 'héllo ✋ 日本 🚀' }))),
     ]);
-    expect(forwardCalls).toHaveLength(0);
-  });
-
-  describe('config parsing', () => {
-    const envWith = (
-      teamIds: string | undefined,
-      url: string | undefined,
-    ): Record<string, string | undefined> => ({
-      SLACK_EVENTS_FORWARD_TEAM_IDS: teamIds,
-      SLACK_EVENTS_FORWARD_URL: url,
+    const incoming = {
+      cookie: 'session=sentinel',
+      authorization: 'Bearer sentinel',
+      'x-forwarded-for': '203.0.113.9',
+      'x-slack-retry-num': '2',
+      'x-slack-retry-reason': 'http_timeout',
+    };
+    expect((await handOver(body, incoming)).status).toBe(200);
+    expect(forwarded[0].url).toBe(STAGING);
+    expect(forwarded[0].method).toBe('POST');
+    expect(Object.fromEntries(forwarded[0].headers)).toEqual({
+      'content-type': 'application/json',
+      'x-canopy-slack-forwarded': '1',
+      'x-slack-request-timestamp': String(seconds()),
+      'x-slack-retry-num': '2',
+      'x-slack-retry-reason': 'http_timeout',
+      'x-slack-signature': sign(body),
     });
-
-    it.each([
-      ['http', 'http://a.example.test/agent/v1/slack/events'],
-      ['query', 'https://b.example.test/agent/v1/slack/events?x=1'],
-      ['empty query', 'https://b2.example.test/agent/v1/slack/events?'],
-      ['user info', 'https://u:p@c.example.test/agent/v1/slack/events'],
-      ['wrong path', 'https://d.example.test/agent/v1/slack/other'],
-      ['fragment', 'https://e.example.test/agent/v1/slack/events#x'],
-      ['trailing slash', 'https://f.example.test/agent/v1/slack/events/'],
-      ['not a URL', 'not a url g'],
-    ])('rejects a forward URL with %s', (_label, url) => {
-      expect(readSlackEventsForwardConfig(envWith(TEAM_FWD, url))).toBeNull();
-    });
-  });
-
-  describe('routing', () => {
-    it('other teams are handled as before and never forwarded', async () => {
-      const response = await sendListed(slackRequest(mention()));
-      expect(response.status).toBe(200);
-      expect(events.rows).toHaveLength(1);
-      expect(jobs).toHaveLength(1);
-      expect(forwardCalls).toHaveLength(0);
-    });
-
-    it.each([
-      ['missing', undefined],
-      ['non-string', 42],
-      ['malformed', 'not-a-team'],
-    ])('a %s team_id is not forwarded', async (_label, teamId) => {
-      const payload = mention();
-      if (teamId === undefined) delete payload.team_id;
-      else payload.team_id = teamId;
-      const response = await sendListed(slackRequest(payload), {
-        forwardedTeamIds: () => new Set([TEAM_FWD, 'not-a-team']),
-      });
-      expect(response.status).toBe(200);
-      expect(forwardCalls).toHaveLength(0);
-      expect(lastOutcome()).toBe('ignored:malformed');
-    });
-
-    it('a forwarded event stores, reads and publishes nothing, with the flag off and an install present', async () => {
-      flagImpl = () => Promise.resolve(false);
-      for (const payload of [
-        fwdMention(),
-        envelope({ type: 'app_uninstalled' }, { team_id: TEAM_FWD }),
-        envelope(
-          { type: 'tokens_revoked', tokens: { bot: [BOT_USER] } },
-          { team_id: TEAM_FWD },
-        ),
-      ]) {
-        const response = await sendListed(slackRequest(payload));
-        expect(response.status).toBe(200);
-      }
-      expect(forwardCalls).toHaveLength(3);
-      expect(installReads).toBe(0);
-      expect(flagReads).toBe(0);
-      expect(events.rows).toHaveLength(0);
-      expect(jobs).toHaveLength(0);
-      expect(installs.rows.get(`${TEAM_FWD}/${APP}`)?.disabledAt).toBeNull();
-    });
-
-    it.each(['1'])(
-      'the loop guard fires for marker value %p and forwards nothing',
-      async (value) => {
-        const response = await sendListed(
-          slackRequest(fwdMention(), {
-            headers: { 'x-canopy-slack-forwarded': value },
-          }),
-        );
-        expect(response.status).toBe(200);
-        expect(lastOutcome()).toBe('ignored:forward_loop');
-        expect(lastHandled().level).toBe('warn');
-        expect(forwardCalls).toHaveLength(0);
-        expect(events.rows).toHaveLength(0);
-        expect(installReads).toBe(0);
-      },
+    expect(Buffer.from(await forwarded[0].arrayBuffer())).toEqual(
+      Buffer.from(body),
     );
+    await handOver(theirs(), {
+      'x-slack-retry-num': '123',
+      'x-slack-retry-reason': 'Bad Reason!',
+    });
+    expect([...forwarded[1].headers.keys()].join()).not.toContain('retry');
+    await handOver(
+      envelope({ type: 'app_uninstalled' }, { team_id: TEAM_FWD }),
+    );
+    await handOver({ type: 'app_rate_limited', team_id: TEAM_FWD });
+    expect(forwarded).toHaveLength(4);
+    expect(installs.get(`${TEAM_FWD}/${APP}`)?.disabledAt).toBeNull();
+    expect(rows).toEqual([]);
+    expect(jobs).toEqual([]);
+    expect(flag).not.toHaveBeenCalled();
+    expect(installRead).not.toHaveBeenCalled();
+
+    on = outside();
+    staging = (sent) => {
+      delete process.env.SLACK_EVENTS_FORWARD_TEAM_IDS;
+      return receiveSlackEvent(sent, deps());
+    };
+    await handOver();
+    expect(rows).toMatchObject([{ teamId: TEAM_FWD }]);
   });
 
-  describe('request shape', () => {
-    it('sends only the allowed headers, as a POST with no redirects or caching', async () => {
-      await sendListed(
-        slackRequest(fwdMention(), {
-          headers: {
-            cookie: 'session=sentinel',
-            authorization: 'Bearer sentinel',
-            'x-forwarded-for': '203.0.113.9',
-            'user-agent': 'Slackbot 1.0',
-          },
-        }),
-      );
-      const call = forwardCalls[0];
-      expect(call.url).toBe(FORWARD_URL);
-      expect(call.init.method).toBe('POST');
-      expect(call.init.redirect).toBe('error');
-      expect(call.init.cache).toBe('no-store');
-      expect(call.init.signal).toBeInstanceOf(AbortSignal);
-      expect([...call.headers.keys()].sort()).toEqual([
-        'content-type',
-        'x-canopy-slack-forwarded',
-        'x-slack-request-timestamp',
-        'x-slack-signature',
-      ]);
-      expect(call.headers.get('x-canopy-slack-forwarded')).toBe('1');
-      expect(call.headers.get('content-type')).toBe('application/json');
+  it('handles other workspaces and the URL check here, and never forwards in a loop', async () => {
+    expect((await handOver(mention())).status).toBe(200);
+    expect(rows).toHaveLength(1);
+    const check = await handOver({
+      type: 'url_verification',
+      challenge: CHALLENGE,
+      team_id: TEAM_FWD,
     });
+    expect(await check.json()).toEqual({ challenge: CHALLENGE });
+    for (const team_id of [undefined, 42, 'not-a-team'])
+      expect((await handOver(theirs({}, { team_id }))).status).toBe(200);
+    for (const marker of ['1', ''])
+      expect(
+        (await handOver(theirs(), { 'x-canopy-slack-forwarded': marker }))
+          .status,
+      ).toBe(200);
+    process.env.SLACK_EVENTS_FORWARD_URL = 'http://staging-sentinel.test/';
+    expect((await handOver()).status).toBe(200);
+    expect(forwarded).toEqual([]);
+    expect(rows).toHaveLength(1);
+  });
+
+  it.each<[string, () => Promise<Response>, number, number | undefined]>([
+    ['accepts', answer(202), 200, 202],
+    ['refuses', answer(401), 401, 401],
+    ['fails', answer(500), 500, 500],
+    ['redirects', answer(302), 503, 302],
+    [
+      'cannot be reached',
+      () => Promise.reject(new TypeError('failed')),
+      503,
+      undefined,
+    ],
+  ])(
+    'tells Slack so when staging %s, and nothing of what staging said',
+    async (_what, reaction, status, logged) => {
+      staging = reaction;
+      const response = await handOver();
+      expect(response.status).toBe(status);
+      expect(lastOutcome()).toBe(
+        status === 200
+          ? 'forwarded'
+          : `forward_failed:${status === 503 ? 'unreachable' : status}`,
+      );
+      expect(lastLogged('forwardStatus')).toBe(logged);
+      expect(await response.text()).toBe('');
+      expect(response.headers.has('set-cookie')).toBe(false);
+    },
+  );
+
+  it('stops waiting for a staging that hangs', async () => {
+    forwarder = connect(20);
+    staging = (sent) =>
+      new Promise((_resolve, reject) => {
+        sent.signal.addEventListener('abort', () => reject(sent.signal.reason));
+      });
+    expect((await handOver()).status).toBe(503);
+    expect(lastOutcome()).toBe('forward_failed:timeout');
+  });
+
+  it('stops asking Slack to retry once staging has failed for 10 minutes, until it recovers', async () => {
+    const minute = 60_000;
+    const after = async (ms: number, status: number): Promise<number> => {
+      advance(ms);
+      staging = answer(status);
+      return (await handOver()).status;
+    };
+    expect(await after(0, 503)).toBe(503);
+    expect(await after(minute, 200)).toBe(200);
+    expect(await after(10 * minute, 401)).toBe(401);
+    expect(await after(10 * minute - 1, 503)).toBe(503);
+    expect(await after(1, 503)).toBe(200);
+    expect(lastOutcome()).toBe('forward_dropped');
+    expect(logs).toContainEqual([
+      'Slack event forward breaker opened',
+      { failingForMs: 10 * minute },
+    ]);
+    expect(await after(minute, 503)).toBe(200);
+    expect(forwarded).toHaveLength(6);
+    expect(await after(0, 200)).toBe(200);
+    expect(await after(0, 503)).toBe(503);
+  });
+
+  it('forwards only to an exact https events URL, for valid workspace ids', () => {
+    const config = (url: string | undefined, teams = TEAM_FWD) =>
+      readSlackEventsForwardConfig({
+        SLACK_EVENTS_FORWARD_TEAM_IDS: teams,
+        SLACK_EVENTS_FORWARD_URL: url,
+      });
+    const events = 'https://a.example.test/agent/v1/slack/events';
+    for (const url of [
+      undefined,
+      '',
+      'not a url',
+      events.replace('https', 'http'),
+      `${events}?`,
+      `${events}?x=1`,
+      `${events}#x`,
+      `${events}/`,
+      'https://a.example.test/agent/v1/slack/other',
+      events.replace('a.', 'u:p@a.'),
+      events.replace('a.', 'u@a.'),
+    ])
+      expect([url, config(url)]).toEqual([url, null]);
+    for (const path of ['/api/v1/slack/events', '/agent/v1/slack/events'])
+      expect(
+        config(
+          ` https://H.example.test:443${path} `,
+          ` ${TEAM_FWD} ,, ${TEAM_B},U0TESTUSR1,t0lower01`,
+        ),
+      ).toEqual({
+        url: `https://h.example.test${path}`,
+        teamIds: new Set([TEAM_FWD, TEAM_B]),
+      });
+    expect(config(STAGING, 'U0ONLYUSR1, ,')).toBeNull();
   });
 });

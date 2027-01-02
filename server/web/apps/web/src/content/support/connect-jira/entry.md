@@ -2,7 +2,7 @@
 title: 'Connect Jira'
 description: 'Create an Atlassian API token without scopes, paste it in Settings with your site and email, then start work from Jira issues in the desktop app.'
 date: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-30
 author: drew-steadman
 category: projects-and-repos
 keywords:
@@ -61,7 +61,20 @@ If you use both Jira and Linear, you can choose one for each project under **Iss
 
 ## Let agents update Jira
 
-The API token lets the app read your issues. Agents use a separate connection, Atlassian's MCP server, to read and update them. In **Settings**, select **Jira** and look under **Agent access** to see whether it's connected. If it isn't, use the button in that row to set it up. See [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
+The API token lets the app read your issues. Agents use a separate connection, Atlassian's MCP server, to read and update them. It has its own login.
+
+1. In **Settings**, select **Jira** and find **Agent access**.
+2. Select **Set up**. The app adds Atlassian's MCP server, and your browser opens Atlassian's login page.
+3. Log in and approve access. The app takes you back to the Jira settings, where the row reads **Connected**.
+4. Select **Start chat** to open a chat with the prompt "List my Jira tickets".
+
+If you cancel the login or it fails, the app also takes you back to the Jira settings. The row says what happened. Select its button to try again.
+
+If the row says the setup couldn't load, check your internet connection and select **Try again**.
+
+If the row reads **Connected for Codex only**, for example, you connected through a plugin that your other agents can't use. Select **Connect** to add the connection that works with all of them. The one you have stays as it is.
+
+For other servers, see [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
 
 ## Reconnect when a token expires
 

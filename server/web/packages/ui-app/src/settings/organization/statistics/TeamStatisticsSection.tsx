@@ -14,8 +14,6 @@ import {
 import {
   DelayedLoadingPlaceholder,
   ErrorBanner,
-  Fact,
-  FactList,
   SegmentedControl,
   type SegmentedControlOption,
   Heading,
@@ -550,15 +548,6 @@ function TabContent({
                     </p>
                   ) : null}
                 </>
-              </StatisticsPanel>
-            ) : null}
-            {usage.autoRoutingSavings ? (
-              <StatisticsPanel
-                title="Model routing"
-                subtitle="Saved by picking a model for each message, apart from subscription savings."
-                testId="auto-routing-panel"
-              >
-                <AutoRoutingSavingsPanel savings={usage.autoRoutingSavings} />
               </StatisticsPanel>
             ) : null}
           </section>
@@ -1246,78 +1235,3 @@ const COLUMNS_OPTIONS: readonly SegmentedControlOption<
     dataTestId: 'people-columns-detailed',
   },
 ];
-
-function AutoRoutingSavingsPanel({
-  savings,
-}: {
-  readonly savings: NonNullable<TeamUsageResponse['autoRoutingSavings']>;
-}): JSX.Element {
-  const rows: readonly {
-    readonly key: string;
-    readonly label: string;
-    readonly value: string;
-  }[] = [
-    {
-      key: 'benchmark',
-      label: 'Your usual model (est.)',
-      value:
-        savings.benchmarkEstimatedExecutionCostUsd === null
-          ? '—'
-          : formatUsd(savings.benchmarkEstimatedExecutionCostUsd),
-    },
-    {
-      key: 'selected',
-      label: 'With model routing (est.)',
-      value:
-        savings.actualWithAutoCostUsd === null
-          ? '—'
-          : formatUsd(savings.actualWithAutoCostUsd),
-    },
-    {
-      key: 'routing',
-      label: 'Cost of picking',
-      value:
-        savings.routingCostUsd === null
-          ? '—'
-          : formatUsd(savings.routingCostUsd),
-    },
-    {
-      key: 'net',
-      label: 'Model routing savings (est.)',
-      value:
-        savings.netEstimatedSavingsUsd === null
-          ? '—'
-          : formatUsd(savings.netEstimatedSavingsUsd),
-    },
-  ];
-  return (
-    <div className="flex flex-col gap-3" data-testid="auto-routing-savings">
-      <FactList
-        layout="stacked"
-        columns={4}
-        valueSize="large"
-        labelTone="secondary"
-        columnGap="3"
-        rowGap="3"
-      >
-        {rows.map((row) => (
-          <Fact
-            key={row.key}
-            label={row.label}
-            testId={`auto-routing-savings-${row.key}`}
-          >
-            {row.value}
-          </Fact>
-        ))}
-      </FactList>
-      <p
-        className="text-xs fg-secondary"
-        data-testid="auto-routing-savings-basis"
-      >
-        Based on {formatCount(savings.comparableTurnCount)} of{' '}
-        {formatCount(savings.autoTurnCount)} routed turn
-        {savings.autoTurnCount === 1 ? '' : 's'}.
-      </p>
-    </div>
-  );
-}

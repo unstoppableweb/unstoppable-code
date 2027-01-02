@@ -29,6 +29,7 @@ export interface SettingsMultiSelectProps<Value extends string = string> {
   readonly summary?: (on: number, total: number) => string;
   readonly disabled?: boolean;
   readonly appearance?: 'field' | 'quiet' | 'form';
+  readonly fill?: boolean;
   readonly id?: string;
   readonly maskLabels?: boolean;
   readonly summarizeByLabel?: boolean;
@@ -49,6 +50,7 @@ export function SettingsMultiSelect<Value extends string>({
   summary = settingsMultiSelectSummary,
   disabled = false,
   appearance = 'field',
+  fill = false,
   id,
   maskLabels = false,
   summarizeByLabel = false,
@@ -114,7 +116,7 @@ export function SettingsMultiSelect<Value extends string>({
           {...trigger}
           size={quiet ? 'compact' : 'field'}
           variant={quiet ? 'ghost' : 'secondary'}
-          className="max-w-64"
+          className={fill ? 'w-full justify-between' : 'max-w-64'}
         >
           {label}
           <ChevronDownIcon

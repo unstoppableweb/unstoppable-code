@@ -45,6 +45,7 @@ import {
   type DesignerFocusRequest,
   type DesignerOutlineRow,
 } from './designer-outline';
+import { useBotsOn } from '../use-bots-on';
 
 export const OUTLINE_ROW_BATCH = 150;
 
@@ -298,9 +299,10 @@ export function WorkflowDesignerOutline(
     onCollapsedChange,
     dataTestId = 'workflow-designer-outline',
   } = props;
+  const botsOn = useBotsOn();
   const rows = useMemo(
-    () => designerOutlineRows(stack, { trigger, cardLines }),
-    [stack, trigger, cardLines],
+    () => designerOutlineRows(stack, { trigger, cardLines, botsOn }),
+    [stack, trigger, cardLines, botsOn],
   );
   const actions = useMemo(() => actionCards(stack.nodes), [stack.nodes]);
   const [ownCollapsed, setOwnCollapsed] = useState<ReadonlySet<string>>(

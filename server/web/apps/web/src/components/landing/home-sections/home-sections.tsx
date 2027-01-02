@@ -80,10 +80,6 @@ const CELLS: readonly {
     body: 'Run commands beside the agent, or switch a Claude chat to terminal mode and keep your settings and hooks.',
   },
   {
-    title: 'Code Graph',
-    body: 'A local index of each worktree that Claude and Codex can query. Building it makes no model calls.',
-  },
-  {
     title: 'Code review',
     body: 'Built-in review workflows run Claude, Codex or both, and can comment on the pull request.',
   },
@@ -92,16 +88,14 @@ const CELLS: readonly {
     body: 'Bring your projects, chats and memory over from Claude Code and Codex.',
   },
   {
-    title: 'Connectors',
-    body: 'Add an MCP server once and every agent you set up can use it. GitHub, Linear and Jira are built in.',
-  },
-  {
     title: 'Memory',
     body: 'Personal and project memories carry from chat to chat, and agents can search your earlier chats.',
   },
+  {
+    title: 'Connectors',
+    body: 'Add an MCP server once and every agent you set up can use it. GitHub, Linear and Jira are built in.',
+  },
 ];
-
-const CARDS: readonly number[] = [0, 1, 2, 3, 6, 5];
 
 export function HomeInTheApp(): JSX.Element {
   return (
@@ -115,19 +109,15 @@ export function HomeInTheApp(): JSX.Element {
       <LandingGrid className={styles.afterHead}>
         <LandingCell col={[1, 13]}>
           <ul className={`${styles.cells} ${styles.cards}`}>
-            {CARDS.map((index, card) => {
-              const cell = CELLS[index];
-              if (!cell) return null;
-              return (
-                <li key={cell.title}>
-                  <span className={styles.art}>
-                    <CellField card={card} />
-                  </span>
-                  <h3 className={styles.itemTitle}>{cell.title}</h3>
-                  <p className={styles.itemBody}>{cell.body}</p>
-                </li>
-              );
-            })}
+            {CELLS.map((cell, card) => (
+              <li key={cell.title}>
+                <span className={styles.art}>
+                  <CellField card={card} />
+                </span>
+                <h3 className={styles.itemTitle}>{cell.title}</h3>
+                <p className={styles.itemBody}>{cell.body}</p>
+              </li>
+            ))}
           </ul>
         </LandingCell>
       </LandingGrid>

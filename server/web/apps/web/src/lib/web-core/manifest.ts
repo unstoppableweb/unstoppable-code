@@ -51,6 +51,7 @@ import {
   VOICE_SPEECH_GRANT,
   VOICE_TURN_GRANT,
   SLACK_INTEREST_PROFILE_GRANT,
+  SLACK_MESSAGE_SEND_GRANT,
   WORKER_GIT_COMMIT_SCHEMA_REVISION,
   WORKER_GIT_DIFF_SCHEMA_REVISION,
 } from '@canopy/protocol/canopy-core';
@@ -99,6 +100,7 @@ import { WEB_CORE_SHARED_ARTIFACT_OPERATIONS } from '@/lib/web-core/shared-artif
 import { WEB_CORE_VOICE_TURN_OPERATIONS } from '@/lib/web-core/voice-turn-credentials';
 import { WEB_CORE_VOICE_SPEECH_OPERATIONS } from '@/lib/web-core/voice-speech';
 import { WEB_CORE_SLACK_INTEREST_PROFILE_OPERATIONS } from '@/lib/web-core/slack-interest-profile';
+import { WEB_CORE_SLACK_MESSAGE_SEND_OPERATIONS } from '@/lib/web-core/slack-message-send';
 import { WEB_CORE_FEEDBACK_OPERATIONS } from '@/lib/web-core/feedback';
 import { WEB_CORE_OPERATION_OPERATIONS } from '@/lib/web-core/operation-get';
 import { WEB_CORE_PULL_REQUEST_OPERATIONS } from '@/lib/web-core/pull-requests';
@@ -218,6 +220,7 @@ export const WEB_CORE_HANDLERS: Readonly<
   ...WEB_CORE_VOICE_TURN_OPERATIONS,
   ...WEB_CORE_VOICE_SPEECH_OPERATIONS,
   ...WEB_CORE_SLACK_INTEREST_PROFILE_OPERATIONS,
+  ...WEB_CORE_SLACK_MESSAGE_SEND_OPERATIONS,
   ...WEB_CORE_FEEDBACK_OPERATIONS,
 };
 
@@ -278,7 +281,7 @@ export function webCoreGrants(
             ? [FEEDBACK_GRANTS.read, FEEDBACK_GRANTS.write]
             : []),
           ...(auth?.kind === 'desktop-key'
-            ? [SLACK_INTEREST_PROFILE_GRANT]
+            ? [SLACK_INTEREST_PROFILE_GRANT, SLACK_MESSAGE_SEND_GRANT]
             : []),
           ...(auth?.kind === 'agent-chat'
             ? ['core.memory.read', 'core.memory.write']

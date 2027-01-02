@@ -14,6 +14,10 @@ import {
   formatTurnFilesHeading,
 } from '@canopy/ui-shared/components';
 import { FileTypeIcon } from '@canopy/ui-shared/icons';
+import {
+  fileLinkFailureOf,
+  isDeadFileLink,
+} from '../file-link-status/file-link-status';
 import { useTranscriptFileLinkInteraction } from './TranscriptFileLinks';
 import {
   InlineReplyFilePreview,
@@ -69,8 +73,12 @@ function TranscriptFileControl({
             (opened) => {
               setStatus(opened ? undefined : 'This file is unavailable.');
             },
-            () => {
-              setStatus('Unable to open this file. Try again.');
+            (error: unknown) => {
+              setStatus(
+                isDeadFileLink(fileLinkFailureOf(error))
+                  ? 'This file is unavailable.'
+                  : 'Unable to open this file. Try again.',
+              );
             },
           )
           .finally(() => {

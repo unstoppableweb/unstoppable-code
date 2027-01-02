@@ -3,7 +3,7 @@ import {
   type CloudProjectMatchRequest,
   type CloudProjectMatchResponse,
   type RepoFingerprint,
-} from '@canopy/protocol/memory-sync';
+} from '@canopy/protocol/project-identity';
 import type { Prisma } from '../../../../generated/client';
 import { resolveTrackedWorkspaceAccess } from '../tracked-workspace-authorizer';
 import { heldByAnotherCheckout, resolveRedirect } from './duplicates';

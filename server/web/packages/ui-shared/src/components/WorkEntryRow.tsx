@@ -127,6 +127,24 @@ export interface WorkEntryRowMenuRenderProps extends WorkEntryRowMenuContext {
   openedFromKeyboard: boolean;
 }
 
+export interface WorkEntryRowStatusDot {
+  readonly tone: 'attention' | 'unread';
+  readonly label: string;
+  readonly testIdSuffix: string;
+}
+
+export const WORK_ENTRY_QUESTION_DOT: WorkEntryRowStatusDot = {
+  tone: 'attention',
+  label: 'Waiting for you',
+  testIdSuffix: '-question',
+};
+
+export const WORK_ENTRY_UNREAD_DOT: WorkEntryRowStatusDot = {
+  tone: 'unread',
+  label: 'Unread messages',
+  testIdSuffix: '-unread',
+};
+
 export interface WorkEntryRowProps {
   title: string;
   testId: string;
@@ -143,6 +161,7 @@ export interface WorkEntryRowProps {
   hasPendingQuestion?: boolean;
   attentionStatus?: 'failed' | 'approval' | 'plan';
   hasUnread?: boolean;
+  statusDot?: WorkEntryRowStatusDot;
   sharedWithTeammates?: boolean;
   pinnedToTop?: boolean;
   creatorSlot?: ReactNode;
@@ -216,6 +235,7 @@ function WorkEntryRowImpl({
   hasPendingQuestion = false,
   attentionStatus,
   hasUnread = false,
+  statusDot,
   sharedWithTeammates = false,
   pinnedToTop = false,
   creatorSlot,
@@ -262,6 +282,7 @@ function WorkEntryRowImpl({
     done: isDone,
     hasPendingQuestion,
     hasUnread,
+    statusDot,
   });
   const showWorking = !isDone && working && !hasPendingQuestion;
   const showHeld = !isDone && held && !hasPendingQuestion && !working;
@@ -291,6 +312,7 @@ function WorkEntryRowImpl({
       attentionDot !== null);
 
   const hasMenu = renderMenu !== undefined || renderMenuItems !== undefined;
+  const hoverDelete = autoDelete && hasMenu ? undefined : onDelete;
   const archiveYieldsToBadge =
     autoDelete !== undefined && archiveAction === undefined;
   const compactActions =
@@ -303,7 +325,7 @@ function WorkEntryRowImpl({
     !archiveYieldsToBadge || (menuButtonOnHover && hasMenu);
   const actionCount = compactActions
     ? (onOpenSettings !== undefined ? 1 : 0) + 1 + (archiveSlotDrawn ? 1 : 0)
-    : (onDelete ? 1 : 0) + (hasMenu ? 1 : 0);
+    : (hoverDelete ? 1 : 0) + (hasMenu ? 1 : 0);
   const coarseActionCount = compactActions ? (hasMenu ? 1 : 0) : actionCount;
   const trailingStatusYields =
     hasTrailingStatus &&
@@ -567,13 +589,9 @@ function WorkEntryRowImpl({
           {attentionDot && (
             <Dot
               size="small"
-              tone={attentionDot === 'question' ? 'attention' : 'unread'}
-              label={
-                attentionDot === 'question'
-                  ? 'Waiting for you'
-                  : 'Unread messages'
-              }
-              data-testid={testIdFor(`-${attentionDot}`)}
+              tone={attentionDot.tone}
+              label={attentionDot.label}
+              data-testid={testIdFor(attentionDot.testIdSuffix)}
             />
           )}
         </span>
@@ -811,7 +829,7 @@ function WorkEntryRowImpl({
       {!compactActions && actionCount > 0 && (
         <WorkEntryRowActions
           besideBadge={autoDelete !== undefined}
-          onDelete={onDelete}
+          onDelete={hoverDelete}
           deleteDisabledReason={deleteDisabledReason}
           menuButtonRef={hasMenu ? menuButtonRef : undefined}
           menuOpen={menuOpen}
@@ -1015,17 +1033,19 @@ export function workEntryAttentionDot(state: {
   done: boolean;
   hasPendingQuestion?: boolean;
   hasUnread?: boolean;
-}): 'question' | 'unread' | null {
+  statusDot?: WorkEntryRowStatusDot;
+}): WorkEntryRowStatusDot | null {
   if (state.done) return null;
-  if (state.hasPendingQuestion) return 'question';
-  return state.hasUnread ? 'unread' : null;
+  if (state.statusDot) return state.statusDot;
+  if (state.hasPendingQuestion) return WORK_ENTRY_QUESTION_DOT;
+  return state.hasUnread ? WORK_ENTRY_UNREAD_DOT : null;
 }
 
 export interface WorkEntryRowTrailingStatusProps {
   working: boolean;
   held?: boolean;
   backgroundTasks?: number;
-  attentionDot: 'question' | 'unread' | null;
+  attentionDot: WorkEntryRowStatusDot | null;
   actionCount: number;
   yieldsToActions?: boolean;
   testIdFor: (suffix: string) => string;
@@ -1108,22 +1128,13 @@ export function WorkEntryRowTrailingStatus({
           )}
         </span>
       )}
-      {attentionDot === 'question' && (
+      {attentionDot && (
         <span
           {...dotProps}
-          aria-label="Waiting for you"
-          data-testid={testIdFor('-question')}
+          aria-label={attentionDot.label}
+          data-testid={testIdFor(attentionDot.testIdSuffix)}
         >
-          <Dot tone="attention" />
-        </span>
-      )}
-      {attentionDot === 'unread' && (
-        <span
-          {...dotProps}
-          aria-label="Unread messages"
-          data-testid={testIdFor('-unread')}
-        >
-          <Dot tone="unread" />
+          <Dot tone={attentionDot.tone} />
         </span>
       )}
     </span>

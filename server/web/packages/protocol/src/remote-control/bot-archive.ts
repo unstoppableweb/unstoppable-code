@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { BotIdSchema, BotRecordSchema } from '../canopy-core/core/bots/record';
 import { BotArchiveStepSchema } from '../canopy-core/core/bots/schemas';
+import { RemoteBotImageUrlSchema } from './chat-bot-identity';
 
 export const RemoteBotArchiveRequestSchema = z.strictObject({
   botId: BotIdSchema,
@@ -12,8 +13,13 @@ export type RemoteBotArchiveRequest = z.output<
 
 export const RemoteBotRecordSchema = z.object(BotRecordSchema.shape);
 
+export const RemoteListedBotSchema = RemoteBotRecordSchema.extend({
+  imageUrl: RemoteBotImageUrlSchema.optional().catch(undefined),
+});
+export type RemoteListedBot = z.output<typeof RemoteListedBotSchema>;
+
 export const RemoteBotListReplySchema = z.object({
-  bots: z.array(RemoteBotRecordSchema),
+  bots: z.array(RemoteListedBotSchema),
 });
 
 export const RemoteBotArchiveStepSchema = z.object(BotArchiveStepSchema.shape);

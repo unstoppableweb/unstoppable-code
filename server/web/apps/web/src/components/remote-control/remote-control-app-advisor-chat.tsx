@@ -5,7 +5,7 @@ import type { OrchestratorWorkEntrySummary as RemoteControlAppAdvisorWorkEntrySu
 export type { OrchestratorWorkEntrySummary as RemoteControlAppAdvisorWorkEntrySummary } from '@canopy/ui-app/orchestrator/OrchestratorNav';
 
 import { RemoteControlCommandFailure } from '@/lib/remote-control/command-completion';
-import { ORCHESTRATOR_LABEL, chatTabLabel } from '@canopy/protocol';
+import { chatTabLabel } from '@canopy/protocol';
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
@@ -1030,7 +1030,7 @@ export function RemoteControlAppAdvisorChat({
         payload,
       });
       if (result.ok === false || result.error !== undefined) {
-        throw new Error(result.error ?? `${ORCHESTRATOR_LABEL} send failed.`);
+        throw new Error(result.error ?? "Couldn't send your message.");
       }
       if (result.chatId !== undefined && result.chatId !== sendChatId) {
         if (pending !== null) {

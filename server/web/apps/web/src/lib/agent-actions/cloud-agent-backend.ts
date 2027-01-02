@@ -42,7 +42,6 @@ import { loadCloudModelCatalogForUser } from '@/lib/cloud/model-catalog';
 import { isCoreThinkingLevel } from '@/lib/cloud/thinking';
 import { loggerFor } from '@/lib/logger';
 import { resolvePolicyOwner } from '@/lib/model-policy/model-policy-service';
-import { ModelRoutingInProgressError } from '@/lib/model-routing/model-routing-service';
 import { prisma } from '@/lib/prisma';
 import { isUuid } from '@/lib/uuid';
 import {
@@ -163,7 +162,6 @@ function transientPortError(error: unknown): AgentPortError | null {
     error instanceof CloudCapabilityDeliveryBusyError ||
     error instanceof GuestModelUnavailableError ||
     error instanceof CloudConversationV2UnavailableError ||
-    error instanceof ModelRoutingInProgressError ||
     (error instanceof CloudCapabilityReconcileError && error.reason === 'retry')
   ) {
     return new AgentPortError('surface_unavailable', error.message, true);

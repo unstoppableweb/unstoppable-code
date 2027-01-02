@@ -298,6 +298,13 @@ export function curatedMcpDesktopOnly(
   return entry.availability === 'desktop' || curatedMcpProviderOnly(entry);
 }
 
+export function curatedMcpSignsInOnDevice(entry: {
+  readonly oauthHints?: { readonly clientId?: string };
+  readonly platformOAuth?: boolean;
+}): boolean {
+  return Boolean(entry.oauthHints?.clientId) && entry.platformOAuth !== true;
+}
+
 function canonicalMcpEndpoint(url: string): string | undefined {
   let parsed: URL;
   try {
@@ -348,6 +355,31 @@ export function accountMcpCatalogKeyForUrl(
     !curatedMcpDesktopOnly(only)
     ? only.key
     : undefined;
+}
+
+export function usesCatalogOAuthClient(
+  entries: readonly CuratedMcpServerEntry[],
+  server: {
+    readonly url?: string;
+    readonly oauth?: {
+      readonly clientId?: string;
+      readonly callbackPort?: number;
+    };
+  },
+): boolean {
+  const { url, oauth } = server;
+  if (!url || !oauth?.clientId || oauth.callbackPort === undefined)
+    return false;
+  const endpoint = canonicalMcpEndpoint(url);
+  return (
+    endpoint !== undefined &&
+    entries.some(
+      (entry) =>
+        canonicalMcpEndpoint(entry.url) === endpoint &&
+        entry.oauthHints?.clientId === oauth.clientId &&
+        entry.oauthHints?.callbackPort === oauth.callbackPort,
+    )
+  );
 }
 
 export function isOrganizationShareableMcpServer(serverKey: string): boolean {

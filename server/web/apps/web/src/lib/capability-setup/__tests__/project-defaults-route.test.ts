@@ -1,116 +1,109 @@
-jest.mock('server-only', () => ({}));
-jest.mock('@/lib/feature-flags/context', () => ({
-  buildBrowserUserFeatureFlagContext: async () => ({
-    kind: 'user',
-    key: 'member',
-  }),
-}));
-let mockBrandResolved = true;
-jest.mock('@/lib/brand', () => ({
-  requireBrandForRequest: async () =>
-    mockBrandResolved
-      ? { id: 'test-brand' }
-      : Response.json({ error: 'Unknown brand' }, { status: 404 }),
-}));
-jest.mock('@/lib/prisma', () => ({ prisma: {} }));
-const mockStore: { current: unknown } = { current: null };
-jest.mock('@/lib/capability-setup/prisma-store', () => ({
-  get prismaCapabilitySetupStore() {
-    return mockStore.current;
-  },
-  createPrismaCapabilitySetupStore: () => mockStore.current,
-}));
-const mockOrgRecommendedStore: { current: unknown } = { current: null };
-jest.mock('@/lib/capability-setup/organization-recommended-connectors', () => {
-  const actual = jest.requireActual<object>(
-    '@/lib/capability-setup/organization-recommended-connectors',
-  );
-  return {
-    ...actual,
-    get prismaOrganizationRecommendedConnectorsStore() {
-      return mockOrgRecommendedStore.current;
-    },
-    createPrismaOrganizationRecommendedConnectorsStore: () =>
-      mockOrgRecommendedStore.current,
-  };
-});
-const mockUser: { current: unknown } = { current: null };
-jest.mock('@/lib/session-user', () => ({
-  getCurrentSessionUser: async () =>
-    mockUser.current
-      ? { ok: true, user: mockUser.current }
-      : {
-          ok: false,
-          response: Response.json({ error: 'Unauthorized' }, { status: 401 }),
-        },
-  jsonError: (status: number, error: string) =>
-    Response.json({ error }, { status }),
-}));
-const mockKeys: Array<{
-  principal: string;
-  name: string;
-  key: string;
-  params: unknown;
-}> = [];
-jest.mock('@/lib/web-core/idempotency', () => {
-  const outcomes = new Map<string, unknown>();
-  return {
-    withTransactionalIdempotency: async (
-      session: { principalId: string },
-      operation: { name: string },
-      key: string,
-      params: unknown,
-      run: (tx: unknown) => Promise<unknown>,
-    ) => {
-      mockKeys.push({
-        principal: session.principalId,
-        name: operation.name,
-        key,
-        params,
-      });
-      const id = `${session.principalId}\0${operation.name}\0${key}`;
-      if (outcomes.has(id)) return outcomes.get(id);
-      const outcome = await run({});
-      outcomes.set(id, outcome);
-      return outcome;
-    },
-  };
-});
-
-import type {
-  CapabilitySetupStore,
-  OrganizationItemRecord,
-  RecommendedConnectorCandidatesStore,
-} from '../service';
-import type {
-  OrganizationRecommendedConnectorProjectRow,
-  OrganizationRecommendedConnectorsStore,
-} from '../organization-recommended-connectors';
+import { handleProjectDefaults } from '../project-defaults-route';
 import { handleRecommendedConnectorCandidates } from '../recommended-connector-candidates-route';
 import {
   handleOrganizationRecommendedConnectorProjects,
   handleOrganizationRecommendedConnectorsList,
 } from '../recommended-connectors-admin-route';
-import { handleProjectDefaults } from '../project-defaults-route';
 
 const ORG = { id: 1, externalId: '00000000-0000-4000-8000-0000000000aa' };
-const PROJECT_A = '00000000-0000-4000-8000-0000000000b1';
-const PROJECT_B = '00000000-0000-4000-8000-0000000000b2';
-const REVIEW = {
-  kind: 'skill' as const,
-  id: '00000000-0000-4000-8000-00000000c001',
+const PROJECT = '00000000-0000-4000-8000-0000000000b1';
+const REVIEW = { kind: 'skill', id: '00000000-0000-4000-8000-00000000c001' };
+const FOREIGN = { kind: 'skill', id: '00000000-0000-4000-8000-00000000c003' };
+const SLACK = { kind: 'recommendedConnector', serverKey: 'slack' };
+const [ADMIN, MEMBER, STRANGER, OTHER_ADMIN] = [10, 11, 12, 13];
+const SITE = 'http://localhost:3000';
+
+let mockUserId: number | null;
+let mockBrand: { id: string } | null;
+let mockStore: object;
+let mockAdminStore: object;
+let mockOutcomes: Map<string, unknown>;
+const mockKeys: object[] = [];
+let roles: Record<number, string>;
+
+jest.mock('@/lib/feature-flags/context', () => ({
+  buildBrowserUserFeatureFlagContext: async () => ({ kind: 'user', key: 'u' }),
+}));
+jest.mock('@/lib/brand', () => ({
+  requireBrandForRequest: async () =>
+    mockBrand ?? Response.json({ error: 'Unknown brand' }, { status: 404 }),
+}));
+jest.mock('@/lib/prisma', () => ({ prisma: {} }));
+jest.mock('../prisma-store', () => ({
+  get prismaCapabilitySetupStore() {
+    return mockStore;
+  },
+  createPrismaCapabilitySetupStore: () => mockStore,
+}));
+jest.mock('../organization-recommended-connectors', () => ({
+  ...jest.requireActual<object>('../organization-recommended-connectors'),
+  get prismaOrganizationRecommendedConnectorsStore() {
+    return mockAdminStore;
+  },
+  createPrismaOrganizationRecommendedConnectorsStore: () => mockAdminStore,
+}));
+jest.mock('@/lib/session-user', () => ({
+  getCurrentSessionUser: async () =>
+    mockUserId === null
+      ? { ok: false, response: Response.json({}, { status: 401 }) }
+      : {
+          ok: true,
+          user: {
+            id: mockUserId,
+            externalId: `ext-${mockUserId}`,
+            isAnonymous: false,
+          },
+        },
+  jsonError: (status: number, error: string) =>
+    Response.json({ error }, { status }),
+}));
+jest.mock('@/lib/web-core/idempotency', () => ({
+  withTransactionalIdempotency: async (
+    session: { principalId: string },
+    operation: { name: string },
+    key: string,
+    params: unknown,
+    run: (tx: unknown) => Promise<unknown>,
+  ) => {
+    mockKeys.push({
+      principal: session.principalId,
+      name: operation.name,
+      key,
+      params,
+    });
+    const id = [session.principalId, operation.name, key].join(' ');
+    if (!mockOutcomes.has(id)) mockOutcomes.set(id, await run({}));
+    return mockOutcomes.get(id);
+  },
+}));
+
+const people = {
+  organization: async (externalId: string) =>
+    externalId === ORG.externalId ? ORG : null,
+  role: async (_organizationId: number, userId: number) =>
+    roles[userId] ?? null,
+  lockRole: async (_organizationId: number, userId: number) =>
+    roles[userId] ?? null,
 };
-const FOREIGN = {
-  kind: 'skill' as const,
-  id: '00000000-0000-4000-8000-00000000c003',
+const service = (key: string) => ({
+  key,
+  name: key,
+  logoUrl: null,
+  desktopOnly: false,
+  available: true,
+});
+const catalog = {
+  listCatalogServers: async () =>
+    ['linear-a', 'linear-b', 'slack'].map(service),
+  catalogServers: async (_brandId: string, keys: string[]) =>
+    keys.filter((key) => key === 'slack' || key === 'linear').map(service),
 };
 
-function memoryStore(): CapabilitySetupStore &
-  RecommendedConnectorCandidatesStore {
+function setupStore() {
   let defaults: {
-    items: unknown;
-    connectorItems: unknown;
-    recommendedConnectorItems: unknown;
+    items: object[];
+    connectorItems: object[];
+    recommendedConnectorItems: object[];
     issueTracker?: unknown;
     revision: number;
   } = {
@@ -119,657 +112,400 @@ function memoryStore(): CapabilitySetupStore &
     recommendedConnectorItems: [],
     revision: 0,
   };
-  const records: OrganizationItemRecord[] = [
-    {
-      ...REVIEW,
-      name: 'Review',
-      description: 'Reviews',
-      ownerOrganizationId: 1,
-    },
+  const skills = [
+    { ...REVIEW, name: 'Review', description: null, ownerOrganizationId: 1 },
     { ...FOREIGN, name: 'Foreign', description: null, ownerOrganizationId: 2 },
   ];
   return {
-    listCatalogServers: async (brandId) =>
-      brandId === 'test-brand'
-        ? ['linear-a', 'linear-b', 'slack'].map((key) => ({
-            key,
-            name: key,
-            logoUrl: null,
-            desktopOnly: false,
-            available: true,
-          }))
-        : [],
-    catalogServers: async (brandId, keys) =>
-      brandId === 'test-brand'
-        ? keys
-            .filter((key) => key === 'slack' || key === 'linear')
-            .map((key) => ({
-              key,
-              name: key,
-              logoUrl: null,
-              desktopOnly: false,
-              available: true,
-            }))
-        : [],
-    organization: async (externalId) =>
-      externalId === ORG.externalId ? ORG : null,
-    role: async (_organizationId, userId) =>
-      userId === 10 ? 'ADMIN' : userId === 11 ? 'MEMBER' : null,
-    lockRole: async (_organizationId, userId) =>
-      userId === 10 ? 'ADMIN' : userId === 11 ? 'MEMBER' : null,
-    projectAccess: async () => null,
+    ...people,
+    ...catalog,
     organizationBots: async () => [],
     suggestedBotHides: async () => [],
-    setSuggestedBotHide: async () => undefined,
     readDefaults: async () => defaults,
-    writeDefaults: async (_organizationId, written, expected) => {
+    writeDefaults: async (
+      _organizationId: number,
+      written: Omit<typeof defaults, 'revision'>,
+      expected: number,
+    ) => {
       if (expected !== defaults.revision) return { ok: false };
-      defaults = {
-        items: JSON.parse(JSON.stringify(written.items)),
-        connectorItems: JSON.parse(JSON.stringify(written.connectorItems)),
-        recommendedConnectorItems: written.recommendedConnectorItems,
-        issueTracker:
-          written.issueTracker === undefined
-            ? defaults.issueTracker
-            : written.issueTracker,
-        revision: expected + 1,
-      };
+      defaults = { ...written, revision: expected + 1 };
       return { ok: true, revision: defaults.revision };
     },
-    readProjectSetup: async () => ({
-      setup: null,
-      recommendedConnectorSetup: { added: [], removed: [] },
-      revision: 0,
-    }),
-    writeProjectSetup: async () => ({ ok: false }),
-    items: async (refs) =>
-      records.filter((record) =>
-        refs.some((ref) => ref.kind === record.kind && ref.id === record.id),
-      ),
-    ownedItems: async (organizationId) =>
-      records.filter((record) => record.ownerOrganizationId === organizationId),
+    items: async (refs: { id: string }[]) =>
+      skills.filter(({ id }) => refs.some((ref) => ref.id === id)),
+    ownedItems: async (organizationId: number) =>
+      skills.filter((skill) => skill.ownerOrganizationId === organizationId),
     connections: async () => [],
     ownedConnections: async () => [],
     canUseSharedConnections: async () => false,
   };
 }
 
-function memoryOrgRecommendedStore(): OrganizationRecommendedConnectorsStore {
-  let defaults: { recommendedConnectorItems: unknown; revision: number } = {
-    recommendedConnectorItems: [],
-    revision: 1,
+function adminStore() {
+  let defaults = { recommendedConnectorItems: [{}].slice(1), revision: 1 };
+  const project = {
+    id: 101,
+    externalId: PROJECT,
+    name: 'Alpha',
+    state: 'ACTIVE',
+    visibility: 'ORGANIZATION',
+    purpose: 'PROJECT',
+    recommendedConnectorSetup: { added: [], removed: [] },
+    capabilitySetupRevision: 0,
   };
-  const projects: OrganizationRecommendedConnectorProjectRow[] = [
-    {
-      id: 101,
-      externalId: PROJECT_A,
-      name: 'Alpha',
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      recommendedConnectorSetup: { added: [], removed: [] },
-      capabilitySetupRevision: 0,
-    },
-    {
-      id: 102,
-      externalId: PROJECT_B,
-      name: 'Beta',
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      recommendedConnectorSetup: { added: [], removed: [] },
-      capabilitySetupRevision: 0,
-    },
-  ];
-  const roleOf = (userId: number) =>
-    userId === 10 ? 'ADMIN' : userId === 11 ? 'MEMBER' : null;
   return {
-    organization: async (externalId) =>
-      externalId === ORG.externalId ? ORG : null,
-    role: async (_organizationId, userId) => roleOf(userId),
-    lockRole: async (_organizationId, userId) => roleOf(userId),
+    ...people,
+    ...catalog,
     lockOrganizationWrite: async () => undefined,
+    deleteDismissals: async () => undefined,
     readDefaults: async () => defaults,
-    listProjects: async () => projects.map((project) => ({ ...project })),
-    writeProjectSetup: async (projectId, expectedRevision, setup) => {
-      const target = projects.find((project) => project.id === projectId);
-      if (!target || target.capabilitySetupRevision !== expectedRevision)
+    listProjects: async () => [{ ...project }],
+    writeProjectSetup: async (
+      projectId: number,
+      expected: number,
+      recommendedConnectorSetup: typeof project.recommendedConnectorSetup,
+    ) => {
+      if (
+        projectId !== project.id ||
+        project.capabilitySetupRevision !== expected
+      )
         return false;
-      Object.assign(target, {
-        recommendedConnectorSetup: setup,
-        capabilitySetupRevision: expectedRevision + 1,
+      Object.assign(project, {
+        recommendedConnectorSetup,
+        capabilitySetupRevision: expected + 1,
       });
       return true;
     },
-    writeDefaults: async (_organizationId, expectedRevision, items) => {
-      if (defaults.revision !== expectedRevision) return false;
-      defaults = {
-        recommendedConnectorItems: [...items],
-        revision: expectedRevision + 1,
-      };
+    writeDefaults: async (
+      _organizationId: number,
+      expected: number,
+      items: object[],
+    ) => {
+      if (defaults.revision !== expected) return false;
+      defaults = { recommendedConnectorItems: items, revision: expected + 1 };
       return true;
     },
-    deleteDismissals: async () => undefined,
-    catalogServers: async (brandId, keys) =>
-      brandId === 'test-brand'
-        ? keys
-            .filter((key) => key === 'slack' || key === 'linear')
-            .map((key) => ({
-              key,
-              name: key === 'linear' ? 'Linear' : 'Slack',
-              logoUrl: null,
-              desktopOnly: false,
-              available: true,
-            }))
-        : [],
   };
 }
 
-const as = (id: number) => ({
-  id,
-  externalId: `ext-${id}`,
-  isAnonymous: false,
-});
-const get = () =>
-  handleProjectDefaults(
-    new Request('https://x.test/api', { method: 'GET' }),
-    ORG.externalId,
+const answer = async (response: Promise<Response>) => {
+  const settled = await response;
+  return { status: settled.status, body: await settled.json() };
+};
+const readDefaults = (organizationId = ORG.externalId) =>
+  answer(handleProjectDefaults(new Request(`${SITE}/api`), organizationId));
+const saveDefaults = (change: object) =>
+  answer(
+    handleProjectDefaults(
+      new Request(`${SITE}/api`, {
+        method: 'PUT',
+        body: JSON.stringify({ expectedRevision: 0, items: [], ...change }),
+        headers: { 'content-type': 'application/json' },
+      }),
+      ORG.externalId,
+    ),
   );
-const put = (body: unknown) =>
-  handleProjectDefaults(
-    new Request('https://x.test/api', {
-      method: 'PUT',
-      body: JSON.stringify(body),
-      headers: { 'content-type': 'application/json' },
+const candidates = (query = '') =>
+  answer(
+    handleRecommendedConnectorCandidates(new Request(`${SITE}/api${query}`), {
+      kind: 'organization',
+      organizationId: ORG.externalId,
     }),
-    ORG.externalId,
   );
-const getOrgRecommended = (query = '') =>
-  handleOrganizationRecommendedConnectorsList(
-    new Request(`https://x.test/api${query}`, { method: 'GET' }),
-    ORG.externalId,
+const listConnectors = (query = '') =>
+  answer(
+    handleOrganizationRecommendedConnectorsList(
+      new Request(`${SITE}/api${query}`),
+      ORG.externalId,
+    ),
   );
-const postOrgRecommendedProjects = (
-  body: unknown,
-  headers: Record<string, string> = {
-    'content-type': 'application/json',
-    host: 'localhost:3000',
-    origin: 'http://localhost:3000',
-  },
-) =>
-  handleOrganizationRecommendedConnectorProjects(
-    new Request('http://localhost:3000/api', {
-      method: 'POST',
-      body: JSON.stringify(body),
-      headers,
-    }),
-    ORG.externalId,
+const IN_PROJECT = {
+  changes: [{ projectId: PROJECT, recommend: true, recommending: false }],
+};
+const updateConnectors = (change: object, origin: string | null = SITE) =>
+  answer(
+    handleOrganizationRecommendedConnectorProjects(
+      new Request(`${SITE}/api`, {
+        method: 'POST',
+        body: JSON.stringify({
+          serverKey: 'linear',
+          everyProject: false,
+          expectedEveryProject: false,
+          changes: [],
+          idempotencyKey: 'key',
+          ...change,
+        }),
+        headers: {
+          'content-type': 'application/json',
+          host: 'localhost:3000',
+          ...(origin === null ? {} : { origin }),
+        },
+      }),
+      ORG.externalId,
+    ),
   );
+const CHANGED = {
+  status: 409,
+  body: { code: 'core.catalog.recommendedConnectors.changed' },
+};
 
 beforeEach(() => {
-  mockBrandResolved = true;
-  mockStore.current = memoryStore();
-  mockOrgRecommendedStore.current = memoryOrgRecommendedStore();
+  mockUserId = ADMIN;
+  mockBrand = { id: 'test-brand' };
+  mockStore = setupStore();
+  mockAdminStore = adminStore();
+  mockOutcomes = new Map();
   mockKeys.length = 0;
+  roles = { [ADMIN]: 'ADMIN', [OTHER_ADMIN]: 'ADMIN', [MEMBER]: 'MEMBER' };
 });
 
-test('signed out is 401', async () => {
-  mockUser.current = null;
-  expect((await get()).status).toBe(401);
-});
+test.each([
+  [
+    'project defaults',
+    readDefaults,
+    () => saveDefaults({ idempotencyKey: 'k' }),
+  ],
+  ['connector candidates', candidates, candidates],
+  [
+    'recommended connectors',
+    listConnectors,
+    () => updateConnectors(IN_PROJECT),
+  ],
+])(
+  '%s refuse the signed out, strangers, members who change them, and an unknown brand',
+  async (name, read, change) => {
+    const statuses = async () => [
+      (await read()).status,
+      (await change()).status,
+    ];
+    mockUserId = null;
+    expect(await statuses()).toEqual([401, 401]);
+    mockUserId = STRANGER;
+    expect(await statuses()).toEqual([404, 404]);
+    mockUserId = MEMBER;
+    expect(await statuses()).toEqual([
+      name === 'project defaults' ? 200 : 403,
+      403,
+    ]);
+    mockUserId = ADMIN;
+    mockBrand = null;
+    expect(await statuses()).toEqual([404, 404]);
+    expect(mockOutcomes.size).toBe(0);
+  },
+);
 
-test('an admin saves the issue tracker default; a member is refused and still reads it (CAN-11066)', async () => {
-  const issueTracker = { providerId: 'acme-tracker', site: 'one.acme.example' };
-  mockUser.current = as(10);
-  const saved = await put({
-    expectedRevision: 0,
-    items: [],
-    issueTracker,
-    idempotencyKey: 'tracker-admin',
-  });
-  expect(saved.status).toBe(200);
-  expect(await saved.json()).toMatchObject({ revision: 1, issueTracker });
-  mockUser.current = as(11);
-  expect(
-    (
-      await put({
-        expectedRevision: 1,
-        items: [],
-        issueTracker: null,
-        idempotencyKey: 'tracker-member',
-      })
-    ).status,
-  ).toBe(403);
-  expect(await (await get()).json()).toMatchObject({
-    revision: 1,
-    canEdit: false,
-    issueTracker,
-  });
-});
-
-test('a member reads with canEdit false and cannot save', async () => {
-  mockUser.current = as(11);
-  const read = await get();
-  expect(read.status).toBe(200);
-  const body = await read.json();
+test('members read the project defaults of their own organization only', async () => {
+  mockUserId = MEMBER;
+  const { body } = await readDefaults();
   expect(body).toMatchObject({
     organizationId: ORG.externalId,
     revision: 0,
     canEdit: false,
+    candidates: [{ ref: REVIEW }],
   });
-  expect(
-    body.candidates.map((candidate: { ref: unknown }) => candidate.ref),
-  ).toEqual([REVIEW]);
-  const refused = await put({
-    expectedRevision: 0,
-    items: [REVIEW],
-    idempotencyKey: 'k',
-  });
-  expect(refused.status).toBe(403);
+  expect(body.candidates).toHaveLength(1);
+  const unknown = '00000000-0000-4000-8000-0000000000ff';
+  expect((await readDefaults(unknown)).status).toBe(404);
 });
 
-test('an admin saves under the web core keyed write; a stale revision is 409 revision_conflict', async () => {
-  mockUser.current = as(10);
-  const saved = await put({
-    expectedRevision: 0,
-    items: [REVIEW],
-    idempotencyKey: 'k1',
-  });
-  expect(saved.status).toBe(200);
-  expect(await saved.json()).toMatchObject({
-    revision: 1,
-    items: [{ ref: REVIEW, available: true }],
-  });
-  expect(mockKeys[0]).toEqual({
-    principal: 'user:ext-10',
-    name: 'core.catalog.organizationDefaults.update',
-    key: 'k1',
-    params: {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW],
-    },
-  });
-  const replay = await put({
-    expectedRevision: 0,
-    items: [REVIEW],
-    idempotencyKey: 'k1',
-  });
-  expect(replay.status).toBe(200);
-  expect((await replay.json()).revision).toBe(1);
-  const stale = await put({
-    expectedRevision: 0,
-    items: [],
-    idempotencyKey: 'k2',
-  });
-  expect(stale.status).toBe(409);
-  expect(await stale.json()).toMatchObject({ code: 'revision_conflict' });
-});
-
-test("another organization's item is 400 invalid_item; a malformed body is 400", async () => {
-  mockUser.current = as(10);
-  const foreign = await put({
-    expectedRevision: 0,
-    items: [FOREIGN],
-    idempotencyKey: 'k3',
-  });
-  expect(foreign.status).toBe(400);
-  expect(await foreign.json()).toMatchObject({ code: 'invalid_item' });
-  expect((await put({ expectedRevision: 0, items: [] })).status).toBe(400);
-});
-
-test('an unknown organization is 404', async () => {
-  mockUser.current = as(10);
-  const response = await handleProjectDefaults(
-    new Request('https://x.test/api'),
-    '00000000-0000-4000-8000-0000000000ff',
-  );
-  expect(response.status).toBe(404);
-});
-
-test('an unresolved request brand refuses reads and writes', async () => {
-  mockUser.current = as(10);
-  mockBrandResolved = false;
-  expect((await get()).status).toBe(404);
-  expect((await put({})).status).toBe(404);
-});
-
-test('recommended connectors round-trip, survive old writers, and reject unknown additions', async () => {
-  mockUser.current = as(10);
-  const ref = { kind: 'recommendedConnector', serverKey: 'slack' };
-  const saved = await put({
-    expectedRevision: 0,
-    items: [],
-    recommendedConnectors: [ref, ref],
-    idempotencyKey: 'route-recommend-org',
-  });
-  expect(saved.status).toBe(200);
-  expect(await saved.json()).toMatchObject({
-    recommendedConnectors: { items: [{ ref, available: true }] },
-  });
-  const read = await get();
-  expect(await read.json()).toMatchObject({
-    recommendedConnectors: { items: [{ ref }] },
-  });
-  const kept = await put({
-    expectedRevision: 1,
-    items: [],
-    idempotencyKey: 'route-keep-org',
-  });
-  expect(await kept.json()).toMatchObject({
-    recommendedConnectors: { items: [{ ref }] },
-  });
-  const invalid = await put({
-    expectedRevision: 2,
-    items: [],
-    recommendedConnectors: [
-      { kind: 'recommendedConnector', serverKey: 'missing' },
-    ],
-    idempotencyKey: 'route-invalid-org',
-  });
-  expect(invalid.status).toBe(400);
-  expect(await invalid.json()).toMatchObject({ code: 'invalid_item' });
-});
-
-const getCandidates = (query = '') =>
-  handleRecommendedConnectorCandidates(
-    new Request(`https://x.test/api${query}`),
-    { kind: 'organization', organizationId: ORG.externalId },
-  );
-
-test('candidate GET parses search, cursor and limit and rejects invalid queries', async () => {
-  mockUser.current = as(10);
-  const first = await getCandidates('?query=LiNeAr&limit=1');
-  expect(first.status).toBe(200);
-  const page = await first.json();
-  expect(page).toMatchObject({
-    items: [{ ref: { serverKey: 'linear-a' } }],
-    nextCursor: expect.any(String),
-  });
-
-  const last = await getCandidates(
-    `?query=LiNeAr&limit=1&cursor=${encodeURIComponent(page.nextCursor)}`,
-  );
-  expect(last.status).toBe(200);
-  expect(await last.json()).toMatchObject({
-    items: [{ ref: { serverKey: 'linear-b' } }],
-    nextCursor: null,
-  });
-  expect((await getCandidates('?limit=51')).status).toBe(400);
-  expect((await getCandidates('?cursor=bad-offset')).status).toBe(400);
-});
-
-test('candidate GET refuses signed-out users and unresolved brands', async () => {
-  mockUser.current = null;
-  expect((await getCandidates()).status).toBe(401);
-  mockUser.current = as(10);
-  mockBrandResolved = false;
-  const unknownBrand = await getCandidates();
-  expect(unknownBrand.status).toBe(404);
-  expect(await unknownBrand.json()).toEqual({ error: 'Unknown brand' });
-});
-
-test('candidate GET hides inaccessible scopes and refuses non-editors', async () => {
-  mockUser.current = as(12);
-  expect((await getCandidates()).status).toBe(404);
-  mockUser.current = as(11);
-  const nonEditor = await getCandidates();
-  expect(nonEditor.status).toBe(403);
-  expect(await nonEditor.json()).toEqual({ error: expect.any(String) });
-});
-
-test('organization recommended connectors routes manage projects under the web core keyed write', async () => {
-  mockUser.current = as(10);
-  const initial = await getOrgRecommended();
-  expect(initial.status).toBe(200);
-  expect(await initial.json()).toEqual({
-    organizationId: ORG.externalId,
-    items: [],
-    organizationDefaultCount: 0,
-    nextCursor: null,
-    totalCount: 0,
-    visibleProjectsFingerprint: expect.any(String),
-  });
-
-  const added = await postOrgRecommendedProjects({
-    serverKey: 'linear',
-    everyProject: false,
-    expectedEveryProject: false,
-    changes: [{ projectId: PROJECT_A, recommend: true, recommending: false }],
-    idempotencyKey: 'org-rec-add-1',
-  });
-  expect(added.status).toBe(200);
-  expect(await added.json()).toMatchObject({
-    item: {
-      serverKey: 'linear',
-      organizationDefault: false,
-      projects: [{ id: PROJECT_A, name: 'Alpha' }],
-      excludedProjects: [],
-    },
-  });
-  expect(mockKeys[0]).toEqual({
-    principal: 'user:ext-10',
-    name: 'core.catalog.recommendedConnectors.projects.update',
-    key: 'org-rec-add-1',
-    params: {
-      organizationId: ORG.externalId,
-      brandId: 'test-brand',
-      serverKey: 'linear',
-      everyProject: false,
-      expectedEveryProject: false,
-      changes: [{ projectId: PROJECT_A, recommend: true, recommending: false }],
-    },
-  });
-
-  const replay = await postOrgRecommendedProjects({
-    serverKey: 'linear',
-    everyProject: false,
-    expectedEveryProject: false,
-    changes: [{ projectId: PROJECT_A, recommend: true, recommending: false }],
-    idempotencyKey: 'org-rec-add-1',
-  });
-  expect(replay.status).toBe(200);
-
-  const stale = await postOrgRecommendedProjects({
-    serverKey: 'linear',
-    everyProject: false,
-    expectedEveryProject: false,
-    changes: [{ projectId: PROJECT_A, recommend: true, recommending: false }],
-    idempotencyKey: 'org-rec-stale',
-  });
-  expect(stale.status).toBe(409);
-  expect(await stale.json()).toMatchObject({
-    code: 'core.catalog.recommendedConnectors.changed',
-  });
-
-  const invalid = await postOrgRecommendedProjects({
-    serverKey: 'missing',
-    everyProject: true,
-    expectedEveryProject: false,
-    changes: [],
-    idempotencyKey: 'org-rec-invalid',
-  });
-  expect(invalid.status).toBe(400);
-  expect(await invalid.json()).toMatchObject({
-    code: 'core.catalog.recommendedConnectors.invalidServer',
-  });
-
-  expect(
-    (await postOrgRecommendedProjects({ serverKey: 'linear' })).status,
-  ).toBe(400);
-});
-
-test('organization recommended connectors routes enforce auth, roles, brand, and feature flag', async () => {
-  mockUser.current = null;
-  expect((await getOrgRecommended()).status).toBe(401);
-  expect((await postOrgRecommendedProjects({})).status).toBe(401);
-
-  mockUser.current = as(11);
-  expect((await getOrgRecommended()).status).toBe(403);
-  expect(
-    (
-      await postOrgRecommendedProjects({
-        serverKey: 'linear',
-        everyProject: true,
-        expectedEveryProject: false,
-        changes: [],
-        idempotencyKey: 'member-key',
-      })
-    ).status,
-  ).toBe(403);
-
-  mockUser.current = as(12);
-  expect((await getOrgRecommended()).status).toBe(404);
-
-  mockUser.current = as(10);
-  mockBrandResolved = false;
-  expect((await getOrgRecommended()).status).toBe(404);
-  expect((await postOrgRecommendedProjects({})).status).toBe(404);
-});
-
-test('organization recommended connectors POST validates trusted Origin and GET validates serverKey/projectsCursor', async () => {
-  mockUser.current = as(10);
-  const payload = {
-    serverKey: 'linear',
-    everyProject: false,
-    expectedEveryProject: false,
-    changes: [{ projectId: PROJECT_A, recommend: true, recommending: false }],
-    idempotencyKey: 'origin-check-1',
+test('an admin saves project defaults once per key, and never over a newer save', async () => {
+  const save = { items: [REVIEW], idempotencyKey: 'k1' };
+  const saved = {
+    status: 200,
+    body: { revision: 1, items: [{ ref: REVIEW, available: true }] },
   };
+  expect(await saveDefaults(save)).toMatchObject(saved);
+  expect(mockKeys).toEqual([
+    {
+      principal: 'user:ext-10',
+      name: 'core.catalog.organizationDefaults.update',
+      key: 'k1',
+      params: {
+        organizationId: ORG.externalId,
+        expectedRevision: 0,
+        items: [REVIEW],
+      },
+    },
+  ]);
+  expect(await saveDefaults(save)).toMatchObject(saved);
+  const conflict = { status: 409, body: { code: 'revision_conflict' } };
+  expect(await saveDefaults({ idempotencyKey: 'k2' })).toMatchObject(conflict);
+  mockUserId = OTHER_ADMIN;
+  expect(await saveDefaults(save)).toMatchObject(conflict);
+});
 
+test('project defaults keep recommended connectors when an older app saves without them', async () => {
+  const kept = {
+    status: 200,
+    body: { recommendedConnectors: { items: [{ ref: SLACK }] } },
+  };
   expect(
-    (
-      await postOrgRecommendedProjects(payload, {
-        'content-type': 'application/json',
-      })
-    ).status,
-  ).toBe(403);
+    await saveDefaults({
+      recommendedConnectors: [SLACK, SLACK],
+      idempotencyKey: 'new',
+    }),
+  ).toMatchObject(kept);
   expect(
-    (
-      await postOrgRecommendedProjects(payload, {
-        'content-type': 'application/json',
-        origin: 'null',
-      })
-    ).status,
-  ).toBe(403);
-  expect(
-    (
-      await postOrgRecommendedProjects(payload, {
-        'content-type': 'application/json',
-        origin: 'https://evil.test',
-      })
-    ).status,
-  ).toBe(403);
+    await saveDefaults({ expectedRevision: 1, idempotencyKey: 'old' }),
+  ).toMatchObject(kept);
+  expect(await readDefaults()).toMatchObject(kept);
+});
 
-  const previousAuthUrl = process.env.BETTER_AUTH_URL;
+test('an admin sets the default issue tracker, which a member only reads', async () => {
+  const issueTracker = { providerId: 'acme-tracker', site: 'one.acme.example' };
+  expect(
+    await saveDefaults({ issueTracker, idempotencyKey: 'admin' }),
+  ).toMatchObject({ status: 200, body: { revision: 1, issueTracker } });
+  mockUserId = MEMBER;
+  expect(
+    await saveDefaults({
+      expectedRevision: 1,
+      issueTracker: null,
+      idempotencyKey: 'member',
+    }),
+  ).toMatchObject({ status: 403 });
+  expect(await readDefaults()).toMatchObject({
+    body: { revision: 1, canEdit: false, issueTracker },
+  });
+});
+
+test('project defaults refuse another organization’s skill, an unknown connector and a save without a key', async () => {
+  const invalid = { status: 400, body: { code: 'invalid_item' } };
+  expect(
+    await saveDefaults({ items: [FOREIGN], idempotencyKey: 'a' }),
+  ).toMatchObject(invalid);
+  expect(
+    await saveDefaults({
+      recommendedConnectors: [{ ...SLACK, serverKey: 'missing' }],
+      idempotencyKey: 'b',
+    }),
+  ).toMatchObject(invalid);
+  expect((await saveDefaults({})).status).toBe(400);
+  expect((await readDefaults()).body.revision).toBe(0);
+});
+
+test('an admin searches connector candidates page by page', async () => {
+  const first = await candidates('?query=LiNeAr&limit=1');
+  expect(first).toMatchObject({
+    status: 200,
+    body: { items: [{ ref: { serverKey: 'linear-a' } }] },
+  });
+  const cursor = encodeURIComponent(first.body.nextCursor);
+  expect(
+    await candidates(`?query=LiNeAr&limit=1&cursor=${cursor}`),
+  ).toMatchObject({
+    body: { items: [{ ref: { serverKey: 'linear-b' } }], nextCursor: null },
+  });
+  expect((await candidates('?limit=51')).status).toBe(400);
+  expect((await candidates('?cursor=bad-offset')).status).toBe(400);
+});
+
+test('an admin recommends a connector in a project once per key, finds it, and removes it everywhere', async () => {
+  const inAlpha = {
+    serverKey: 'linear',
+    organizationDefault: false,
+    projects: [{ id: PROJECT, name: 'Alpha' }],
+  };
+  const added = { status: 200, body: { item: inAlpha } };
+  expect(await updateConnectors(IN_PROJECT)).toMatchObject(added);
+  expect(mockKeys).toEqual([
+    {
+      principal: 'user:ext-10',
+      name: 'core.catalog.recommendedConnectors.projects.update',
+      key: 'key',
+      params: {
+        organizationId: ORG.externalId,
+        brandId: 'test-brand',
+        serverKey: 'linear',
+        everyProject: false,
+        expectedEveryProject: false,
+        ...IN_PROJECT,
+      },
+    },
+  ]);
+  expect(await updateConnectors(IN_PROJECT)).toMatchObject(added);
+  expect(
+    await updateConnectors({ ...IN_PROJECT, idempotencyKey: 'late' }),
+  ).toMatchObject(CHANGED);
+
+  for (const query of ['?query=lin', '?serverKey=linear&projectsCursor=0'])
+    expect(await listConnectors(query)).toMatchObject({
+      status: 200,
+      body: { items: [inAlpha] },
+    });
+  expect((await listConnectors('?query=slack')).body.items).toEqual([]);
+  for (const query of [
+    '?projectsCursor=0',
+    '?serverKey=linear&projectsCursor=bad',
+    '?serverKey=linear&query=lin',
+  ])
+    expect((await listConnectors(query)).status).toBe(400);
+
+  const removal = { removeEverywhere: true, idempotencyKey: 'remove' };
+  expect(await updateConnectors(removal)).toMatchObject(CHANGED);
+  const [item] = (await listConnectors()).body.items;
+  expect(
+    await updateConnectors({
+      ...removal,
+      expectedAffectedProjectsFingerprint: item.affectedProjectsFingerprint,
+    }),
+  ).toEqual({ status: 200, body: { item: null } });
+
+  roles[ADMIN] = 'MEMBER';
+  expect((await updateConnectors(IN_PROJECT)).status).toBe(403);
+});
+
+test('an admin recommends a connector in every project they were shown', async () => {
+  const everywhere = {
+    everyProject: true,
+    applyEveryVisibleProject: true,
+  };
+  expect(
+    await updateConnectors({
+      ...everywhere,
+      expectedVisibleProjectsFingerprint: 'stale',
+    }),
+  ).toMatchObject(CHANGED);
+  const { visibleProjectsFingerprint } = (await listConnectors()).body;
+  expect(
+    await updateConnectors({
+      ...everywhere,
+      expectedVisibleProjectsFingerprint: visibleProjectsFingerprint,
+    }),
+  ).toMatchObject({
+    status: 200,
+    body: { item: { organizationDefault: true, projectCount: 1 } },
+  });
+});
+
+test.each([
+  [
+    'a connector the brand does not offer',
+    { serverKey: 'missing', everyProject: true },
+    { code: 'core.catalog.recommendedConnectors.invalidServer' },
+  ],
+  ['a change without a key', { idempotencyKey: undefined }, {}],
+  [
+    'everywhere and nowhere at once',
+    { everyProject: true, removeEverywhere: true },
+    {},
+  ],
+])('recommended connectors refuse %s', async (_what, change, body) => {
+  expect(await updateConnectors(change)).toMatchObject({ status: 400, body });
+});
+
+test('recommended connectors change only from this site or an allowed client', async () => {
+  for (const origin of [null, 'null', 'https://evil.test'])
+    expect((await updateConnectors(IN_PROJECT, origin)).status).toBe(403);
+  expect((await listConnectors()).body.items).toEqual([]);
+  const configured = process.env.BETTER_AUTH_URL;
   process.env.BETTER_AUTH_URL = 'https://client.split.test';
   try {
-    const splitAllowed = await postOrgRecommendedProjects(payload, {
-      'content-type': 'application/json',
-      origin: 'https://client.split.test',
-    });
-    expect(splitAllowed.status).toBe(200);
+    expect(
+      (await updateConnectors(IN_PROJECT, 'https://client.split.test')).status,
+    ).toBe(200);
   } finally {
-    if (previousAuthUrl === undefined) delete process.env.BETTER_AUTH_URL;
-    else process.env.BETTER_AUTH_URL = previousAuthUrl;
+    if (configured === undefined) delete process.env.BETTER_AUTH_URL;
+    else process.env.BETTER_AUTH_URL = configured;
   }
-
-  const filtered = await getOrgRecommended(
-    '?serverKey=linear&projectsCursor=0',
-  );
-  expect(filtered.status).toBe(200);
-  expect(await filtered.json()).toMatchObject({
-    organizationId: ORG.externalId,
-    organizationDefaultCount: 0,
-    nextProjectsCursor: null,
-    items: [
-      { serverKey: 'linear', projects: [{ id: PROJECT_A, name: 'Alpha' }] },
-    ],
-  });
-  expect((await getOrgRecommended('?projectsCursor=0')).status).toBe(400);
-  expect(
-    (await getOrgRecommended('?serverKey=linear&projectsCursor=bad')).status,
-  ).toBe(400);
-
-  const staleRemove = await postOrgRecommendedProjects({
-    serverKey: 'linear',
-    everyProject: false,
-    expectedEveryProject: false,
-    changes: [],
-    removeEverywhere: true,
-    idempotencyKey: 'origin-remove-stale',
-  });
-  expect(staleRemove.status).toBe(409);
-  expect(await staleRemove.json()).toMatchObject({
-    code: 'core.catalog.recommendedConnectors.changed',
-  });
-  expect(
-    (
-      await postOrgRecommendedProjects({
-        serverKey: 'linear',
-        everyProject: true,
-        expectedEveryProject: false,
-        changes: [],
-        removeEverywhere: true,
-        idempotencyKey: 'origin-remove-invalid',
-      })
-    ).status,
-  ).toBe(400);
-
-  const listedBody = (await (
-    await getOrgRecommended('?serverKey=linear')
-  ).json()) as {
-    visibleProjectsFingerprint: string;
-    items: Array<{ affectedProjectsFingerprint: string }>;
-  };
-  expect(
-    (
-      await postOrgRecommendedProjects({
-        serverKey: 'linear',
-        everyProject: true,
-        expectedEveryProject: false,
-        changes: [],
-        expectedVisibleProjectsFingerprint: 'stale-visible-fp',
-        idempotencyKey: 'origin-visible-stale',
-      })
-    ).status,
-  ).toBe(409);
-
-  const removedByFingerprint = await postOrgRecommendedProjects({
-    serverKey: 'linear',
-    everyProject: false,
-    expectedEveryProject: false,
-    changes: [],
-    removeEverywhere: true,
-    expectedAffectedProjectsFingerprint:
-      listedBody.items[0]?.affectedProjectsFingerprint,
-    idempotencyKey: 'origin-remove-by-fp',
-  });
-  expect(removedByFingerprint.status).toBe(200);
-  expect(await removedByFingerprint.json()).toEqual({ item: null });
-
-  const bulkEvery = await postOrgRecommendedProjects({
-    serverKey: 'linear',
-    everyProject: true,
-    expectedEveryProject: false,
-    applyEveryVisibleProject: true,
-    expectedVisibleProjectsFingerprint: listedBody.visibleProjectsFingerprint,
-    changes: [],
-    idempotencyKey: 'origin-bulk-every',
-  });
-  expect(bulkEvery.status).toBe(200);
-  expect(await bulkEvery.json()).toMatchObject({
-    item: { serverKey: 'linear', organizationDefault: true, projectCount: 2 },
-  });
-
-  const queried = await getOrgRecommended('?query=lin');
-  expect(queried.status).toBe(200);
-  expect(await queried.json()).toMatchObject({
-    totalCount: 1,
-    nextCursor: null,
-    items: [{ serverKey: 'linear' }],
-  });
-  expect((await getOrgRecommended('?serverKey=linear&query=lin')).status).toBe(
-    400,
-  );
 });

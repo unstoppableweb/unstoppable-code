@@ -80,7 +80,6 @@ export const DEFAULT_LOCAL_MEMORY_FALLBACK_MODEL: ChatModel =
 export const DEFAULT_BRANCH_NAMING_MODEL: ChatModel = 'haiku';
 export const DEFAULT_COMMIT_GENERATION_MODEL: ChatModel = 'sonnet';
 export const DEFAULT_PR_GENERATION_MODEL: ChatModel = 'sonnet';
-export const DEFAULT_PIPELINE_ADVISOR_MODEL: ChatModel = DEFAULT_CODEX_MODEL;
 
 export const DEFAULT_APP_ADVISOR_MODEL: ChatModel = DEFAULT_CODEX_MODEL;
 export const DEFAULT_CRON_GENERATION_MODEL: ChatModel = DEFAULT_CODEX_MODEL;

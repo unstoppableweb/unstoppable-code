@@ -38,7 +38,6 @@ import {
 } from '@/lib/capabilities/cloud-chat-create-service';
 import { isCloudAgentActionsEnabledForApiUser } from '@/lib/feature-flags/cloud-agent-actions';
 import { isCloudGitEnabled } from '@/lib/cloud/cloud-git-enabled';
-import { isModelRoutingEnabledForApiUser } from '@/lib/feature-flags/model-routing';
 import {
   getRepositoryBranchHead,
   getRepositoryFileContent,
@@ -96,7 +95,6 @@ import {
   CloudConversationV2UnavailableError,
   CloudInvalidModelError,
   CloudModelLockedError,
-  CloudModelRoutingUnavailableError,
   CloudProvisioningError,
   convergeWorktreeSandboxDesiredHostPorts,
   getChatSummary,
@@ -518,7 +516,6 @@ export interface CloudWorktreeFirstChatInput {
   readonly externalId: string;
   readonly title?: string;
   readonly modelDefinitionId?: string;
-  readonly modelSelectionMode?: 'auto';
   readonly thinkingLevel?: CoreThinkingUpdate;
   readonly fastMode?: boolean;
   readonly sidebarItemGroupId?: string;
@@ -530,7 +527,7 @@ const firstChatInputSchema = z.strictObject({
   externalId: z.string().refine((value) => isCanonicalUuid(value)),
   title: z.string().max(MAX_CHAT_TITLE_LENGTH).optional(),
   modelDefinitionId: z.string().min(1).max(256).optional(),
-  modelSelectionMode: z.literal('auto').optional(),
+  modelSelectionMode: z.unknown().optional(),
   thinkingLevel: z
     .custom<CoreThinkingUpdate>(
       (value) => value === null || isCoreThinkingLevel(value),
@@ -573,12 +570,7 @@ function parseFirstChatInput(
   const parsed = firstChatInputSchema.safeParse(candidate);
   if (!parsed.success) return null;
   const { pluginSelections, ...fields } = parsed.data;
-  if (
-    fields.modelSelectionMode === 'auto' &&
-    fields.modelDefinitionId !== undefined
-  ) {
-    return null;
-  }
+  delete fields.modelSelectionMode;
   if (pluginSelections === undefined) return fields;
   const selections = parsePluginSelectionsInput(pluginSelections);
   return selections.ok
@@ -594,7 +586,6 @@ function firstChatDefaultsJson(
     externalId,
     title,
     modelDefinitionId,
-    modelSelectionMode,
     thinkingLevel,
     fastMode,
     sidebarItemGroupId,
@@ -605,7 +596,6 @@ function firstChatDefaultsJson(
     externalId,
     ...(title === undefined ? {} : { title }),
     ...(modelDefinitionId === undefined ? {} : { modelDefinitionId }),
-    ...(modelSelectionMode === undefined ? {} : { modelSelectionMode }),
     ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
     ...(fastMode === undefined ? {} : { fastMode }),
     ...(sidebarItemGroupId === undefined ? {} : { sidebarItemGroupId }),
@@ -788,7 +778,6 @@ const provisioningBlock = z.object({
         'model-policy-denied',
         'model-key-missing',
         'model-unavailable',
-        'auto-routing-unavailable',
       ]),
       until: z.string(),
     }),
@@ -2767,7 +2756,7 @@ function firstChatCreateOptions(
   owner: CurrentCanopyApiUser,
   requireConversationV2: boolean,
 ): CreateChatWithWorkspaceDefaultsOptions {
-  const { catalogBrand, modelSelectionMode } = defaults;
+  const { catalogBrand } = defaults;
   return {
     requestSelections: defaults.pluginSelections,
     agentActionsEnabled: async () =>
@@ -2796,16 +2785,6 @@ function firstChatCreateOptions(
       ...(requireConversationV2
         ? { requireConversationV2: true, requireExternalId: true }
         : {}),
-      ...(modelSelectionMode === 'auto'
-        ? {
-            modelSelectionMode,
-            assertAutoModelRoutingAvailable: async (): Promise<void> => {
-              if (!(await isModelRoutingEnabledForApiUser(owner))) {
-                throw firstChatBlocked(row, 'auto-routing-unavailable');
-              }
-            },
-          }
-        : {}),
       ownerIsGuest: owner.isAnonymous,
       billingOwnerEmail: owner.email,
       billingOwnerExternalId: owner.externalId,
@@ -2813,19 +2792,13 @@ function firstChatCreateOptions(
   };
 }
 
-type FirstChatBlock = 'capability-brand-missing' | 'auto-routing-unavailable';
+type FirstChatBlock = 'capability-brand-missing';
 
 async function firstChatBlock(
   user: CloudRepositoryUser,
   workspace: OwnedWorkspace,
   defaults: CloudWorktreeFirstChatInput,
 ): Promise<FirstChatBlock | null> {
-  if (defaults.modelSelectionMode === 'auto') {
-    const owner = await getCanopyApiUserById(user.id);
-    if (owner === null || !(await isModelRoutingEnabledForApiUser(owner))) {
-      return 'auto-routing-unavailable';
-    }
-  }
   if (defaults.catalogBrand === undefined) {
     const capabilityDefaults = await getWorkspaceCapabilityDefaults(
       user.id,
@@ -3065,13 +3038,13 @@ function idempotencyConflict(): CloudWorktreeError {
 function assertReplayable(
   claimed: NonNullable<Awaited<ReturnType<typeof readClaimedWorktree>>>,
   workspaceId: number,
-  requestHash: string,
+  requestHashes: readonly string[],
 ): void {
   if (claimed.cloudWorkspaceId !== workspaceId) {
     throw new CloudNotFoundError('worktree not found');
   }
   if (
-    claimed.createRequestHash !== requestHash ||
+    !requestHashes.includes(claimed.createRequestHash) ||
     claimed.archivedAt !== null ||
     claimed.purgedAt !== null
   ) {
@@ -3125,11 +3098,13 @@ async function createWorktree(
       serverOptions?.requireConversationV2,
     ),
   };
-  const requestHash = hashCreateRequest(
-    stored,
+  const firstMessageDigest =
     firstMessage === null
       ? null
-      : cloudWorktreeFirstMessageDigest(firstMessage),
+      : cloudWorktreeFirstMessageDigest(firstMessage);
+  const requestHash = hashCreateRequest(
+    stored,
+    firstMessageDigest,
     serverOptions?.expectedRootHeadSha,
   );
   let workspace: Awaited<ReturnType<typeof getOwnedWorkspace>>;
@@ -3147,6 +3122,14 @@ async function createWorktree(
   }
   const deadline = deps.now().getTime() + PROVISIONING_BUDGET_MS;
 
+  const savedOnAutoHash = hashCreateRequest(
+    {
+      ...stored,
+      chatDefaults: { ...stored.chatDefaults, modelSelectionMode: 'auto' },
+    },
+    firstMessageDigest,
+    serverOptions?.expectedRootHeadSha,
+  );
   const claimed = await readClaimedWorktree(request.externalId);
   if (claimed !== null) {
     if (claimed.cloudWorkspaceId !== workspace.id) {
@@ -3156,7 +3139,7 @@ async function createWorktree(
         workspace.externalId,
       );
     }
-    assertReplayable(claimed, workspace.id, requestHash);
+    assertReplayable(claimed, workspace.id, [requestHash, savedOnAutoHash]);
     return advance(
       deps,
       {
@@ -3242,7 +3225,19 @@ async function createWorktree(
       );
       throw new CloudNotFoundError('worktree not found');
     }
-    throw idempotencyConflict();
+    if (holder === null) throw idempotencyConflict();
+    assertReplayable(holder, workspace.id, [savedOnAutoHash]);
+    return advance(
+      deps,
+      {
+        userId: user.id,
+        workspace,
+        worktreeId: holder.id,
+        worktreeExternalId: request.externalId,
+        deadline,
+      },
+      'create',
+    );
   }
   return advance(
     deps,
@@ -3289,14 +3284,6 @@ function sweptCreateBlock(error: unknown): string | null {
   }
   if (error instanceof CloudModelLockedError) return 'model-policy-denied';
   if (error instanceof CloudInvalidModelError) return 'model-unavailable';
-  if (
-    error instanceof CloudModelRoutingUnavailableError ||
-    (error instanceof CloudWorktreeError &&
-      error.code === 'cloud-worktree-provisioning-failed' &&
-      error.details?.reason === 'auto-routing-unavailable')
-  ) {
-    return 'auto-routing-unavailable';
-  }
   return null;
 }
 

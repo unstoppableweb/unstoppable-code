@@ -150,6 +150,9 @@ export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
     'core.integration.cloudAccount.signIn.step': bounded(
       'One sign-in request and, for a code, its exchange, each under a deadline.',
     ),
+    'core.integration.mcpOAuth.claudeCode.signIn.run': exempt(
+      'Stays open until the person finishes the login in their browser.',
+    ),
     'core.managedDelegation.message': bounded(
       'Posts or queues the follow-up and returns; never waits for the run.',
     ),
@@ -250,13 +253,6 @@ export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
     ),
     'worker.agent.turn.steer': bounded(
       'Delivers one steer; an unconfirmed one answers at its delivery deadline.',
-    ),
-    'worker.codeGraph.build': exempt('Waits for the whole code graph build.'),
-    'worker.codeGraph.snapshot.export': exempt(
-      'Exports the whole graph database; may queue behind other reads.',
-    ),
-    'worker.codeGraph.snapshot.import': exempt(
-      'Validates and imports a whole graph snapshot; may queue behind other reads.',
     ),
     'worker.git.checkout': exempt(
       'Can fetch a remote-only branch, then runs checkout hooks and LFS smudge.',

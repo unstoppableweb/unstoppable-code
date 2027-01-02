@@ -3,7 +3,6 @@ import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
 import { getDefaultBrand, resolveBrandById } from '@/lib/brand';
 import { loggerFor } from '@/lib/logger';
 import { ModelPolicyDeniedError } from '@/lib/model-policy/model-policy-service';
-import { ModelRoutingDigestConflictError } from '@/lib/model-routing/model-routing-service';
 import { getCanopyApiUserById } from '@/lib/plans/plan-web-session';
 import { prisma } from '@/lib/prisma';
 import { WorkOwnerRefusedError } from '@/lib/work-owner/verified-work-owner';
@@ -11,7 +10,6 @@ import {
   ProductActivitySurface,
   ProductActivitySurfaceSource,
 } from '../../../generated/client';
-import { CloudAutoModelReplayUnavailableError } from './auto-model-routing';
 import { CloudBillingError } from './cloud-billing';
 import {
   CloudChatActorInputError,
@@ -347,16 +345,12 @@ function firstMessageRefusal(
   if (
     error instanceof CloudBillingError ||
     error instanceof ModelPolicyDeniedError ||
-    error instanceof WorkOwnerRefusedError ||
-    error instanceof CloudAutoModelReplayUnavailableError
+    error instanceof WorkOwnerRefusedError
   ) {
     return { code: error.code, message: error.message };
   }
   if (error instanceof CloudInvalidModelError) {
     return { code: 'model-unavailable', message: error.message };
-  }
-  if (error instanceof ModelRoutingDigestConflictError) {
-    return { code: 'model-routing-conflict', message: error.message };
   }
   if (
     error instanceof CoreApiError &&

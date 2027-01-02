@@ -4,6 +4,14 @@ export type BotColor =
   | { readonly kind: 'theme'; readonly key: SidebarItemGroupColor }
   | { readonly kind: 'custom'; readonly hex: string };
 
+export const BOT_AVATAR_ACCENTS = [
+  { key: 'gold', hex: '#b88400' },
+  { key: 'teal', hex: '#00a383' },
+  { key: 'cyan', hex: '#009eba' },
+  { key: 'periwinkle', hex: '#757efa' },
+  { key: 'orchid', hex: '#c765b5' },
+] as const;
+
 export const BOT_ICON_NAMES = [
   'rocket',
   'bug',
@@ -33,6 +41,38 @@ export const BOT_ICON_NAMES = [
 ] as const;
 export type BotIconName = (typeof BOT_ICON_NAMES)[number];
 
+export const BOT_PORTRAIT_NAMES = [
+  'avatar-maestro',
+  'avatar-advocate',
+  'avatar-foreman',
+  'avatar-gauge',
+  'avatar-lens',
+  'avatar-quill',
+  'avatar-astronaut',
+  'avatar-chef',
+  'avatar-detective',
+  'avatar-dj',
+  'avatar-scientist',
+  'avatar-captain',
+  'avatar-stylist',
+  'avatar-knight',
+  'avatar-sorceress',
+  'avatar-saxophonist',
+  'avatar-gardener',
+  'avatar-aviator',
+  'avatar-magician',
+  'avatar-ninja',
+  'avatar-engineer',
+  'avatar-mountaineer',
+  'avatar-rookie',
+  'avatar-robot',
+  'avatar-cat',
+  'avatar-owl',
+  'avatar-dog',
+  'avatar-fox',
+  'avatar-octopus',
+] as const;
+
 export const BOT_IMAGE_MEDIA_TYPES = ['image/png', 'image/webp'] as const;
 export type BotImageMediaType = (typeof BOT_IMAGE_MEDIA_TYPES)[number];
 
@@ -41,7 +81,7 @@ export const BOT_IMAGE_MIN_SIDE = 32;
 export const BOT_IMAGE_MAX_SIDE = 256;
 
 export type BotGlyph =
-  | { readonly kind: 'default' }
+  | { readonly kind: 'default'; readonly imageUrl?: string }
   | { readonly kind: 'icon'; readonly name: string; readonly color: BotColor }
   | {
       readonly kind: 'emoji';
@@ -173,6 +213,14 @@ export function isValidBotImageGlyph(glyph: {
 
 export function botImageSource(glyph: BotImageGlyph): string {
   return `data:${glyph.mediaType};base64,${glyph.data}`;
+}
+
+export function botImageUrl(glyph: BotGlyph): string | null {
+  return glyph.kind === 'default' ? (glyph.imageUrl ?? null) : null;
+}
+
+export function botPictureSource(glyph: BotGlyph): string | null {
+  return glyph.kind === 'image' ? botImageSource(glyph) : botImageUrl(glyph);
 }
 
 const NEEDS_PRESENTATION = /^(?=\p{Emoji})\P{Emoji_Presentation}$/u;

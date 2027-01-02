@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { BOT_ICON_NAMES } from '../bot-glyph';
+import {
+  BOT_AVATAR_ACCENTS,
+  BOT_ICON_NAMES,
+  BOT_PORTRAIT_NAMES,
+} from '../bot-glyph';
 import { SIDEBAR_ITEM_GROUP_COLORS } from '../sidebar/sidebar-item-groups';
 
 export const BOT_TRIGGER_REPLY_PATH = '/api/v1/linear/replies';
@@ -10,14 +14,17 @@ export const BOT_TRIGGER_REPLY_NAMES_MAX = 50;
 export const BOT_TRIGGER_REPLY_NAME_MAX = 200;
 
 export const BotIconAvatarSchema = z.strictObject({
-  name: z.enum(BOT_ICON_NAMES),
-  color: z.enum(SIDEBAR_ITEM_GROUP_COLORS),
+  name: z.enum([...BOT_ICON_NAMES, ...BOT_PORTRAIT_NAMES]),
+  color: z.enum([
+    ...SIDEBAR_ITEM_GROUP_COLORS,
+    ...BOT_AVATAR_ACCENTS.map(({ key }) => key),
+  ]),
 });
 
 export type BotIconAvatar = z.infer<typeof BotIconAvatarSchema>;
 
 export function botIconAvatarPath(icon: BotIconAvatar): string {
-  return `/api/v1/bots/icons/${icon.name}/${icon.color}.png`;
+  return `/api/v1/bots/icons/${icon.name}/${icon.color}.png?v=2`;
 }
 
 export const BotTriggerReplyRequestSchema = z.strictObject({

@@ -15,7 +15,7 @@ import {
   type CloudProjectManifest,
   type CloudProjectMatchResponse,
   type CloudProjectRepositoryDraft,
-} from '@canopy/protocol/memory-sync';
+} from '@canopy/protocol/project-identity';
 import type { z } from 'zod';
 import { prisma } from '@/lib/prisma';
 import { isUuid } from '@/lib/uuid';

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, type JSX, type ReactNode } from 'react';
+import { useEffect, useId, useState, type JSX, type ReactNode } from 'react';
 import type { SlackInterestAgent } from '@canopy/protocol/remote-control/slack-interest-terms';
 import type {
   BotsSnapshot,
@@ -22,7 +22,6 @@ import {
   ErrorState,
   Notice,
   SettingsRowsRow,
-  SettingsRowsSection,
   Stack,
   type BotAvatarGenerator,
 } from '@canopy/ui-shared/components';
@@ -36,11 +35,17 @@ import {
   type BotIdentityProject,
 } from './BotIdentityFields';
 import {
+  BOT_ADVANCED_SETTINGS_COPY,
   BOT_SETTINGS_COPY,
   BOT_SETTINGS_FAILURE_COPY,
   BOT_SHARE_COPY,
   NEW_BOT_COPY,
 } from './bots-copy';
+
+import {
+  useLeaveBotSettings,
+  type LeaveBotSettings,
+} from './use-leave-bot-settings';
 
 const PREFIX = 'bot-settings';
 const DEFAULT_DAYS = 7;
@@ -59,27 +64,33 @@ export function botSettingsFailureCopy(reason: BotsWriteFailureReason): string {
   }
 }
 
-export function botPluginsFailureCopy(reason: BotsWriteFailureReason): string {
-  return reason === 'settings_unreadable'
-    ? BOT_SETTINGS_FAILURE_COPY.pluginsUnreadable
-    : BOT_SETTINGS_FAILURE_COPY.fallback;
+function botSaveFailureCopy(
+  identity: BotsWriteFailureReason | null,
+  draft: BotsWriteFailureReason | null,
+  advanced: BotsWriteFailureReason | null,
+): string | null {
+  if (identity !== null) return botSettingsFailureCopy(identity);
+  const parts = [
+    ...(draft === null ||
+    (draft === 'settings_unreadable' && advanced === draft)
+      ? []
+      : [botSettingsFailureCopy(draft)]),
+    ...(advanced === null
+      ? []
+      : [
+          advanced === 'settings_unreadable'
+            ? BOT_ADVANCED_SETTINGS_COPY.unreadable
+            : botSettingsFailureCopy(advanced),
+        ]),
+  ];
+  return parts.length === 0 ? null : [...new Set(parts)].join(' ');
 }
 
-export function BotPluginsSaveFailure({
-  reason,
-}: {
-  readonly reason: BotsWriteFailureReason | null;
-}): JSX.Element | null {
-  if (reason === null) return null;
-  return (
-    <Notice
-      intent="attention"
-      announcement="assertive"
-      data-testid={`${PREFIX}-plugins-failure`}
-    >
-      {botPluginsFailureCopy(reason)}
-    </Notice>
-  );
+export interface BotAdvancedSettings {
+  readonly rows: ReactNode;
+  readonly dirty: boolean;
+  readonly failure: BotsWriteFailureReason | null;
+  readonly save: () => Promise<boolean>;
 }
 
 export interface BotSettingsDialogProps {
@@ -88,13 +99,16 @@ export interface BotSettingsDialogProps {
   readonly settingsClient?: OrchestratorSettingsDraftClient;
   readonly projects: readonly BotIdentityProject[];
   readonly pinsNote?: string;
-  readonly mode?: ReactNode;
-  readonly plugins?: ReactNode;
+  readonly advanced?: BotAdvancedSettings;
   readonly savedRules?: ReactNode;
   readonly notice?: ReactNode;
-  readonly triggers?: (slack: ReactNode | null) => ReactNode;
+  readonly triggers?: (
+    slack: ReactNode | null,
+    leave: LeaveBotSettings,
+  ) => ReactNode;
   readonly schedules?: () => ReactNode;
   readonly deleteStopSharing?: BotDeleteStopSharing;
+  readonly workflowCount?: number;
   readonly generateAvatar?: BotAvatarGenerator;
   readonly onClose: () => void;
 }
@@ -137,6 +151,7 @@ function IdentityFields({
       name={draft.name}
       description={draft.description}
       glyph={draft.glyph}
+      botId={dialog.bot?.botId}
       pins={draft.pins}
       nameError={show ? dialog.validation.name : null}
       descriptionError={show ? dialog.validation.description : null}
@@ -170,7 +185,7 @@ function ReadOnlyProfile({
   return (
     <Stack gap="item">
       <div className="flex min-w-0 flex-col items-center gap-2 text-center">
-        <BotGlyph value={bot.glyph} size="lg" />
+        <BotGlyph value={bot.glyph} botId={bot.botId} size="lg" />
         <div className={`w-full break-words ${REPLAY_MASK_CLASS}`}>
           <p className="text-m font-medium fg-primary">{bot.name}</p>
           {bot.description && (
@@ -212,26 +227,21 @@ function DeleteSection({
         BOT_SETTINGS_COPY.deleteFailedFallback));
   return (
     <>
-      <SettingsRowsSection
-        title={BOT_SETTINGS_COPY.deleteTitle}
+      <SettingsRowsRow
+        label={BOT_SETTINGS_COPY.deleteTitle}
         dataTestId={`${PREFIX}-delete-section`}
-      >
-        <SettingsRowsRow
-          label={BOT_SETTINGS_COPY.deleteTitle}
-          description={BOT_SETTINGS_COPY.deleteDescription}
-          control={
-            <Button
-              variant="destructive"
-              size="compact"
-              onClick={dialog.requestDelete}
-              disabled={dialog.deletePhase !== 'idle'}
-              data-testid={`${PREFIX}-delete`}
-            >
-              {BOT_SETTINGS_COPY.deleteAction}
-            </Button>
-          }
-        />
-      </SettingsRowsSection>
+        control={
+          <Button
+            variant="destructive"
+            size="compact"
+            onClick={dialog.requestDelete}
+            disabled={dialog.deletePhase !== 'idle'}
+            data-testid={`${PREFIX}-delete`}
+          >
+            {BOT_SETTINGS_COPY.deleteAction}
+          </Button>
+        }
+      />
       {dialog.deletePhase !== 'idle' ? (
         <ConfirmDialog
           title={
@@ -279,12 +289,7 @@ function DeleteSection({
   );
 }
 
-function SaveFailure({
-  reason,
-}: {
-  readonly reason: BotsWriteFailureReason | null;
-}): JSX.Element | null {
-  if (reason === null) return null;
+function SaveFailure({ children }: { readonly children: string }): JSX.Element {
   return (
     <Notice
       intent="attention"
@@ -292,7 +297,7 @@ function SaveFailure({
       title={BOT_SETTINGS_COPY.saveFailedTitle}
       data-testid={`${PREFIX}-save-failure`}
     >
-      {botSettingsFailureCopy(reason)}
+      {children}
     </Notice>
   );
 }
@@ -302,13 +307,13 @@ function EditableBotSettings({
   settingsClient,
   projects,
   pinsNote,
-  mode,
-  plugins,
+  advanced,
   savedRules,
   notice,
   triggers,
   schedules,
   deleteStopSharing,
+  workflowCount,
   generateAvatar,
   onClose,
   title,
@@ -324,20 +329,55 @@ function EditableBotSettings({
   );
   const slackAgent = botSlackAgent(dialog);
   const formId = useId();
-  const busy = dialog.saving || draft.saving;
+  const [saving, setSaving] = useState(false);
+  const dirty = dialog.dirty || draft.isDirty || advanced?.dirty === true;
+  const { leave, dismiss, closeSaved, confirm } = useLeaveBotSettings(
+    dirty,
+    onClose,
+  );
+  const saveDrafts = async (): Promise<OrchestratorSettingsTab | undefined> => {
+    if (dialog.dirty && !(await dialog.save())) return 'defaults';
+    const draftSaved = !draft.isDirty || (await draft.save());
+    const advancedSaved = advanced?.dirty !== true || (await advanced.save());
+    if (draftSaved && advancedSaved) closeSaved();
+    return undefined;
+  };
+  const save = async (): Promise<OrchestratorSettingsTab | undefined> => {
+    if (!dirty || saving) return undefined;
+    setSaving(true);
+    try {
+      return await saveDrafts();
+    } finally {
+      setSaving(false);
+    }
+  };
+  const failure = botSaveFailureCopy(
+    dialog.dirty ? dialog.failure : null,
+    draft.saveError,
+    advanced?.failure ?? null,
+  );
   return (
     <OrchestratorSettingsModal
       onClose={onClose}
-      onSheetClose={draft.clearSaveError}
+      onDismiss={dismiss}
       title={BOT_SETTINGS_COPY.settings}
       placement="top"
       {...(initialTab === undefined ? {} : { initialTab })}
       testIdPrefix={PREFIX}
       slackAgent={slackAgent}
       slackPlacement="triggers"
-      {...(triggers === undefined ? {} : { triggers })}
+      {...(triggers === undefined
+        ? {}
+        : {
+            triggers: (slack: ReactNode | null): ReactNode =>
+              triggers(slack, leave),
+          })}
       {...(schedules === undefined ? {} : { schedules })}
-      formLayout="stack"
+      defaultsFormId={formId}
+      showInstructionsGuidance
+      {...(workflowCount === undefined
+        ? {}
+        : { workflowCount, workflowBotName: title })}
       defaults={
         <Stack gap="item">
           {notice}
@@ -345,53 +385,20 @@ function EditableBotSettings({
             id={formId}
             onSubmit={(event) => {
               event.preventDefault();
-              if (dialog.dirty && !busy) void dialog.save();
+              void save();
             }}
           >
-            <Stack gap="group">
-              <IdentityFields
-                dialog={dialog}
-                projects={projects}
-                {...(pinsNote === undefined ? {} : { pinsNote })}
-                disabled={busy}
-                generateAvatar={generateAvatar}
-              />
-              <SaveFailure reason={dialog.failure} />
-            </Stack>
+            <IdentityFields
+              dialog={dialog}
+              projects={projects}
+              {...(pinsNote === undefined ? {} : { pinsNote })}
+              disabled={saving}
+              generateAvatar={generateAvatar}
+            />
           </form>
-          {mode}
-          {savedRules}
         </Stack>
       }
-      defaultsFooter={
-        (dialog.dirty || dialog.saving) && (
-          <>
-            <Button
-              variant="secondary"
-              size="compact"
-              disabled={busy}
-              onClick={dialog.discardChanges}
-              data-testid={`${PREFIX}-profile-cancel`}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              form={formId}
-              variant="primary"
-              size="compact"
-              loading={dialog.saving}
-              loadingLabel="Saving…"
-              disabled={!dialog.dirty || draft.saving}
-              data-testid={`${PREFIX}-profile-save`}
-            >
-              Save
-            </Button>
-          </>
-        )
-      }
       instructions={draft.instructions}
-      savedInstructions={draft.savedInstructions}
       onInstructionsChange={draft.setInstructions}
       instructionsLoading={draft.instructionsLoading}
       instructionsError={
@@ -407,31 +414,37 @@ function EditableBotSettings({
         ) : null
       }
       instructionsPlaceholder={`# ${title} instructions`}
+      retentionLoading={draft.retentionLoading}
+      retentionError={
+        draft.retentionLoadError ? (
+          <ErrorState
+            space="panel"
+            message="Couldn't load chat cleanup settings."
+            onRetry={draft.retryRetention}
+            retrying={draft.retentionLoading}
+            testId={`${PREFIX}-retention-load-error`}
+            retryTestId={`${PREFIX}-retention-load-retry`}
+          />
+        ) : null
+      }
       retentionDays={draft.retentionDays}
       onRetentionDaysChange={draft.setRetentionDays}
       autoArchiveEnabled={draft.autoArchiveEnabled}
       onAutoArchiveEnabledChange={draft.setAutoArchiveEnabled}
       autoArchiveDays={draft.autoArchiveDays}
       onAutoArchiveDaysChange={draft.setAutoArchiveDays}
-      advancedSettings={plugins}
+      advancedSettings={advanced?.rows}
       advancedExtra={
         <>
+          {savedRules}
           <DeleteSection dialog={dialog} stopSharing={deleteStopSharing} />
         </>
       }
-      showSave={draft.isDirty || draft.saveError !== null}
-      saveDisabled={draft.saving || !draft.isDirty}
-      saving={busy}
-      onSave={(): void => {
-        void draft.save();
-      }}
-      error={
-        draft.saveError !== null && (
-          <div className="px-5 pb-3">
-            <SaveFailure reason={draft.saveError} />
-          </div>
-        )
-      }
+      saveDisabled={saving || !dirty}
+      saving={saving}
+      onSave={save}
+      error={failure === null ? null : <SaveFailure>{failure}</SaveFailure>}
+      overlay={confirm}
     />
   );
 }
@@ -468,25 +481,32 @@ export function BotSettingsDialog(
           : ['triggers' as const]),
       ]}
       slackPlacement={triggers === undefined ? 'tab' : 'triggers'}
-      {...(triggers === undefined ? {} : { triggers })}
+      {...(triggers === undefined
+        ? {}
+        : {
+            triggers: (slack: ReactNode | null): ReactNode =>
+              triggers(slack, (next) => {
+                onClose();
+                next();
+              }),
+          })}
       {...(schedules === undefined ? {} : { schedules })}
       testIdPrefix={PREFIX}
       slackAgent={botSlackAgent(dialog)}
-      formLayout="stack"
       defaults={
-        <Stack gap="group">
-          <ReadOnlyProfile dialog={dialog} projects={projects} />
-          {props.mode}
-          <p
-            data-testid={`${PREFIX}-read-only`}
-            className="text-xs text-pretty fg-secondary"
-          >
-            {BOT_SETTINGS_COPY.readOnlyBody}
-          </p>
-        </Stack>
+        <div className="pb-3">
+          <Stack gap="group">
+            <ReadOnlyProfile dialog={dialog} projects={projects} />
+            <p
+              data-testid={`${PREFIX}-read-only`}
+              className="text-xs text-pretty fg-secondary"
+            >
+              {BOT_SETTINGS_COPY.readOnlyBody}
+            </p>
+          </Stack>
+        </div>
       }
       instructions=""
-      savedInstructions=""
       onInstructionsChange={(): void => undefined}
       instructionsPlaceholder=""
       retentionDays={DEFAULT_DAYS}
@@ -495,10 +515,9 @@ export function BotSettingsDialog(
       onAutoArchiveEnabledChange={(): void => undefined}
       autoArchiveDays={DEFAULT_DAYS}
       onAutoArchiveDaysChange={(): void => undefined}
-      showSave={false}
       saveDisabled
       saving={false}
-      onSave={(): void => undefined}
+      onSave={(): Promise<undefined> => Promise.resolve(undefined)}
     />
   );
 }
@@ -507,7 +526,6 @@ export interface ReadOnlyBotSettingsDialogProps {
   readonly snapshot: BotsSnapshot;
   readonly botId: string;
   readonly projects: readonly BotIdentityProject[];
-  readonly mode?: ReactNode;
   readonly triggers?: (slack: ReactNode | null) => ReactNode;
   readonly schedules?: () => ReactNode;
   readonly onClose: () => void;
@@ -517,7 +535,6 @@ export function ReadOnlyBotSettingsDialog({
   snapshot,
   botId,
   projects,
-  mode,
   triggers,
   schedules,
   onClose,
@@ -527,7 +544,6 @@ export function ReadOnlyBotSettingsDialog({
     <BotSettingsDialog
       dialog={dialog}
       projects={projects}
-      mode={mode}
       {...(triggers === undefined ? {} : { triggers })}
       {...(schedules === undefined ? {} : { schedules })}
       onClose={onClose}

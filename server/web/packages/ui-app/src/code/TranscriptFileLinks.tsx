@@ -25,6 +25,7 @@ import type { TranscriptTurnFilesInteraction } from './TurnFiles';
 import {
   FileLinkStatus,
   fileLinkFailureOf,
+  isDeadFileLink,
   type FileLinkFailure,
 } from '../file-link-status/file-link-status';
 
@@ -117,7 +118,7 @@ function TranscriptFileLinkAnchor(props: AnchorProps): JSX.Element {
         pending.current = false;
         const reason = fileLinkFailureOf(error);
         setFailure(reason);
-        setState(reason?.kind === 'missing' ? 'unavailable' : 'idle');
+        setState(isDeadFileLink(reason) ? 'unavailable' : 'idle');
       },
     );
   };

@@ -33,6 +33,7 @@ import {
 import { Button } from './Button';
 import { floatingSurfaceAnchor } from './Menu';
 import { OverlayScrollArea } from './OverlayScrollArea';
+import { Divider } from './Surface';
 import { useOverlayEscape } from './useOverlayEscape';
 import { ComposerNoticeOverlayBoundary } from './composer-notice-slot';
 import { CloseIcon as AppCatalogCloseIcon } from '../icons/AppIcons';
@@ -179,6 +180,7 @@ interface DialogModalBaseProps {
   headerActions?: ReactNode;
   topRightActions?: ReactNode;
   footer?: ReactNode;
+  footerDivider?: boolean;
   showCloseButton?: boolean;
   headerAlignment?: 'start' | 'center';
   overlayClassName?: string;
@@ -657,6 +659,7 @@ function DialogModalCard({
   headerActions,
   topRightActions,
   footer,
+  footerDivider = false,
   showCloseButton = true,
   headerAlignment = 'start',
   overlayClassName = '',
@@ -690,10 +693,15 @@ function DialogModalCard({
   const headerPadClass = confirmShape
     ? `pl-6 pr-4.5 ${headerTopClass}`
     : `pl-6 pr-4.5 ${headerTopClass} ${headerBottomClass}`;
+  const bodyBottomClass = !footer
+    ? 'pb-6'
+    : footerDivider
+      ? 'pb-4 empty:pb-0'
+      : 'pb-1';
   const ownedBodyClass = `flex ${scrollableBody ? 'flex-1 ' : 'min-h-0 flex-1 '}flex-col gap-4 px-6 ${
     headerBorder && !confirmShape ? (pageShape ? 'pt-6' : 'pt-4') : ''
-  } ${footer ? 'pb-1' : 'pb-6'}`;
-  const footerPadClass = 'px-6 pb-6 pt-4';
+  } ${bodyBottomClass}`;
+  const footerPadClass = footerDivider ? 'p-6' : 'px-6 pb-6 pt-4';
   const titleClass = pageShape
     ? 'text-lg font-semibold fg-primary'
     : confirmShape
@@ -869,6 +877,12 @@ function DialogModalCard({
     };
   }, [retainContentHeight, parentCard, sheet]);
 
+  const footerLine =
+    footer && footerDivider ? (
+      <div className="shrink-0 px-6">
+        <Divider />
+      </div>
+    ) : null;
   const overlay: JSX.Element = (
     <div
       ref={overlayRef}
@@ -931,6 +945,7 @@ function DialogModalCard({
         {scrollableBody ? (
           <OverlayScrollArea
             className="flex-1"
+            edgeFadeSize={footer && footerDivider ? 16 : 0}
             viewportClassName={`-mt-1 flex flex-col overscroll-contain pt-1 ${footer && !owned ? 'pb-1' : ''}`}
             viewportProps={{ 'data-dialog-body': '' }}
             contentClassName="contents"
@@ -941,6 +956,7 @@ function DialogModalCard({
             ) : (
               children
             )}
+            {footerLine}
           </OverlayScrollArea>
         ) : owned ? (
           <div className={ownedBodyClass} data-dialog-body="">
@@ -949,6 +965,7 @@ function DialogModalCard({
         ) : (
           children
         )}
+        {!scrollableBody && footerLine}
         {footer ? (
           <div
             data-dialog-footer=""

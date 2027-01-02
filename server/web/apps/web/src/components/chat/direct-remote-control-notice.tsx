@@ -26,7 +26,9 @@ export function directNoticeProps(
   productName: string,
   actions: DirectNoticeActions,
   organizationSelected = false,
+  sharesChats = false,
 ): RemoteControlComputerNoticeProps {
+  const filesPlace = organizationSelected ? 'under Personal' : 'here';
   switch (notice.kind) {
     case 'pair_computer':
       if (notice.computerName === null)
@@ -67,13 +69,19 @@ export function directNoticeProps(
       if (actions.onOpenFiles === undefined)
         return {
           state: 'files-only',
-          title: `${notice.computerName} has no files to open yet`,
-          body: "Its projects have no worktrees yet. Chats aren't available from this computer.",
+          title: sharesChats
+            ? `${notice.computerName} shares files and chats`
+            : `${notice.computerName} has no files to open yet`,
+          body: sharesChats
+            ? 'Its projects have no worktrees yet.'
+            : "Its projects have no worktrees yet. Chats aren't available from this computer.",
         };
       return {
         state: 'files-only',
-        title: `${notice.computerName} shares files only`,
-        body: `Browse its projects' files ${organizationSelected ? 'under Personal' : 'here'}. Chats aren't available from this computer.`,
+        title: `${notice.computerName} shares files ${sharesChats ? 'and chats' : 'only'}`,
+        body: sharesChats
+          ? `Browse its projects' files and read this browser's chats ${filesPlace}. You can't send messages yet.`
+          : `Browse its projects' files ${filesPlace}. Chats aren't available from this computer.`,
         action: {
           label: 'Open files',
           onSelect: actions.onOpenFiles,
@@ -162,15 +170,23 @@ export function DirectRemoteControlNotice({
   notice,
   actions,
   organizationSelected,
+  sharesChats,
 }: {
   readonly notice: DirectSidebarNotice;
   readonly actions: DirectNoticeActions;
   readonly organizationSelected: boolean;
+  readonly sharesChats: boolean;
 }): JSX.Element {
   const productName = useBrandOptional()?.displayName ?? 'the app';
   return (
     <RemoteControlComputerNotice
-      {...directNoticeProps(notice, productName, actions, organizationSelected)}
+      {...directNoticeProps(
+        notice,
+        productName,
+        actions,
+        organizationSelected,
+        sharesChats,
+      )}
       testId="chat-direct-remote-control-notice"
     />
   );

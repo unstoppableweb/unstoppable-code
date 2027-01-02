@@ -103,6 +103,11 @@ export function worktreeDiscardOnlyCopyWarning(
     sentences.push(
       `The ${joinList(atRisk)} may hold edits that aren't saved anywhere else.`,
     );
+  const found = rest.map((d) => d.recovery?.retained.checkout.verification);
+  if (found.includes('unverified'))
+    sentences.push(
+      'Discarding can delete the only copy of your changes, including changes saved in this archive.',
+    );
   if (rest.some(deletesFilesOutsideRepositories))
     sentences.push(
       "Any files outside the project's repositories are deleted too and aren't saved anywhere else.",
@@ -274,6 +279,8 @@ export function worktreeRecoveryRetainedFact(
     return asset.verification === 'verified'
       ? 'A temporary copy remains.'
       : "A temporary copy remains. It hasn't been verified.";
+  if (asset.verification !== 'verified' && key === 'checkout')
+    return 'A working folder remains. It may hold files.';
   if (asset.verification !== 'verified') return `${label}: not verified.`;
   return key === 'checkout'
     ? 'Working files are still in place.'

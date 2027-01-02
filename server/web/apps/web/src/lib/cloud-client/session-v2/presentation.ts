@@ -409,7 +409,6 @@ function wakeTimerView(
               : startedAtMs
             : null,
           ...turnTimerEndReason(turn),
-          ...state.autoRoutingByTurnId[turn.turnId],
         },
       },
     ],
@@ -620,7 +619,6 @@ function projectTranscript(
                 accumulatedPausedDurationMs: 0,
                 completedAt: terminal ? completedAtMs : null,
                 ...turnTimerEndReason(turn),
-                ...state.autoRoutingByTurnId[turn.turnId],
               },
             },
           ],

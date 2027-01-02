@@ -158,10 +158,11 @@ export class SecureSession {
 
   enqueue(
     value: unknown,
+    signal?: AbortSignal,
   ):
     | { accepted: true; sent: Promise<void> }
     | { accepted: false; error: Error } {
-    return this.queue(value, false);
+    return this.queue(value, false, signal);
   }
 
   endSends(): void {
@@ -182,6 +183,7 @@ export class SecureSession {
   private queue(
     value: unknown,
     final: boolean,
+    signal?: AbortSignal,
   ):
     | { accepted: true; sent: Promise<void> }
     | { accepted: false; error: Error } {
@@ -236,7 +238,7 @@ export class SecureSession {
             'session_ended',
             'The session ended before this was sent.',
           );
-        await this.transmit(serialized);
+        await this.transmit(serialized, signal);
       } finally {
         this.queuedSends -= 1;
         this.queuedSendBytes -= serialized.byteLength;
@@ -246,12 +248,22 @@ export class SecureSession {
     return { accepted: true, sent: step };
   }
 
-  private async transmit(serialized: Bytes): Promise<void> {
+  private async transmit(
+    serialized: Bytes,
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (this.closedReason !== null) {
       throw new RemoteSessionError('not_connected', 'The session is closed.');
     }
+    let fragments: Bytes[];
     try {
-      const fragments = await fragmentMessage(serialized);
+      fragments = await fragmentMessage(serialized);
+    } catch (error) {
+      this.close('transport_error');
+      throw error;
+    }
+    signal?.throwIfAborted();
+    try {
       for (const fragment of fragments) {
         if (this.closedReason !== null) {
           throw new RemoteSessionError(

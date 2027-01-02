@@ -85,6 +85,7 @@ export interface AnsweredQuestionDisplay {
   answer: string;
   additional?: string;
   secret?: boolean;
+  isHidden?: boolean;
 }
 
 export function answersToDisplay(
@@ -140,25 +141,27 @@ export const AnsweredQuestionsBlock = memo(function AnsweredQuestionsBlock({
               >
                 {answer.question}
               </div>
-              <div
-                className={`${REPLAY_BLOCK_CLASS} whitespace-pre-wrap break-words fg-primary`}
-              >
-                {answer.answer ? (
-                  <>
-                    {answer.answer}
-                    {additional && (
-                      <span className="fg-primary">
-                        {', '}
-                        {additional}
-                      </span>
-                    )}
-                  </>
-                ) : additional ? (
-                  additional
-                ) : (
-                  <span className="fg-tertiary">No selection</span>
-                )}
-              </div>
+              {!answer.isHidden && (
+                <div
+                  className={`${REPLAY_BLOCK_CLASS} whitespace-pre-wrap break-words fg-primary`}
+                >
+                  {answer.answer ? (
+                    <>
+                      {answer.answer}
+                      {additional && (
+                        <span className="fg-primary">
+                          {', '}
+                          {additional}
+                        </span>
+                      )}
+                    </>
+                  ) : additional ? (
+                    additional
+                  ) : (
+                    <span className="fg-tertiary">No selection</span>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}

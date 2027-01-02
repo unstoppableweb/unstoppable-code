@@ -345,13 +345,25 @@ export function mayRunBuiltinAction(uses: string, id: string): boolean {
   return /^builtin(?:\/|\\)/i.test(trimmed);
 }
 
-export function workflowStepCatalogEntry(step: {
-  readonly uses?: string;
-  readonly script: boolean;
-}): WorkflowStepCatalogEntry | null {
+const BOT_TASK_ACTION = 'create-bot-entry';
+const BOT_TASK_STEP = entry(
+  'Create Bot task',
+  'Create a task for a Bot.',
+  'send',
+  ChatIcon,
+);
+
+export function workflowStepCatalogEntry(
+  step: {
+    readonly uses?: string;
+    readonly script: boolean;
+  },
+  botsOn: boolean,
+): WorkflowStepCatalogEntry | null {
   if (typeof step.uses !== 'string') return step.script ? SCRIPT_STEP : null;
   const id = builtinActionId(step.uses);
   if (id === null) return null;
+  if (botsOn && id === BOT_TASK_ACTION) return BOT_TASK_STEP;
   const known = BUILTIN_STEPS.get(id);
   if (known) return known;
   const internal = INTERNAL_STEP_LABELS.get(id);
@@ -360,18 +372,21 @@ export function workflowStepCatalogEntry(step: {
   return null;
 }
 
-export function workflowStepDisplay(step: {
-  readonly uses?: string;
-  readonly script: boolean;
-  readonly name?: string;
-  readonly id?: string;
-}): {
+export function workflowStepDisplay(
+  step: {
+    readonly uses?: string;
+    readonly script: boolean;
+    readonly name?: string;
+    readonly id?: string;
+  },
+  botsOn: boolean,
+): {
   readonly task: string;
   readonly title: string;
   readonly icon: WorkflowStepGlyphIcon;
   readonly actionId?: string;
 } {
-  const known = workflowStepCatalogEntry(step);
+  const known = workflowStepCatalogEntry(step, botsOn);
   if (known) {
     return {
       task: known.label,
@@ -417,7 +432,10 @@ const PICKER_DEFERRED: ReadonlySet<string> = new Set(['router']);
 
 export function workflowStepPickerSections(
   query = '',
-  { offerSplit = false }: { readonly offerSplit?: boolean } = {},
+  {
+    offerSplit = false,
+    botsOn = false,
+  }: { readonly offerSplit?: boolean; readonly botsOn?: boolean } = {},
 ): readonly WorkflowStepPickerSection[] {
   const needle = query.trim().toLowerCase();
   const matches = (option: WorkflowStepPickerOption): boolean =>
@@ -430,7 +448,7 @@ export function workflowStepPickerSections(
     builtins.push({
       key: `builtin:${actionId}`,
       choice: { kind: 'builtin', actionId },
-      entry: known,
+      entry: botsOn && actionId === BOT_TASK_ACTION ? BOT_TASK_STEP : known,
     });
   }
   const router = BUILTIN_STEPS.get('router');

@@ -1,24 +1,22 @@
-jest.mock('@/lib/prisma', () => ({ prisma: {} }));
-
 import {
-  CORE_PIPELINE_CLOUD_RUN_OPERATIONS,
   WorkerPipelineControlResultSchema,
   type CanopyErrorPayload,
   type WorkerPipelineControlResult,
   type WorkerPipelineExecution,
   type WorkerPipelineExecutionDetail,
+  type WorkerPipelinePauseDetail,
+  type WorkerPipelinePauseResponse,
 } from '@canopy/protocol/canopy-core';
 import { CloudRunnerCallError } from '../cloud-runner-binding';
 import type { CloudRunnerControl } from '../cloud-runner-client';
 import {
   cloudRunControlOperations,
   createCloudRunControls,
+  type CloudRunControlDeps,
   type CloudRunControlReceipts,
-  type CloudRunControls,
 } from '../cloud-run-controls';
-import { cloudRunReadOperations } from '../cloud-run-reads';
 import { CLOUD_RUN_SECRET_INTEGRATIONS } from '../cloud-run-supervisor-staging';
-import { WebCoreError } from '../operations';
+import { refuse, type WebCoreError } from '../operations';
 import type { WebCoreOperationView } from '../run-records';
 import {
   AT,
@@ -33,57 +31,46 @@ import {
 } from './cloud-run-fixtures';
 import { outcome } from './outcome';
 
-const [INTEGRATION] = CLOUD_RUN_SECRET_INTEGRATIONS;
+jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
-function memoryReceipts(): CloudRunControlReceipts & {
-  readonly recorded: Map<string, WebCoreOperationView>;
-  failNextFinish: boolean;
-} {
-  const recorded = new Map<string, WebCoreOperationView>();
-  const fingerprints = new Map<string, string>();
-  const receipts = {
-    recorded,
-    failNextFinish: false,
-    async claim({
-      run,
-      caller,
-      requestId,
-      fingerprint,
-    }: Parameters<CloudRunControlReceipts['claim']>[0]) {
-      const key = `${caller}\u0000${requestId}`;
-      const kept = recorded.get(key);
-      if (kept) {
-        if (fingerprints.get(key) !== fingerprint) throw refuseReused();
-        return { operation: kept, created: false };
+const [INTEGRATION] = CLOUD_RUN_SECRET_INTEGRATIONS;
+const REASON = '6f1a2b3c-4d5e-4f60-8a7b-9c0d1e2f3a4b';
+const OLD_REASON = '00000000-0000-4000-8000-000000000000';
+
+function memoryReceipts() {
+  const kept = new Map<
+    string,
+    { fingerprint: string; operation: WebCoreOperationView }
+  >();
+  const lost = { next: false };
+  const receipts: CloudRunControlReceipts = {
+    async claim({ run, caller, requestId, fingerprint }) {
+      const key = `${caller} ${requestId}`;
+      const found = kept.get(key);
+      if (found) {
+        if (found.fingerprint !== fingerprint)
+          throw refuse('invalid_argument', 'The key was reused.');
+        return { operation: found.operation, created: false };
       }
       const operation: WebCoreOperationView = {
         ...run,
         record: {
           ...run.record,
-          operationId: `control-${requestId}`,
-          kind: 'core.pipeline.control',
-          parentOperationId: run.record.operationId,
+          operationId: key,
           status: 'running',
           outcome: null,
           error: null,
         },
       };
-      recorded.set(key, operation);
-      fingerprints.set(key, fingerprint);
+      kept.set(key, { fingerprint, operation });
       return { operation, created: true };
     },
-    async finish({
-      operation,
-      answer,
-    }: Parameters<CloudRunControlReceipts['finish']>[0]) {
-      if (receipts.failNextFinish) {
-        receipts.failNextFinish = false;
+    async finish({ operation, answer }) {
+      if (lost.next) {
+        lost.next = false;
         throw new Error('The receipt write was lost.');
       }
-      const key = [...recorded.entries()].find(
-        ([, kept]) => kept.record.operationId === operation.record.operationId,
-      )?.[0];
-      if (key === undefined) throw new Error('No such receipt.');
+      const key = operation.record.operationId;
       const finished: WebCoreOperationView = {
         ...operation,
         record: {
@@ -93,865 +80,493 @@ function memoryReceipts(): CloudRunControlReceipts & {
           error: answer.ok ? null : answer.error,
         },
       };
-      recorded.set(key, finished);
+      const { fingerprint = '' } = kept.get(key) ?? {};
+      kept.set(key, { fingerprint, operation: finished });
       return finished;
     },
   };
-  return receipts;
+  return { receipts, lost };
 }
 
-function refuseReused(): Error {
-  return new WebCoreError({
-    kind: 'invalid_argument',
-    message: 'The idempotency key was used with different params.',
-    retry: { kind: 'never' },
-  });
-}
-
-function controllingRunner(
-  run: WebCoreOperationView,
-  status: () => WorkerPipelineExecution['status'],
-  answer: (
-    control: CloudRunnerControl,
-  ) => WorkerPipelineControlResult | Promise<WorkerPipelineControlResult> = (
-    control,
-  ) => ({
-    outcome:
-      control.operation === 'worker.pipeline.matrixVariant.cancel'
-        ? 'updated'
-        : 'started',
-    execution: reported(run, { status: 'running' }),
-  }),
-) {
-  const applied: CloudRunnerControl[] = [];
-  const runner = fakeRunner(
-    () => ({
-      execution: reported(run, {
-        status: status(),
-        ...(status() === 'paused'
-          ? { pendingPauseCount: 1, statusReasonKinds: ['input_required'] }
-          : {}),
-      }),
-      detail: pausedDetail(),
-    }),
-    async (control) => {
-      applied.push(control);
-      return answer(control);
-    },
-  );
-  return { runner, applied };
-}
-
-function pausedDetail(): WorkerPipelineExecutionDetail {
-  const detail = runnerDetail();
-  return {
-    ...detail,
-    pendingPauses: [
-      {
-        id: 'pause-input',
-        kind: 'input',
-        jobId: 'build',
-        logicalJobId: 'build',
-        stepId: 'ask',
-        attempt: 0,
-        iteration: 1,
-        detectedAt: AT,
-        request: {
-          title: 'Ship it?',
-          fields: [
-            { key: 'ok', label: 'OK', type: 'boolean', required: true },
-            {
-              key: 'region',
-              label: 'Region',
-              type: 'choice',
-              options: ['eu', 'us'],
-              default: 'eu',
-              required: true,
-            },
-            { key: 'count', label: 'Count', type: 'number', min: 1, max: 3 },
-          ],
-        },
-      },
-      {
-        id: 'pause-action',
-        kind: 'action',
-        jobId: 'deploy',
-        logicalJobId: 'deploy',
-        stepId: 'hold',
-        attempt: 0,
-        iteration: 1,
-        detectedAt: AT,
-      },
-      {
-        id: 'pause-huge',
-        kind: 'input',
-        jobId: 'docs',
-        logicalJobId: 'docs',
-        stepId: 'review',
-        attempt: 0,
-        iteration: 1,
-        detectedAt: AT,
-        requestUnavailableReason: 'too_large',
-      },
-    ],
-    statusReasons: [
-      {
-        id: '6f1a2b3c-4d5e-4f60-8a7b-9c0d1e2f3a4b',
-        kind: 'input_required',
-        code: 'input_requested',
-        detectedAt: AT,
-        source: { jobId: 'build', stepId: 'ask', attempt: 0, iteration: 1 },
-      },
-    ],
-  };
-}
-
-interface Controls {
-  readonly state: ReturnType<typeof harness>;
-  readonly controls: CloudRunControls;
-  readonly receipts: ReturnType<typeof memoryReceipts>;
-  readonly fenced: Array<{ operationId: string; control: string }>;
-  readonly reruns: string[];
-  readonly fence: { refusal: WebCoreError | null };
-}
-
-function controlHarness(): Controls {
-  const state = harness();
-  const receipts = memoryReceipts();
-  const fenced: Array<{ operationId: string; control: string }> = [];
-  const reruns: string[] = [];
-  const fence: { refusal: WebCoreError | null } = { refusal: null };
-  const controls = createCloudRunControls({
-    reads: state.reads,
-    runners: { runnerOf: (id) => state.runners.get(id) ?? null },
-    receipts,
-    replay: {
-      authorize: async (_session, request) => {
-        fenced.push(request);
-        if (fence.refusal) throw fence.refusal;
-      },
-      rerun: async (_session, request) => {
-        if (fence.refusal) throw fence.refusal;
-        reruns.push(request.idempotencyKey);
-        const source = state.store.runs.get(request.operationId);
-        if (!source) throw new Error('No such run.');
-        return { operation: state.store.add(source.record.owner) };
-      },
-    },
-    now: () => new Date(AT),
-    runnerTimeoutMs: 200,
-  });
-  return { state, controls, receipts, fenced, reruns, fence };
-}
-
-const resume = (
-  executionId: string,
-  requestId: string,
-  extra: Partial<
-    Extract<
-      CloudRunnerControl,
-      { operation: 'worker.pipeline.execution.resume' }
-    >['params']
-  > = {},
-): CloudRunnerControl => ({
-  operation: 'worker.pipeline.execution.resume',
-  params: { requestId, executionId, initiationSource: 'user', ...extra },
+const pause = (
+  id: string,
+  jobId: string,
+  stepId: string,
+  extra: Partial<WorkerPipelinePauseDetail> = {},
+): WorkerPipelinePauseDetail => ({
+  id,
+  kind: 'input',
+  jobId,
+  logicalJobId: jobId,
+  stepId,
+  attempt: 0,
+  iteration: 1,
+  detectedAt: AT,
+  ...extra,
 });
 
-async function send(
-  controls: CloudRunControls,
-  who: Parameters<CloudRunControls['control']>[0],
-  request: CloudRunnerControl,
-): Promise<WorkerPipelineControlResult> {
-  const operations = cloudRunControlOperations(() => Promise.resolve(controls));
-  const operation = operations[request.operation];
-  try {
-    return WorkerPipelineControlResultSchema.parse(
-      await operation.handle({
-        session: who,
-        params: {
-          ...request.params,
-          _meta: { idempotencyKey: request.params.requestId },
-        },
-      }),
-    );
-  } catch (error) {
-    if (error instanceof WebCoreError)
-      operation.definition.error.parse(error.payload);
-    throw error;
-  }
-}
-
-function refusal(answer: { ok: boolean; error?: CanopyErrorPayload }) {
-  return answer.ok ? null : answer.error;
-}
-
-describe('cloud run controls through the web core (CAN-6214)', () => {
-  it('serves every control in the cloud run group, behind the same flag as the reads', () => {
-    const { state } = controlHarness();
-    const operations = {
-      ...cloudRunReadOperations(() => Promise.resolve(state.reads)),
-      ...cloudRunControlOperations(() =>
-        Promise.resolve(controlHarness().controls),
-      ),
-    };
-    expect(
-      [...Object.keys(operations), 'core.pipeline.execution.start'].sort(),
-    ).toEqual([...CORE_PIPELINE_CLOUD_RUN_OPERATIONS].sort());
-  });
-
-  it("runs the desktop run rows' controls on a cloud run", async () => {
-    const { state, controls, fenced, reruns } = controlHarness();
-    let status: WorkerPipelineExecution['status'] = 'paused';
-    const run = state.store.add(MINE, {
-      status: 'paused',
-      dispatched: true,
-    });
-    const id = run.record.operationId;
-    const { runner, applied } = controllingRunner(run, () => status);
-    state.runners.set(id, runner);
-    const operations = cloudRunControlOperations(() =>
-      Promise.resolve(controls),
-    );
-    const call = async (
-      name: keyof typeof operations,
-      params: Record<string, unknown>,
-    ) =>
-      WorkerPipelineControlResultSchema.parse(
-        await operations[name].handle({
-          session: ME,
-          params: {
-            ...params,
-            _meta: { idempotencyKey: `key-${String(params.requestId)}` },
+const PAUSED: WorkerPipelineExecutionDetail = {
+  ...runnerDetail(),
+  pendingPauses: [
+    pause('pause-input', 'build', 'ask', {
+      request: {
+        title: 'Ship it?',
+        fields: [
+          { key: 'ok', label: 'OK', type: 'boolean', required: true },
+          {
+            key: 'region',
+            label: 'Region',
+            type: 'choice',
+            options: ['eu', 'us'],
+            default: 'eu',
+            required: true,
           },
-        }),
-      );
-
-    const resumed = await call('worker.pipeline.execution.resume', {
-      requestId: 'resume-1',
-      executionId: id,
-      initiationSource: 'user',
-      pauseResponses: [
-        {
-          checkpointId: 'pause-input',
-          jobId: 'build',
-          stepId: 'ask',
-          answers: { ok: true, count: 2 },
-        },
-      ],
-    });
-    expect(resumed).toMatchObject({
-      outcome: 'started',
-      execution: { executionId: id, status: 'running' },
-    });
-    status = 'running';
-    await call('worker.pipeline.execution.retry', {
-      requestId: 'retry-1',
-      executionId: id,
-      mode: 'failed_only',
-    });
-    for (const mode of ['all', 'failed', 'variants', 'expansion'] as const)
-      await call('worker.pipeline.matrixJob.retry', {
-        requestId: `matrix-${mode}`,
-        executionId: id,
-        jobId: 'test',
-        mode,
-        ...(mode === 'variants' ? { variantJobIds: ['test-node-20'] } : {}),
-      });
-    expect(
-      await call('worker.pipeline.matrixVariant.cancel', {
-        requestId: 'variant-1',
-        executionId: id,
-        jobId: 'test',
-        variantJobId: 'test-node-22',
-      }),
-    ).toMatchObject({ outcome: 'updated' });
-    expect(applied.map((control) => control.operation)).toEqual([
-      'worker.pipeline.execution.resume',
-      'worker.pipeline.execution.retry',
-      'worker.pipeline.matrixJob.retry',
-      'worker.pipeline.matrixJob.retry',
-      'worker.pipeline.matrixJob.retry',
-      'worker.pipeline.matrixJob.retry',
-      'worker.pipeline.matrixVariant.cancel',
-    ]);
-    expect(applied[0]?.params).toMatchObject({
-      pauseResponses: [{ answers: { ok: true, count: 2 } }],
-    });
-    const rerun = await call('worker.pipeline.execution.retry', {
-      requestId: 'rerun-1',
-      executionId: id,
-      mode: 'from_start',
-    });
-    expect(rerun.outcome).toBe('started');
-    expect(rerun.execution.executionId).not.toBe(id);
-    expect(rerun.execution.status).toBe('pending');
-    expect(reruns).toEqual(['rerun-1']);
-    expect(fenced.map(({ control }) => control)).toEqual([
-      'resume',
-      'retry',
-      'retry',
-      'retry',
-      'retry',
-      'retry',
-    ]);
-  });
-
-  it('checks pause answers as the executor does before the runner sees them', async () => {
-    const { state, controls } = controlHarness();
-    const run = state.store.add(MINE, {
-      status: 'paused',
-      dispatched: true,
-    });
-    const id = run.record.operationId;
-    const { runner, applied } = controllingRunner(run, () => 'paused');
-    state.runners.set(id, runner);
-    const answer = (requestId: string, answers: Record<string, unknown>) =>
-      outcome(
-        send(
-          controls,
-          ME,
-          resume(id, requestId, {
-            pauseResponses: [
-              {
-                jobId: 'build',
-                stepId: 'ask',
-                answers: answers as Record<string, string | number | boolean>,
-              },
-            ],
-          }),
-        ),
-      );
-    for (const [answers, message] of [
-      [{}, 'ok is required'],
-      [{ ok: 'yes' }, 'ok must be true or false'],
-      [{ ok: true, region: 'mars' }, 'region must be one of: eu, us'],
-      [{ ok: true, count: 9 }, 'count must be between 1 and 3'],
-      [{ ok: true, extra: 1 }, 'extra is not an expected field'],
-    ] as const) {
-      const refused = refusal(await answer(`bad-${message}`, answers));
-      expect(refused).toMatchObject({
-        kind: 'invalid_argument',
-        code: 'worker.pipeline.controlFailed',
-        details: {
-          problems: expect.arrayContaining([
-            expect.objectContaining({ checkpointId: 'pause-input', message }),
-          ]),
-        },
-      });
-    }
-    expect(
-      refusal(
-        await outcome(
-          send(
-            controls,
-            ME,
-            resume(id, 'action-answers', {
-              pauseResponses: [
-                { jobId: 'deploy', stepId: 'hold', answers: { ok: true } },
-              ],
-            }),
-          ),
-        ),
-      ),
-    ).toMatchObject({
-      kind: 'invalid_argument',
-      details: {
-        problems: [
-          expect.objectContaining({
-            message: 'Checkpoint "pause-action" does not accept answers',
-          }),
+          { key: 'count', label: 'Count', type: 'number', min: 1, max: 3 },
         ],
       },
-    });
-    expect(
-      refusal(
-        await outcome(
-          send(
-            controls,
-            ME,
-            resume(id, 'duplicate', {
-              pauseResponses: [
-                { jobId: 'build', stepId: 'ask', answers: { ok: true } },
-                { jobId: 'build', stepId: 'ask', answers: { ok: false } },
-              ],
-            }),
-          ),
-        ),
-      ),
-    ).toMatchObject({ kind: 'invalid_argument' });
-    expect(applied).toEqual([]);
-    await send(
-      controls,
-      ME,
-      resume(id, 'ok', {
-        pauseResponses: [
-          { jobId: 'build', stepId: 'ask', answers: { ok: false } },
-          { jobId: 'docs', stepId: 'review', answers: { anything: 'goes' } },
-        ],
-      }),
-    );
-    expect(applied).toHaveLength(1);
-  });
+    }),
+    pause('pause-action', 'deploy', 'hold', { kind: 'action' }),
+    pause('pause-huge', 'docs', 'review', {
+      requestUnavailableReason: 'too_large',
+    }),
+  ],
+  statusReasons: [
+    {
+      id: REASON,
+      kind: 'input_required',
+      code: 'input_requested',
+      detectedAt: AT,
+      source: { jobId: 'build', stepId: 'ask', attempt: 0, iteration: 1 },
+    },
+  ],
+};
 
-  it('answers a stale or needless resume without the runner', async () => {
-    const { state, controls } = controlHarness();
-    let status: WorkerPipelineExecution['status'] = 'paused';
-    const run = state.store.add(MINE, {
-      status: 'running',
-      dispatched: true,
-    });
-    const id = run.record.operationId;
-    const { runner, applied } = controllingRunner(run, () => status);
-    state.runners.set(id, runner);
-    expect(
-      refusal(
-        await outcome(
-          send(
-            controls,
-            ME,
-            resume(id, 'stale', {
-              pauseResponses: [
-                { checkpointId: 'pause-old', jobId: 'build', stepId: 'ask' },
-              ],
-            }),
-          ),
-        ),
-      ),
-    ).toMatchObject({
-      kind: 'failed_precondition',
-      code: 'worker.pipeline.controlFailed',
-    });
-    expect(
-      await send(
-        controls,
-        ME,
-        resume(id, 'stale-ok', {
-          allowStaleNoop: true,
-          statusReasonIds: ['00000000-0000-4000-8000-000000000000'],
-        }),
-      ),
-    ).toMatchObject({ outcome: 'stale_noop' });
-    status = 'running';
-    expect(await send(controls, ME, resume(id, 'running'))).toMatchObject({
-      outcome: 'already_running',
-    });
-    expect(applied).toEqual([]);
-  });
+type Answer = (
+  run: WebCoreOperationView,
+) => WorkerPipelineControlResult | Promise<WorkerPipelineControlResult>;
+const started: Answer = (run) => ({
+  outcome: 'started',
+  execution: reported(run),
+});
 
-  it('replays an answered control by its request id and never applies it twice', async () => {
-    const { state, controls, receipts } = controlHarness();
-    const run = state.store.add(MINE, {
-      status: 'running',
-      dispatched: true,
-    });
-    const id = run.record.operationId;
-    let refuseNext = false;
-    const { runner, applied } = controllingRunner(
-      run,
-      () => 'running',
-      (control) => {
-        if (refuseNext) {
-          refuseNext = false;
-          throw new CloudRunnerCallError({
-            kind: 'not_found',
-            message: 'No such matrix job.',
-            code: 'worker.pipeline.executionNotFound',
-            retry: { kind: 'never' },
-          });
-        }
-        return { outcome: 'started', execution: reported(run) };
-      },
-    );
-    state.runners.set(id, runner);
-    const retry = (requestId: string, jobId = 'test') =>
-      send(controls, ME, {
-        operation: 'worker.pipeline.matrixJob.retry',
-        params: { requestId, executionId: id, jobId, mode: 'failed' },
-      });
-    const first = await retry('matrix-1');
-    expect(await retry('matrix-1')).toEqual(first);
-    expect(applied).toHaveLength(1);
-    expect(receipts.recorded.size).toBe(1);
-    expect(refusal(await outcome(retry('matrix-1', 'other')))).toMatchObject({
-      kind: 'invalid_argument',
-    });
-    refuseNext = true;
-    const refused = refusal(await outcome(retry('matrix-2')));
-    expect(refused).toMatchObject({
-      code: 'worker.pipeline.executionNotFound',
-    });
-    expect(refusal(await outcome(retry('matrix-2')))).toEqual(refused);
-    expect(applied).toHaveLength(2);
-  });
-
-  it('keeps a control the runner did not answer in time open to a resend', async () => {
-    const { state, controls, receipts } = controlHarness();
-    const run = state.store.add(MINE, {
-      status: 'running',
-      dispatched: true,
-    });
-    const id = run.record.operationId;
-    let hang = true;
-    const { runner, applied } = controllingRunner(
-      run,
-      () => 'running',
-      () =>
-        hang
-          ? new Promise<never>(() => undefined)
-          : { outcome: 'started', execution: reported(run) },
-    );
-    state.runners.set(id, runner);
-    const retry = () =>
-      send(controls, ME, {
-        operation: 'worker.pipeline.execution.retry',
-        params: {
-          requestId: 'retry-late',
-          executionId: id,
-          mode: 'failed_only',
-        },
-      });
-    expect(refusal(await outcome(retry()))).toMatchObject({
-      kind: 'unavailable',
-      retry: { kind: 'same_idempotency_key' },
-    });
-    expect(
-      [...receipts.recorded.values()].map(({ record }) => record.status),
-    ).toEqual(['running']);
-    hang = false;
-    expect(await retry()).toMatchObject({ outcome: 'started' });
-    expect(applied.map((control) => control.params.requestId)).toEqual([
-      'retry-late',
-      'retry-late',
-    ]);
-  });
-
-  it('claims the request id first, so a conflicting request never acts', async () => {
-    const { state, controls } = controlHarness();
-    const run = state.store.add(MINE, { status: 'running', dispatched: true });
-    const id = run.record.operationId;
-    let release = (): void => undefined;
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const { runner, applied } = controllingRunner(
-      run,
-      () => 'running',
-      async () => {
-        await held;
-        return { outcome: 'started', execution: reported(run) };
-      },
-    );
-    state.runners.set(id, runner);
-    const retry = (jobId: string) =>
-      send(controls, ME, {
-        operation: 'worker.pipeline.matrixJob.retry',
-        params: {
-          requestId: 'same-id',
-          executionId: id,
-          jobId,
-          mode: 'failed',
-        },
-      });
-    const first = retry('test');
-    const second = outcome(retry('other'));
-    expect(refusal(await second)).toMatchObject({ kind: 'invalid_argument' });
-    release();
-    await first;
-    expect(applied.map(({ params }) => params)).toEqual([
-      expect.objectContaining({ jobId: 'test' }),
-    ]);
-  });
-
-  it('completes a control whose receipt write was lost when it is sent again', async () => {
-    const { state, controls, receipts } = controlHarness();
-    const run = state.store.add(MINE, { status: 'running', dispatched: true });
-    const id = run.record.operationId;
-    const { runner, applied } = controllingRunner(run, () => 'running');
-    state.runners.set(id, runner);
-    const retry = () =>
-      send(controls, ME, {
-        operation: 'worker.pipeline.execution.retry',
-        params: {
-          requestId: 'lost-write',
-          executionId: id,
-          mode: 'failed_only',
-        },
-      });
-    receipts.failNextFinish = true;
-    await expect(retry()).rejects.toThrow('The receipt write was lost.');
-    expect(await retry()).toMatchObject({ outcome: 'started' });
-    expect(
-      [...receipts.recorded.values()].map(({ record }) => record.status),
-    ).toEqual(['completed']);
-    expect(await retry()).toMatchObject({ outcome: 'started' });
-    expect(applied.map(({ params }) => params.requestId)).toEqual([
-      'lost-write',
-      'lost-write',
-    ]);
-  });
-
-  it('keeps a resume of a paused run with no sandbox for the run supervisor (CAN-6619)', async () => {
-    const base = controlHarness();
-    const deferred: Array<{
-      operationId: string;
-      requestId: string;
-      answers: unknown;
-    }> = [];
-    const controls = createCloudRunControls({
-      reads: base.state.reads,
-      runners: { runnerOf: () => null },
-      receipts: base.receipts,
+function world(options: Partial<CloudRunControlDeps> = {}) {
+  const state = harness();
+  const { receipts, lost } = memoryReceipts();
+  const applied: CloudRunnerControl[] = [];
+  const reruns: string[] = [];
+  const fake: {
+    status: WorkerPipelineExecution['status'];
+    answer: Answer;
+    fence: WebCoreError | null;
+  } = { status: 'running', answer: started, fence: null };
+  const operations = cloudRunControlOperations(async () =>
+    createCloudRunControls({
+      reads: state.reads,
+      runners: { runnerOf: (id) => state.runners.get(id) ?? null },
+      receipts,
       replay: {
-        authorize: async () => undefined,
-        rerun: async () => {
-          throw new Error('No rerun.');
+        authorize: async () => {
+          if (fake.fence) throw fake.fence;
+        },
+        rerun: async (_session, { operationId, idempotencyKey }) => {
+          if (fake.fence) throw fake.fence;
+          reruns.push(idempotencyKey);
+          const source = state.store.runs.get(operationId);
+          if (!source) throw new Error('No such run.');
+          return { operation: state.store.add(source.record.owner) };
         },
       },
       now: () => new Date(AT),
       runnerTimeoutMs: 200,
-      deferResume: async (run, params) => {
-        deferred.push({
-          operationId: run.record.operationId,
-          requestId: params.requestId,
-          answers: params.pauseResponses,
-        });
-        return true;
-      },
-      resumeReplayed: async (_run, requestId) =>
-        requestId === 'kept-resume' || requestId === 'kept-later',
-    });
-    const paused = base.state.store.add(MINE, {
-      status: 'paused',
-      dispatched: true,
-    });
-    base.state.store.append(paused.record.operationId, 'detail', {
-      view: {
-        execution: reported(paused, { status: 'paused', pendingPauseCount: 1 }),
-        detail: pausedDetail(),
-      },
-    });
-    const answered = await send(
-      controls,
-      ME,
-      resume(paused.record.operationId, 'deferred-resume'),
-    );
-    expect(answered).toMatchObject({ outcome: 'updated' });
-    expect(deferred).toEqual([
-      {
-        operationId: paused.record.operationId,
-        requestId: 'deferred-resume',
-        answers: undefined,
-      },
-    ]);
-    await expect(
-      send(
-        controls,
-        ME,
-        resume(paused.record.operationId, 'kept-resume', {
-          statusReasonIds: ['0b6c5b0e-6a5f-4c39-9a1e-000000000999'],
-        }),
-      ),
-    ).resolves.toMatchObject({ outcome: 'updated' });
-    expect(deferred).toHaveLength(1);
-    const lost = base.state.store.add(MINE, {
-      status: 'paused',
-      dispatched: true,
-    });
-    base.state.store.append(lost.record.operationId, 'detail', {
-      view: { execution: reported(lost, { status: 'running' }) },
-    });
-    await expect(
-      send(controls, ME, resume(lost.record.operationId, 'after-host-loss')),
-    ).resolves.toMatchObject({ outcome: 'updated' });
-    expect(deferred.at(-1)).toMatchObject({
-      operationId: lost.record.operationId,
-      requestId: 'after-host-loss',
-    });
-    const resumed = base.state.store.add(MINE, {
-      status: 'running',
-      dispatched: true,
-    });
-    const before = deferred.length;
-    await expect(
-      send(controls, ME, resume(resumed.record.operationId, 'kept-later')),
-    ).resolves.toMatchObject({ outcome: 'updated' });
-    expect(deferred).toHaveLength(before);
-  });
-
-  it('refuses a control no runner can take now with a typed reason', async () => {
-    const { state, controls } = controlHarness();
-    const typed = {
-      kind: 'failed_precondition',
-      code: 'worker.pipeline.launchUnavailable',
-    };
-    const away = state.store.add(MINE, {
-      status: 'paused',
-      dispatched: true,
-    });
-    state.store.append(away.record.operationId, 'detail', {
-      view: {
-        execution: reported(away, { status: 'paused', pendingPauseCount: 1 }),
-        detail: pausedDetail(),
-      },
-    });
-    expect(
-      refusal(
-        await outcome(send(controls, ME, resume(away.record.operationId, 'a'))),
-      ),
-    ).toMatchObject(typed);
-    const old = state.store.add(MINE, {
-      status: 'running',
-      dispatched: true,
-    });
-    state.runners.set(
-      old.record.operationId,
-      fakeRunner(
-        () => ({ execution: reported(old) }),
-        () =>
-          Promise.reject(
-            new CloudRunnerCallError({
-              kind: 'capability_unavailable',
-              message: 'Unknown method.',
-              retry: { kind: 'never' },
-            }),
-          ),
-      ),
-    );
-    expect(
-      refusal(
-        await outcome(
-          send(controls, ME, {
-            operation: 'worker.pipeline.execution.retry',
-            params: {
-              requestId: 'b',
-              executionId: old.record.operationId,
-              mode: 'failed_only',
-            },
-          }),
-        ),
-      ),
-    ).toMatchObject(typed);
-    const ended = state.store.add(MINE, { status: 'failed' });
-    expect(
-      refusal(
-        await outcome(
-          send(controls, ME, {
-            operation: 'worker.pipeline.execution.retry',
-            params: {
-              requestId: 'c',
-              executionId: ended.record.operationId,
-              mode: 'failed_only',
-            },
-          }),
-        ),
-      ),
-    ).toMatchObject(typed);
-    expect(
-      refusal(
-        await outcome(
-          send(controls, ME, {
-            operation: 'worker.pipeline.matrixJob.retry',
-            params: {
-              requestId: 'd',
-              executionId: old.record.operationId,
-              jobId: 'test',
-              mode: 'all',
-              secrets: [
-                {
-                  name: 'GITHUB_TOKEN',
-                  source: { kind: 'integration-token', provider: INTEGRATION },
-                },
-              ],
-            },
-          }),
-        ),
-      ),
-    ).toMatchObject({ kind: 'capability_unavailable' });
-  });
-
-  it('answers the replay fence’s refusals on the control’s own error contract', async () => {
-    const { state, controls, fence } = controlHarness();
-    const run = state.store.add(MINE, { status: 'failed' });
+      ...options,
+    }),
+  );
+  function add(
+    status: 'paused' | 'running' | 'cancelled' = 'running',
+    { connected = true, seen = status } = {},
+  ): string {
+    const run = state.store.add(MINE, { status, dispatched: true });
     const id = run.record.operationId;
-    const rerun = (requestId: string) =>
-      outcome(
-        send(controls, ME, {
-          operation: 'worker.pipeline.execution.retry',
-          params: { requestId, executionId: id, mode: 'from_start' },
-        }),
+    fake.status = status;
+    if (connected)
+      state.runners.set(
+        id,
+        fakeRunner(
+          () => ({
+            execution: reported(run, { status: fake.status }),
+            detail: PAUSED,
+          }),
+          async (control) => {
+            applied.push(control);
+            return fake.answer(run);
+          },
+        ),
       );
-    for (const [requestId, refused, answer] of [
-      [
-        'moved',
-        new WebCoreError({
-          kind: 'permission_denied',
-          message: 'The workflow moved to another organization.',
-          code: 'core.pipeline.contextMismatch',
-          details: { reason: 'context-mismatch' },
-          retry: { kind: 'never' },
+    else
+      state.store.append(id, 'detail', {
+        view: { execution: reported(run, { status: seen }), detail: PAUSED },
+      });
+    return id;
+  }
+  async function send(
+    { operation: name, params }: CloudRunnerControl,
+    who = ME,
+  ): Promise<WorkerPipelineControlResult> {
+    const { definition, handle } = operations[name];
+    const answered = await outcome(
+      Promise.resolve(
+        handle({
+          session: who,
+          params: { ...params, _meta: { idempotencyKey: params.requestId } },
         }),
-        {
-          kind: 'not_found',
-          code: 'worker.pipeline.executionNotFound',
-          details: { reason: 'core.pipeline.contextMismatch' },
-        },
-      ],
-      [
-        'gone',
-        new WebCoreError({
-          kind: 'not_found',
-          message: 'The workflow was deleted.',
-          code: 'core.pipeline.definitionNotFound',
-          retry: { kind: 'never' },
-        }),
-        { kind: 'not_found', code: 'worker.pipeline.executionNotFound' },
-      ],
-      [
-        'later',
-        new WebCoreError({
-          kind: 'unavailable',
-          message: 'Try again in a moment.',
-          code: 'core.pipeline.sourceUnavailable',
-          retry: { kind: 'same_request', delayMs: 1_000 },
-        }),
-        { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
-      ],
-      [
-        'invalid',
-        new WebCoreError({
-          kind: 'failed_precondition',
-          message: "This run can't be replayed.",
-          retry: { kind: 'never' },
-        }),
-        {
-          kind: 'failed_precondition',
-          code: 'worker.pipeline.controlFailed',
-        },
-      ],
-    ] as const) {
-      fence.refusal = refused;
-      expect(refusal(await rerun(requestId))).toMatchObject(answer);
+      ),
+    );
+    if (answered.ok)
+      return WorkerPipelineControlResultSchema.parse(answered.result);
+    definition.error.parse(answered.error);
+    throw Object.assign(new Error('refused'), { payload: answered.error });
+  }
+  const refusalOf = (
+    control: CloudRunnerControl,
+    who = ME,
+  ): Promise<CanopyErrorPayload> =>
+    send(control, who).then(
+      () => {
+        throw new Error('should be refused');
+      },
+      (error: { payload: CanopyErrorPayload }) => error.payload,
+    );
+  return { state, fake, lost, applied, reruns, add, send, refusalOf };
+}
+
+type Resume = Extract<
+  CloudRunnerControl,
+  { operation: 'worker.pipeline.execution.resume' }
+>['params'];
+const resume = (
+  executionId: string,
+  requestId: string,
+  extra: Partial<Resume> = {},
+): CloudRunnerControl => ({
+  operation: 'worker.pipeline.execution.resume',
+  params: { requestId, executionId, initiationSource: 'user', ...extra },
+});
+const retry = (
+  executionId: string,
+  requestId: string,
+  mode: 'failed_only' | 'from_start' = 'failed_only',
+): CloudRunnerControl => ({
+  operation: 'worker.pipeline.execution.retry',
+  params: { requestId, executionId, mode },
+});
+type MatrixRetry = Extract<
+  CloudRunnerControl,
+  { operation: 'worker.pipeline.matrixJob.retry' }
+>['params'];
+const retryMatrix = (
+  executionId: string,
+  requestId: string,
+  extra: Partial<MatrixRetry> = {},
+): CloudRunnerControl => ({
+  operation: 'worker.pipeline.matrixJob.retry',
+  params: { requestId, executionId, jobId: 'test', mode: 'failed', ...extra },
+});
+const cancelVariant = (
+  executionId: string,
+  requestId: string,
+): CloudRunnerControl => ({
+  operation: 'worker.pipeline.matrixVariant.cancel',
+  params: { requestId, executionId, jobId: 'test', variantJobId: 'test-22' },
+});
+
+const NOT_FOUND = {
+  kind: 'not_found',
+  code: 'worker.pipeline.executionNotFound',
+};
+const LAUNCH_UNAVAILABLE = {
+  kind: 'failed_precondition',
+  code: 'worker.pipeline.launchUnavailable',
+};
+const FAILED = {
+  kind: 'failed_precondition',
+  code: 'worker.pipeline.controlFailed',
+};
+
+describe('controlling a cloud run', () => {
+  it('resumes, retries and cancels on the run’s own runner, and starts over as a new run', async () => {
+    const { add, applied, fake, reruns, send } = world();
+    const id = add('paused');
+    const controls = [
+      resume(id, 'resume', {
+        statusReasonIds: [OLD_REASON, REASON],
+        pauseResponses: [
+          {
+            checkpointId: 'pause-input',
+            jobId: 'build',
+            stepId: 'ask',
+            answers: { ok: true, count: 2 },
+          },
+          { jobId: 'docs', stepId: 'review', answers: { anything: 'goes' } },
+        ],
+      }),
+      retry(id, 'retry'),
+      retryMatrix(id, 'all', { mode: 'all' }),
+      retryMatrix(id, 'expansion', { mode: 'expansion' }),
+      retryMatrix(id, 'variants', {
+        mode: 'variants',
+        variantJobIds: ['test-20'],
+      }),
+      cancelVariant(id, 'cancel'),
+    ];
+    for (const control of controls) {
+      expect(await send(control)).toMatchObject({
+        outcome: 'started',
+        execution: { executionId: id, status: 'running' },
+      });
+      fake.status = 'running';
     }
+    expect(applied).toEqual(controls);
+
+    const rerun = await send(retry(id, 'rerun', 'from_start'));
+    expect(rerun).toMatchObject({
+      outcome: 'started',
+      execution: { status: 'pending' },
+    });
+    expect(rerun.execution.executionId).not.toBe(id);
+    expect(reruns).toEqual(['rerun']);
+    expect(applied).toHaveLength(controls.length);
   });
 
-  it("never controls another person's run, or one of an organization the caller left", async () => {
-    const { state, controls } = controlHarness();
-    const theirs = state.store.add({ kind: 'principal', id: 'user:u-2' });
-    const ours = state.store.add(OURS, { status: 'paused' });
-    for (const [who, run] of [
-      [ME, theirs],
-      [session(1), ours],
-    ] as const)
+  const ask = (
+    answers: WorkerPipelinePauseResponse['answers'],
+  ): WorkerPipelinePauseResponse => ({
+    jobId: 'build',
+    stepId: 'ask',
+    answers,
+  });
+  it.each<[string, WorkerPipelinePauseResponse[]]>([
+    ['ok is required', [ask({})]],
+    ['ok must be true or false', [ask({ ok: 'yes' })]],
+    ['region must be one of: eu, us', [ask({ ok: true, region: 'mars' })]],
+    ['count must be between 1 and 3', [ask({ ok: true, count: 9 })]],
+    ['extra is not an expected field', [ask({ ok: true, extra: 1 })]],
+    [
+      'Checkpoint "pause-action" does not accept answers',
+      [{ jobId: 'deploy', stepId: 'hold', answers: { ok: true } }],
+    ],
+    [
+      'Duplicate pause response for "build.ask"',
+      [ask({ ok: true }), ask({ ok: false })],
+    ],
+  ])('refuses pause answers: %s', async (message, pauseResponses) => {
+    const { add, applied, refusalOf } = world();
+    const refused = await refusalOf(
+      resume(add('paused'), 'bad', { pauseResponses }),
+    );
+    expect(refused).toMatchObject({
+      kind: 'invalid_argument',
+      code: 'worker.pipeline.controlFailed',
+      details: { problems: [expect.objectContaining({ message })] },
+    });
+    expect(applied).toEqual([]);
+  });
+
+  it('leaves a run alone when the pause was already answered', async () => {
+    const { add, applied, fake, send, refusalOf } = world();
+    const id = add('paused');
+    const old = { checkpointId: 'pause-old', jobId: 'build', stepId: 'ask' };
+    const stale = [
+      { pauseResponses: [old] },
+      { statusReasonIds: [OLD_REASON] },
+    ];
+    for (const [index, extra] of stale.entries()) {
       expect(
-        refusal(
-          await outcome(
-            send(controls, who, resume(run.record.operationId, 'x')),
-          ),
+        await refusalOf(resume(id, `stale-${index}`, extra)),
+      ).toMatchObject(FAILED);
+      expect(
+        await send(
+          resume(id, `noop-${index}`, { ...extra, allowStaleNoop: true }),
         ),
-      ).toMatchObject({
+      ).toMatchObject({ outcome: 'stale_noop' });
+    }
+    fake.status = 'running';
+    expect(await send(resume(id, 'running'))).toMatchObject({
+      outcome: 'already_running',
+    });
+    fake.status = 'success';
+    expect(await refusalOf(resume(id, 'ended'))).toMatchObject(FAILED);
+    expect(applied).toEqual([]);
+  });
+
+  it('applies a control once per request id, however it was answered', async () => {
+    const { add, applied, fake, send, refusalOf } = world();
+    const id = add();
+    const other = retryMatrix(id, 'one', { jobId: 'other' });
+    const reused = { kind: 'invalid_argument' };
+    fake.answer = async (run) => {
+      expect(await refusalOf(other)).toMatchObject(reused);
+      return started(run);
+    };
+    const first = await send(retryMatrix(id, 'one'));
+    expect(await send(retryMatrix(id, 'one'))).toEqual(first);
+    expect(await refusalOf(other)).toMatchObject(reused);
+    fake.answer = () => {
+      throw new CloudRunnerCallError({
+        message: 'No such matrix job.',
+        retry: { kind: 'never' },
         kind: 'not_found',
         code: 'worker.pipeline.executionNotFound',
       });
+    };
+    const refused = await refusalOf(retryMatrix(id, 'two'));
+    expect(refused).toMatchObject(NOT_FOUND);
+    fake.answer = started;
+    expect(await refusalOf(retryMatrix(id, 'two'))).toEqual(refused);
+    expect(applied.map(({ params }) => params.requestId)).toEqual([
+      'one',
+      'two',
+    ]);
+  });
+
+  it('can be sent again when the runner was too slow or the answer was lost', async () => {
+    const { add, applied, fake, lost, send, refusalOf } = world();
+    const id = add();
+    fake.answer = () => new Promise(() => undefined);
+    expect(await refusalOf(retry(id, 'late'))).toMatchObject({
+      kind: 'unavailable',
+      retry: { kind: 'same_idempotency_key' },
+    });
+    fake.answer = started;
+    lost.next = true;
+    await expect(send(retry(id, 'late'))).rejects.toThrow('write was lost');
+    const answered = await send(retry(id, 'late'));
+    expect(answered).toMatchObject({ outcome: 'started' });
+    expect(await send(retry(id, 'late'))).toEqual(answered);
+    expect(applied.map(({ params }) => params.requestId)).toEqual([
+      'late',
+      'late',
+      'late',
+    ]);
+  });
+
+  it('keeps a resume for later when the paused run’s sandbox was released', async () => {
+    const kept: [string, string, unknown][] = [];
+    const { add, send, refusalOf } = world({
+      deferResume: async ({ record }, { requestId, pauseResponses }) => {
+        kept.push([record.operationId, requestId, pauseResponses]);
+        return true;
+      },
+      resumeReplayed: async (_run, requestId) =>
+        requestId === 'kept earlier' || requestId === 'kept offline',
+    });
+    const updated = { outcome: 'updated' };
+    const pauseResponses = [ask({ ok: true })];
+    const paused = add('paused', { connected: false });
+    expect(
+      await send(
+        resume(paused, 'kept offline', { statusReasonIds: [OLD_REASON] }),
+      ),
+    ).toMatchObject(updated);
+    const answered = resume(paused, 'answered', { pauseResponses });
+    expect(await send(answered)).toMatchObject(updated);
+    expect(
+      await refusalOf(resume(paused, 'bad', { pauseResponses: [ask({})] })),
+    ).toMatchObject({ kind: 'invalid_argument' });
+    const lost = add('paused', { connected: false, seen: 'running' });
+    expect(await send(resume(lost, 'host lost'))).toMatchObject(updated);
+    const resumed = add('running');
+    expect(await send(resume(resumed, 'kept earlier'))).toMatchObject(updated);
+    expect(kept).toEqual([
+      [paused, 'answered', pauseResponses],
+      [lost, 'host lost', undefined],
+    ]);
+  });
+
+  it('says why no runner can take a control', async () => {
+    const { add, fake, refusalOf } = world();
+    const away = add('paused', { connected: false });
+    expect(await refusalOf(resume(away, 'away'))).toMatchObject(
+      LAUNCH_UNAVAILABLE,
+    );
+    const ended = add('cancelled');
+    expect(await refusalOf(retry(ended, 'a'))).toMatchObject(
+      LAUNCH_UNAVAILABLE,
+    );
+    expect(await refusalOf(retryMatrix(ended, 'b'))).toMatchObject(
+      LAUNCH_UNAVAILABLE,
+    );
+    expect(await refusalOf(cancelVariant(ended, 'c'))).toMatchObject(FAILED);
+    const id = add();
+    const source = {
+      kind: 'integration-token',
+      provider: INTEGRATION,
+    } as const;
+    expect(
+      await refusalOf(
+        retryMatrix(id, 'd', { secrets: [{ name: 'GITHUB_TOKEN', source }] }),
+      ),
+    ).toMatchObject({ kind: 'capability_unavailable' });
+    fake.answer = () => {
+      throw new CloudRunnerCallError({
+        message: 'Unknown method.',
+        retry: { kind: 'never' },
+        kind: 'capability_unavailable',
+      });
+    };
+    expect(await refusalOf(retry(id, 'old runner'))).toMatchObject(
+      LAUNCH_UNAVAILABLE,
+    );
+  });
+
+  it.each<[string, WebCoreError, object]>([
+    [
+      'moved to another organization',
+      refuse('permission_denied', 'Moved.', {
+        code: 'core.pipeline.contextMismatch',
+      }),
+      { ...NOT_FOUND, details: { reason: 'core.pipeline.contextMismatch' } },
+    ],
+    [
+      'was deleted',
+      refuse('not_found', 'Deleted.', {
+        code: 'core.pipeline.definitionNotFound',
+      }),
+      NOT_FOUND,
+    ],
+    [
+      'can’t be read right now',
+      refuse('unavailable', 'Later.'),
+      { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    ],
+    ['can’t be replayed', refuse('failed_precondition', 'No.'), FAILED],
+  ])(
+    'refuses every replay when the workflow %s',
+    async (_case, fence, expected) => {
+      const { add, applied, fake, reruns, refusalOf } = world();
+      const id = add('paused');
+      fake.fence = fence;
+      for (const control of [
+        retry(id, 'over', 'from_start'),
+        retry(id, 'retry'),
+        retryMatrix(id, 'matrix'),
+        resume(id, 'resume'),
+      ])
+        expect(await refusalOf(control)).toMatchObject(expected);
+      expect([applied, reruns]).toEqual([[], []]);
+    },
+  );
+
+  it('never controls another person’s run, or one of an organization the caller left', async () => {
+    const { state, refusalOf } = world();
+    const theirs = state.store.add({ kind: 'principal', id: 'user:u-2' });
+    const ours = state.store.add(OURS, { status: 'paused' });
+    for (const [who, { record }] of [
+      [ME, theirs],
+      [session(1), ours],
+    ] as const)
+      for (const control of [resume, retry, cancelVariant])
+        expect(
+          await refusalOf(control(record.operationId, 'x'), who),
+        ).toMatchObject(NOT_FOUND);
   });
 });

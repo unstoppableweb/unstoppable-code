@@ -1,7 +1,7 @@
 import {
-  WORKFLOW_RUN_STARTER_LABELS,
   WORKFLOW_RUN_STATUS_LABELS,
   isActiveWorkflowRunStatus,
+  workflowRunStarterLabel,
   type WorkflowRunRow,
   type WorkflowRunStarter,
   type WorkflowRunStatus,
@@ -203,7 +203,10 @@ export function medianRunDuration(rows: readonly WorkflowRunRow[]): string {
   return formatRunDuration(median);
 }
 
-export function summarizeRunStarters(rows: readonly WorkflowRunRow[]): string {
+export function summarizeRunStarters(
+  rows: readonly WorkflowRunRow[],
+  botsOn: boolean,
+): string {
   const counts = new Map<WorkflowRunStarter, number>();
   for (const row of rows) {
     if (row.starter !== undefined)
@@ -211,7 +214,7 @@ export function summarizeRunStarters(rows: readonly WorkflowRunRow[]): string {
   }
   const starters = [...counts.entries()]
     .sort(([, a], [, b]) => b - a)
-    .map(([starter]) => WORKFLOW_RUN_STARTER_LABELS[starter]);
+    .map(([starter]) => workflowRunStarterLabel(starter, botsOn));
   const shown = starters.slice(0, 2).join(', ');
   const rest = starters.length - 2;
   return rest > 0 ? `${shown} +${String(rest)}` : shown;

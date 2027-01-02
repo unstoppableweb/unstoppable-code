@@ -1,8 +1,12 @@
 import 'server-only';
+import Color from 'colorjs.io';
 import { createElement } from 'react';
 import sharp from 'sharp';
+import { BOT_AVATAR_ACCENTS, type BotColor } from '@canopy/protocol/bot-glyph';
 import type { BotIconAvatar } from '@canopy/protocol/bots/bot-trigger-reply';
+import { SIDEBAR_ITEM_GROUP_COLORS } from '@canopy/protocol/sidebar';
 import { BOT_ICON_OPTIONS } from '@canopy/ui-shared/components/bots/bot-icons';
+import { BITMAP_AVATARS } from '@canopy/ui-shared/components/bots/bot-portraits';
 import { appIconGlyph } from '@canopy/ui-shared/icons/AppIcons';
 import {
   deriveBotColors,
@@ -11,7 +15,6 @@ import {
 
 const SIDE = 256;
 const GLYPH = 160;
-const CORNER = 64;
 
 const LIGHT_THEME: BotColorTheme = {
   surface: '#ffffff',
@@ -28,25 +31,55 @@ const LIGHT_THEME: BotColorTheme = {
   },
 };
 
+function avatarColor(color: BotIconAvatar['color']): BotColor {
+  const accent = BOT_AVATAR_ACCENTS.find(({ key }) => key === color);
+  if (accent) return { kind: 'custom', hex: accent.hex };
+  const key = SIDEBAR_ITEM_GROUP_COLORS.find((key) => key === color);
+  return { kind: 'theme', key: key ?? 'neutral' };
+}
+
 async function draw(icon: BotIconAvatar): Promise<Buffer> {
+  const { swatch, swatchInk } = deriveBotColors(
+    avatarColor(icon.color),
+    LIGHT_THEME,
+  );
+  const fill = new Color(swatch)
+    .to('srgb')
+    .toGamut({ method: 'clip' })
+    .toString({ format: 'hex' });
+  const circle = `<circle cx="${SIDE / 2}" cy="${SIDE / 2}" r="${SIDE / 2}" fill="${fill}"/>`;
+  const svg = (artwork: string) =>
+    sharp(
+      Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${SIDE}" height="${SIDE}" viewBox="0 0 ${SIDE} ${SIDE}">${circle}${artwork}</svg>`,
+      ),
+    ).png({ compressionLevel: 9 });
+  const portrait = BITMAP_AVATARS.find(({ id }) => id === icon.name);
+  if (portrait) {
+    const input = await sharp(Buffer.from(portrait.data, 'base64'))
+      .resize(SIDE, SIDE, { kernel: 'nearest' })
+      .png()
+      .toBuffer();
+    return svg('')
+      .composite([{ input, blend: 'atop' }])
+      .toBuffer();
+  }
   const option = BOT_ICON_OPTIONS.find(({ name }) => name === icon.name);
   const glyph = option === undefined ? undefined : appIconGlyph(option.icon);
   if (glyph === undefined) throw new Error('Not a Bot icon.');
   const { renderToStaticMarkup } = await import('react-dom/server');
-  const { ink, tile } = deriveBotColors(
-    { kind: 'theme', key: icon.color },
-    LIGHT_THEME,
-  );
   const artwork = renderToStaticMarkup(
-    createElement(glyph, { size: GLYPH, exactSize: true, color: ink }),
+    createElement(glyph, {
+      size: GLYPH,
+      exactSize: true,
+      color: swatchInk,
+      drawnStrokeWidth: (1.5 * SIDE) / 32,
+    }),
   );
   const inset = (SIDE - GLYPH) / 2;
-  const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${SIDE}" height="${SIDE}" viewBox="0 0 ${SIDE} ${SIDE}">` +
-    `<rect width="${SIDE}" height="${SIDE}" rx="${CORNER}" fill="${tile}"/>` +
-    `<g transform="translate(${inset} ${inset})" color="${ink}">${artwork}</g>` +
-    `</svg>`;
-  return sharp(Buffer.from(svg)).png({ compressionLevel: 9 }).toBuffer();
+  return svg(
+    `<g transform="translate(${inset} ${inset})" color="${swatchInk}">${artwork}</g>`,
+  ).toBuffer();
 }
 
 const drawn = new Map<string, Promise<Buffer>>();

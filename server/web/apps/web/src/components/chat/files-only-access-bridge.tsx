@@ -7,7 +7,7 @@ import {
   filesOnlyRootIds,
   isFilesOnlyRootId,
 } from '@/lib/canopy-client/files-only-root-id';
-import type { FilesOnlyRoots } from './use-direct-files-only-files';
+import type { FilesOnlyRoots } from './use-direct-files';
 import type {
   DirectFailureCode,
   DirectState,
@@ -27,9 +27,22 @@ const ACCOUNT_ENDED = new Map<DirectFailureCode | null, string>([
   ],
   ['feature_disabled', `${REMOTE_CONTROL_LABEL} is unavailable.`],
 ]);
-const NOT_SELECTED =
+export const NOT_SELECTED =
   "This file is on a computer that isn't selected. Select that computer to open it.";
 const ROOT_GONE = "This file's folder is no longer on this computer.";
+
+export function accessEndedReason(
+  state: DirectState | null,
+  deviceId: string | undefined,
+): string | null {
+  const account = ACCOUNT_ENDED.get(state && accountFailureCode(state));
+  if (account !== undefined) return account;
+  const computer = state?.computers.find((c) => c.deviceId === deviceId);
+  const unpaired = computer
+    ? computer.paired === 'unpaired'
+    : state?.connection === 'connected';
+  return unpaired ? ACCESS_ENDED : null;
+}
 
 type ReasonFor = (file: RemoteControlFileReadPayload) => string | null;
 
@@ -58,13 +71,8 @@ export function FilesOnlyAccessBridge({
 }): JSX.Element {
   const files = useFileViewerStoreApi();
   const deviceId = selection?.deviceId;
-  const computer = state?.computers.find((c) => c.deviceId === deviceId);
-  const unpaired = computer
-    ? computer.paired === 'unpaired'
-    : state?.connection === 'connected';
   const ended =
-    ACCOUNT_ENDED.get(state && accountFailureCode(state)) ??
-    (unpaired ? ACCESS_ENDED : FILE_COMPUTER_NOT_CONNECTED);
+    accessEndedReason(state, deviceId) ?? FILE_COMPUTER_NOT_CONNECTED;
   const lastReasonFor = useRef<ReasonFor>(() => null);
   useEffect(() => {
     const reasonFor: ReasonFor = (file) => {

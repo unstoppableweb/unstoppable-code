@@ -1,5 +1,4 @@
 import type { NotificationSpaceProvenance } from '../space-notifications';
-import type { ModelRoutingAttributionV1 } from '../model-routing';
 import type { AgentTurnSource } from '../observability';
 
 export const TELEMETRY_TRACKED_SOURCE_ACCESS_DENIED_CODE =
@@ -295,7 +294,6 @@ export interface TelemetryTurnPayload {
   tokens?: TelemetryTokenTotals;
   totalCostUsd?: number;
   observedCost?: TelemetryObservedCost;
-  modelRouting?: ModelRoutingAttributionV1;
   messageCount?: number;
   assistantMessageCount?: number;
   toolUseCount?: number;
@@ -705,16 +703,6 @@ export interface TeamUsageResponse {
   impactByUser: TelemetryImpactBucket[];
   pipelines: TelemetryPipelineUsage[];
   mostExpensiveRuns: TelemetryExpensiveRun[];
-  autoRoutingSavings?: {
-    autoTurnCount: number;
-    comparableTurnCount: number;
-    benchmarkEstimatedExecutionCostUsd: number | null;
-    selectedExecutionCostUsd: number | null;
-    routingCostUsd: number | null;
-    actualWithAutoCostUsd: number | null;
-    netEstimatedSavingsUsd: number | null;
-    previousNetEstimatedSavingsUsd: number | null;
-  };
   billedCost?: {
     byBucket: TelemetryCostBucket[];
     totalUsd: number;

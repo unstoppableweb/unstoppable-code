@@ -141,6 +141,15 @@ export const WORKFLOW_RUN_STARTER_LABELS: Readonly<
   webhook: 'Webhook',
 };
 
+export function workflowRunStarterLabel(
+  starter: WorkflowRunStarter,
+  botsOn: boolean,
+): string {
+  return starter === 'app-advisor' && botsOn
+    ? 'Bot'
+    : WORKFLOW_RUN_STARTER_LABELS[starter];
+}
+
 export type WorkflowRunAction =
   | 'respond'
   | 'cancel'

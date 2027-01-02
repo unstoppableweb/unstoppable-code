@@ -40,10 +40,12 @@ function base64Of(bytes: Uint8Array): string {
 
 export async function pickAvatarEncoding(
   encode: AvatarEncode,
+  mediaType?: BotImageMediaType,
 ): Promise<BotImageGlyph | null> {
   for (const group of ENCODE_LADDER) {
     let best: BotImageGlyph | null = null;
     for (const attempt of group) {
+      if (mediaType !== undefined && attempt.type !== mediaType) continue;
       const blob = await encode(attempt.side, attempt.type, attempt.quality);
       if (blob === null || blob.type !== attempt.type) continue;
       const glyph: BotImageGlyph = {

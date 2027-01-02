@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
 import {
+  gitRemoteEndpoint,
+  WorkerGitRemoteEndpointSchema,
+  type WorkerGitRemoteEndpoint,
+} from '../../worker/git';
+import {
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
@@ -106,12 +111,69 @@ export type CoreWorkspaceLocalRepositoryConfigReadResult = z.output<
   typeof CoreWorkspaceLocalRepositoryConfigReadResultSchema
 >;
 
-export const CoreWorkspaceLocalRepositorySelectionResolveParamsSchema =
-  z.strictObject({
+export const CORE_WORKSPACE_LOCAL_REPOSITORY_SELECTION_REVISION = 2;
+
+export function isHostedProjectGitHost(host: string): boolean {
+  return [
+    'github.com',
+    'www.github.com',
+    'gitlab.com',
+    'bitbucket.org',
+  ].includes(host.toLowerCase());
+}
+
+export function projectOriginEndpoint(
+  url: string | null,
+): WorkerGitRemoteEndpoint | null {
+  if (!url || /[?#\\\s]/.test(url)) return null;
+  const remote = /^[a-z][a-z0-9+.-]*:\/\/([^/]*)(.*)$/i.exec(url);
+  if (remote) {
+    if (!URL.canParse(url)) return null;
+    const parsed = new URL(url);
+    const [, authority, path] = remote;
+    if (
+      path.includes('@') &&
+      (parsed.protocol !== 'ssh:' || !/^(?:git@)?[\w.-]+$/.test(authority))
+    )
+      return null;
+    if (
+      parsed.protocol === 'ssh:' &&
+      (/\/(?:\.|%2e){1,2}(?:\/|$)/i.test(path) ||
+        (/^\/(?:~|%7e)/i.test(path) && parsed.username !== 'git'))
+    )
+      return null;
+  } else {
+    const scp = /^(?:([\w.-]+)@)?([\w.-]+):(.+)$/.exec(url);
+    if (
+      scp &&
+      !scp[3].startsWith('/') &&
+      scp[1] !== 'git' &&
+      (scp[1] || !isHostedProjectGitHost(scp[2]))
+    )
+      return null;
+    if (url.includes('@') && (!scp || scp[3].includes('@'))) return null;
+  }
+  return gitRemoteEndpoint(url);
+}
+
+export const CoreWorkspaceLocalRepositorySelectionResolveParamsSchema = z
+  .strictObject({
     repoPath: z.string().max(32768),
     allowNonGit: z.boolean(),
+    includeOrigin: z.literal(true).optional(),
+    revision: z
+      .literal(CORE_WORKSPACE_LOCAL_REPOSITORY_SELECTION_REVISION)
+      .optional(),
     _meta: CanopyQueryRequestMetadataSchema.optional(),
-  });
+  })
+  .refine(
+    (params) =>
+      !params.includeOrigin ||
+      params.revision === CORE_WORKSPACE_LOCAL_REPOSITORY_SELECTION_REVISION,
+    {
+      message: 'Reading the origin requires the current selection revision.',
+    },
+  );
 export type CoreWorkspaceLocalRepositorySelectionResolveParams = z.output<
   typeof CoreWorkspaceLocalRepositorySelectionResolveParamsSchema
 >;
@@ -119,6 +181,8 @@ export const CoreWorkspaceLocalRepositorySelectionResolveResultSchema =
   z.strictObject({
     name: z.string().max(1024),
     path: z.string().min(1).max(32768),
+    checkoutRoot: z.string().min(1).max(32768).nullish(),
+    origin: WorkerGitRemoteEndpointSchema.nullish(),
   });
 export type CoreWorkspaceLocalRepositorySelectionResolveResult = z.output<
   typeof CoreWorkspaceLocalRepositorySelectionResolveResultSchema

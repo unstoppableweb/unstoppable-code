@@ -32,7 +32,6 @@ async function cloud() {
     entries,
     capabilityCatalog,
     models,
-    routing,
     cloudService,
     overrides,
     bundleLimits,
@@ -44,7 +43,6 @@ async function cloud() {
     import('@/lib/web-core/catalogs/entries'),
     import('@/lib/cloud/read-responses/capability-catalog'),
     import('@/lib/cloud/read-responses/models'),
-    import('@/lib/cloud/read-responses/model-routing-availability'),
     import('@/lib/cloud/cloud-service'),
     import('@/lib/capabilities/plugin-selection-overrides'),
     import('@/lib/capabilities/cloud-chat-capabilities'),
@@ -57,7 +55,6 @@ async function cloud() {
     ...entries,
     ...capabilityCatalog,
     ...models,
-    ...routing,
     ...cloudService,
     ...overrides,
     ...bundleLimits,
@@ -435,23 +432,12 @@ const configGet = defineWebCoreOperation(
         retry: { kind: 'never' },
       });
     const scope = hostedScope(params.scope);
-    const {
-      contentRevision,
-      loadCloudModels,
-      loadModelRoutingAvailability,
-      MAX_CAPABILITY_BUNDLE_BYTES,
-    } = await cloud();
-    const [models, auto] = await Promise.all([
-      loaded(
-        loadCloudModels(loaderRequest(session, '/api/cloud/models', scope)),
-        'core.config.notFound',
-      ),
-      loaded(
-        loadModelRoutingAvailability(
-          loaderRequest(session, '/api/cloud/model-routing-availability', {}),
-        ),
-      ),
-    ]);
+    const { contentRevision, loadCloudModels, MAX_CAPABILITY_BUNDLE_BYTES } =
+      await cloud();
+    const models = await loaded(
+      loadCloudModels(loaderRequest(session, '/api/cloud/models', scope)),
+      'core.config.notFound',
+    );
     const value = {
       models: {
         defaultModelId: models.defaultModelId,
@@ -459,7 +445,6 @@ const configGet = defineWebCoreOperation(
         defaultModelFallbackId: models.defaultModelFallbackId ?? null,
         modelLibrary: models.modelLibrary ?? null,
       },
-      routing: { auto },
       limits: {
         capabilityBundleBytes: MAX_CAPABILITY_BUNDLE_BYTES,
         mcpServers: CAPABILITY_BUNDLE_MAX_MCP_SERVERS,

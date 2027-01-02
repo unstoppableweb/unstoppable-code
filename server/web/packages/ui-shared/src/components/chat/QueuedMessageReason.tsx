@@ -24,7 +24,7 @@ export const QUEUED_MESSAGE_WAITING_REASON_COPY: Readonly<
     'Waiting for the desktop app to check the phone connection.',
   steer_unavailable: 'Sends as soon as the agent can take it.',
   background_work:
-    'Sends when background work finishes, so your new settings can apply. Run now sends it without them.',
+    'Sends when background work finishes, so your new settings or saved secrets can apply. Run now sends it without them.',
   settings_change:
     'Sends after the current reply so your new settings can apply.',
   remote_held: `Sent from a paired computer ${HELD_CONNECTION_REASON} Send it from here, or delete it.`,
@@ -42,8 +42,11 @@ export const QUEUED_MESSAGE_WAITING_REASON_COPY: Readonly<
     'Waiting because Codex can’t use this chat’s MCP servers in plan mode. Turn off plan mode to send it, or remove it.',
   sign_in_check:
     'Waiting to check this agent’s login. Sends as soon as it can be checked.',
+  worktree_setup: 'Waiting until the worktree is ready. Sends by itself.',
   usage_limit: 'Waiting for your usage limit to reset. Sends by itself.',
   memory: 'Starts when memory frees up. Nothing is lost.',
+  turn_limit:
+    'Waiting because the maximum number of chats is running. Sends by itself when one finishes.',
   billing_check: `${PAYER_REFUSED} Check the provider shown below the message box, then edit and save the message.`,
 };
 

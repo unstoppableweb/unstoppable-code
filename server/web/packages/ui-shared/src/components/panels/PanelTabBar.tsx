@@ -497,18 +497,18 @@ function PanelTabBarComponent({
   const pinnedCount = pinnedTabs.length;
 
   const [widthHold, setWidthHold] = useState<PanelTabWidthHold | null>(null);
-  const activeWidthHold =
+  const stripHold =
     fill &&
     widthHold !== null &&
+    (unpinnedTabs.length > 1 ||
+      (unpinnedTabs.length === 1 && widthHold.crowdedAtStart)) &&
     unpinnedTabs.every((tab) => widthHold.widths.has(tab.panelId))
       ? widthHold
       : null;
-  const hasUnmeasuredTab =
-    widthHold !== null &&
-    unpinnedTabs.some((tab) => !widthHold.widths.has(tab.panelId));
+  const activeWidthHold = unpinnedTabs.length > 1 ? stripHold : null;
   useEffect(() => {
     if (widthHold === null) return;
-    if (hasUnmeasuredTab) {
+    if (stripHold === null) {
       setWidthHold(null);
       return;
     }
@@ -521,7 +521,7 @@ function PanelTabBarComponent({
     const freedByClosedTab = new Map(widthHold.freedByClosedTab);
     for (const [panelId] of refused) freedByClosedTab.delete(panelId);
     setWidthHold({ ...widthHold, freedByClosedTab });
-  }, [tabs, widthHold, hasUnmeasuredTab]);
+  }, [tabs, widthHold, stripHold]);
   const widthHoldActiveRef = useRef(false);
   widthHoldActiveRef.current = activeWidthHold !== null;
   let heldLeadingPx = 0;
@@ -543,7 +543,8 @@ function PanelTabBarComponent({
   const closePointerTypeRef = useRef<string | null>(null);
 
   const holdWidthsForPointerClose = (panelId: string): void => {
-    if (!fill) return;
+    if (!fill || unpinnedTabs.length < 2) return;
+    if (unpinnedTabs.length === 2 && !stripState.crowded) return;
     if (closePointerTypeRef.current !== 'mouse') return;
     const index = unpinnedTabs.findIndex((tab) => tab.panelId === panelId);
     if (index === -1) return;
@@ -1605,12 +1606,12 @@ function PanelTabBarComponent({
         <div
           className="canopy-panel-tab-strip-wrap canopy-panel-tab-strip-wrap-unpinned"
           style={
-            activeWidthHold?.stripWrapWidth == null
+            stripHold?.stripWrapWidth == null
               ? undefined
               : {
                   flexGrow: 0,
-                  flexBasis: activeWidthHold.stripWrapWidth,
-                  maxWidth: activeWidthHold.stripWrapWidth,
+                  flexBasis: stripHold.stripWrapWidth,
+                  maxWidth: stripHold.stripWrapWidth,
                 }
           }
           onPointerLeave={
@@ -1732,8 +1733,8 @@ function PanelTabBarComponent({
           <PanelAddTabButton
             groupId={groupId}
             addTab={
-              activeWidthHold !== null &&
-              !activeWidthHold.quickAddAtStart &&
+              stripHold !== null &&
+              !stripHold.quickAddAtStart &&
               addTab.quickAdd !== undefined
                 ? { ...addTab, quickAdd: undefined }
                 : addTab
@@ -1745,7 +1746,7 @@ function PanelTabBarComponent({
             rootRef={listRootRef}
             hidden={
               hideTabList ||
-              (fill && !(activeWidthHold?.crowdedAtStart ?? stripState.crowded))
+              (fill && !(stripHold?.crowdedAtStart ?? stripState.crowded))
             }
             unreadOutOfView={fill && stripState.unreadOutOfView}
             groupId={groupId}

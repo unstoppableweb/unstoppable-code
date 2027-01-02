@@ -606,7 +606,6 @@ function prepareSend(
           ...(input.settings?.planMode === undefined
             ? {}
             : { planMode: input.settings.planMode }),
-          ...(input.settings?.auto === true ? { auto: true as const } : {}),
         }
       : input.settings;
   const translated = connectedChatSettingsToSend(
@@ -685,9 +684,6 @@ function prepareSend(
         ...(settings.planMode === undefined
           ? {}
           : { planMode: settings.planMode }),
-        ...(settings.modelSelectionMode === undefined
-          ? {}
-          : { modelSelectionMode: settings.modelSelectionMode }),
         ...(settings.pluginSelections === undefined
           ? {}
           : { pluginSelections: settings.pluginSelections }),

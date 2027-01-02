@@ -5,7 +5,6 @@ import {
   PIPELINE_EXECUTION_SCOPES,
   PIPELINE_SHARE_SCOPES,
 } from '../../../pipelines';
-import { THINKING_LEVELS } from '../../../thinking';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
 import {
   defineCanopyInstruction,
@@ -112,170 +111,6 @@ export const CorePipelineHistoryViewSchema = z.looseObject({
   entries: z.array(workflowHistoryEntrySchema),
   dropped: z.number().int().min(0),
 });
-
-export const PIPELINE_ADVISOR_REPORT_LIMIT = 50;
-const nonBlank = z.string().regex(/\S/);
-const optionalText = nonBlank.optional().catch(undefined);
-const text = z.string().catch('');
-const count = z
-  .number()
-  .catch(0)
-  .transform((n) => Math.max(0, Math.round(n)));
-const strings = z
-  .array(z.unknown())
-  .catch([])
-  .transform((values) =>
-    values.filter(
-      (value): value is string => typeof value === 'string' && !!value.trim(),
-    ),
-  );
-
-const inefficiency = z.object({
-  severity: z.enum(['info', 'warning', 'critical']).catch('info'),
-  title: nonBlank,
-  evidence: nonBlank,
-  recommendation: optionalText,
-  relatedJobId: optionalText,
-  relatedStepId: optionalText,
-});
-
-const advisorReport = z.object({
-  version: z.literal(1),
-  reportId: nonBlank,
-  executionId: id,
-  kind: z.enum(['initial', 'periodic', 'final']),
-  generatedAt: nonBlank,
-  pipelineStatus: executionStatus,
-  health: z.object({
-    status: z
-      .enum(['healthy', 'watch', 'degraded', 'blocked', 'complete', 'unknown'])
-      .catch('unknown'),
-    score: count.transform((n) => Math.min(n, 100)),
-    summary: text,
-    evidence: strings,
-    blockers: strings,
-  }),
-  eta: z.object({
-    status: z.enum(['available', 'unknown', 'complete']).catch('unknown'),
-    expectedCompletionAt: optionalText,
-    remainingSeconds: z
-      .number()
-      .transform((n) => Math.max(0, Math.round(n)))
-      .optional()
-      .catch(undefined),
-    confidence: z.enum(['low', 'medium', 'high']).catch('low'),
-    rationale: text,
-  }),
-  inefficiencies: z
-    .array(inefficiency.optional().catch(undefined))
-    .catch([])
-    .transform((items) => items.filter((item) => item !== undefined)),
-  summary: text,
-  recommendations: strings,
-});
-
-export const CorePipelineAdvisorSnapshotSchema = z.object({
-  version: z.literal(1),
-  executionId: id,
-  provider: z.enum(['claude', 'codex']),
-  model: nonBlank,
-  thinkingLevel: z.enum(THINKING_LEVELS),
-  sdkSessionId: optionalText,
-  status: z.enum([
-    'starting',
-    'running',
-    'waiting',
-    'failed',
-    'completed',
-    'cancelled',
-  ]),
-  turnCount: count,
-  backoffIndex: count,
-  lastUpdatedAt: nonBlank,
-  pipelineStartedAt: optionalText,
-  startedAtFromState: z.literal(true).optional(),
-  nextUpdateAt: optionalText,
-  finalizedCompletedAt: optionalText,
-  reports: z.array(advisorReport).max(PIPELINE_ADVISOR_REPORT_LIMIT),
-  latestReport: advisorReport.optional(),
-  lastError: z
-    .object({
-      message: nonBlank,
-      at: nonBlank,
-      retryable: z.boolean().catch(true),
-      consecutiveFailures: count,
-    })
-    .optional()
-    .catch(undefined),
-});
-export type CorePipelineAdvisorSnapshot = z.output<
-  typeof CorePipelineAdvisorSnapshotSchema
->;
-
-const storedReport = advisorReport
-  .omit({ executionId: true })
-  .optional()
-  .catch(undefined);
-const storedSnapshot = CorePipelineAdvisorSnapshotSchema.omit({
-  startedAtFromState: true,
-}).extend({
-  executionId: nonBlank,
-  executionDataDir: nonBlank,
-  stateFilePath: nonBlank,
-  reports: z.array(storedReport).catch([]),
-  latestReport: storedReport,
-});
-
-export function normalizePipelineAdvisorSnapshot(
-  value: unknown,
-  expectedId?: string,
-):
-  | (CorePipelineAdvisorSnapshot & {
-      executionDataDir: string;
-      stateFilePath: string;
-    })
-  | null {
-  const parsed = storedSnapshot.safeParse(value);
-  if (!parsed.success) return null;
-  const { executionId, reports, latestReport, ...rest } = parsed.data;
-  if (expectedId !== undefined && executionId !== expectedId) return null;
-  const history = reports
-    .filter((report) => report !== undefined)
-    .slice(-PIPELINE_ADVISOR_REPORT_LIMIT)
-    .map((report) => ({ ...report, executionId }));
-  const latest = latestReport
-    ? { ...latestReport, executionId }
-    : history[history.length - 1];
-  return {
-    ...rest,
-    executionId,
-    reports: history,
-    ...(latest && { latestReport: latest }),
-  };
-}
-
-export const CorePipelineAdvisorListParamsSchema = z.strictObject({
-  executionIds: z
-    .array(id)
-    .max(CORE_PIPELINE_EXECUTION_LIST_MAX_LIMIT)
-    .optional(),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-export const CorePipelineAdvisorGetResultSchema = z.strictObject({
-  snapshot: CorePipelineAdvisorSnapshotSchema.nullable(),
-});
-export const CorePipelineAdvisorListResultSchema = z.strictObject({
-  snapshots: z.array(CorePipelineAdvisorSnapshotSchema),
-});
-export type CorePipelineAdvisorListParams = z.output<
-  typeof CorePipelineAdvisorListParamsSchema
->;
-export type CorePipelineAdvisorGetResult = z.output<
-  typeof CorePipelineAdvisorGetResultSchema
->;
-export type CorePipelineAdvisorListResult = z.output<
-  typeof CorePipelineAdvisorListResultSchema
->;
 
 export const CorePipelineExecutionGetParamsSchema = z.strictObject({
   executionId: id,
@@ -504,28 +339,6 @@ export const CorePipelineWorktreeGetResultSchema = z.looseObject({
 
 export const CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
-    'core.pipeline.execution.advisor.get': defineCanopyQuery({
-      plane: 'core',
-      domain: 'pipeline',
-      version: 1,
-      placement: 'core-only',
-      params: CorePipelineExecutionGetParamsSchema,
-      result: CorePipelineAdvisorGetResultSchema,
-      error: CorePipelineExecutionQueryErrorSchema,
-      idempotency: 'inherent',
-      requiredGrants: [PIPELINE_EXECUTION_GRANTS.read],
-    }),
-    'core.pipeline.execution.advisor.list': defineCanopyQuery({
-      plane: 'core',
-      domain: 'pipeline',
-      version: 1,
-      placement: 'core-only',
-      params: CorePipelineAdvisorListParamsSchema,
-      result: CorePipelineAdvisorListResultSchema,
-      error: CorePipelineExecutionQueryErrorSchema,
-      idempotency: 'inherent',
-      requiredGrants: [PIPELINE_EXECUTION_GRANTS.read],
-    }),
     'core.pipeline.execution.get': defineCanopyQuery({
       plane: 'core',
       domain: 'pipeline',

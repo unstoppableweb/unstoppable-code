@@ -2,7 +2,7 @@
 title: 'What the app adds to each request'
 description: 'The tools, memory, suggestions, and background jobs Unstoppable Code adds around your chats, what each one uses, and the settings that keep requests lean.'
 date: 2026-12-17
-updated: 2026-12-22
+updated: 2027-01-01
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -20,21 +20,18 @@ When you chat with Claude or Codex in Unstoppable Code, the app adds a few thing
 
 ## Tools the app adds
 
-Every Claude and Codex chat gets the app's own tools beside the agent's built-in ones. A Code chat gets about 40, and a Work chat gets fewer. They cover:
+Every Claude and Codex chat gets the app's own tools beside the agent's built-in ones. A Code chat gets about 40 in version 1.36.x and about 30 in later versions, and a Work chat gets fewer. They cover:
 
 - Memory, past chats, files, visuals, and comments on files.
 - Watchers and wakeups, pull request status, and chat and worktree controls such as forking a chat.
-- Code Graph tools, which help agents navigate code.
 - Finding and loading skills, plugins, and MCP servers that aren't loaded yet.
+- In version 1.36.x, Code Graph tools in Code chats, which help agents find their way around code.
 - Two action tools that reach many app features, such as the built-in browser and workflows.
 - Asking you a question, in place of Claude's own tool.
 
 Each tool's name and description is part of what the agent receives. Claude Code decides on its own whether to load full tool descriptions up front or look a tool up when needed. Codex receives the app's tools in full.
 
-No setting removes the app's tools as a group. Two settings change which ones a chat gets:
-
-- **Code Graph** in **Settings**: set it to **Selected projects** or **Off**, and chats in the other projects don't get its tools.
-- **Use helper agents** in **Settings** under **Labs**: the helper agent tools appear only when it isn't **Off**. See [Helper agents and subagents](/support/agents-and-models/helper-agents-and-subagents).
+No setting removes the app's tools as a group. One setting changes which ones a chat gets: with **Use helper agents** in **Settings** under **Labs**, the helper agent tools appear only when it isn't **Off**. See [Helper agents and subagents](/support/agents-and-models/helper-agents-and-subagents). Version 1.36.x has a second one, **Code Graph** in **Settings**. Choose **Selected projects** to give its tools only to chats in the projects you pick, or **Off** to remove them from every chat.
 
 ## Plugins, MCP servers, and connectors
 
@@ -90,7 +87,7 @@ Each job runs on your sign-in for its model's provider when you have one, not on
 
 - Set plugins and MCP servers you rarely use to **On demand** or **Disabled**.
 - Remove claude.ai connectors you don't use.
-- Set **Code Graph** to **Selected projects** or **Off** if you don't use it.
+- In version 1.36.x, set **Code Graph** to **Selected projects** or **Off** if your agents don't need it.
 - Leave **Use helper agents** and Codex **Subagents** off unless you want them.
 - Set **Monitor workflow runs** to **Failed runs only** or **Off**, or choose a lighter **Workflow monitor** model, and cancel runs that wait a long time.
 - Turn off **Next prompt suggestions**, which saves the most in Codex chats.

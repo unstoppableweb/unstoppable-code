@@ -153,6 +153,7 @@ export function AddGatewayModelForm({
   );
   const duplicateId = existing.some((model) => model.id === modelId);
   const duplicateNoticeId = useId();
+  const fieldsFormId = useId();
   const valid =
     trimmedLabel.length > 0 &&
     trimmedLabel.length <= MODEL_GATEWAY_MAX_LABEL_LENGTH &&
@@ -198,7 +199,15 @@ export function AddGatewayModelForm({
           </p>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2">
+        <form
+          id={fieldsFormId}
+          noValidate
+          className="grid gap-3 sm:grid-cols-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            submit();
+          }}
+        >
           <FormField label="Name">
             {(control) => (
               <TextInput
@@ -262,7 +271,7 @@ export function AddGatewayModelForm({
               />
             )}
           </FormField>
-        </div>
+        </form>
       </div>
 
       <div className="flex flex-col gap-1.5">
@@ -327,12 +336,12 @@ export function AddGatewayModelForm({
           Cancel
         </Button>
         <Button
-          type="button"
+          type="submit"
+          form={fieldsFormId}
           variant="secondary"
           size="compact"
           disabled={busy || !valid}
           data-testid="model-gateway-add-submit"
-          onClick={submit}
         >
           Add model
         </Button>

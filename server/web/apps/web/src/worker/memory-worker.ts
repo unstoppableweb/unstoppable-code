@@ -35,7 +35,7 @@ import type {
   SyncFeedbackEvalPairsResult,
 } from '@/lib/memory/feedback-eval';
 import { messageOf } from '@/lib/memory/log-safe';
-import { GatewayHttpError } from '@/lib/memory/gateway';
+import { GatewayHttpError } from '@/lib/ai-gateway/gateway';
 import type { MineNearMissEvalPairsResult } from '@/lib/memory/nearmiss-eval';
 import type { UsefulnessJudgingResult } from '@/lib/memory/usefulness-judge';
 import {

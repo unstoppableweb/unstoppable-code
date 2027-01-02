@@ -114,7 +114,6 @@ export const CORE_CHAT_EVENT_PORTABLE_TAB_FIELDS = [
   'thinkingLevel',
   'thinkingLevelExplicit',
   'model',
-  'modelSelectionMode',
   'modelExplicitlyChosen',
   'providerType',
   'executionHarness',

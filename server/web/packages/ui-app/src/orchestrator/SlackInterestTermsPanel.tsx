@@ -31,6 +31,8 @@ import {
   AUTOCAPTURE_IGNORE_CLASS,
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
+import { useOptionalCanopyClient } from '@canopy/app-state';
+import { DEFAULT_BOT_SETTINGS_COPY } from '../bots/bots-copy';
 import { useSlackConnectionSlot } from './slack-connection-slot';
 
 const ORIGIN_GLYPHS: Record<SlackInterestTermOrigin, AppIcon> = {
@@ -91,6 +93,7 @@ export function SlackInterestTermsPanel({
   const prefix = `${testIdPrefix}-slack`;
   const { view } = controls;
   const connectionSlot = useSlackConnectionSlot();
+  const botsOn = useOptionalCanopyClient()?.capabilities.bots === true;
   if (view.status === 'hidden') return null;
   if (view.status === 'failed' || view.status === 'unreadable')
     return (
@@ -120,6 +123,14 @@ export function SlackInterestTermsPanel({
           ? SLACK_INTEREST_COPY.intro
           : SLACK_INTEREST_COPY.notListeningIntro}
       </p>
+      {agent.kind === 'orchestrator' && botsOn ? (
+        <p
+          className="text-s text-pretty fg-secondary"
+          data-testid={`${prefix}-answers-unnamed`}
+        >
+          {DEFAULT_BOT_SETTINGS_COPY.answersSlack}
+        </p>
+      ) : null}
       {view.status === 'terms' ? (
         <SlackInterestTerms
           agent={agent}

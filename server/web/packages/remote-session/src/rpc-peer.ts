@@ -245,9 +245,10 @@ export class RpcPeer {
     });
   }
 
-  notify(name: string, payload: unknown): boolean {
+  notify(name: string, payload: unknown, signal?: AbortSignal): boolean {
     if (this.closed) return false;
-    const queued = this.session.enqueue({ kind: 'event', name, payload });
+    const event = { kind: 'event', name, payload };
+    const queued = this.session.enqueue(event, signal);
     if (!queued.accepted) return false;
     queued.sent.catch(() => undefined);
     return true;

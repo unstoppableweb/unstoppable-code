@@ -43,6 +43,7 @@ import { isRemoteControlActivityCardSectionId } from './remote-control-activity-
 import { deliverableTreeChatsOf } from '@/lib/cloud-client/deliverables-fallback';
 import type { ChatSelectionChangeHandler } from '../chat-selection-change';
 import type { SubagentViewerCapabilities } from '@canopy/ui-app/subagents';
+import { PairedChatView } from '@/components/chat/paired-chats-empty';
 import { RemoteControlSubagentChatActionsProvider } from '../subagents/remote-control-subagent-chat-actions';
 import { remoteControlPanelWorktreeKey } from './panel-layout-persistence';
 import { ErrorState } from '@canopy/ui-shared/components';
@@ -242,19 +243,24 @@ export function renderRemoteControlPanelContent(
       );
       return (
         <LazyChatPane isVisible={props.isVisible}>
-          <RemoteControlSubagentChatActionsProvider
-            worktreeKey={remoteControlPanelWorktreeKey({
-              sessionId: context.sessionId,
-              workspaceLocalId: context.target.workspaceLocalId,
-              worktreeLocalId: context.target.worktreeLocalId,
-            })}
-            rootChatId={
-              chatId ??
-              provisionalWorktreeChatId(context.target.worktreeLocalId)
-            }
+          <PairedChatView
+            workspaceId={context.target.workspaceLocalId}
+            chatView={chatView}
           >
-            {chatView}
-          </RemoteControlSubagentChatActionsProvider>
+            <RemoteControlSubagentChatActionsProvider
+              worktreeKey={remoteControlPanelWorktreeKey({
+                sessionId: context.sessionId,
+                workspaceLocalId: context.target.workspaceLocalId,
+                worktreeLocalId: context.target.worktreeLocalId,
+              })}
+              rootChatId={
+                chatId ??
+                provisionalWorktreeChatId(context.target.worktreeLocalId)
+              }
+            >
+              {chatView}
+            </RemoteControlSubagentChatActionsProvider>
+          </PairedChatView>
         </LazyChatPane>
       );
     }

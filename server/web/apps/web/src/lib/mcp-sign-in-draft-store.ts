@@ -6,7 +6,6 @@ export interface McpSignInDraft {
   readonly fileReferences: readonly SerializedFileReference[];
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
   readonly modelId?: string;
-  readonly modelSelectionMode?: 'auto' | 'manual';
   readonly workspaceLocalId?: string;
 }
 
@@ -119,10 +118,6 @@ function parseStored(raw: string): McpSignInDraft | null {
     ...(pluginSelections === undefined ? {} : { pluginSelections }),
     ...(typeof draft.modelId === 'string' && draft.modelId !== ''
       ? { modelId: draft.modelId }
-      : {}),
-    ...(draft.modelSelectionMode === 'auto' ||
-    draft.modelSelectionMode === 'manual'
-      ? { modelSelectionMode: draft.modelSelectionMode }
       : {}),
     ...(typeof draft.workspaceLocalId === 'string' &&
     draft.workspaceLocalId !== ''

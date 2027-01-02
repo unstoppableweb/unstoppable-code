@@ -7,12 +7,19 @@ import { MicOffIcon, VoiceModeIcon } from '../../icons/AppIcons';
 import { useReducedMotion } from '../../lib/reduced-motion';
 import type { VoiceModeRowPhase } from './voice-mode-turn-line';
 
+interface VoiceModeProductIdentity {
+  readonly kind: 'product';
+  readonly renderMark?: (size: number) => ReactNode;
+}
+
 export type VoiceModeIdentity =
-  | { readonly kind: 'bot'; readonly glyph: BotGlyphValue }
   | {
-      readonly kind: 'product';
-      readonly renderMark?: (size: number) => ReactNode;
-    };
+      readonly kind: 'bot';
+      readonly glyph: BotGlyphValue;
+      readonly botId?: string;
+      readonly unset?: VoiceModeProductIdentity;
+    }
+  | VoiceModeProductIdentity;
 
 export function VoiceModeIdentityGlyph({
   identity,
@@ -23,7 +30,19 @@ export function VoiceModeIdentityGlyph({
 }): JSX.Element {
   if (identity.kind === 'bot') {
     return (
-      <BotGlyph value={identity.glyph} size={size === 'bar' ? 'md' : 'xl'} />
+      <BotGlyph
+        key={identity.glyph.kind}
+        value={identity.glyph}
+        size={size === 'bar' ? 'md' : 'xl'}
+        {...(identity.botId === undefined || identity.unset
+          ? {}
+          : { botId: identity.botId })}
+        fallback={
+          identity.unset && (
+            <VoiceModeIdentityGlyph identity={identity.unset} size={size} />
+          )
+        }
+      />
     );
   }
   const mark = identity.renderMark?.(size === 'bar' ? 20 : 40);

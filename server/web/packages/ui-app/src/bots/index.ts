@@ -100,21 +100,19 @@ export {
   type BotAlwaysAllowSettingProps,
 } from './BotAlwaysAllowSetting';
 export {
-  BotPluginsSaveFailure,
   BotSettingsDialog,
   ReadOnlyBotSettingsDialog,
-  botPluginsFailureCopy,
+  type BotAdvancedSettings,
   botSettingsFailureCopy,
   type BotDeleteStopSharing,
   type BotSettingsDialogProps,
   type ReadOnlyBotSettingsDialogProps,
 } from './BotSettingsDialog';
 export {
-  OrchestratorAvatarField,
+  OrchestratorIdentityField,
   OrchestratorAvatarSaveFailure,
-  OrchestratorNameField,
   OrchestratorPinsField,
-  type OrchestratorAvatarFieldProps,
+  type OrchestratorIdentityFieldProps,
 } from './OrchestratorAvatarField';
 export {
   BotWorkspaceFrame,
@@ -173,7 +171,9 @@ export {
 export {
   BOT_PAUSE_COPY,
   BOT_SCOPE_COPY,
+  BOT_ADVANCED_SETTINGS_COPY,
   BOT_SETTINGS_COPY,
+  DEFAULT_BOT_SETTINGS_COPY,
   BOT_SHARE_COPY,
   NEW_BOT_COPY,
   NEW_BOT_FIELD_ERRORS,
@@ -189,6 +189,10 @@ export {
   type SharedBotLandingChip,
 } from './share/SharedBotLandingCard';
 export { SHARED_BOT_LANDING_COPY } from './bots-copy';
+export {
+  useLeaveBotSettings,
+  type LeaveBotSettings,
+} from './use-leave-bot-settings';
 export {
   SharedBotPreview,
   sharedBotNeededPlugins,
@@ -309,12 +313,7 @@ export {
   BOT_SCHEDULES_COPY,
   BOT_TRIGGERS_COPY,
 } from './bots-copy';
-export {
-  BOT_EMPTY_STATE_COPY,
-  BotEmptyState,
-  type BotEmptyStateProps,
-  type BotEmptyStateTab,
-} from './BotEmptyState';
+export { BotEmptyState, type BotEmptyStateProps } from './BotEmptyState';
 export {
   BotStartOptions,
   BOT_START_DEFAULT_SCHEDULE,

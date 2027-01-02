@@ -75,17 +75,6 @@ const expensiveRunSchema = z.strictObject({
   outputTokens: metricSchema,
 });
 
-const autoRoutingSavingsSchema = z.strictObject({
-  autoTurnCount: metricSchema,
-  comparableTurnCount: metricSchema,
-  benchmarkEstimatedExecutionCostUsd: metricSchema.nullable(),
-  selectedExecutionCostUsd: metricSchema.nullable(),
-  routingCostUsd: metricSchema.nullable(),
-  actualWithAutoCostUsd: metricSchema.nullable(),
-  netEstimatedSavingsUsd: metricSchema.nullable(),
-  previousNetEstimatedSavingsUsd: metricSchema.nullable(),
-});
-
 const billedCostSchema = z.strictObject({
   byBucket: z.array(costBucketSchema),
   totalUsd: metricSchema,
@@ -141,7 +130,6 @@ export const usageGetOutputSchema = z.strictObject({
     outputTokens: metricSchema,
   }),
   mostExpensiveRuns: z.array(expensiveRunSchema),
-  autoRoutingSavings: autoRoutingSavingsSchema.optional(),
   billedCost: billedCostSchema.optional(),
 });
 

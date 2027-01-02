@@ -1,8 +1,8 @@
 ---
 title: 'Choose a model and effort level'
-description: 'Pick the model for a chat, star favorites, let Auto choose for you, and set how hard the model thinks with the effort level and Fast mode.'
+description: 'Pick the model for a chat, star favorites, and set how hard the model thinks with the effort level and Fast mode.'
 date: 2026-11-03
-updated: 2026-12-22
+updated: 2026-12-29
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -10,7 +10,6 @@ keywords:
   - model picker
   - thinking level
   - reasoning effort
-  - auto model routing
   - codex fast mode
 heroImage: /support/agents-and-models/choose-a-model-and-effort/hero.png
 draft: false
@@ -38,10 +37,6 @@ A few things in the list help you choose:
 - **Model presets** lists the presets you've saved: a base model with your own instructions and plugins. See [Create and share model presets](/support/agents-and-models/create-custom-agents).
 
 Each model runs on a harness, such as Claude, Codex, or Cursor. To change which harness runs a model, or to switch a chat that has already started, see [Choose which harness runs a model](/support/agents-and-models/choose-which-harness-runs-a-model).
-
-## Let Auto choose
-
-**Auto** ("Picks the best model for you") chooses a model for each message. It runs on AI credits, so until you have some it shows **Runs on credits** and can't be selected. It isn't available on every harness.
 
 ## Set the effort level
 

@@ -126,7 +126,6 @@ interface ProjectableChat {
   readonly taskChatExternalId: string | null;
   readonly worktreeId?: string | null;
   readonly modelDefinitionId: string | null;
-  readonly modelSelectionMode?: 'auto';
   readonly thinkingLevel: string | null;
   readonly fastMode?: boolean;
   readonly createdAtMs: number;
@@ -878,9 +877,6 @@ function chatSummaryOf(
     thinkingLevel: isThinkingLevel(chat.thinkingLevel)
       ? chat.thinkingLevel
       : undefined,
-    ...(chat.modelSelectionMode === 'auto'
-      ? { modelSelectionMode: 'auto' as const }
-      : {}),
     ...(chat.fastMode === undefined ? {} : { fastMode: chat.fastMode }),
     ...(usage === undefined ? {} : { usage }),
     availableModels: [...modelCatalog],
@@ -1686,9 +1682,6 @@ function projectedChatsOf(
               : (rootByWorktreeId.get(worktreeId) ?? worktreeId),
         ...(worktreeId === undefined ? {} : { worktreeId }),
         modelDefinitionId: summary.model ?? null,
-        ...(summary.modelSelectionMode === 'auto'
-          ? { modelSelectionMode: 'auto' as const }
-          : {}),
         thinkingLevel: summary.thinkingLevel ?? null,
         ...(summary.usage === undefined ? {} : { usage: summary.usage }),
         ...(summary.fastMode === undefined
@@ -2206,30 +2199,11 @@ export function patchShellStateWithChatModel(
   const chatSummaries = state.chatSummaries.map((summary) => {
     if (summary.chatId !== chatLocalId) return summary;
     found = true;
-    const next = {
+    return {
       ...summary,
       model: modelDefinitionId ?? undefined,
       thinkingLevel: isThinkingLevel(thinkingLevel) ? thinkingLevel : undefined,
     };
-    delete next.modelSelectionMode;
-    return next;
-  });
-  return found ? { ...state, chatSummaries } : state;
-}
-
-export function patchShellStateWithChatModelSelectionMode(
-  state: RemoteControlSessionShellState,
-  chatLocalId: string,
-  mode: 'auto' | 'manual',
-): RemoteControlSessionShellState {
-  let found = false;
-  const chatSummaries = state.chatSummaries.map((summary) => {
-    if (summary.chatId !== chatLocalId) return summary;
-    found = true;
-    const next = { ...summary };
-    if (mode === 'auto') next.modelSelectionMode = 'auto';
-    else delete next.modelSelectionMode;
-    return next;
   });
   return found ? { ...state, chatSummaries } : state;
 }

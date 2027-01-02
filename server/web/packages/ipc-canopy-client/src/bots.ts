@@ -8,6 +8,7 @@ import type {
   ConnectionStatusEvent,
   Unsubscribe,
 } from '@canopy/app-core';
+import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core/bots/record';
 import type { RemoteControlConnectionStatus } from '@canopy/protocol/remote-control/shell';
 import { BotOperationErrorDetailsSchema } from '@canopy/protocol/canopy-core/core/bots/operations';
@@ -15,6 +16,7 @@ import {
   RemoteBotArchiveProgressReplySchema,
   RemoteBotArchiveReplySchema,
   RemoteBotListReplySchema,
+  type RemoteListedBot,
 } from '@canopy/protocol/remote-control/bot-archive';
 import { RemoteSuggestedBotsReplySchema } from '@canopy/protocol/remote-control/suggested-bots';
 import { RemoteBotTriggersReadReplySchema } from '@canopy/protocol/remote-control/bot-triggers-read';
@@ -55,6 +57,14 @@ function knownArchiveReason(reason: string): BotsArchiveFailureReason | null {
   const known = KnownReasonSchema.safeParse(reason);
   return known.success ? known.data : null;
 }
+
+function botWithPicture({ imageUrl, ...bot }: RemoteListedBot): BotRecord {
+  if (imageUrl === undefined || bot.glyph.kind !== 'default') return bot;
+  const glyph: BotGlyph = { kind: 'default', imageUrl };
+  return { ...bot, glyph };
+}
+
+const BOTS_CHANGED_GROUP_MS = 500;
 
 const UNAVAILABLE_WRITE: BotsWriteResult = { ok: false, reason: 'unavailable' };
 const UNAVAILABLE_ARCHIVE: BotsArchiveResult = {
@@ -133,10 +143,36 @@ export function createChannelBotsClient(
   };
 
   const suggestedBotsSupported = deps.suggestedBotsSupported;
-  const suggestions: Pick<BotsClient, 'suggestedBots'> =
+  const subscribeSuggestedBots = (listener: () => void): Unsubscribe => {
+    let previous: RemoteControlConnectionStatus | null = null;
+    let primed = false;
+    const unsubscribe = deps.subscribeConnectionStatus?.((event) => {
+      const changed = event.status !== previous;
+      previous = event.status;
+      if (primed && changed) listener();
+    });
+    primed = true;
+    const stopCue =
+      suggestedBotsSupported === undefined
+        ? undefined
+        : channels.listen(
+            C.organizationSuggestedBotsChanged,
+            anyReply(),
+            listener,
+          );
+    return (): void => {
+      unsubscribe?.();
+      stopCue?.();
+    };
+  };
+  const suggestions: Pick<
+    BotsClient,
+    'suggestedBots' | 'subscribeSuggestedBots'
+  > =
     suggestedBotsSupported === undefined
       ? {}
       : {
+          subscribeSuggestedBots,
           suggestedBots: async (request) => {
             const status = currentStatus();
             if (
@@ -221,6 +257,9 @@ export function createChannelBotsClient(
                     status: 'ok',
                     items: parsed.data.items,
                     checkIns: parsed.data.checkIns,
+                    ...(parsed.data.decisionWaits === undefined
+                      ? {}
+                      : { decisionWaits: parsed.data.decisionWaits }),
                   }
                 : null;
             } catch {
@@ -311,10 +350,11 @@ export function createChannelBotsClient(
           await channels.invoke(C.botsList, anyReply()),
         );
         if (!parsed.success) return readFailed();
-        lastKnown = parsed.data.bots;
+        const listed = parsed.data.bots.map(botWithPicture);
+        lastKnown = listed;
         return {
           status: 'ready',
-          bots: parsed.data.bots,
+          bots: listed,
           writable: archiveServed(),
         };
       } catch {
@@ -348,26 +388,19 @@ export function createChannelBotsClient(
     },
     subscribe: (listener): Unsubscribe => {
       listeners.add(listener);
-      let previous: RemoteControlConnectionStatus | null = null;
-      let primed = false;
-      const unsubscribe = deps.subscribeConnectionStatus?.((event) => {
-        const changed = event.status !== previous;
-        previous = event.status;
-        if (primed && changed) listener();
+      const stopSuggestions = subscribeSuggestedBots(listener);
+      let grouped: ReturnType<typeof setTimeout> | undefined;
+      const stopChanges = channels.listen(C.botsChanged, anyReply(), () => {
+        grouped ??= setTimeout(() => {
+          grouped = undefined;
+          listener();
+        }, BOTS_CHANGED_GROUP_MS);
       });
-      primed = true;
-      const stopCue =
-        suggestedBotsSupported === undefined
-          ? undefined
-          : channels.listen(
-              C.organizationSuggestedBotsChanged,
-              anyReply(),
-              listener,
-            );
       return (): void => {
         listeners.delete(listener);
-        unsubscribe?.();
-        stopCue?.();
+        stopSuggestions();
+        stopChanges();
+        clearTimeout(grouped);
       };
     },
   };

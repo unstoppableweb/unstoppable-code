@@ -4,7 +4,7 @@ import { DEFAULT_BRANCH_NAMING_SYSTEM_PROMPT } from '@canopy/protocol/worktree-b
 import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
 import type { CoreGitOperation } from '@/lib/agentic-core/types';
 import { loggerFor } from '@/lib/logger';
-import { GatewayLlmJson } from '@/lib/memory/llm';
+import { GatewayLlmJson } from '@/lib/ai-gateway/llm';
 import { prisma } from '@/lib/prisma';
 import { isUuid } from '@/lib/uuid';
 import { lockCloudWorkspace } from './cloud-workspace-lock';

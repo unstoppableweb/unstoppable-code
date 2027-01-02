@@ -18,7 +18,7 @@ import {
   FolderIcon,
   GitIcon,
   MoreHorizontalIcon,
-  ProjectGitIcon,
+  PlusMediumIcon,
   RetryIcon,
   TrashIcon,
 } from '../icons/AppIcons';
@@ -31,8 +31,9 @@ import { Button, ControlButton } from '../primitives/Button';
 import { ChoiceField } from '../primitives/Choice';
 import { ChoiceList } from '../primitives/ChoiceList';
 import { DialogModal } from '../primitives/DialogModal';
+import { FieldError } from '../primitives/Field';
 import { FORM_FIELD_LABEL_CLASS } from '../primitives/FormField';
-import { ListRowStatic } from '../primitives/ListRow';
+import { ListRowFrame, ListRowStatic } from '../primitives/ListRow';
 import { Skeleton } from '../primitives/Skeleton';
 import { Menu } from '../primitives/Menu';
 import { Notice } from '../primitives/Notice';
@@ -42,6 +43,7 @@ import { SearchEmptyState, SearchField } from '../primitives/SearchField';
 import { Inline } from '../primitives/Stack';
 import { ErrorState } from '../primitives/StatusBlocks';
 import { StatusGlyph } from '../primitives/StatusGlyph';
+import { Surface } from '../primitives/Surface';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { TabBar } from '../primitives/TabBar';
 import { Tooltip } from '../primitives/Tooltip';
@@ -52,7 +54,6 @@ import {
 } from './RepositoryPaging';
 import type { GitHubRepositoryPickerRow } from './GitHubRepositoryPicker';
 import { OptionalProjectLabel } from './AddProjectDialog';
-import { ProjectOptionToggle } from './ProjectOptionToggle';
 import { ProjectBrowseAvatar, repositoryOwner } from './ProjectBrowseAvatar';
 
 export {
@@ -70,7 +71,9 @@ export interface ProjectRepository {
 }
 
 export function projectRepositoryKey(repo: ProjectRepository): string {
-  return repo.github ? repo.fullName.toLowerCase() : repo.fullName;
+  return repo.github
+    ? 'github.com/' + repo.fullName.toLowerCase()
+    : repo.fullName;
 }
 
 export interface ProjectCloneState {
@@ -223,6 +226,7 @@ function AttachmentRow({
   readonly progress?: ProjectClonePhase;
   readonly percent?: number;
 }): JSX.Element {
+  const nameId = useId();
   return (
     <ListRowStatic
       icon={
@@ -263,6 +267,7 @@ function AttachmentRow({
                 aria-label={
                   kind === 'folder' ? 'Remove folder' : 'Remove repository'
                 }
+                aria-describedby={nameId}
                 disabled={disabled}
                 onClick={remove}
               >
@@ -281,6 +286,7 @@ function AttachmentRow({
         showOnTouch
       >
         <span
+          id={nameId}
           className={`focus-ring focus-ring-inset truncate pl-2 ${REPLAY_BLOCK_CLASS}`}
           tabIndex={0}
         >
@@ -292,7 +298,19 @@ function AttachmentRow({
 }
 
 export type FolderDropRejection = 'file' | 'multiple';
-export type ProjectFolderDrag = 'folder' | 'unknown' | FolderDropRejection;
+export type ProjectFolderDrag =
+  | 'folder'
+  | 'unknown'
+  | 'blocked'
+  | FolderDropRejection;
+
+const folderDragLabel: Record<ProjectFolderDrag, string> = {
+  folder: 'Drop to attach',
+  unknown: 'Drop to attach',
+  blocked: 'Remove this folder first',
+  file: 'Drop a folder instead of a file',
+  multiple: 'Drop one folder at a time',
+};
 
 export function inspectProjectFolderDrag(
   data: DataTransfer,
@@ -307,10 +325,12 @@ export function inspectProjectFolderDrag(
 }
 
 export function ProjectFolderPrompt({
+  requiresGit,
   rejection,
   choose,
   disabled,
 }: {
+  readonly requiresGit?: boolean;
   readonly rejection?: FolderDropRejection;
   readonly choose?: () => void;
   readonly disabled?: boolean;
@@ -329,6 +349,8 @@ export function ProjectFolderPrompt({
             ? 'Drop one folder at a time'
             : 'Drop a folder instead of a file'}
         </span>
+      ) : requiresGit ? (
+        'Drop a Git repository here'
       ) : (
         'Drop a folder here'
       )}
@@ -390,77 +412,114 @@ export function ProjectFolderTray({
 export function ProjectFolderHeader(): JSX.Element {
   return (
     <span className={FORM_FIELD_LABEL_CLASS}>
-      <OptionalProjectLabel>Source folder</OptionalProjectLabel>
+      <OptionalProjectLabel>Source folders</OptionalProjectLabel>
     </span>
   );
 }
 
-export function InitializeGitField({
-  checked,
-  disabled,
-  onChange,
-}: {
-  readonly checked: boolean;
-  readonly disabled?: boolean;
-  readonly onChange: (checked: boolean) => void;
-}): JSX.Element {
-  return (
-    <ProjectOptionToggle
-      icon={ProjectGitIcon}
-      label="Track changes with Git"
-      explanation="Save versions of your files on this computer and restore them later. No GitHub account needed."
-      toggleTestId="add-workspace-init-git"
-      checked={checked}
-      disabled={disabled}
-      onChange={onChange}
-    />
-  );
-}
-
 export function ProjectFolderField({
-  folder,
+  folders,
+  canAddMore,
+  requiresGit,
   drag,
   rejection,
   choose,
   remove,
   disabled,
 }: {
-  readonly folder?: { readonly name: string; readonly path: string };
+  readonly folders: readonly { readonly name: string; readonly path: string }[];
+  readonly canAddMore: boolean;
+  readonly requiresGit?: boolean;
   readonly drag?: ProjectFolderDrag;
   readonly rejection?: FolderDropRejection;
   readonly choose: () => void;
-  readonly remove: () => void;
+  readonly remove: (path: string) => void;
   readonly disabled: boolean;
 }): JSX.Element {
+  const attached = folders.length > 0;
+  const rejectionId = useId();
   return (
     <div className="flex flex-col gap-2">
-      <ProjectFolderHeader />
-      <ProjectFolderTray
-        testId="add-workspace-folder-drop"
-        drag={folder || disabled ? undefined : drag}
-        attached={Boolean(folder)}
-      >
-        {folder ? (
-          <AttachmentRow
-            disabled={disabled}
-            kind="folder"
-            name={folder.name}
-            path={folder.path}
-            remove={remove}
-          />
+      <Inline justify="between">
+        <ProjectFolderHeader />
+        {attached && drag ? (
+          <span role="status" className="text-xs fg-secondary">
+            {folderDragLabel[drag]}
+          </span>
         ) : (
+          attached &&
+          canAddMore && (
+            <span className="text-xs font-medium">
+              <Button
+                type="button"
+                variant="link"
+                touchArea="expanded"
+                disabled={disabled}
+                aria-describedby={rejection && !drag ? rejectionId : undefined}
+                data-testid="add-workspace-choose-folder"
+                onClick={choose}
+              >
+                <span className="inline-flex items-center gap-1">
+                  <PlusMediumIcon size="sm" />
+                  Add folder
+                </span>
+              </Button>
+            </span>
+          )
+        )}
+      </Inline>
+      {attached ? (
+        <>
+          <Surface
+            variant="depth"
+            data-drag-active={
+              drag === 'folder' || drag === 'unknown' || undefined
+            }
+            data-testid="add-workspace-folder-drop"
+          >
+            <ul
+              className="flex flex-col gap-0.5 p-0.5"
+              aria-label="Source folders"
+              aria-live="polite"
+            >
+              {folders.map((folder) => (
+                <ListRowFrame as="li" key={folder.path} layout="grouped">
+                  <AttachmentRow
+                    disabled={disabled}
+                    kind="folder"
+                    name={folder.name}
+                    path={folder.path}
+                    remove={() => remove(folder.path)}
+                  />
+                </ListRowFrame>
+              ))}
+            </ul>
+          </Surface>
+          {!drag && rejection && (
+            <FieldError id={rejectionId} announce>
+              {rejection === 'multiple'
+                ? 'Drop one folder at a time.'
+                : 'Drop a folder instead of a file.'}
+            </FieldError>
+          )}
+        </>
+      ) : (
+        <ProjectFolderTray
+          testId="add-workspace-folder-drop"
+          drag={disabled ? undefined : drag}
+          attached={false}
+        >
           <ProjectFolderPrompt
+            requiresGit={requiresGit}
             rejection={rejection}
             choose={choose}
             disabled={disabled}
           />
-        )}
-      </ProjectFolderTray>
+        </ProjectFolderTray>
+      )}
     </div>
   );
 }
-
-const repositoryTile = `${sourceTile} relative isolate overflow-clip py-0.5 not-first:rounded-t-field-button-md not-last:rounded-b-field-button-md pointer-coarse:py-0`;
 
 export function ProjectRepositorySummary({
   repositories,
@@ -480,7 +539,7 @@ export function ProjectRepositorySummary({
         {repositories.map(({ owner, name }) => {
           const path = `${owner}/${name}`;
           return (
-            <li key={path} className={repositoryTile}>
+            <ListRowFrame as="li" key={path} layout="grouped">
               {rowPercent != null && (
                 <ProjectCloneProgress percent={rowPercent} />
               )}
@@ -492,7 +551,7 @@ export function ProjectRepositorySummary({
                 progress={phase}
                 percent={rowPercent}
               />
-            </li>
+            </ListRowFrame>
           );
         })}
       </ul>
@@ -580,7 +639,7 @@ export function ProjectRepositoryRows({
           const percent = active ? clone.percent : undefined;
           const failed = clone.failed === repo.url;
           return (
-            <li key={repo.url} className={repositoryTile}>
+            <ListRowFrame as="li" key={repo.url} layout="grouped">
               {percent !== undefined && (
                 <ProjectCloneProgress percent={percent} />
               )}
@@ -607,7 +666,7 @@ export function ProjectRepositoryRows({
                 }
                 percent={percent}
               />
-            </li>
+            </ListRowFrame>
           );
         })}
       </ul>
@@ -666,6 +725,7 @@ interface MultipleRepositories extends RepositoryPickerBase {
   readonly githubAvailable?: boolean;
   readonly otherComputers?: OtherComputersSource | undefined;
   readonly mode?: 'multiple';
+  readonly localKeys?: ReadonlySet<string>;
   readonly attached: readonly ProjectRepository[];
   readonly repositories: readonly ProjectRepository[];
   readonly failed: boolean;
@@ -755,7 +815,11 @@ export function ProjectBrowseList({
         thumbEndInset={0}
         edgeFadeSize={16}
       >
-        <div data-testid={testId} aria-busy={loading || undefined}>
+        <div
+          className={REPLAY_BLOCK_CLASS}
+          data-testid={testId}
+          aria-busy={loading || undefined}
+        >
           <span role="status" className="sr-only">
             {status}
           </span>
@@ -858,7 +922,10 @@ export function ProjectRepositoryPicker(
               checked,
               private: repo.isPrivate,
               archived: false,
-              unavailableReason: undefined,
+              unavailableReason:
+                !checked && listed.localKeys?.has(id)
+                  ? 'Already added as a local folder'
+                  : undefined,
               choose: (): void =>
                 setSelected(
                   checked

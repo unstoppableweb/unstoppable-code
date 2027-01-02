@@ -30,16 +30,3 @@ export function ActivityPlanCard(props: DivProps): JSX.Element {
 export function WorkflowReportRegion(props: DivProps): JSX.Element {
   return <div {...props} className="focus-ring focus-ring-inset rounded-xl" />;
 }
-
-export function AdvisorCodeExcerpt(
-  props: Omit<ComponentPropsWithRef<'span'>, 'className'>,
-): JSX.Element {
-  return (
-    <span className="block py-1">
-      <span
-        {...props}
-        className="block overflow-x-auto rounded bg-fg-primary/[0.06] p-2 font-mono text-xs fg-primary/85"
-      />
-    </span>
-  );
-}

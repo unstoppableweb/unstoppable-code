@@ -16,9 +16,9 @@ import {
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
-  WORKFLOW_RUN_STARTER_LABELS,
   workflowRunStatusLabel,
   workflowRunDurationLabel,
+  workflowRunStarterLabel,
   workflowRunWhereLabel,
   type WorkflowRunAction,
   type WorkflowRunRow,
@@ -37,6 +37,7 @@ import {
   type WorkflowRunHistoryDay,
   type WorkflowRunHistoryEntry,
 } from './workflow-run-sections';
+import { useBotsOn } from './use-bots-on';
 import {
   formatRunClock,
   formatRunDay,
@@ -74,6 +75,7 @@ export function WorkflowsRunsSections({
   highlightKey = null,
   onShowFailedOnly,
 }: WorkflowsRunsSectionsProps): JSX.Element {
+  const botsOn = useBotsOn();
   const { active, history } = useMemo(() => splitWorkflowRunRows(rows), [rows]);
   const days = useMemo(
     () => sectionWorkflowRunHistory(history, now),
@@ -226,7 +228,7 @@ export function WorkflowsRunsSections({
                   >
                     {[
                       row.starter
-                        ? WORKFLOW_RUN_STARTER_LABELS[row.starter]
+                        ? workflowRunStarterLabel(row.starter, botsOn)
                         : '',
                       workflowRunWhereLabel(row),
                     ]
@@ -348,7 +350,7 @@ export function WorkflowsRunsSections({
                   >
                     <DataTableCell overflow="truncate" showFrom="lg">
                       {row.starter
-                        ? WORKFLOW_RUN_STARTER_LABELS[row.starter]
+                        ? workflowRunStarterLabel(row.starter, botsOn)
                         : ''}
                     </DataTableCell>
                     <DataTableCell overflow="truncate" showFrom="sm">
@@ -461,6 +463,7 @@ function FoldedRunRow({
   readonly locale: string | undefined;
 }): JSX.Element | null {
   const [newest] = rows;
+  const botsOn = useBotsOn();
   if (newest === undefined) return null;
   const { runs, failed } = foldedRunCounts(rows);
   return (
@@ -494,7 +497,7 @@ function FoldedRunRow({
         </div>
       </DataTableCell>
       <DataTableCell overflow="truncate" showFrom="lg">
-        {summarizeRunStarters(rows)}
+        {summarizeRunStarters(rows, botsOn)}
       </DataTableCell>
       <DataTableCell showFrom="sm">
         <span className="flex min-w-0 items-center gap-2 text-xs tabular-nums">

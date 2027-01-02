@@ -14,6 +14,8 @@ heroImage: /blog/let-auto-pick-the-model-for-each-message/hero.webp
 draft: false
 ---
 
+**Update (2026-12-29):** Auto has been removed from Unstoppable Code. Pick a model for each chat in the model picker instead; see [Choose a model and effort level](/support/agents-and-models/choose-a-model-and-effort). The rest of this post describes Auto as it worked in version 1.8.0.
+
 Not every message in a chat needs the same model. A routine edit can go to a fast model, while a hard debugging question may be worth a more capable one. Version 1.8.0 of the Unstoppable desktop app adds **Auto** to the model picker: before each message, model routing picks one of the models your chat can already run.
 
 ## Turn it on
@@ -50,11 +52,3 @@ If routing is unavailable or times out, Auto falls back to the current model if 
 - **What routing reads.** To choose, model routing receives the start of your message (up to 8,000 characters), up to 12 recent messages within 12,000 characters, and the names and descriptions of the candidate models.
 
 Aaron Quirk built Auto model routing.
-
-## Try it
-
-Auto is in version 1.8.0 of the Unstoppable desktop app. [Download it](/download), open the model picker in a chat and select **Auto**.
-
-## Future plans
-
-Auto routing currently relies on Unstoppable AI Credits. The team is reworking model routing so that a coming version will let you route using your own AI subscription, or use a deterministic Auto routing option that doesn't require credits. This post will be updated when that change ships.

@@ -396,8 +396,7 @@ export interface CloudWorktreeCreationRead {
       | 'model-policy-blocked'
       | 'model-policy-denied'
       | 'model-key-missing'
-      | 'model-unavailable'
-      | 'auto-routing-unavailable';
+      | 'model-unavailable';
     readonly chat: CloudChatSummary | null;
   };
 }

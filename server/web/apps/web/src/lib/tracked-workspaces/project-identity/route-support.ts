@@ -3,7 +3,7 @@ import {
   isGuestPrincipal,
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
-import { isMemorySyncEnabledForApiUser } from '@/lib/feature-flags/memory-sync';
+import { isProjectIdentityEnabledForApiUser } from '@/lib/feature-flags/project-identity';
 import { parseJsonBody } from '@/lib/teams/route-support';
 import { consumeOrgProjectBearerRateLimit } from '../bearer-rate-limit';
 import { bearerErrorResponse, jsonError } from '../bearer-support';
@@ -24,7 +24,7 @@ export async function requireProjectIdentityApiUser(
       ok: false,
       response: jsonError(403, 'Log in with a personal account'),
     };
-  if (!(await isMemorySyncEnabledForApiUser(auth.user)))
+  if (!(await isProjectIdentityEnabledForApiUser(auth.user)))
     return { ok: false, response: jsonError(404, 'Not found') };
   const limit = consumeOrgProjectBearerRateLimit(
     auth.user.id,

@@ -18,7 +18,13 @@ import {
   SLACK_DIRECT_MESSAGE_NOTE,
   slackDirectMessageText,
 } from '@/lib/slack/direct-message-copy';
+import type { SlackAgentThreadPost } from '@/lib/slack/agent-thread-store';
 import {
+  BUSY_NOTICE_WINDOW_MS,
+  toldBusyThisSpell,
+} from '@/lib/slack/busy-notice';
+import {
+  slackAgentThreadChatId,
   slackDispatchCommandId,
   slackTabChatId,
   slackUserMessageId,
@@ -246,6 +252,17 @@ const eventStore: SlackDispatchEventStore = {
     row.statusPostedAt = now;
     return 'reserved';
   },
+  reserveBusyStatusPost: async (key, token, now) => {
+    const notices = rows.flatMap((row) =>
+      row.outcome === 'refused:bot_busy' && row.statusPostedAt !== null
+        ? [row.statusPostedAt]
+        : [],
+    );
+    const active = mappings.at(-1)?.sentAt ?? null;
+    return toldBusyThisSpell(notices, active, now)
+      ? 'suppressed'
+      : eventStore.reserveStatusPost(key, token, now);
+  },
   clearStatusPost: async (key, token, stampedAt) => {
     const row = find(key);
     if (
@@ -375,6 +392,10 @@ function slackResult(method: string): SlackApiResult {
 }
 
 let connectionUses: number[] = [];
+let agentPost: SlackAgentThreadPost | null = null;
+let ownerChat: string | null = null;
+let offlineNotedAt: Date | null = null;
+let takesAgentThreads = true;
 const deps = (): SlackDispatchDeps => ({
   events: eventStore,
   dispatches: dispatchStore,
@@ -394,6 +415,23 @@ const deps = (): SlackDispatchDeps => ({
       stopWrites.push({ key, beforeMessageTs, now });
     },
   },
+  agentThreads: {
+    findStarter: async (owner, userId) =>
+      owner.threadTs === THREAD_TS && userId === agentPost?.userId
+        ? agentPost
+        : null,
+    findOwnerChat: async () => ownerChat,
+    reserveOfflineNote: async (_owner, now) => {
+      if (offlineNotedAt !== null) return false;
+      offlineNotedAt = now;
+      return true;
+    },
+    revertOfflineNote: async (_owner, notedAt) => {
+      if (offlineNotedAt?.getTime() === notedAt.getTime())
+        offlineNotedAt = null;
+    },
+  },
+  decryptAgentPost: ({ textEnc }) => textEnc.slice(4),
   members: {
     readMembers: async (ref, userIds, maxAgeMs, failureCooldownMs) => {
       expect(maxAgeMs).toBe(SLACK_MEMBER_LIST_MAX_AGE_MS);
@@ -461,6 +499,7 @@ const deps = (): SlackDispatchDeps => ({
     return {
       ok: true,
       session: {
+        takesAgentThreads,
         send: async (message) => {
           sends.push(message);
           return sendAnswer(message);
@@ -598,6 +637,10 @@ beforeEach(() => {
     logger: { warn: () => undefined },
   });
   connectionUses = [];
+  agentPost = null;
+  ownerChat = null;
+  offlineNotedAt = null;
+  takesAgentThreads = true;
   clock = START;
   tokenSeq = 0;
   rows = [rowFixture()];
@@ -979,6 +1022,102 @@ describe('thread follow-ups', () => {
     expect(replyJobs).toEqual([]);
   });
 
+  const busy = async (
+    message: SlackOrchestratorMessage,
+  ): Promise<SlackOrchestratorSendReply> => ({
+    commandId: message.commandId,
+    revision: 0,
+    outcome: 'rejected',
+    reason:
+      'This chat is running a turn. Send your message again when it finishes.',
+  });
+
+  it('replies while the Bot works are told once that it is busy, a mention always is, and none that the computer failed', async () => {
+    const replies = [1, 2, 3].map((index) =>
+      followUp({
+        eventId: `Ev000000020${index}`,
+        messageTs: `173245010${index}.000200`,
+      }),
+    );
+    const mention = stopMention('are you there?', {
+      eventId: 'Ev0000000204',
+      messageTs: '1732450104.000200',
+    });
+    const afterwards = followUp({
+      eventId: 'Ev0000000205',
+      messageTs: '1732450105.000200',
+    });
+    rows = [...replies, mention, afterwards];
+    sendAnswer = busy;
+    for (const row of [...replies, mention])
+      expect(await deliver(row)).toBe('ack');
+    expect([...replies, mention].map((row) => outcomeOf(row))).toEqual([
+      'refused:bot_busy',
+      'refused:bot_busy:suppressed',
+      'refused:bot_busy:suppressed',
+      'refused:bot_busy',
+    ]);
+    expect(ephemerals()).toHaveLength(2);
+    for (const { args } of ephemerals()) {
+      expect(args.user).toBe(SENDER);
+      expect(args.text).toMatch(/still working on an earlier request/);
+      expect(args.text).not.toMatch(/computer|Open /);
+    }
+    expect(inThread()).toEqual([]);
+    expect(mappings).toEqual([]);
+    expect(
+      logs.filter(({ message }) => message === 'slack_dispatch.send_rejected'),
+    ).toEqual(
+      Array.from({ length: 4 }, () =>
+        expect.objectContaining({
+          meta: expect.objectContaining({ refusal: 'bot_busy' }),
+        }),
+      ),
+    );
+    expect(logs.map(({ message }) => message)).not.toContain(
+      'slack_dispatch.possible_orphan_turn',
+    );
+
+    clock += 60_000;
+    sendAnswer = dedupingComputer();
+    expect(await deliver(afterwards)).toBe('ack');
+    expect(outcomeOf(afterwards)).toBe('dispatched');
+    expect(mappings).toHaveLength(1);
+    expect(ephemerals()).toHaveLength(2);
+
+    sendAnswer = busy;
+    const later = async (eventId: string, wait: number): Promise<unknown> => {
+      clock += wait;
+      const row = followUp({
+        eventId,
+        messageTs: `${eventId.slice(-10)}.000200`,
+        eventTime: new Date(clock),
+      });
+      rows.push(row);
+      await deliver(row);
+      return outcomeOf(row);
+    };
+    expect(await later('Ev0000000206', 60_000)).toBe('refused:bot_busy');
+    expect(await later('Ev0000000207', 60_000)).toBe(
+      'refused:bot_busy:suppressed',
+    );
+    expect(await later('Ev0000000208', BUSY_NOTICE_WINDOW_MS)).toBe(
+      'refused:bot_busy',
+    );
+    expect(ephemerals()).toHaveLength(4);
+  });
+
+  it('a busy notice Slack will not take ends as unposted, never as an unreachable computer', async () => {
+    rows = [followUp()];
+    sendAnswer = busy;
+    slackAnswers.set('postEphemeral', [{ ok: false, error: 'internal_error' }]);
+    expect(
+      await deliver(undefined, { attempt: SLACK_DISPATCH_MAX_ATTEMPTS }),
+    ).toBe('ack');
+    expect(outcomeOf()).toBe('refused:bot_busy:post_failed');
+    expect(ephemerals()).toHaveLength(1);
+  });
+
   it('"stop", "Stop." and "STOP!" stop the conversation with a 👍, never resolving or sending', async () => {
     for (const [index, text] of ['stop', 'Stop.', 'STOP!'].entries()) {
       const row = stopMention(text, { eventId: `Ev000000010${index}` });
@@ -1006,6 +1145,173 @@ describe('thread follow-ups', () => {
     expect(opens).toEqual([]);
     expect(mappings).toEqual([]);
     expect(replyJobs).toEqual([]);
+  });
+});
+
+describe('replies in a thread an agent started', () => {
+  const REPLY_TS = '1732450100.000200';
+  const POSTED = 'sentinel the nightly build failed';
+  const post = (
+    overrides: Partial<SlackAgentThreadPost> = {},
+  ): SlackAgentThreadPost => ({
+    userId: 7,
+    keyHash: 'key',
+    botId: null,
+    sourceProjectId: 'sentinel-project',
+    sourceWorktreeId: 'sentinel-task',
+    sourceChatId: 'sentinel-chat',
+    textEnc: `enc:${POSTED}`,
+    keyVersion: 'v1',
+    ...overrides,
+  });
+  const reply = (overrides: Partial<Row> = {}): Row =>
+    rowFixture({
+      eventType: 'message',
+      messageTs: REPLY_TS,
+      threadTs: THREAD_TS,
+      textEnc: `enc:${TEXT}`,
+      ...overrides,
+    });
+  const fromTeammate = (): Row =>
+    reply({
+      eventType: 'ambient',
+      senderUserId: OTHER_SENDER,
+      owner: { userId: SENDER, teamId: TEAM },
+    });
+  const inThreadOf = {
+    teamId: TEAM,
+    channelId: CHANNEL,
+    threadTs: THREAD_TS,
+  };
+  const teammateTab = slackTabChatId({ ...inThreadOf, senderUserId: SENDER });
+
+  it.each<[string, Partial<SlackAgentThreadPost>, string]>([
+    [
+      'a Bot',
+      { botId: 'bot_sentinel', sourceProjectId: 'bot--sentinel' },
+      'bot_sentinel',
+    ],
+    ['a worktree chat', {}, 'app_advisor'],
+    ['a Cowork chat', { sourceProjectId: 'cowork-sentinel' }, 'app_advisor'],
+  ])(
+    'the owner gets the post and its chat, a teammate only the agent that answers (%s)',
+    async (_starter, overrides, botId) => {
+      agentPost = post(overrides);
+      rows = [reply()];
+      expect(await deliver()).toBe('ack');
+      const chatId = slackAgentThreadChatId({
+        ...inThreadOf,
+        ownerUserId: SENDER,
+        sourceChatId: agentPost.sourceChatId,
+      });
+      expect(chatId).not.toBe(teammateTab);
+      expect(sends).toEqual([
+        expect.objectContaining({
+          chatId,
+          thread: {
+            botId,
+            source: {
+              projectId: agentPost.sourceProjectId,
+              worktreeId: 'sentinel-task',
+              chatId: 'sentinel-chat',
+              message: POSTED,
+            },
+          },
+        }),
+      ]);
+      expect(mappings).toEqual([expect.objectContaining({ chatId })]);
+
+      sends = [];
+      mappings = [];
+      rows = [fromTeammate()];
+      expect(await deliver()).toBe('ack');
+      expect(sends).toEqual([
+        expect.objectContaining({
+          chatId: teammateTab,
+          turn: 'ambient',
+          thread: { botId },
+        }),
+      ]);
+      const sent = JSON.stringify(sends);
+      for (const secret of [
+        POSTED,
+        agentPost.sourceProjectId,
+        'sentinel-task',
+        'sentinel-chat',
+      ])
+        expect(sent).not.toContain(secret);
+    },
+  );
+
+  it.each([
+    ['a chat of its own, after the post is gone', 'sentinel-owner-chat', false],
+    [
+      "the thread's own chat, when an agent posts there later",
+      teammateTab,
+      true,
+    ],
+  ])(
+    "the owner's later replies stay in the chat their first one started (%s)",
+    async (_where, chatId, posted) => {
+      agentPost = posted ? post() : null;
+      ownerChat = chatId;
+      rows = [reply()];
+      expect(await deliver()).toBe('ack');
+      expect(sends).toEqual([expect.objectContaining({ chatId })]);
+      expect(sends[0]).not.toHaveProperty('thread');
+
+      sends = [];
+      rows = [
+        {
+          ...fromTeammate(),
+          eventId: 'Ev0000000002',
+          messageTs: '1732450200.000200',
+        },
+      ];
+      expect(await deliver()).toBe('ack');
+      expect(sends).toEqual([
+        expect.objectContaining({ chatId: teammateTab, turn: 'ambient' }),
+      ]);
+      expect(sends[0]).not.toHaveProperty('thread');
+    },
+  );
+
+  it('a computer too old for agent threads still gets the reply, as an ordinary follow-up', async () => {
+    agentPost = post();
+    takesAgentThreads = false;
+    rows = [reply()];
+    expect(await deliver()).toBe('ack');
+    expect(sends).toEqual([expect.objectContaining({ chatId: teammateTab })]);
+    expect(sends[0]).not.toHaveProperty('thread');
+  });
+
+  it('an offline computer gets the owner one private note per thread, and a teammate none', async () => {
+    agentPost = post();
+    resolveAnswer = () => linked({ online: false });
+    rows = [
+      fromTeammate(),
+      reply({ eventId: 'Ev0000000002' }),
+      reply({ eventId: 'Ev0000000003', messageTs: '1732450200.000200' }),
+    ];
+    for (const row of [...rows]) expect(await deliver(row)).toBe('ack');
+    expect(ephemerals().map(({ args }) => args.user)).toEqual([SENDER]);
+    expect(inThread()).toEqual([]);
+    expect(sends).toEqual([]);
+  });
+
+  it('the offline note is posted by a later reply when Slack refused the first', async () => {
+    agentPost = post();
+    resolveAnswer = () => linked({ online: false });
+    slackAnswers.set('postEphemeral', [
+      { ok: false, error: 'user_not_in_channel' },
+    ]);
+    rows = [
+      reply(),
+      reply({ eventId: 'Ev0000000002', messageTs: '1732450200.000200' }),
+    ];
+    for (const row of [...rows]) await deliver(row);
+    expect(ephemerals()).toHaveLength(2);
+    expect(offlineNotedAt).not.toBeNull();
   });
 });
 

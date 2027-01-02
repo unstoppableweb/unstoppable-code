@@ -99,6 +99,19 @@ export const CLAUDE_PROJECT_SERVERS_COPY = {
     "The project doesn't turn this plugin on right now, you turned it on yourself, or it can't be checked.",
 } as const;
 
+export const AGENT_SETTINGS_COPY = {
+  title: (project: string | undefined): string =>
+    `Use the changed agent settings of ${project ?? 'this project'}?`,
+  message:
+    "These files can make an agent run commands. They changed while an agent step was working in this project, or afterwards, and we can't tell who changed them. Look at them first. Until you allow them, Claude runs without this project's agent settings and keeps only its deny and ask rules. Codex doesn't start here while files in .codex are listed.",
+  unsearched:
+    "Some folders of this project couldn't be checked, so Claude keeps running without its agent settings.",
+  kinds: { new: 'New', changed: 'Changed', removed: 'Removed' },
+  allow: 'Allow',
+  changedWhileAsking:
+    'A file changed since the question was shown. Look at the files again, then answer.',
+} as const;
+
 export const CLAUDE_MODS_UPDATE_ERROR_COPY: Record<
   ClaudeModsUpdateErrorCode | 'request-failed',
   string

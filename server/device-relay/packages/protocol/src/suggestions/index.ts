@@ -1,7 +1,6 @@
 export const SUGGESTION_IDS = [
   'os-notification-offer',
   'repeat-task-automation',
-  'skill-share',
   'skill-suggestion',
   'recommended-connectors-hint',
   'plan-mode-hint',
@@ -10,7 +9,6 @@ export type SuggestionId = (typeof SUGGESTION_IDS)[number];
 const PERSISTED_SUGGESTION_IDS: ReadonlySet<SuggestionId> = new Set([
   'os-notification-offer',
   'repeat-task-automation',
-  'skill-share',
   'skill-suggestion',
   'plan-mode-hint',
 ]);
@@ -23,7 +21,6 @@ export const SUGGESTION_PLACEMENTS: Readonly<
 > = {
   'os-notification-offer': 'corner',
   'repeat-task-automation': 'corner',
-  'skill-share': 'corner',
   'skill-suggestion': 'composer',
   'recommended-connectors-hint': 'composer',
   'plan-mode-hint': 'composer',
@@ -104,12 +101,9 @@ export function parseSuggestionsState(value: unknown): SuggestionsState | null {
   )
     return null;
   for (const [id, at] of Object.entries(value.dismissed)) {
-    if (
-      !isSuggestionId(id) ||
-      !isPersistedSuggestionId(id) ||
-      timestamp(at) === undefined
-    )
-      return null;
+    if (timestamp(at) === undefined) return null;
+    if (id === 'skill-share') continue;
+    if (!isSuggestionId(id) || !isPersistedSuggestionId(id)) return null;
   }
   if (
     'lastCornerShownAt' in value &&

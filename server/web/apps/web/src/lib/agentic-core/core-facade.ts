@@ -377,7 +377,7 @@ function rejectsNewerMessageField(error: unknown): boolean {
   );
 }
 
-function isMessageRequestConflict(error: unknown): boolean {
+export function isMessageRequestConflict(error: unknown): boolean {
   return (
     error instanceof CoreApiError &&
     error.status === 409 &&

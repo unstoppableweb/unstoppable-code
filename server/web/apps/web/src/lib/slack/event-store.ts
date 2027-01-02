@@ -116,6 +116,11 @@ export interface SlackDispatchEventStore {
     token: string,
     now: Date,
   ): Promise<'reserved' | 'already_posted' | 'claim_lost'>;
+  reserveBusyStatusPost(
+    key: SlackEventKey,
+    token: string,
+    now: Date,
+  ): Promise<'reserved' | 'already_posted' | 'claim_lost' | 'suppressed'>;
   clearStatusPost(
     key: SlackEventKey,
     token: string,

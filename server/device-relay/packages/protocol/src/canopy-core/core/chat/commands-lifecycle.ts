@@ -1,6 +1,7 @@
 import { TrackedPlanImplementationInputSchema } from '../../chat-plan-review';
 import { z } from 'zod';
 import type { PrimaryChatRefusal } from '../../../chat-targets';
+import { AGENT_SETTINGS_FILES_MAX } from '../../../claude-mods';
 import { BotModeSchema } from '../../../bots/bot-mode';
 import { CODEX_SPEEDS } from '../../../automations';
 import { BOT_TRIGGER_SOURCES } from '../../../bots/bot-triggers';
@@ -324,6 +325,21 @@ const updateAction = z.discriminatedUnion('type', [
     description: z.string().min(1).max(CORE_CHAT_INITIAL_TITLE_MAX_LENGTH),
   }),
   z.strictObject({
+    type: z.literal('chat.record_withheld_settings'),
+    tabId: id,
+    files: z
+      .array(
+        z.strictObject({
+          path: z.string().min(1).max(4096),
+          kind: z.enum(['new', 'changed', 'removed']),
+          readable: z.boolean(),
+        }),
+      )
+      .max(AGENT_SETTINGS_FILES_MAX),
+    unsearched: z.boolean(),
+    endedBackgroundWork: z.boolean(),
+  }),
+  z.strictObject({
     type: z.literal('chat.record_bot_mode_change'),
     tabId: id,
     before: BotModeSchema.nullable().optional(),
@@ -464,6 +480,10 @@ export const CORE_CHAT_MESSAGE_SEND_PROJECT_STARTERS_REVISION = 18;
 
 export const CORE_CHAT_MESSAGE_SEND_LAUNCHED_BOTS_REVISION =
   CORE_CHAT_MESSAGE_SEND_SCHEDULE_SERVERS_REVISION;
+
+export const CORE_CHAT_MESSAGE_SEND_QUEUED_SETUP_REVISION = 19;
+
+export const CORE_CHAT_MESSAGE_SEND_WRITTEN_BY_PERSON_REVISION = 20;
 
 const capabilityBundleRef = z.strictObject({
   version: z.number().int(),

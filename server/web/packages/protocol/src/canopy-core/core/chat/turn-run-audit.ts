@@ -15,7 +15,7 @@ import {
   WORKER_AGENT_HARNESSES,
   WORKER_AGENT_TURN_OUTCOMES,
 } from '../../worker/agent-turns';
-import { WorkerCodeGraphJsonValueSchema } from '../../worker/code-graph-reads';
+import { WorkerJsonValueSchema } from '../../worker/json-value';
 import { inherentOperationErrorSchema } from '../shared';
 
 export const CORE_CHAT_TURN_RUN_AUDIT_GRANTS = {
@@ -105,7 +105,7 @@ export type CoreChatTurnRunAuditListResult = z.output<
 export const CoreChatTurnRunAuditFrameSchema = z.strictObject({
   sequence: z.int().min(1).max(Number.MAX_SAFE_INTEGER),
   atMs: milliseconds,
-  payload: WorkerCodeGraphJsonValueSchema,
+  payload: WorkerJsonValueSchema,
   cut: z.literal(true).optional(),
 });
 export type CoreChatTurnRunAuditFrame = z.output<

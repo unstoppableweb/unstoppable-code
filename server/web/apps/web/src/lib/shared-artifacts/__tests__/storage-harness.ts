@@ -35,12 +35,6 @@ export const storage: {
 
 const saved = new Map<string, string | undefined>();
 let localDir: string | undefined;
-let active: Backend | undefined;
-
-export function activeBackend(): Backend {
-  if (active === undefined) throw new Error('No backend is selected.');
-  return active;
-}
 
 export function selectBackend(backend: Backend): void {
   saved.clear();
@@ -48,7 +42,6 @@ export function selectBackend(backend: Backend): void {
     saved.set(name, process.env[name]);
     delete process.env[name];
   }
-  active = backend;
   switch (backend) {
     case 'gcs':
       process.env.GCS_SHARED_CONTAINERS_BUCKET = 'test';
@@ -73,19 +66,10 @@ export function restoreBackend(): void {
     else process.env[name] = value;
   }
   saved.clear();
-  active = undefined;
   if (localDir !== undefined) {
     rmSync(localDir, { recursive: true, force: true });
     localDir = undefined;
   }
-}
-
-export function describeOnEveryBackend(name: string, body: () => void): void {
-  describe.each(BACKENDS)(`${name} [%s]`, (backend) => {
-    beforeEach(() => selectBackend(backend));
-    afterEach(restoreBackend);
-    body();
-  });
 }
 
 export function resetStorage(): void {

@@ -679,7 +679,7 @@ interface FollowUpMessage {
 interface ReactionIntake {
   readonly action: SlackReactionAction;
   readonly user: string;
-  readonly itemUser: string;
+  readonly itemUser: string | undefined;
   readonly channel: string;
   readonly ts: string;
   readonly eventTime: number;
@@ -852,8 +852,8 @@ function reactionIntake(envelope: SlackEventCallback): StructuralIntake {
     !MESSAGE_TS_PATTERN.test(item.data.ts) ||
     typeof user !== 'string' ||
     !isSlackId(user) ||
-    typeof itemUser !== 'string' ||
-    !isSlackId(itemUser) ||
+    itemUser === null ||
+    (itemUser !== undefined && !isSlackId(itemUser)) ||
     !isEventTime(eventTime) ||
     action === undefined
   ) {
@@ -1305,7 +1305,8 @@ async function receiveReaction(
   reaction: ReactionIntake,
 ): Promise<Response> {
   if (
-    reaction.itemUser !== install.botUserId ||
+    (reaction.itemUser !== undefined &&
+      reaction.itemUser !== install.botUserId) ||
     reaction.user === install.botUserId
   ) {
     return finish(200, 'ignored:reaction', ids);

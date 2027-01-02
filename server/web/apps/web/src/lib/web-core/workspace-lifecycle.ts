@@ -834,6 +834,31 @@ function worktreeReceipt(
   };
 }
 
+function createParamsByModelSelection(params: CoreWorktreeCreateParams): {
+  readonly current: CoreWorktreeCreateParams;
+  readonly earlier: readonly CoreWorktreeCreateParams[];
+} {
+  const { firstChat, firstMessage, ...before } = params;
+  const startedWith = (
+    chat: CoreWorktreeCreateParams['firstChat'],
+  ): CoreWorktreeCreateParams => ({
+    ...before,
+    firstChat: chat,
+    firstMessage,
+  });
+  const chosen = { ...firstChat };
+  delete chosen.modelSelectionMode;
+  const { chatId, model, ...settings } = chosen;
+  const nothingChosen = Object.keys(chosen).length === 0;
+  return {
+    current: startedWith(nothingChosen ? undefined : chosen),
+    earlier: [
+      ...(nothingChosen ? [startedWith({})] : []),
+      startedWith({ chatId, model, modelSelectionMode: 'auto', ...settings }),
+    ],
+  };
+}
+
 export async function createWebCoreWorktree(
   session: WebCoreWorktreeActor,
   params: CoreWorktreeCreateParams,
@@ -885,9 +910,6 @@ export async function createWebCoreWorktree(
     ...(firstChat?.model === undefined
       ? {}
       : { modelDefinitionId: firstChat.model }),
-    ...(firstChat?.modelSelectionMode === undefined
-      ? {}
-      : { modelSelectionMode: 'AUTO' }),
     ...(firstChat?.thinkingLevel === undefined
       ? {}
       : { thinkingLevel: firstChat.thinkingLevel }),
@@ -923,14 +945,16 @@ export async function createWebCoreWorktree(
     if (!based.ok) throw worktreeParseRefusal(based.error);
     return based.request;
   }
+  const { current, earlier } = createParamsByModelSelection(params);
   return keyed(
     deps,
     session,
     {
       name: 'core.worktree.create',
       result: definitions['core.worktree.create'].result,
+      earlierParams: earlier,
     },
-    params,
+    current,
     async () => {
       try {
         if (

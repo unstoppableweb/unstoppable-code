@@ -74,7 +74,7 @@ Turning every switch off stops the flows above. It doesn't stop everything the a
 
 - **A daily "analytics is off" signal.** If you or your organization turn off **Usage analytics** after you set up the app, it sends one anonymous message a day saying so. It sends none while the app is still waiting for your choice, or when you declined analytics when you first set up the app. It holds only whether you or your organization turned it off and your release channel, with no account, cookies, or install ID.
 - **Feature flag checks.** The app still asks LaunchDarkly which features to turn on. With **Personalized feature rollouts** off, the request holds the anonymous install ID, your operating system, processor type, app version, and organization and team IDs.
-- **Your agents' requests,** and features such as **Auto** model choice and organization memory. See [Where your data goes](/support/privacy-and-security/where-your-data-goes).
+- **Your agents' requests,** and features such as organization memory. See [Where your data goes](/support/privacy-and-security/where-your-data-goes).
 - **Update checks.** Choose how the app updates with **Automatic updates** in **Settings**, under **About**.
 - **Other automatic checks,** such as your Claude and Codex usage limits, pull request and check status on GitHub, updates to skills and plugins you installed, and downloads of tools the app needs.
 - **Remote control lists.** While Remote control is on, **Sync lists to the web** sends the names and descriptions of your skills, plugins, MCP servers, and workflows, and this computer's name, so the website can show them.

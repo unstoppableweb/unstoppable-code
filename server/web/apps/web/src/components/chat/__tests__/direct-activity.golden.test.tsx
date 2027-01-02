@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
 import { createDirectControlClient } from '@/lib/remote-control-direct/client';
 import { DIRECT_PROTOCOL_VERSION as v } from '@/lib/remote-control-direct/protocol';
+import { writeDirectSelection } from '@/lib/remote-control-direct/selection-store';
 import { activityPanelHasContent } from '@canopy/ui-app';
 import { createDirectRemoteChild } from '@/lib/canopy-client/direct-remote-child';
 import { alignShellToSessionViewModel } from '@/lib/canopy-client/shell-view-model';
@@ -12,6 +13,7 @@ import { useRemoteControlStateRequest } from '@/components/remote-control/use-re
 import { useRemoteControlTargetSelection } from '@/components/remote-control/use-remote-control-target-selection';
 import type { RemoteControlSidebarTarget } from '@/components/remote-control/remote-control-target-types';
 import { CHAT_SHELL_SESSION_ID } from '../chat-session-key';
+import { DirectRemoteControlProvider } from '../direct-remote-control-provider';
 import { useDirectActivityProjection } from '../use-direct-activity-projection';
 
 const target = { workspaceLocalId: 'project', worktreeLocalId: 'tree' };
@@ -23,6 +25,7 @@ const recentTrees = [
   { ...target, worktreeLocalId: 'fifth' },
 ];
 const other = { ...target, worktreeLocalId: 'other' };
+const accountKey = 'account';
 const computerA = 'A'.repeat(22);
 const computerB = 'B'.repeat(22);
 const sections = ['plans', 'hooks', 'pipeline-runs'];
@@ -55,6 +58,7 @@ let root: ReturnType<typeof createRoot>;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   localStorage.clear();
+  writeDirectSelection(accountKey, null);
   jest.useFakeTimers();
   root = createRoot(document.createElement('div'));
 });
@@ -70,7 +74,6 @@ function page() {
   let receive: (message: unknown) => void = () => undefined;
   let changed: string | undefined;
   let workflowChanged: string | undefined;
-  const accountKey = 'account';
   const client = createDirectControlClient({
     accountKey,
     authGeneration: 'session',
@@ -204,7 +207,17 @@ function page() {
   }
   return {
     show: async (props: Parameters<typeof Worktree>[0] = {}) => {
-      await act(async () => root.render(<Worktree {...props} />));
+      await act(async () =>
+        root.render(
+          <DirectRemoteControlProvider
+            enabled
+            accountKey={accountKey}
+            authGeneration="session"
+          >
+            <Worktree {...props} />
+          </DirectRemoteControlProvider>,
+        ),
+      );
     },
     sections: () => visible,
     selected: () => selected,
@@ -401,7 +414,8 @@ it('does not send an early worktree request to a different computer', async () =
   ]);
 });
 
-it('restores the default worktree after losing the selection and waiting for the computer’s rows', async () => {
+it('returns to the open worktree and its activity once the computer’s rows are back', async () => {
+  writeDirectSelection(accountKey, { deviceId: computerA, name: 'Mac' });
   const tab = page();
   await tab.show();
   await tab.answer(tab.reads[0]);
@@ -414,12 +428,17 @@ it('restores the default worktree after losing the selection and waiting for the
   await tab.show({ epoch: 2, listed: false });
   expect(tab.reads).toHaveLength(2);
   await tab.show({ epoch: 2 });
-  expect(tab.selected()).toMatchObject(target);
+  expect(tab.selected()).toMatchObject(second);
   expect(tab.requests[2]?.target).toEqual({
     projectId: 'project',
-    worktreeId: 'tree',
+    worktreeId: 'second',
   });
-  await tab.answer(tab.reads[2]);
+  await tab.answer(tab.reads[2], {
+    entities: rows.entities.map((row) => ({
+      ...row,
+      payload: { ...row.payload, ...second },
+    })),
+  });
   await advance(60_000);
   expect(tab.sections()).toEqual(sections);
   expect(tab.reads).toHaveLength(3);

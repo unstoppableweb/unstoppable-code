@@ -5,6 +5,5 @@
   "canopy-desktop-posthog-session-replay-sample-rate": 0,
   "canopy-desktop-slack-orchestrator-requests": false,
   "canopy-digests-enabled": false,
-  "canopy-shared-auto-model-routing": false,
   "canopy-web-sso-redirect": false
 }

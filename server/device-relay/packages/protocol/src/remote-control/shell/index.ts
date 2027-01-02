@@ -1673,7 +1673,6 @@ export interface RemoteControlChatSendPayload {
   codexProposalMode?: 'optional' | 'required';
   inputMode?: 'typed' | 'voice';
   selectedRepoId?: string;
-  modelSelectionMode?: 'auto';
   sendWhileRunning?: SendWhileRunning;
   steerTurnId?: string;
 }
@@ -1725,15 +1724,11 @@ export interface RemoteControlChatSetterTarget {
   chatId: string;
 }
 
-export type RemoteControlChatSetModelPayload = RemoteControlChatSetterTarget &
-  (
-    | {
-        selectionMode?: 'manual';
-        model: RemoteControlChatModel;
-        executionHarness?: AgentExecutionHarness;
-      }
-    | { selectionMode: 'auto'; model?: never }
-  );
+export interface RemoteControlChatSetModelPayload extends RemoteControlChatSetterTarget {
+  selectionMode?: 'manual';
+  model: RemoteControlChatModel;
+  executionHarness?: AgentExecutionHarness;
+}
 
 export interface RemoteControlChatSetThinkingLevelPayload extends RemoteControlChatSetterTarget {
   thinkingLevel: RemoteControlChatThinkingSetting;
@@ -3492,7 +3487,6 @@ export interface RemoteControlWorktreeBranchesListResult {
 export interface RemoteControlWorktreeCreatePayload extends SidebarItemGroupCreationOptions {
   workspaceId: string;
   model?: RemoteControlChatModel;
-  modelSelectionMode?: 'auto';
   modelConfig?: RemoteControlAgentModelConfig;
   existingWorktreeIds?: string[];
   baseWorktreeId?: string;
@@ -4878,7 +4872,6 @@ export interface RemoteControlStandaloneChatSummary extends RemoteControlStandal
   title: string;
   customTitle?: string;
   modelLabel?: string;
-  modelSelectionMode?: 'auto';
   description?: string;
   lastMessageAt?: string;
   lastMessageRole?: 'user' | 'assistant';
@@ -4937,7 +4930,6 @@ export type RemoteControlChatToolFamily =
   | 'claude'
   | 'watcher'
   | 'canopy'
-  | 'graph'
   | 'app-advisor'
   | 'pipeline-editor'
   | 'computer-use'
@@ -5053,32 +5045,10 @@ export function readRemoteControlChatVoiceTurn(
   };
 }
 
-export interface RemoteControlTurnTimerAutoRoutedModel {
-  autoRoutedModel: string;
-  autoRoutedModelLabel?: string;
-}
-
 export type RemoteControlTurnTimerEndReason =
   | 'cancelled'
   | 'failed'
   | 'interrupted';
-
-export function readTurnTimerAutoRoutedModelLabel(
-  data: unknown,
-): string | undefined {
-  if (typeof data !== 'object' || data === null) return undefined;
-  const model =
-    'autoRoutedModel' in data && typeof data.autoRoutedModel === 'string'
-      ? data.autoRoutedModel.trim()
-      : '';
-  if (model.length === 0) return undefined;
-  const label =
-    'autoRoutedModelLabel' in data &&
-    typeof data.autoRoutedModelLabel === 'string'
-      ? data.autoRoutedModelLabel.trim()
-      : '';
-  return label.length > 0 ? label : model;
-}
 
 export interface RemoteControlChatToolResultData {
   toolUseId?: string;
@@ -5307,7 +5277,6 @@ export interface RemoteControlChatTurnGroup {
     claudeCount?: number;
     watcherCount?: number;
     canopyCount?: number;
-    graphCount?: number;
     computerUseCount?: number;
     otherCount?: number;
   };
@@ -6000,8 +5969,6 @@ export interface RemoteControlChatSummaryEntity {
   lastMessageRole?: 'user' | 'assistant';
   messageCount?: number;
   modelLabel?: string;
-  modelSelectionMode?: 'auto';
-  modelRoutingSupported?: true;
   providerType?: string;
   executionHarness?: AgentExecutionHarness;
   modelHarnessLocked?: boolean;

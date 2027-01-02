@@ -88,9 +88,7 @@ export function classifyCloudSendError(
     status === 0 ||
     status === 429 ||
     status >= 500 ||
-    (status === 409 &&
-      (details.code === 'CLOUD_CAPABILITY_DELIVERY_BUSY' ||
-        details.code === 'model_routing_in_progress'))
+    (status === 409 && details.code === 'CLOUD_CAPABILITY_DELIVERY_BUSY')
   ) {
     return new ClassifiedCloudSendError(
       'retryable',

@@ -51,6 +51,10 @@ import {
   SHARED_RUN_COMMENT_ACTION_TYPES,
   sharedRunCommentActionCatalog,
 } from '../families/shared-run-comments';
+import {
+  SLACK_MESSAGE_ACTION_TYPES,
+  slackMessageActionCatalog,
+} from '../families/slack-message';
 import { PROJECT_ACTION_TYPES } from '../families/projects/actions';
 import { PROJECT_ACTION_CATALOG } from '../families/projects/catalog';
 import { PIPELINES_ACTION_TYPES } from '../families/pipelines/actions';
@@ -455,6 +459,7 @@ function sharedActionOffer(
     ...PULL_REQUEST_REVIEW_ACTION_TYPES,
     ...SHARED_ARTIFACT_ACTION_TYPES,
     ...SHARED_RUN_COMMENT_ACTION_TYPES,
+    ...SLACK_MESSAGE_ACTION_TYPES,
     ...PROJECT_ACTION_TYPES,
     ...CHAT_CONTROL_ACTION_TYPES,
     ...PIPELINES_ACTION_TYPES,
@@ -474,6 +479,7 @@ function sharedActionOffer(
       ...pullRequestReviewActionCatalog(),
       ...sharedArtifactActionCatalog(),
       ...sharedRunCommentActionCatalog(),
+      ...slackMessageActionCatalog(),
       ...PROJECT_ACTION_CATALOG,
       ...chatControlActionCatalog(),
       ...pipelinesActionCatalogFor(capabilities),

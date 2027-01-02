@@ -28,7 +28,6 @@ import {
   orderedSettingsHeldChanges,
   parseChatWatcherFiredInfo,
   type RemoteControlChatMessage,
-  type RemoteControlTurnTimerAutoRoutedModel,
 } from '@canopy/protocol/remote-control/shell';
 import { parseAgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import {
@@ -285,16 +284,6 @@ export function peekWebCoreCloudChatThread(
     existing.thread.target.worktreeId === target.worktreeId
     ? existing.thread
     : null;
-}
-
-export function noteWebCoreCloudChatAutoRouting(
-  chatId: string,
-  promptMessageId: string,
-  routing: RemoteControlTurnTimerAutoRoutedModel,
-): void {
-  for (const { thread } of threads.values())
-    if (thread.target.chatId === chatId)
-      thread.noteAutoRouting(promptMessageId, routing);
 }
 
 export function retainWebCoreCloudChatThread(

@@ -90,10 +90,12 @@ function BotCell({
         {isDefault ? (
           <OrchestratorGlyph
             size="md"
-            fallback={<BotGlyph value={bot.glyph} size="md" />}
+            fallback={
+              <BotGlyph value={bot.glyph} botId={bot.botId} size="md" />
+            }
           />
         ) : (
-          <BotGlyph value={bot.glyph} size="md" />
+          <BotGlyph value={bot.glyph} botId={bot.botId} size="md" />
         )}
       </span>
       <div className="flex min-w-0 flex-col">

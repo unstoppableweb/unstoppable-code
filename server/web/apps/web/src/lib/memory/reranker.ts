@@ -1,9 +1,9 @@
 import { MEMORY_CONSTANTS, type Reranker } from '@canopy/memory-engine';
+import { gatewayBaseUrl } from '@/lib/llm-proxy/gateway-base-url';
 import {
-  gatewayBaseUrl,
   memoryGatewayApiKey,
   GatewayRequestCancelledError,
-} from './gateway';
+} from '@/lib/ai-gateway/gateway';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

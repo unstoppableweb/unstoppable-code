@@ -317,6 +317,7 @@ export interface AppAdvisorWatcherSummary {
   id: string;
   trigger: AppAdvisorWatcherTriggerType;
   status: AppAdvisorWatcherStatus;
+  waiting?: boolean;
   label: string;
   target: AppAdvisorWatcherTarget;
   destination: AppAdvisorWatcherDestination;

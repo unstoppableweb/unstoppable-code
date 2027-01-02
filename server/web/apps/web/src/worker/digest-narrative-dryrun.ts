@@ -21,7 +21,7 @@ import {
   planDigestNarrativeForModel,
   type DigestNarrativePlan,
 } from '@/lib/digests/narrative-plan';
-import { LlmCompletionError, type LlmUsage } from '@/lib/memory/llm';
+import { LlmCompletionError, type LlmUsage } from '@/lib/ai-gateway/llm';
 
 export interface DigestNarrativeDryRunOptions {
   organizationExternalId: string;

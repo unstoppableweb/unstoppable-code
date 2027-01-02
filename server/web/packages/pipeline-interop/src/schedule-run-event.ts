@@ -1,5 +1,3 @@
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
-
 export type ScheduleRunEvent = 'dispatch' | 'workflow' | 'unsupported';
 
 export function scheduleRunEvent(
@@ -13,4 +11,5 @@ export function scheduleRunEvent(
 export const SCHEDULE_TRIGGER_REQUIRED_MESSAGE =
   "This workflow has no Manual or Workflow trigger, so it can't run on a schedule.";
 
-export const SCHEDULE_BOT_GROUP_MESSAGE = `This schedule adds its tasks to a sidebar group, which only ${ORCHESTRATOR_LABEL} tasks can join. Pick ${ORCHESTRATOR_LABEL} as its Bot.`;
+export const SCHEDULE_BOT_GROUP_MESSAGE =
+  "This schedule adds its tasks to a sidebar group, which only your default Bot's tasks can join. Pick your default Bot as its Bot.";

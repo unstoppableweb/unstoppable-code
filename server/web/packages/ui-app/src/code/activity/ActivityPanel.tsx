@@ -699,7 +699,10 @@ export interface ActivityPanelProps {
   readonly fileTreeDir?: string;
   readonly filesEmptyState?: ReactNode;
   readonly filesStatusBar?: ReactNode;
+  readonly filesNotice?: ReactNode;
   readonly filesDownloadNotice?: string;
+  readonly onFilesReload?: () => void;
+  readonly filesReloading?: boolean;
   readonly hydrating?: boolean;
   readonly filesLoading?: boolean;
   readonly onOpenFile?: (name: string) => void;
@@ -1029,7 +1032,10 @@ export function ActivityPanel({
   fileTreeDir,
   filesEmptyState,
   filesStatusBar,
+  filesNotice,
   filesDownloadNotice,
+  onFilesReload,
+  filesReloading,
   hydrating,
   filesLoading,
   onOpenFile,
@@ -2064,7 +2070,10 @@ export function ActivityPanel({
             currentDir={fileTreeDir}
             emptyState={filesEmptyState}
             statusBar={filesStatusBar}
+            notice={filesNotice}
             downloadNotice={filesDownloadNotice}
+            onReload={onFilesReload}
+            reloading={filesReloading}
             truncated={
               fileTreeRootKey === undefined
                 ? false

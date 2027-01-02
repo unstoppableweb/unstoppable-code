@@ -2,7 +2,7 @@
 title: 'Fix common error messages'
 description: 'What common messages in chats, workflows, connectors, and the command-line tool mean, and what to do about each one.'
 date: 2026-12-17
-updated: 2026-12-28
+updated: 2027-01-01
 author: drew-steadman
 category: troubleshooting
 keywords:
@@ -16,13 +16,13 @@ heroImage: /support/troubleshooting/fix-common-error-messages/hero.png
 draft: false
 ---
 
-This page lists messages you might see in a chat, a workflow, or the command-line tool, what each one means, and what to do. Some entries say how a message differs between version 1.36.1 of the desktop app and later versions. To see which version you have, open **Settings** and select **About**. Search the page for the words you see. Each entry links to the article that explains the feature in more detail.
+This page lists messages you might see in a chat, a workflow, or the command-line tool, what each one means, and what to do. Some entries say how a message differs between version 1.36.x of the desktop app and later versions. Version 1.36.x means 1.36.2 and any other version that starts with 1.36. To see which version you have, open **Settings** and select **About**. Search the page for the words you see. Each entry links to the article that explains the feature in more detail.
 
 ## The app and its background service
 
 ### Couldn't start the background service
 
-Also shown as "Couldn't reach the background service". The desktop app runs a background service that loads your files and saves your projects. Until it's back, files and folders may not load, and projects can't be added or changed. Select the button the notice shows, **Restart app** or **Try again**. If the notice comes back, select **Copy diagnostics**, or **Copy details** if the app doesn't open and shows an error page instead, and include the copied text when you [contact support](/support/troubleshooting/contact-support). A title that starts with "Still couldn't" means the last try failed too.
+Also shown as "Couldn't reach the background service". The desktop app runs a background service that loads your files and saves your projects. Until it's back, files and folders may not load, and projects can't be added or changed. Select the button the notice shows, **Restart app** or **Try again**. If the notice comes back, or the app shows an error page instead of opening, select **Copy diagnostics** or **Copy details for IT**, whichever you see. In versions after 1.36.x, the button on the error page can read **Copy details**. Include the copied text when you [contact support](/support/troubleshooting/contact-support). A title that starts with "Still couldn't" means the last try failed too.
 
 The notice can name a cause:
 
@@ -41,14 +41,18 @@ The app lost its background service for the rest of this run, so you can't add o
 
 The composer holds new messages for one of two reasons, which the line after the title names:
 
-- "Unstoppable Code is at its limit of 10 concurrent chat turns, so wait for one to finish before sending another." The number is your cap on active chat turns. Wait for a turn to finish, or select **Open performance settings** to raise the cap. See [Cap how many chats and workflow runs run at once](/support/troubleshooting/cap-active-chats-and-workflow-runs).
-- "Memory pressure is high, so sends resume when active work finishes." You see this in version 1.36.1 when memory use is high and new turns are held. Either you turned on the memory pause, or you're also at your cap on active chat turns. If the pause is off, wait for a turn to finish or raise the cap. See [Pause new work when your computer is low on memory](/support/troubleshooting/pause-new-work-when-memory-is-low).
+- "Unstoppable Code is at its limit of 10 concurrent chat turns, so wait for one to finish before sending another." The number is your cap on active chat turns. Your draft stays in the composer. Wait for a turn to finish, or select **Open performance settings** to raise the cap. See [Cap how many chats and workflow runs run at once](/support/troubleshooting/cap-active-chats-and-workflow-runs).
+- "Memory pressure is high, so sends resume when active work finishes." You see this in version 1.36.x when memory use is high and new turns are held. Either you turned on the memory pause, or you're also at your cap on active chat turns. If the pause is off, wait for a turn to finish or raise the cap. See [Pause new work when your computer is low on memory](/support/troubleshooting/pause-new-work-when-memory-is-low).
 
 Another wording, "Sends resume when active work finishes.", means the same as the first.
 
+### Waiting because the maximum number of chats is running
+
+In versions after 1.36.x, a message in a chat's queue shows "Waiting because the maximum number of chats is running. Sends by itself when one finishes." You've reached your cap on active chat turns. The message starts on its own when a turn finishes. To start it sooner, raise the cap in **Settings** > **Advanced** > **Limits**. See [Cap how many chats and workflow runs run at once](/support/troubleshooting/cap-active-chats-and-workflow-runs).
+
 ### Messages waiting for memory
 
-In versions after 1.36.1, "1 message waiting for memory", or a number of messages, means the app's memory is high, so new turns wait while running ones finish. Your messages start on their own, in order, and nothing is lost. Select **Start now** to start the oldest one right away. See [Pause new work when your computer is low on memory](/support/troubleshooting/pause-new-work-when-memory-is-low).
+In versions after 1.36.x, "1 message waiting for memory", or a number of messages, means the app's memory is high, so new turns wait while running ones finish. Your messages start on their own, in order, and nothing is lost. Select **Start now** to start the oldest one right away. See [Pause new work when your computer is low on memory](/support/troubleshooting/pause-new-work-when-memory-is-low).
 
 ### Claude usage limit reached
 
@@ -65,6 +69,10 @@ This chat used all the credits it was allowed. Buying more credits doesn't raise
 ### You're no longer in this organization
 
 The chat bills to an organization you left, so its credits can't pay for it. Ask an org admin to add you back.
+
+### Claude model changed
+
+The chat shows "Claude model changed from" one model "to" another. Claude Code usually does this when it can't answer with the chat's model. From version 1.36.2, the chat then keeps the model or model preset you chose. Its replies can still come from the other model. To try your model again, quit and reopen the app, then send a message in the same chat. You can also start a new chat with that model. If the message appears again, choose another model for now. See [Choose a model and effort level](/support/agents-and-models/choose-a-model-and-effort).
 
 ### Your sign-in has expired
 
@@ -86,9 +94,9 @@ The agent's turn ended without any reply, tool result, or file change. This noti
 - **Try again** sends your message again. It's off when the turn already ran tools, because it could repeat work that's done.
 - **Report this** sends us a report about the empty reply.
 
-In version 1.36.1, the notice can also appear after a turn that another chat, a Bot, or a watcher started. If the agent had nothing to add, close the notice.
+In version 1.36.x, the notice can also appear after a turn that another chat, a Bot, or a watcher started. If the agent had nothing to add, close the notice.
 
-In versions after 1.36.1, a turn that another chat, a Bot, or a watcher started can end without a reply, and it doesn't show this notice: the agent had nothing to add, for example after a message that said no reply was needed. A message from a workflow or an automation still shows it, and so does a hook's prompt.
+In versions after 1.36.x, a turn that another chat, a Bot, or a watcher started can end without a reply, and it doesn't show this notice: the agent had nothing to add, for example after a message that said no reply was needed. A message from a workflow or an automation still shows it, and so does a hook's prompt.
 
 If you get the notice after your own message that needed no answer, close it. Nothing is lost. If the notice goes away on its own, the reply arrived late and nothing needs doing.
 
@@ -124,9 +132,9 @@ The app could not check what the command would do, so it can't be approved from 
 
 ### Couldn't tell which MCP server runs a tool
 
-In version 1.36.1, the message is "Ambiguous MCP server/tool identity; denied by default." It appears when the name of an MCP server or tool contains two underscores in a row (`__`). Use the server from a Codex chat, which asks for approval as usual, or rename the server or tool so its name has no `__`.
+In version 1.36.x, the message is "Ambiguous MCP server/tool identity; denied by default." It appears when the name of an MCP server or tool contains two underscores in a row (`__`). Use the server from a Codex chat, which asks for approval as usual, or rename the server or tool so its name has no `__`.
 
-In versions after 1.36.1, the message starts "Couldn't tell which MCP server runs" and names the tool. The tool's name has two underscores in a row (`__`) in a place that could split it between more than one server and tool, and the app couldn't match it to exactly one connected server, so it blocks the call instead of asking. The message says which servers the name could belong to:
+In versions after 1.36.x, the message starts "Couldn't tell which MCP server runs" and names the tool. The tool's name has two underscores in a row (`__`) in a place that could split it between more than one server and tool, and the app couldn't match it to exactly one connected server, so it blocks the call instead of asking. The message says which servers the name could belong to:
 
 - If it says both servers are connected, two servers fit the name. Rename one of them so neither name starts with the other's name followed by `__`.
 - If it says two servers appear as the same name in tool calls, rename one of them.
@@ -143,27 +151,27 @@ If the refusal says a chat's tool approvals "could not be read in full", and end
 
 ### Couldn't open file
 
-In the desktop app, a file link in a chat that runs on your computer didn't open. The file may have moved or been deleted, or the path may match more than one file. In version 1.36.1, the file may also be outside the folders the chat works in. Check that the file still exists at the path in the link, or open it from your file browser.
+In the desktop app, a file link in a chat that runs on your computer didn't open. The file may have moved or been deleted, or the path may match more than one file. In version 1.36.x, the file may also be outside the folders the chat works in. Check that the file still exists at the path in the link, or open it from your file browser.
 
 ### Outside this chat's folder
 
-You see this in versions of the desktop app after 1.36.1. A link in a chat that runs on your computer points to a document outside the folders the chat works in, such as a note in an Obsidian vault or a file in a synced Google Drive folder. The app doesn't show those files itself. Select **Open in default app** beside the message to open the document in the app your computer uses for that kind of file. Nothing opens until you select it. Links written as `file://` addresses work the same way.
+You see this in versions of the desktop app after 1.36.x. A link in a chat that runs on your computer points to a document outside the folders the chat works in, such as a note in an Obsidian vault or a file in a synced Google Drive folder. The app doesn't show those files itself. Select **Open in default app** beside the message to open the document in the app your computer uses for that kind of file. Nothing opens until you select it. Links written as `file://` addresses work the same way.
 
-Version 1.36.1 shows "Couldn't open file" instead, and shows `file://` links as plain text.
+Version 1.36.x shows "Couldn't open file" instead, and shows `file://` links as plain text.
 
 ### Couldn't open this kind of file from a chat
 
-You see this in versions of the desktop app after 1.36.1. A link in a chat points outside the chat's folder to something a chat can't open, such as a script, an app, a folder, a web page, or an archive. Opening those could run a program, so the app leaves them where they are and doesn't offer **Open in default app**. To look at it, find it in your file browser.
+You see this in versions of the desktop app after 1.36.x. A link in a chat points outside the chat's folder to something a chat can't open, such as a script, an app, a folder, a web page, or an archive. Opening those could run a program, so the app leaves them where they are and doesn't offer **Open in default app**. To look at it, find it in your file browser.
 
-Version 1.36.1 shows "Couldn't open file" instead.
+Version 1.36.x shows "Couldn't open file" instead.
 
 ### Couldn't find an app for this link
 
-You see this in versions of the desktop app after 1.36.1. You selected a link to another app, such as an `obsidian://` link, and no app on your computer opens that kind of link. Install the app, then select the link again. The desktop app opens only some kinds of app links, such as Obsidian's links that open or search for a note. Other app links show as plain text, not as links. Version 1.36.1 shows all of them as plain text.
+You see this in versions of the desktop app after 1.36.x. You selected a link to another app, such as an `obsidian://` link, and no app on your computer opens that kind of link. Install the app, then select the link again. The desktop app opens only some kinds of app links, such as Obsidian's links that open or search for a note. Other app links show as plain text, not as links. Version 1.36.x shows all of them as plain text.
 
 ### This file isn't in the task's folder
 
-This appears in cloud chats that you open in the desktop app. The link points outside the folders the chat works in, which the app does not open. On the website, the same link shows as plain text, with no message.
+This appears in cloud chats, in the desktop app and on the website. The link points outside the folders the chat works in, so it doesn't open.
 
 A link that shows **File not found**, in the desktop app or on the website, points inside those folders, but no file is there.
 
@@ -176,6 +184,12 @@ The workflow ran from the command-line tool, and one of its steps, such as sendi
 ### Previous run is still active
 
 The **Runs** tab shows it as "The previous run was still going, so this one was skipped". A scheduled time arrived before the schedule's previous run had finished starting, so the app skipped that time. Once a run's workflow has started, it doesn't hold up the next one. See [Run a workflow on a schedule](/support/workflows/run-a-workflow-on-a-schedule).
+
+### The name doesn't match a bundled action
+
+The full message starts with the name a workflow step uses and ends with "doesn't match the name of a bundled action. The spelling must match exactly, as in builtin/run-pipeline." The step's `uses` line isn't written exactly as the action's name. For example, it has a capital letter or an extra space. Correct it in the workflow, then run the workflow again.
+
+You can also see this when an agent writes a workflow that names an action your version doesn't have. When you run a workflow with a name that doesn't exist, the message starts with "Unable to resolve action" instead.
 
 ### Workflow not found
 

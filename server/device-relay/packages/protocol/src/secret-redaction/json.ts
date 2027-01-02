@@ -5,6 +5,7 @@ import {
   redactSecrets,
   SECRET_ASSIGNMENT_KEYS_SOURCE as KEYS,
 } from './index';
+import { hidePrefixedValues } from './prefixed-names';
 
 export const JSON_REDACTION_PLACEHOLDER = '<redacted>';
 
@@ -154,11 +155,17 @@ function unusedCharacter(text: string): string {
   return String.fromCharCode(code);
 }
 
+export function redactSecretsForUpload(text: string): string {
+  return hidePrefixedValues(redactSecrets(text));
+}
+
 export function redactSerializedLines(text: string): string {
-  return redactLines(text, {
-    level: 0,
-    growth: { left: Math.max(text.length, NESTED_GROWTH_FLOOR) },
-  });
+  return hidePrefixedValues(
+    redactLines(text, {
+      level: 0,
+      growth: { left: Math.max(text.length, NESTED_GROWTH_FLOOR) },
+    }),
+  );
 }
 
 function redactLines(text: string, upload: Upload): string {

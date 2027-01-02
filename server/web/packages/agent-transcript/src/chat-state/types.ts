@@ -1,8 +1,3 @@
-import type {
-  CodeGraphBuildState,
-  CodeGraphReadFailure,
-  CodeGraphSnapshotState,
-} from '@canopy/protocol/code-graph-state';
 import type { AgentArtifactCarryByTurn } from '@canopy/protocol/agent-artifacts';
 import type {
   BotModeOrigins,
@@ -41,7 +36,6 @@ import type { ManagedDelegationMode } from '@canopy/protocol/delegation/discover
 import type { InstalledItemStatus } from '@canopy/protocol/installed-items';
 import type { McpActivationRecord } from '@canopy/protocol/mcp-servers';
 import type { MemorySearchFact } from '@canopy/protocol/memory';
-import type { ModelRoutingAttributionV1 } from '@canopy/protocol/model-routing';
 import type { AgentExecutionHarness } from '@canopy/protocol/models';
 import type {
   AgentTranscriptInjectedPrompt,
@@ -58,7 +52,6 @@ import type {
 } from '@canopy/protocol/plugins/selections';
 import type {
   AppAdvisorProjectAgentAccessMode,
-  CodeGraphPreferenceMode,
   OllamaConnectionMode,
   ProjectOwnerContext,
   WorkspaceLayoutMode,
@@ -267,9 +260,7 @@ export interface ChatSendMessageRequest {
   userMessageId: string;
   resumesInterruptedTurn?: boolean;
   autoResume?: AutoResumeMetadata;
-  modelSelectionMode?: 'auto';
   useLiveSessionSettings?: true;
-  modelRouting?: ModelRoutingAttributionV1;
   clientUserMessageId?: string;
   asyncQuestionId?: string;
   agentSent?: AgentSentInfo;
@@ -316,6 +307,7 @@ export interface ChatSendMessageRequest {
   initiationSource?: UsageInitiationSource;
   turnSource?: AgentTurnSource;
   routedBotModeOrigins?: BotModeOrigins;
+  writtenByPerson?: true;
   managedDelegationDeliveryId?: string;
   delegationNoticeBatchId?: string;
   internalRow?: ChatInternalRow;
@@ -463,8 +455,6 @@ export interface PersistedChatTab {
   inputDelivery?: ChatInputDeliveryLedger<ChatSendMessageRequest>;
   terminalPlanDeliveries?: CoreChatTerminalPlanDelivery[];
   title: string;
-  modelSelectionMode?: 'auto';
-  autoRoutedModels?: Record<string, ChatModel>;
   customTitle?: string;
   automaticTitleState?: 'pending' | 'closed';
   description?: string;
@@ -1148,13 +1138,6 @@ export interface ChatActivePlanContext {
   viewedRevisionNumber?: number;
 }
 
-export type CodeGraphUiState =
-  | 'missing'
-  | 'ready'
-  | 'partial'
-  | 'stale'
-  | 'error';
-
 export type OllamaServerStatus =
   | 'stopped'
   | 'starting'
@@ -1202,12 +1185,7 @@ export type NavigationPage =
   | 'decisions'
   | 'feed'
   | 'hosted-page'
-  | 'header-states'
-  | 'worktree-states'
-  | 'activity-states'
-  | 'message-bubble-states'
-  | 'change-review'
-  | 'notice-states';
+  | 'change-review';
 
 export type WorkspaceSettingsTab =
   | 'general'
@@ -1220,7 +1198,6 @@ export type WorkspaceSettingsTab =
   | 'instructions'
   | 'plugins'
   | 'environment'
-  | 'code-graph'
   | 'danger';
 
 export const PLUGINS_MANAGEMENT_SECTIONS = [
@@ -1408,16 +1385,6 @@ export interface AppAdvisorUiStateSnapshot {
       installing: boolean;
       installPhase?: OllamaInstallProgressPhase;
       errorVisible: boolean;
-    };
-    codeGraph?: {
-      loaded: boolean;
-      mode: CodeGraphPreferenceMode;
-      selectedWorkspaceIds: string[];
-      generationTimeoutMinutes: number;
-      timeoutDraftMinutes?: number;
-      saving: boolean;
-      saveErrorVisible: boolean;
-      timeoutErrorVisible: boolean;
     };
     appAdvisorProjectAgentAccess?: {
       loaded: boolean;
@@ -1639,21 +1606,6 @@ export interface AppAdvisorUiStateSnapshot {
     organizationId: string;
     requiredScopes: TelemetryScopeKey[];
     queued: number;
-  };
-  codeGraphPanel?: {
-    snapshotState?: CodeGraphSnapshotState;
-    buildState?: CodeGraphBuildState;
-    readFailure?: CodeGraphReadFailure;
-    scope: 'worktree' | 'workspace-shadow';
-    workspaceId: string;
-    worktreeId?: string;
-    phase: 'loading' | 'loaded' | 'error';
-    state?: CodeGraphUiState;
-    enabled?: boolean;
-    building: boolean;
-    repositoryCount?: number;
-    loadErrorVisible: boolean;
-    buildErrorVisible: boolean;
   };
   adhocJoinModal?: {
     open: boolean;
@@ -2424,7 +2376,6 @@ export interface ChatTabSettingsPatch {
   title?: string;
   providerType?: AgentProviderType;
   model?: ChatModel;
-  modelSelectionMode?: 'auto' | null;
   modelExplicitlyChosen?: boolean;
   billingExplicitlyChosen?: boolean;
   thinkingLevelExplicit?: boolean;
@@ -2504,7 +2455,6 @@ export interface ChatSendMessageCommand {
   text: string;
   model?: ChatModel;
   providerType?: ChatSendMessageRequest['providerType'];
-  modelSelectionMode?: 'auto';
   selectedRepoId?: string;
   modelConfig?: AgentModelConfig;
   planMode?: boolean;
@@ -2592,8 +2542,6 @@ export type ChatCommand =
         codexFastModeEnabled: boolean;
         interfaceMode: ChatInterfaceMode | null;
       };
-      preserveModelSelectionMode?: true;
-      autoRoutedMessageId?: string;
       notice?: ChatModelChangeNotice;
     }
   | {

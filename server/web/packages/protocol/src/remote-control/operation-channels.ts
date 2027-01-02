@@ -246,8 +246,8 @@ export const REMOTE_QUERY_CHANNELS = {
     branches: [
       { when: 'a search, not one selected file', invoke: [C.fileIndexGet] },
       {
-        when: "rebinding this client's references to another worktree",
-        local: 'answer',
+        when: 'rebinding a reference this client did not mint',
+        local: 'unsupported',
       },
     ],
   },
@@ -952,6 +952,7 @@ export const REMOTE_MEMBER_CHANNELS = {
   },
   bots: {
     invoke: [C.botsList],
+    listen: [C.botsChanged],
     branches: [
       {
         when: 'a host that announces Bot archive: Archive, Unarchive and the running archive',

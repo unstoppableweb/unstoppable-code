@@ -1,7 +1,7 @@
 import {
   isSameRepository,
   type RepoFingerprint,
-} from '@canopy/protocol/memory-sync';
+} from '@canopy/protocol/project-identity';
 import { isUuid } from '@/lib/uuid';
 import type { Prisma } from '../../../../generated/client';
 import { ProjectRedirectedError } from '../errors';

@@ -58,7 +58,6 @@ export interface PipelineRunReceiptCardProps {
   readonly onToggleExpand?: (executionId: string) => void;
   readonly actions?: PipelineRunReceiptActions;
   readonly pending?: PipelineRunReceiptPending;
-  readonly renderAdvisorBadge?: PipelineRunRenderSlot;
   readonly renderWatcherButton?: PipelineRunRenderSlot;
 }
 
@@ -92,7 +91,6 @@ export const PipelineRunReceiptCard = memo(function PipelineRunReceiptCard({
   onToggleExpand,
   actions = NO_ACTIONS,
   pending = NO_PENDING,
-  renderAdvisorBadge,
   renderWatcherButton,
 }: PipelineRunReceiptCardProps): JSX.Element {
   const view = useMemo(
@@ -161,7 +159,6 @@ export const PipelineRunReceiptCard = memo(function PipelineRunReceiptCard({
       summaryLookup={view.summaryLookup}
       onOpenSource={actions.onOpenSource ?? ignoreOpenSource}
       parentChain={ROOT_CHAIN}
-      renderAdvisorBadge={renderAdvisorBadge}
       renderWatcherButton={renderWatcherButton}
     />
   );

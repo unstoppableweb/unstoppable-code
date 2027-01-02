@@ -201,6 +201,7 @@ function dispatchBinding<C, R extends ChannelTableRow>(
       offline: (name, surface) => copy.offline(name, surface),
       threadRefused: (surface) => copy.threadRefused(surface),
       desktopRefused: (surface) => copy.desktopRefused(surface),
+      busy: (surface) => copy.busy(surface),
       gaveUp: (surface) => copy.gaveUp(surface),
       greeting: (row, surface) =>
         copy.greeting(row.native.eventKey, row.target, surface),

@@ -36,9 +36,6 @@ const createRequestSchema = z.object({
       { error: 'Invalid sidebar group target.' },
     )
     .optional(),
-  modelSelectionMode: z
-    .literal('AUTO', { error: 'invalid modelSelectionMode' })
-    .optional(),
   taskChatExternalId: z
     .string({ error: 'invalid taskChatExternalId' })
     .optional(),
@@ -80,14 +77,5 @@ export function parseCloudChatCreateRequest(
       error: parsed.error.issues[0]?.message ?? 'invalid request',
     };
   }
-  const { modelSelectionMode, ...request } = parsed.data;
-  return {
-    ok: true,
-    request: {
-      ...request,
-      ...(modelSelectionMode === 'AUTO'
-        ? { modelSelectionMode: 'auto' as const }
-        : {}),
-    },
-  };
+  return { ok: true, request: parsed.data };
 }

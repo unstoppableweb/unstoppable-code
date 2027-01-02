@@ -21,7 +21,7 @@ export function InsertOrchestrationGuidance({
   const next = withOrchestrationGuidance(value);
   return (
     <div className="flex items-center justify-between gap-3">
-      <p className="text-s fg-secondary">
+      <p className="text-xs fg-secondary">
         {BOT_SETTINGS_COPY.insertGuidanceHelp}
       </p>
       <Button

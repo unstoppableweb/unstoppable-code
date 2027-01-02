@@ -72,14 +72,10 @@ const fullFormatter = new Intl.DateTimeFormat(undefined, {
 
 export function completionStampTooltip(
   timestamp: number,
-  modelLabel?: string,
   nowMs: number = Date.now(),
 ): string | undefined {
   const label = formatCompletionTimestamp(timestamp, nowMs);
-  const showsDate = label.includes(monthDayFormatter.format(timestamp));
-  const parts = [
-    ...(showsDate ? [] : [fullFormatter.format(timestamp)]),
-    ...(modelLabel === undefined ? [] : [modelLabel]),
-  ];
-  return parts.length > 0 ? parts.join(' · ') : undefined;
+  return label.includes(monthDayFormatter.format(timestamp))
+    ? undefined
+    : fullFormatter.format(timestamp);
 }

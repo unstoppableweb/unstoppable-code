@@ -251,6 +251,7 @@ const LEGACY_ROW_FIELDS = {
   botModeOrigins: true,
   botModeOriginsUnrecorded: true,
   remoteInput: true,
+  writtenByPerson: true,
   scopedCaller: true,
   voiceHandoff: true,
   continuesAutomated: true,

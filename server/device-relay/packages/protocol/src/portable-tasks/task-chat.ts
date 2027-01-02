@@ -691,7 +691,6 @@ export type TaskSummary = z.infer<typeof taskSummarySchema>;
 
 export const chatSettingsSchema = z.strictObject({
   model: z.string().min(1).max(128).optional(),
-  auto: z.literal(true).optional(),
   providerType: z.string().min(1).max(64).optional(),
   thinkingLevel: z.enum(THINKING_LEVELS).optional(),
   speed: z.enum(['standard', 'fast', 'ultrafast']).optional(),
@@ -1371,7 +1370,6 @@ export type TaskChatUpdateInput = z.infer<typeof taskChatUpdateInputSchema>;
 const taskChatUpdateFieldsSchema = z
   .strictObject({
     model: fieldResultStatusSchema.optional(),
-    auto: fieldResultStatusSchema.optional(),
     providerType: fieldResultStatusSchema.optional(),
     thinkingLevel: fieldResultStatusSchema.optional(),
     speed: fieldResultStatusSchema.optional(),

@@ -54,8 +54,9 @@ import {
 import type { PipelineRunPauseResponse } from '../../code/activity/pipeline/PipelineRunRows';
 import {
   WORKFLOW_RUN_LOCATION_LABELS,
-  WORKFLOW_RUN_STARTER_LABELS,
+  workflowRunStarterLabel,
 } from '../workflow-run-model';
+import { useBotsOn } from '../use-bots-on';
 import { workflowRunStarterOf } from '../workflow-run-starter';
 import { formatRunStarted } from '../workflow-time';
 import {
@@ -298,13 +299,14 @@ function CloudRunFacts({
   const plan = detail?.plan ?? null;
   const runChat = renderRunChat?.(view);
   const currency = useCostCurrency();
+  const botsOn = useBotsOn();
   return (
     <div className="flex flex-col gap-2" data-testid="cloud-run-facts">
       <FactList size="xs" labelWidth="6rem" dataTestId="cloud-run-fact-list">
         <Fact label="Started by" dataTestId="cloud-run-started-by">
           {automationName === undefined
-            ? WORKFLOW_RUN_STARTER_LABELS[starter]
-            : `${WORKFLOW_RUN_STARTER_LABELS[starter]} · ${automationName}`}
+            ? workflowRunStarterLabel(starter, botsOn)
+            : `${workflowRunStarterLabel(starter, botsOn)} · ${automationName}`}
         </Fact>
         <Fact label="Ran on" dataTestId="cloud-run-location">
           {WORKFLOW_RUN_LOCATION_LABELS.cloud}

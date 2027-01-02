@@ -2,7 +2,7 @@
 title: 'Install the desktop app'
 description: 'Download Unstoppable Code for macOS, Windows, or Linux, pick the right build, and follow the first-run steps, including Git if you need it.'
 date: 2026-10-05
-updated: 2026-12-30
+updated: 2027-01-01
 author: aaron-quirk
 category: getting-started
 keywords:
@@ -75,7 +75,7 @@ The app needs Git to work with your projects. If your computer doesn't have it, 
 2. On **Connect an agent** or **Connect an account**, select a provider, such as Claude or Codex, and sign in. Then select **Next**. You can also select **Next** without connecting anything, and [connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model) later.
 3. Finish with the step the dialog shows:
    - **Import your projects** lists projects it found on this computer. Check the ones you want, or select **Choose a folder** to add another, then select **Done**. To add none, select **Skip**. Your source folders stay where they are.
-   - If Bots are available on your account and you connected a provider, you meet Orchestrator, the app's built-in assistant, instead. The app gives it a name and an avatar, so you go straight to its first job. Pick one and select **Start**, or select **Skip**. To change the name or avatar later, select the gear in its page header. You can [add a project](/support/getting-started/start-your-first-project) afterward.
+   - If Bots are available on your account and you connected a provider, you meet Orchestrator, the app's built-in assistant, instead. In version 1.36.x, keep the suggested name or type another, then select **Next**. In versions after 1.36.x, the app names it for you. Then pick its first job and select **Start**, or select **Skip**. To change the name or avatar later, select the gear in its page header. You can [add a project](/support/getting-started/start-your-first-project) afterward.
 
 ## Set up Git on macOS
 

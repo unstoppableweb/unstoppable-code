@@ -13,7 +13,9 @@ export function WebBotEmptyState({
 }): JSX.Element {
   return (
     <BotEmptyState
-      avatar={<BotGlyph value={bot.glyph} sidebarBotId={bot.botId} size="xl" />}
+      avatar={
+        <BotGlyph value={bot.glyph} botId={bot.botId} size="xl" standIn />
+      }
       name={<span className={REPLAY_MASK_CLASS}>{bot.name}</span>}
       isDefault={false}
       description={bot.description ?? null}

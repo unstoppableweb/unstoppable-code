@@ -20,7 +20,11 @@ type Stored = { paramsDigest: string; outcome: unknown };
 
 export async function withIdempotency<Result extends ZodType>(
   session: Pick<WebCoreSession, 'principalId'>,
-  operation: { readonly name: string; readonly result: Result },
+  operation: {
+    readonly name: string;
+    readonly result: Result;
+    readonly earlierParams?: readonly unknown[];
+  },
   key: string,
   params: unknown,
   run: () => Promise<z.output<Result>>,
@@ -151,21 +155,31 @@ function outcomeLost(): WebCoreError {
   });
 }
 
+function digestOf(params: unknown): string {
+  const digested =
+    typeof params === 'object' && params !== null
+      ? { ...params, _meta: undefined }
+      : params;
+  return createHash('sha256').update(JSON.stringify(digested)).digest('hex');
+}
+
 async function claimed<Result extends ZodType>(
   session: Pick<WebCoreSession, 'principalId'>,
-  operation: { readonly name: string; readonly result: Result },
+  operation: {
+    readonly name: string;
+    readonly result: Result;
+    readonly earlierParams?: readonly unknown[];
+  },
   key: string,
   params: unknown,
   execute: (claimId: number) => Promise<z.output<Result>>,
   claimTtlMs: number,
 ): Promise<z.output<Result>> {
-  const digested =
-    typeof params === 'object' && params !== null
-      ? { ...params, _meta: undefined }
-      : params;
-  const paramsDigest = createHash('sha256')
-    .update(JSON.stringify(digested))
-    .digest('hex');
+  const paramsDigest = digestOf(params);
+  const acceptedDigests = [
+    paramsDigest,
+    ...(operation.earlierParams ?? []).map(digestOf),
+  ];
   const where = Prisma.sql`
     "principal" = ${session.principalId}
     AND "operation" = ${operation.name}
@@ -208,7 +222,7 @@ async function claimed<Result extends ZodType>(
       WHERE ${where} AND "expires_at" > ${NOW_UTC}
     `);
     if (stored) {
-      if (stored.paramsDigest !== paramsDigest)
+      if (!acceptedDigests.includes(stored.paramsDigest))
         throw refuse('invalid_argument', WEB_CORE_KEY_REUSED_MESSAGE);
       if (stored.outcome !== null)
         return operation.result.parse(stored.outcome);

@@ -1,5 +1,5 @@
 'use client';
-import { useRef, type JSX, type ReactNode } from 'react';
+import { useRef, useState, type JSX, type ReactNode } from 'react';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   useOptionalCanopyClient,
@@ -11,11 +11,13 @@ import {
   ErrorBanner,
   ErrorState,
   ModelReplacedNotice,
+  SettingsFieldButton,
   SettingsSelect,
   ThinkingLevelControl,
   ThinkingLevelProviderHint,
+  SettingsRowsGroup,
+  SettingsRowsRow,
   Stack,
-  FormField,
 } from '@canopy/ui-shared/components';
 import { settingsActionErrorCopy } from '../settings/errors';
 import {
@@ -23,15 +25,15 @@ import {
   RemoteControlPluginsPicker,
 } from '../code/composer/RemoteControlPluginsPicker';
 import {
-  BOT_PLUGINS_DESCRIPTION,
   BOT_PLUGINS_LABEL,
   BOT_PLUGINS_SELECTION_COPY,
   ORCHESTRATOR_PLUGINS_LABEL,
   ORCHESTRATOR_PLUGINS_SELECTION_COPY,
   orchestratorPluginsCountText,
-  orchestratorStartModelRowCopy,
+  orchestratorStartModelLabel,
 } from '@canopy/ui-shared/lib';
 import { BOT_SETTINGS_COPY } from '../bots/bots-copy';
+import { useLeaveBotSettings } from '../bots/use-leave-bot-settings';
 import { useOrchestratorName } from './OrchestratorName';
 import { OrchestratorSettingsModal } from './OrchestratorSettingsModal';
 import { ORCHESTRATOR_SLACK_AGENT } from './SlackInterestTermsPanel';
@@ -39,14 +41,12 @@ import { ORCHESTRATOR_SLACK_AGENT } from './SlackInterestTermsPanel';
 export interface OrchestratorRemoteSettingsModalProps extends OrchestratorRemoteSettingsSource {
   readonly onClose: () => void;
   readonly brandDisplayName: string;
-  readonly mode?: ReactNode;
   readonly triggers?: (slack: ReactNode | null) => ReactNode;
   readonly schedules?: () => ReactNode;
 }
 export function OrchestratorRemoteSettingsModal({
   onClose,
   brandDisplayName,
-  mode,
   triggers,
   schedules,
   ...source
@@ -61,20 +61,68 @@ export function OrchestratorRemoteSettingsModal({
     supportedThinkingLevels,
     handleModelChange,
     handlePluginChange,
-    savingProjectAgentAccess,
     handleProjectAgentAccessChange,
-    saveDefaults,
+    handleThinkingChange,
   } = draft;
+  const { dismiss, closeSaved, confirm } = useLeaveBotSettings(
+    draft.isDirty,
+    onClose,
+  );
   const modelSelectRef = useRef<HTMLButtonElement>(null);
+  const pluginsButtonRef = useRef<HTMLButtonElement>(null);
+  const [pluginsOpen, setPluginsOpen] = useState(false);
   const botsEnabled = useOptionalCanopyClient()?.capabilities.bots === true;
+  const pluginsLabel = botsEnabled
+    ? BOT_PLUGINS_LABEL
+    : ORCHESTRATOR_PLUGINS_LABEL;
+  const pluginsText = orchestratorPluginsCountText(
+    settings === null
+      ? 0
+      : countRemoteControlPluginSelections(settings.pluginSelections),
+  );
   const orchestratorName = useOrchestratorName();
-  const modelRowCopy = orchestratorStartModelRowCopy(
+  const modelLabel = orchestratorStartModelLabel(
     settings?.modelScope === 'default-bot',
   );
+  const plugins = settings ? (
+    <SettingsRowsRow
+      label={pluginsLabel}
+      control={
+        <div className="w-72 max-w-full">
+          <SettingsFieldButton
+            ref={pluginsButtonRef}
+            aria-label={`${pluginsLabel}: ${pluginsText}`}
+            onClick={(): void => setPluginsOpen(true)}
+            data-testid="remote-control-app-advisor-settings-plugins"
+          >
+            {pluginsText}
+          </SettingsFieldButton>
+          <RemoteControlPluginsPicker
+            open={pluginsOpen}
+            onOpenChange={setPluginsOpen}
+            hideTrigger
+            returnFocusRef={pluginsButtonRef}
+            catalog={settings.pluginCatalog}
+            selections={settings.pluginSelections}
+            providerType={selectedModel?.provider}
+            brandDisplayName={brandDisplayName}
+            onChange={handlePluginChange}
+            selectionCopy={
+              botsEnabled
+                ? BOT_PLUGINS_SELECTION_COPY
+                : ORCHESTRATOR_PLUGINS_SELECTION_COPY
+            }
+          />
+        </div>
+      }
+    />
+  ) : null;
   return (
     <OrchestratorSettingsModal
       showInstructionsGuidance={botsEnabled}
       onClose={onClose}
+      onDismiss={dismiss}
+      overlay={confirm}
       {...(botsEnabled ? { title: BOT_SETTINGS_COPY.settings } : {})}
       testIdPrefix="remote-control-app-advisor"
       slackAgent={ORCHESTRATOR_SLACK_AGENT}
@@ -83,7 +131,6 @@ export function OrchestratorRemoteSettingsModal({
       {...(triggers === undefined && schedules === undefined
         ? {}
         : { slackPlacement: 'triggers' as const })}
-      formLayout="flow"
       contentReady={settings !== null}
       loading={
         settings ? null : draft.loadingError ? (
@@ -107,8 +154,7 @@ export function OrchestratorRemoteSettingsModal({
       }
       defaults={
         settings ? (
-          <Stack gap="section">
-            {mode}
+          <Stack gap="inline">
             {settings.modelFallback ? (
               <ModelReplacedNotice
                 {...settings.modelFallback}
@@ -125,99 +171,73 @@ export function OrchestratorRemoteSettingsModal({
                 testId="remote-control-app-advisor-settings-model-replaced"
               />
             ) : null}
-            <FormField
-              label={modelRowCopy.title}
-              description={modelRowCopy.description}
-            >
-              <div className="flex min-w-0 flex-1 gap-2">
-                <span className="inline-flex min-w-0 flex-1">
-                  <SettingsSelect
-                    ref={modelSelectRef}
-                    aria-label={modelRowCopy.title}
-                    width="fill"
-                    options={settings.availableModels
-                      .filter((model) => model.kind !== 'agent')
-                      .map((model) => ({
-                        value: model.id,
-                        label: model.label,
-                        disabled: !model.available,
-                      }))}
-                    value={settings.model}
-                    onValueChange={(value): void => handleModelChange(value)}
-                    data-testid="remote-control-app-advisor-settings-model"
-                  />
-                </span>
-                {supportedThinkingLevels.length > 0 ? (
-                  <div className="min-w-0 flex-1">
-                    <ThinkingLevelProviderHint
-                      providerHint={selectedModel?.provider}
-                    >
-                      <ThinkingLevelControl
-                        value={settings.thinkingLevel}
-                        supportedLevels={supportedThinkingLevels}
-                        onChange={(next): void => {
-                          if (next !== undefined && next !== 'persistent') {
-                            void saveDefaults({
-                              thinkingLevel: next,
-                            });
-                          }
-                        }}
-                        variant="select"
-                        selectFill
-                        testId="remote-control-app-advisor-settings-thinking"
+            <SettingsRowsGroup surface="compact">
+              <SettingsRowsRow
+                label="Model"
+                control={
+                  <div className="flex w-72 max-w-full gap-2">
+                    <span className="inline-flex min-w-0 flex-1">
+                      <SettingsSelect
+                        ref={modelSelectRef}
+                        aria-label={modelLabel}
+                        width="fill"
+                        options={settings.availableModels
+                          .filter((model) => model.kind !== 'agent')
+                          .map((model) => ({
+                            value: model.id,
+                            label: model.label,
+                            disabled: !model.available,
+                          }))}
+                        value={settings.model}
+                        onValueChange={(value): void =>
+                          handleModelChange(value)
+                        }
+                        data-testid="remote-control-app-advisor-settings-model"
                       />
-                    </ThinkingLevelProviderHint>
+                    </span>
+                    {supportedThinkingLevels.length > 0 ? (
+                      <div className="min-w-0 flex-1">
+                        <ThinkingLevelProviderHint
+                          providerHint={selectedModel?.provider}
+                        >
+                          <ThinkingLevelControl
+                            value={settings.thinkingLevel}
+                            supportedLevels={supportedThinkingLevels}
+                            onChange={(next): void => {
+                              if (next !== undefined && next !== 'persistent') {
+                                handleThinkingChange(next);
+                              }
+                            }}
+                            variant="select"
+                            selectFill
+                            testId="remote-control-app-advisor-settings-thinking"
+                          />
+                        </ThinkingLevelProviderHint>
+                      </div>
+                    ) : null}
                   </div>
-                ) : null}
-              </div>
-            </FormField>
-
-            <FormField
-              label={
-                botsEnabled ? BOT_PLUGINS_LABEL : ORCHESTRATOR_PLUGINS_LABEL
-              }
-              description={
-                botsEnabled
-                  ? BOT_PLUGINS_DESCRIPTION
-                  : `Loaded when ${ORCHESTRATOR_LABEL} starts a new chat.`
-              }
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <RemoteControlPluginsPicker
-                  catalog={settings.pluginCatalog}
-                  selections={settings.pluginSelections}
-                  providerType={selectedModel?.provider}
-                  brandDisplayName={brandDisplayName}
-                  onChange={handlePluginChange}
-                  selectionCopy={
-                    botsEnabled
-                      ? BOT_PLUGINS_SELECTION_COPY
-                      : ORCHESTRATOR_PLUGINS_SELECTION_COPY
-                  }
-                />
-                <span className="text-xs fg-secondary">
-                  {orchestratorPluginsCountText(
-                    countRemoteControlPluginSelections(
-                      settings.pluginSelections,
-                    ),
-                  )}
-                </span>
-              </div>
-            </FormField>
-            {settings.projectAgentAccess ? (
-              <AppAdvisorProjectAgentAccessControl
-                subject={botsEnabled ? 'bots' : 'orchestrator'}
-                value={settings.projectAgentAccess}
-                ownerOptions={settings.projectAgentAccessOwnerOptions ?? []}
-                onChange={handleProjectAgentAccessChange}
-                saving={savingProjectAgentAccess}
+                }
               />
-            ) : null}
+              {botsEnabled ? null : plugins}
+            </SettingsRowsGroup>
           </Stack>
         ) : null
       }
+      advancedSettings={
+        <>
+          {botsEnabled ? plugins : null}
+          {settings?.projectAgentAccess ? (
+            <AppAdvisorProjectAgentAccessControl
+              layout="wide"
+              subject={botsEnabled ? 'bots' : 'orchestrator'}
+              value={settings.projectAgentAccess}
+              ownerOptions={settings.projectAgentAccessOwnerOptions ?? []}
+              onChange={handleProjectAgentAccessChange}
+            />
+          ) : null}
+        </>
+      }
       instructions={settings?.instructions ?? ''}
-      savedInstructions={draft.savedInstructions}
       onInstructionsChange={(instructions) => {
         setSettings((current) => current && { ...current, instructions });
       }}
@@ -228,20 +248,20 @@ export function OrchestratorRemoteSettingsModal({
       onAutoArchiveEnabledChange={draft.setAutoArchiveEnabled}
       autoArchiveDays={draft.autoArchiveDays}
       onAutoArchiveDaysChange={draft.setAutoArchiveDays}
-      showSave={draft.isDirty || draft.saveError !== null}
       saveDisabled={draft.saving || !draft.isDirty}
       saving={draft.saving}
-      onSave={() => void draft.handleSave()}
+      onSave={async (): Promise<undefined> => {
+        if (await draft.handleSave()) closeSaved();
+        return undefined;
+      }}
       error={
-        draft.saveError !== null ? (
-          <div className="px-5 pb-3">
-            <ErrorBanner
-              errorSource="portal-app-advisor-settings-modal-save"
-              className=""
-              error={draft.saveError}
-            />
-          </div>
-        ) : null
+        draft.saveError === null ? null : (
+          <ErrorBanner
+            errorSource="portal-app-advisor-settings-modal-save"
+            className=""
+            error={draft.saveError}
+          />
+        )
       }
     />
   );

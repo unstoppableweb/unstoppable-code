@@ -14,11 +14,12 @@ export const CORE_EXECUTION_GRANTS = {
   read: 'core.execution.read',
 } as const;
 
+export const CORE_EXECUTION_CHAT_TURNS_REVISION = 2 as const;
+
 export const CORE_EXECUTION_FAMILIES = [
   'pipeline',
   'script',
   'terminal',
-  'codeGraph',
 ] as const;
 
 export const CORE_EXECUTION_GROUP_IDS = [
@@ -76,7 +77,6 @@ export const CoreExecutionFamiliesSchema = z.strictObject({
   pipeline: CoreExecutionFamilyStatusSchema,
   script: CoreExecutionFamilyStatusSchema,
   terminal: CoreExecutionFamilyStatusSchema,
-  codeGraph: CoreExecutionFamilyStatusSchema,
 });
 
 export const CoreExecutionItemSchema = z.strictObject({
@@ -109,6 +109,12 @@ export const CoreExecutionGroupSchema = z.strictObject({
   items: z.array(CoreExecutionItemSchema),
 });
 
+export const CoreExecutionChatTurnsSchema = z.strictObject({
+  active: count,
+  maxActive: z.number().int().min(0).nullable(),
+  full: z.boolean(),
+});
+
 export const CoreExecutionStatusSchema = z.strictObject({
   sampledAt: timestamp,
   cpuPercent,
@@ -123,16 +129,20 @@ export const CoreExecutionStatusSchema = z.strictObject({
   groups: z.array(CoreExecutionGroupSchema),
   families: CoreExecutionFamiliesSchema,
   memoryGuardBlocked: z.boolean(),
+  chatTurns: CoreExecutionChatTurnsSchema.optional(),
   error: z.string().max(CORE_EXECUTION_LIMITS.error).optional(),
 });
 
-export const CoreExecutionStatusGetParamsSchema = z.strictObject({});
+export const CoreExecutionStatusGetParamsSchema = z.strictObject({
+  chatTurns: z.literal(true).optional(),
+});
 export const CoreExecutionStatusGetResultSchema = z.strictObject({
   status: CoreExecutionStatusSchema,
 });
 
 export const CoreExecutionStatusEventsParamsSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable().optional(),
+  chatTurns: z.literal(true).optional(),
 });
 export const CoreExecutionStatusEventsOpenResultSchema = z.strictObject({
   subscriptionId: id,
@@ -155,6 +165,9 @@ export type CoreExecutionFamilyStatus = z.output<
 >;
 export type CoreExecutionItem = z.output<typeof CoreExecutionItemSchema>;
 export type CoreExecutionGroup = z.output<typeof CoreExecutionGroupSchema>;
+export type CoreExecutionChatTurns = z.output<
+  typeof CoreExecutionChatTurnsSchema
+>;
 export type CoreExecutionStatus = z.output<typeof CoreExecutionStatusSchema>;
 export type CoreExecutionStatusGetResult = z.output<
   typeof CoreExecutionStatusGetResultSchema
@@ -167,7 +180,7 @@ export const CORE_EXECUTION_QUERIES = defineCanopyQueryRegistry('core', {
   'core.execution.status.get': defineCanopyQuery({
     plane: 'core',
     domain: 'execution',
-    version: 1,
+    version: 2,
     placement: 'core-only',
     idempotency: 'inherent',
     requiredGrants: [CORE_EXECUTION_GRANTS.read],
@@ -181,7 +194,7 @@ export const CORE_EXECUTION_STREAMS = defineCanopyStreamRegistry('core', {
   'core.execution.status.events': defineCanopyStream({
     plane: 'core',
     domain: 'execution',
-    version: 1,
+    version: 2,
     placement: 'core-only',
     idempotency: 'inherent',
     requiredGrants: [CORE_EXECUTION_GRANTS.read],

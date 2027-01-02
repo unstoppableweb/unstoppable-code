@@ -134,18 +134,31 @@ export function useDirectOrchestrator(input: {
         ),
       );
     };
+    let started = 0;
+    const shown = new Map<string, number>();
+    const startRead = (key: string): (() => boolean) => {
+      started += 1;
+      const read = started;
+      return () => {
+        if (read < (shown.get(key) ?? 0)) return false;
+        shown.set(key, read);
+        return true;
+      };
+    };
     const refresh = async (): Promise<
       readonly RemoteControlAppAdvisorChatSummary[]
     > => {
+      const isNewest = startRead('chats');
       const { chats, workEntries } = await child.query(
         'appAdvisor.chats',
         chatsArgs,
       );
-      update((current) => ({
-        ...current,
-        chats,
-        ...(workEntries === undefined ? {} : { workEntries }),
-      }));
+      if (isNewest())
+        update((current) => ({
+          ...current,
+          chats,
+          ...(workEntries === undefined ? {} : { workEntries }),
+        }));
       return chats;
     };
     const history = async (
@@ -156,6 +169,7 @@ export function useDirectOrchestrator(input: {
         (chat) => chat.chatId === chatId,
       )?.workEntryId;
       if (workEntryId === undefined) return;
+      const isNewest = startRead(`history:${chatId}`);
       const chunk = await child.query('chat.history', {
         scope: 'app_advisor',
         chatId,
@@ -163,6 +177,7 @@ export function useDirectOrchestrator(input: {
         worktreeLocalId: workEntryId,
         before: null,
       });
+      if (!isNewest()) return;
       const views = chunk.messages.map((message) =>
         messageView(
           message,

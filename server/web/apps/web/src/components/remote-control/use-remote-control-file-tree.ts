@@ -19,7 +19,6 @@ import {
   type FilesTabMutations,
 } from '@canopy/ui-app';
 import {
-  classifyCloudFileRootId,
   cloudSandboxWakeAllowed,
   cloudSandboxWorkspacePath,
   sandboxStatusOf,
@@ -47,6 +46,7 @@ import {
 } from '@/lib/cloud-client/deliverables-fallback';
 import {
   buildRemoteControlFileDirectoryCommand,
+  cloudFileRootOf,
   fileTreeCacheKey,
   listFileRootsForTarget,
 } from './remote-control-file-tree-helpers';
@@ -111,6 +111,10 @@ export interface RemoteControlFileTree {
   readonly onEnsureIndex: () => void;
   readonly fileRoots: readonly RemoteControlFileTreeRoot[];
   readonly rootsLoading: boolean;
+  readonly rootsError: boolean;
+  readonly rootsStale: boolean;
+  readonly rootsPending: boolean;
+  readonly onRetryRoots: () => void;
   readonly activeRootLocalId: string | undefined;
   readonly fileRootLocalId: string | undefined;
   readonly cacheKey: string | undefined;
@@ -150,6 +154,22 @@ export function useRemoteControlFileTree({
   const targetCapabilities =
     client?.capabilitiesFor?.(target.workspaceLocalId) ?? client?.capabilities;
   const fileRootsRequestedForRef = useRef<string | null>(null);
+  const [rootsErrorKey, setRootsErrorKey] = useState<string | null>(null);
+  const requestRoots = useCallback((): void => {
+    const requestKey = `${target.workspaceLocalId}/${target.worktreeLocalId}`;
+    fileRootsRequestedForRef.current = requestKey;
+    void onSendCommand(buildRemoteControlFileRootsStateRequest(target)).then(
+      (result): void => {
+        if (result.fileDirectoryDiscarded === true) return;
+        if (fileRootsRequestedForRef.current === requestKey)
+          setRootsErrorKey(result.errorCode === undefined ? null : requestKey);
+      },
+      (): void => {
+        if (fileRootsRequestedForRef.current === requestKey)
+          fileRootsRequestedForRef.current = null;
+      },
+    );
+  }, [onSendCommand, target]);
   useEffect(() => {
     if (!enabled) {
       fileRootsRequestedForRef.current = null;
@@ -159,26 +179,14 @@ export function useRemoteControlFileTree({
     if (commandsDisabled || fileRootsRequestedForRef.current === requestKey) {
       return;
     }
-    fileRootsRequestedForRef.current = requestKey;
-    void onSendCommand(buildRemoteControlFileRootsStateRequest(target)).catch(
-      (): void => {
-        if (fileRootsRequestedForRef.current === requestKey) {
-          fileRootsRequestedForRef.current = null;
-        }
-      },
-    );
-  }, [commandsDisabled, enabled, onSendCommand, target]);
+    requestRoots();
+  }, [commandsDisabled, enabled, requestRoots, target]);
 
   const roots = listFileRootsForTarget(state, target.worktreeLocalId).filter(
     (root) =>
       root.workspaceLocalId === undefined ||
       root.workspaceLocalId === target.workspaceLocalId,
   );
-  const rootsLoading =
-    roots.length === 0 &&
-    state.fileRootsLoading?.[
-      `${target.workspaceLocalId}/${target.worktreeLocalId}`
-    ] === true;
   const [activeRootLocalId, setActiveRootLocalId] = useState<string | null>(
     null,
   );
@@ -186,6 +194,10 @@ export function useRemoteControlFileTree({
   const root = roots.find((r) => r.localId === activeRootLocalId) ?? roots[0];
   const rootId = root?.fileRootLocalId ?? root?.localId;
   const targetKey = `${target.workspaceLocalId}/${target.worktreeLocalId}`;
+  const rootsPending = state.fileRootsLoading?.[targetKey] === true;
+  const rootsLoading = roots.length === 0 && rootsPending;
+  const rootsError =
+    roots.length === 0 && !rootsLoading && rootsErrorKey === targetKey;
   const [activation, setActivation] = useState({
     targetKey,
     rootId,
@@ -279,20 +291,9 @@ export function useRemoteControlFileTree({
     setIndexState(null);
   }
   const cacheKey = rootId ? fileTreeCacheKey(rootId, relativeDir) : undefined;
-  const coworkDirectories =
-    rootId !== undefined &&
-    classifyCloudFileRootId(rootId) === null &&
-    (state.workspaces.some(
-      (workspace) =>
-        workspace.localId === target.workspaceLocalId &&
-        workspace.type === 'cowork',
-    ) ||
-      roots.some(
-        (candidate) =>
-          (candidate.fileRootLocalId ?? candidate.localId) === 'workspace' &&
-          candidate.rootKind === 'standalone',
-      ));
-  const directoryCache = coworkDirectories
+  const cloudRoot = cloudFileRootOf(target.workspaceLocalId, rootId);
+  const worktreeDirectories = cloudRoot === null;
+  const directoryCache = worktreeDirectories
     ? state.fileTreeByScope?.[
         JSON.stringify([target.workspaceLocalId, target.worktreeLocalId])
       ]
@@ -552,8 +553,7 @@ export function useRemoteControlFileTree({
       !rootId ||
       !cacheKey ||
       !directoryRequestKey ||
-      (cachedEntries !== undefined &&
-        classifyCloudFileRootId(rootId) === null) ||
+      (cachedEntries !== undefined && worktreeDirectories) ||
       requestedTreeKeysRef.current.has(directoryRequestKey)
     )
       return;
@@ -567,6 +567,7 @@ export function useRemoteControlFileTree({
     directoryRequestKey,
     relativeDir,
     cachedEntries,
+    worktreeDirectories,
   ]);
 
   const onSelectFileRoot = (nextRootLocalId: string): void => {
@@ -589,9 +590,8 @@ export function useRemoteControlFileTree({
     void sendDirectoryRef.current(rootId, dir, false);
   };
 
-  const rootClassification = rootId ? classifyCloudFileRootId(rootId) : null;
   const downloadChatId =
-    rootClassification?.kind === 'sandbox' ? rootClassification.chatId : null;
+    cloudRoot?.kind === 'sandbox' ? cloudRoot.chatId : null;
   const onDownloadFile =
     downloadChatId !== null
       ? (relativePath: string): void => {
@@ -684,7 +684,7 @@ export function useRemoteControlFileTree({
         rootId === undefined ||
         !enabled ||
         commandsDisabled ||
-        classifyCloudFileRootId(rootId)?.kind !== 'sandbox'
+        cloudFileRootOf(target.workspaceLocalId, rootId)?.kind !== 'sandbox'
       )
         return Promise.resolve();
       if (!refresh && pendingIndexRef.current?.key === indexKey)
@@ -777,7 +777,7 @@ export function useRemoteControlFileTree({
   const canMutatePath = (relativePath: string): boolean => {
     const workspacePath = cloudSandboxWorkspacePath(rootId ?? '', relativePath);
     return (
-      rootClassification?.kind === 'sandbox' &&
+      cloudRoot?.kind === 'sandbox' &&
       workspacePath !== DELIVERABLES_DIRECTORY &&
       !workspacePath.startsWith(`${DELIVERABLES_DIRECTORY}/`)
     );
@@ -848,7 +848,7 @@ export function useRemoteControlFileTree({
     client !== undefined &&
     targetCapabilities?.fileSystemAccess === 'read-write' &&
     rootId !== undefined &&
-    rootClassification?.kind === 'sandbox'
+    cloudRoot?.kind === 'sandbox'
       ? {
           onCreateFile: (parentDir, name): Promise<void> =>
             runMutation(
@@ -912,13 +912,7 @@ export function useRemoteControlFileTree({
     if (indexState?.key !== indexKey) void fetchIndex();
   }, [indexState?.key, indexKey, fetchIndex]);
   const onReload = (): void => {
-    if (enabled && !commandsDisabled) {
-      void onSendCommand(buildRemoteControlFileRootsStateRequest(target)).catch(
-        (): void => {
-          fileRootsRequestedForRef.current = null;
-        },
-      );
-    }
+    if (enabled && !commandsDisabled) requestRoots();
     relist();
     void fetchIndex(true);
   };
@@ -949,6 +943,15 @@ export function useRemoteControlFileTree({
       indexState?.key === indexKey ? (indexState.error ?? null) : null,
     onEnsureIndex,
     rootsLoading,
+    rootsError,
+    rootsStale:
+      roots.length > 0 &&
+      !commandsDisabled &&
+      state.fileRootsFailed?.[targetKey] === true,
+    rootsPending,
+    onRetryRoots: (): void => {
+      if (enabled && !commandsDisabled) requestRoots();
+    },
     fileRoots: roots.map((r) => ({
       localId: r.localId,
       label: r.label,

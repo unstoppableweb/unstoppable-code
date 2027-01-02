@@ -95,7 +95,6 @@ const FAMILY_TO_SUMMARY_KEY: Record<
   claude: 'claude',
   watcher: 'watcher',
   canopy: 'canopy',
-  graph: 'graph',
   'app-advisor': 'appAdvisor',
   'pipeline-editor': 'pipelineEditor',
   'computer-use': 'computerUse',

@@ -1,4 +1,5 @@
 import {
+  backgroundServiceStartReason,
   securityToolName,
   type BackgroundServiceOwnerRefusal,
   type BackgroundServiceSecurityTool,
@@ -141,8 +142,8 @@ export function dataFolderMismatchNoticeCopy(input: {
         ? "Still couldn't start the background service"
         : "Couldn't start the background service",
     message: input.elsewhere
-      ? "The paired computer's data folder appears to have been copied or moved from another install, or its records can't be read. Restarting the app won't fix this."
-      : "The app's data folder appears to have been copied or moved from another install, or its records can't be read. Restarting won't fix this, so copy the diagnostics and contact support.",
+      ? "The paired computer's data folder appears to have been copied or moved from another install, or its records can't be read. Keep that folder and any original or backup copies, and contact support."
+      : "The app's data folder appears to have been copied or moved from another install, or its records can't be read. Keep this folder and any original or backup copies, then copy the diagnostics and contact support.",
   };
 }
 
@@ -355,6 +356,20 @@ function launchLines(launch: BackgroundServiceStatus['launch']): string[] {
   );
 }
 
+function startFailureLines(status: BackgroundServiceStatus): string[] {
+  const failed =
+    status.state === 'unavailable' &&
+    (status.reason === 'start_failed' ||
+      status.handoff !== undefined ||
+      status.launch !== undefined);
+  return failed
+    ? [
+        `Startup reason: ${backgroundServiceStartReason(status.launch)}`,
+        'Startup log: background-service.log',
+      ]
+    : [];
+}
+
 export function backgroundServiceDiagnostics(input: {
   readonly status?: BackgroundServiceStatus;
   readonly recovery?: W5RecoveryStatus;
@@ -374,6 +389,7 @@ export function backgroundServiceDiagnostics(input: {
       `Restart required: ${status.recovery === 'restart_app' ? 'yes' : 'no'}`,
       ...(status.handoff ? [`Startup handoff failure: ${status.handoff}`] : []),
       ...launchLines(status.launch),
+      ...startFailureLines(status),
       ...(status.backupWarning
         ? [`Startup backup warning: ${status.backupWarning}`]
         : []),

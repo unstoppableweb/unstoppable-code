@@ -1,4 +1,4 @@
-import { GatewayRequestCancelledError } from './gateway';
+import { GatewayRequestCancelledError } from '@/lib/ai-gateway/gateway';
 
 export function isMemoryCancellation(
   error: unknown,

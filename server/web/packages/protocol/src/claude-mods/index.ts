@@ -40,18 +40,33 @@ export interface ClaudeProjectServers {
   readonly answer: 'none' | 'changed' | 'allowed' | 'refused';
 }
 
+export interface AgentSettingsFile {
+  readonly path: string;
+  readonly fingerprint: string;
+  readonly kind: 'new' | 'changed' | 'removed';
+}
+
+export interface AgentSettingsQuestion {
+  readonly files: readonly AgentSettingsFile[];
+  readonly unsearched: boolean;
+  readonly project?: string;
+  readonly waitingMessageId?: string;
+}
+
 export interface ClaudeModsState {
   readonly enabled: boolean;
   readonly modsDisabled: boolean;
   readonly authorityUnreadable: boolean;
   readonly plugin?: ClaudeModPluginState;
   readonly projectServers?: readonly ClaudeProjectServers[];
+  readonly agentSettings?: AgentSettingsQuestion | null;
 }
 
 export interface ClaudeModsGetArgs {
   readonly pluginId?: string;
   readonly context?: ClaudeModsChatContext;
   readonly projectServers?: true;
+  readonly agentSettings?: true;
 }
 
 export interface ClaudeProjectServersAnswer {
@@ -63,7 +78,17 @@ export interface ClaudeProjectServersAnswer {
   readonly folder?: string;
 }
 
+export const AGENT_SETTINGS_FILES_MAX = 200;
+export const AGENT_SETTINGS_RULES_MAX = 10_000;
+
+export interface AgentSettingsAnswer {
+  readonly action: 'agree-agent-settings';
+  readonly files: readonly Pick<AgentSettingsFile, 'path' | 'fingerprint'>[];
+  readonly context?: ClaudeModsChatContext;
+}
+
 export type ClaudeModsUpdate =
+  | AgentSettingsAnswer
   | {
       readonly action: 'allow';
       readonly pluginId: string;
@@ -142,12 +167,32 @@ function parseChatContext(
   };
 }
 
+function parseAgreedFiles(
+  value: unknown,
+): AgentSettingsAnswer['files'] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const files = (value as readonly unknown[]).flatMap((each) =>
+    isRecord(each) &&
+    typeof each.path === 'string' &&
+    typeof each.fingerprint === 'string'
+      ? [{ path: each.path, fingerprint: each.fingerprint }]
+      : [],
+  );
+  return files.length === value.length &&
+    files.length > 0 &&
+    files.length <= AGENT_SETTINGS_FILES_MAX
+    ? files
+    : undefined;
+}
+
 export function parseClaudeModsGetArgs(
   value: unknown,
 ): ClaudeModsGetArgs | null {
   if (!isRecord(value)) return null;
   const context = parseChatContext(value.context);
   if (context === null) return null;
+  if (value.agentSettings === true)
+    return context ? { agentSettings: true, context } : null;
   if (value.projectServers === true)
     return { projectServers: true, ...(context ? { context } : {}) };
   if (value.pluginId === undefined) return context ? { context } : {};
@@ -178,6 +223,10 @@ export function parseClaudeModsUpdate(value: unknown): ClaudeModsUpdate | null {
       pluginId: value.pluginId,
       ...(context ? { context } : {}),
     };
+  }
+  if (value.action === 'agree-agent-settings') {
+    const files = parseAgreedFiles(value.files);
+    return context && files ? { action: value.action, files, context } : null;
   }
   if (
     value.action === 'answer-project-servers' &&

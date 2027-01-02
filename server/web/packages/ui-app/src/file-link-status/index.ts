@@ -4,6 +4,7 @@ export {
   fileLinkFailureOf,
   fileLinkFailureText,
   fileLinkTargetOrNull,
+  isDeadFileLink,
   MISSING_FILE_LINK_CODE,
   REFUSED_FILE_LINK_CODES,
   withFileLinkFailure,

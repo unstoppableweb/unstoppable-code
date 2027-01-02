@@ -1524,7 +1524,7 @@ export const WORKER_PIPELINE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
     'worker.pipeline.hostRequests': defineCanopyStream({
       plane: 'worker',
       domain: 'pipeline',
-      version: 65,
+      version: 68,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_PIPELINE_GRANTS.host],

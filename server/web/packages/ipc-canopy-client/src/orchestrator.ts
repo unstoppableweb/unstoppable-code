@@ -71,16 +71,17 @@ export interface OrchestratorDeps {
   readonly admitsChatId?: (chatId: string) => boolean;
 }
 
-export const ORCHESTRATOR_UNAVAILABLE =
+const ORCHESTRATOR_UNAVAILABLE =
   "The Orchestrator isn't available on this connection.";
+const DEFAULT_BOT_UNAVAILABLE = "This Bot isn't available on this connection.";
 export const FOREIGN_CHAT =
   "Your message wasn't sent. The computer opened a chat that isn't its own.";
-const CHAT_NOT_FOUND = 'This Orchestrator chat is no longer available.';
+const CHAT_NOT_FOUND = 'This chat is no longer available.';
 const QUESTION_GONE = 'This question is no longer waiting for an answer.';
 const UNKNOWN_MODEL = "This model isn't available on this computer.";
 const FILE_REFERENCE_UNKNOWN = 'Pick the file again, then send.';
 const OTHER_BOT_UNAVAILABLE =
-  'Only the Orchestrator is available here. Open other Bots on the computer.';
+  'Only your default Bot is available here. Open other Bots on the computer.';
 const BOT_NOT_VISIBLE = "This Bot isn't available on this computer.";
 const UNSUPPORTED_VIEW =
   'This view is unavailable in the browser. Open it on your computer.';
@@ -225,6 +226,11 @@ export function createOrchestratorHandlers(
   let questionEntries = new Map<string, ChatScope>();
   let listReadsStarted = 0;
   const routesFromRead = new Map<string, number>();
+
+  const unavailable = (): string =>
+    deps.botsAnnounced?.() === true
+      ? DEFAULT_BOT_UNAVAILABLE
+      : ORCHESTRATOR_UNAVAILABLE;
 
   const projectFor = (botId: unknown): string | null => {
     if (isDefaultBotTarget(botId)) return APP_ADVISOR_PROJECT_ID;
@@ -453,7 +459,7 @@ export function createOrchestratorHandlers(
       return unsupported('appAdvisor.chats', OTHER_BOT_UNAVAILABLE);
     }
     if (surface === null) {
-      return unsupported('appAdvisor.chats', ORCHESTRATOR_UNAVAILABLE);
+      return unsupported('appAdvisor.chats', unavailable());
     }
     const defaultBot = projectId === APP_ADVISOR_PROJECT_ID;
     const bot = defaultBot
@@ -651,7 +657,7 @@ export function createOrchestratorHandlers(
         answers === undefined
           ? 'appAdvisor.dismissQuestion'
           : 'appAdvisor.answerQuestion',
-        ORCHESTRATOR_UNAVAILABLE,
+        unavailable(),
       );
     }
     const commandId = randomId();
@@ -718,7 +724,7 @@ export function createOrchestratorHandlers(
         return unsupported('appAdvisor.send', OTHER_BOT_UNAVAILABLE);
       }
       if (surface === null) {
-        return unsupported('appAdvisor.send', ORCHESTRATOR_UNAVAILABLE);
+        return unsupported('appAdvisor.send', unavailable());
       }
       const fileReferences = deps.resolveReferences(payload.fileReferences);
       if (fileReferences === null) {
@@ -816,7 +822,7 @@ export function createOrchestratorHandlers(
         return unsupported('appAdvisor.cancel', OTHER_BOT_UNAVAILABLE);
       }
       if (surface === null) {
-        return unsupported('appAdvisor.cancel', ORCHESTRATOR_UNAVAILABLE);
+        return unsupported('appAdvisor.cancel', unavailable());
       }
       const commandId = randomId();
       const entryId = await findEntry(projectId, payload.chatId, payload.botId);
@@ -834,7 +840,7 @@ export function createOrchestratorHandlers(
         return unsupported('appAdvisor.setModel', OTHER_BOT_UNAVAILABLE);
       }
       if (surface === null) {
-        return unsupported('appAdvisor.setModel', ORCHESTRATOR_UNAVAILABLE);
+        return unsupported('appAdvisor.setModel', unavailable());
       }
       const commandId = randomId();
       const entryId = await findEntry(projectId, payload.chatId, payload.botId);
@@ -867,7 +873,7 @@ export function createOrchestratorHandlers(
         return unsupported('appAdvisor.createTab', OTHER_BOT_UNAVAILABLE);
       }
       if (surface === null) {
-        return unsupported('appAdvisor.createTab', ORCHESTRATOR_UNAVAILABLE);
+        return unsupported('appAdvisor.createTab', unavailable());
       }
       const entryId =
         payload.workEntryId ??

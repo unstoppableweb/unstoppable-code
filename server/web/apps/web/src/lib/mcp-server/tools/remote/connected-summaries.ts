@@ -263,7 +263,6 @@ export async function projectConnectedChatSummary(
   const source = record(facts.settings) ? facts.settings : facts;
   const settingKeys = [
     'model',
-    'auto',
     'providerType',
     'thinkingLevel',
     'speed',
@@ -276,7 +275,6 @@ export async function projectConnectedChatSummary(
     if (parsed.success && parsed.data !== undefined)
       settings[key] = parsed.data;
   }
-  if (source.modelSelectionMode === 'auto') settings.auto = true;
   if (record(facts.pluginSelectionsDetail))
     settings.plugins = await selectedItems(
       context,

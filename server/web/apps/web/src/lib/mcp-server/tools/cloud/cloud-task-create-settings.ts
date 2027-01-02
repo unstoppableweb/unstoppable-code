@@ -5,8 +5,6 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import type { CloudWorktreeFirstChatInput } from '@/lib/cloud/cloud-worktrees';
 import { loadCloudModelCatalogForUser } from '@/lib/cloud/model-catalog';
-import { isModelRoutingEnabledForBrowserUser } from '@/lib/feature-flags/model-routing';
-import { getCanopyApiUserById } from '@/lib/plans/plan-web-session';
 import {
   managedChatModelProviderError,
   managedChatProviderModelInputError,
@@ -36,12 +34,6 @@ function unsupportedSettings(): ToolError {
 export function cloudTaskCreateSettingsInputError(
   settings: ChatSettings | undefined,
 ): ToolError | null {
-  if (settings?.auto === true && settings.model !== undefined) {
-    return toolError(
-      'invalid_argument',
-      'Choose either a model or automatic routing, not both.',
-    );
-  }
   if (settings?.speed === 'ultrafast' || settings?.thinkingLevel === 'ultra') {
     return unsupportedSettings();
   }
@@ -62,29 +54,13 @@ export async function mapCloudTaskCreateSettings(input: {
   const settings = input.settings;
   let catalog: Awaited<ReturnType<typeof loadCloudModelCatalogForUser>> | null =
     null;
-  if (settings?.model !== undefined || settings?.auto === true) {
+  if (settings?.model !== undefined) {
     try {
       catalog = await loadCloudModelCatalogForUser(input.context.user.id, {
         owner: input.owner,
         workOwner: input.owner,
-        ...(settings.model === undefined
-          ? {}
-          : { modelDefinitionId: settings.model }),
+        modelDefinitionId: settings.model,
       });
-    } catch {
-      return { ok: false, error: unsupportedSettings() };
-    }
-  }
-
-  if (settings?.auto === true) {
-    if (catalog?.modelLibrary !== 'unlocked') {
-      return { ok: false, error: unsupportedSettings() };
-    }
-    try {
-      const user = await getCanopyApiUserById(input.context.user.id);
-      if (user === null || !(await isModelRoutingEnabledForBrowserUser(user))) {
-        return { ok: false, error: unsupportedSettings() };
-      }
     } catch {
       return { ok: false, error: unsupportedSettings() };
     }
@@ -114,7 +90,6 @@ export async function mapCloudTaskCreateSettings(input: {
     ...(settings?.model === undefined
       ? {}
       : { modelDefinitionId: settings.model }),
-    ...(settings?.auto === true ? { modelSelectionMode: 'auto' as const } : {}),
     ...(settings?.thinkingLevel === undefined ||
     settings.thinkingLevel === 'ultra'
       ? {}

@@ -180,7 +180,6 @@ export * from './events/events';
 
 export * from './vaultMigration/registry';
 export * from './mutationFence/registry';
-export * from './repo-shadow-pin';
 export * from './workspaceRecords/registry';
 
 export * from './workspace/shared-multi-repo';
@@ -223,7 +222,6 @@ export * from './catalog/collection-package-install';
 export * from './catalog/collection-receipt';
 export * from './catalog/collection-shared';
 export * from './catalog/skill-shared';
-export * from './catalog/skill-share-nudge';
 export * from './catalog/skill-suggestions';
 export * from './catalog/skill-store-writes';
 export * from './catalog/skill-host-requests';
@@ -296,6 +294,7 @@ export * from './memory/cloud-consent';
 export * from './slack/interest-profile';
 export * from './slack/interest-block-list';
 export * from './slack/interest-terms';
+export * from './slack/message-send';
 export * from './organizationTranscripts/operations';
 export * from './sharing/operations';
 export * from './liveShare/operations';

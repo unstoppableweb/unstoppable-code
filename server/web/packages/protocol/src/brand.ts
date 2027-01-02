@@ -431,15 +431,6 @@ export interface InjectedToolNamesForBrand {
     readonly setBaseBranch: string;
     readonly startForkedAgent: string;
     readonly startBranchedAgent: string;
-    readonly getCodeGraphContext: string;
-    readonly buildOrUpdateCodeGraph: string;
-    readonly queryCodeGraph: string;
-    readonly searchCodeGraph: string;
-    readonly explainCodeSymbol: string;
-    readonly getImpactRadius: string;
-    readonly detectChangedSymbols: string;
-    readonly compareChangeImpact: string;
-    readonly getReviewContext: string;
     readonly searchDeferredTools: string;
     readonly loadDeferredTools: string;
     readonly addLedgerEntry: string;
@@ -487,15 +478,6 @@ export interface InjectedToolNamesForBrand {
     readonly setBaseBranch: string;
     readonly startForkedAgent: string;
     readonly startBranchedAgent: string;
-    readonly getCodeGraphContext: string;
-    readonly buildOrUpdateCodeGraph: string;
-    readonly queryCodeGraph: string;
-    readonly searchCodeGraph: string;
-    readonly explainCodeSymbol: string;
-    readonly getImpactRadius: string;
-    readonly detectChangedSymbols: string;
-    readonly compareChangeImpact: string;
-    readonly getReviewContext: string;
     readonly searchDeferredTools: string;
     readonly loadDeferredTools: string;
     readonly addLedgerEntry: string;
@@ -554,15 +536,6 @@ export function buildInjectedToolNamesForBrand(
       setBaseBranch: `mcp__${namespace}__SetBaseBranch`,
       startForkedAgent: `mcp__${namespace}__StartForkedAgent`,
       startBranchedAgent: `mcp__${namespace}__StartBranchedAgent`,
-      getCodeGraphContext: `mcp__${namespace}__GetCodeGraphContext`,
-      buildOrUpdateCodeGraph: `mcp__${namespace}__BuildOrUpdateCodeGraph`,
-      queryCodeGraph: `mcp__${namespace}__QueryCodeGraph`,
-      searchCodeGraph: `mcp__${namespace}__SearchCodeGraph`,
-      explainCodeSymbol: `mcp__${namespace}__ExplainCodeSymbol`,
-      getImpactRadius: `mcp__${namespace}__GetImpactRadius`,
-      detectChangedSymbols: `mcp__${namespace}__DetectChangedSymbols`,
-      compareChangeImpact: `mcp__${namespace}__CompareChangeImpact`,
-      getReviewContext: `mcp__${namespace}__GetReviewContext`,
       searchDeferredTools: `mcp__${namespace}__SearchDeferredTools`,
       loadDeferredTools: `mcp__${namespace}__LoadDeferredTools`,
       addLedgerEntry: `mcp__${namespace}__AddFeedEntry`,
@@ -610,15 +583,6 @@ export function buildInjectedToolNamesForBrand(
       setBaseBranch: `${namespace}_set_base_branch`,
       startForkedAgent: `${namespace}_start_forked_agent`,
       startBranchedAgent: `${namespace}_start_branched_agent`,
-      getCodeGraphContext: `${namespace}_get_code_graph_context`,
-      buildOrUpdateCodeGraph: `${namespace}_build_or_update_code_graph`,
-      queryCodeGraph: `${namespace}_query_code_graph`,
-      searchCodeGraph: `${namespace}_search_code_graph`,
-      explainCodeSymbol: `${namespace}_explain_code_symbol`,
-      getImpactRadius: `${namespace}_get_impact_radius`,
-      detectChangedSymbols: `${namespace}_detect_changed_symbols`,
-      compareChangeImpact: `${namespace}_compare_change_impact`,
-      getReviewContext: `${namespace}_get_review_context`,
       searchDeferredTools: `${namespace}_search_deferred_tools`,
       loadDeferredTools: `${namespace}_load_deferred_tools`,
       addLedgerEntry: `${namespace}_add_feed_entry`,

@@ -19,7 +19,7 @@ export const AI_GATEWAY_LIST_CAPABILITY = 'ai-gateway-list-v1';
 export const SKILL_CREATE_EXPECTED_AUDIENCE_CAPABILITY =
   'skill-create-expected-audience-v1';
 
-export const SHARED_RUN_DELETE_BY_ID_CAPABILITY = 'shared-run-delete-by-id-v1';
+export const SHARED_RUN_DELETE_BY_ID_CAPABILITY = 'shared-run-delete-by-id-v2';
 
 export const CANOPY_SERVER_CAPABILITIES = [
   'account-v1',
@@ -52,7 +52,6 @@ export const CANOPY_SERVER_CAPABILITIES = [
   'org-shared-multi-repo-v1',
   'llm-proxy-v1',
   'oauth-links-v1',
-  'model-routing-v1',
   'mcp-proxy-v1',
   'mcp-connections-v1',
   'mcp-connections-v2',

@@ -1,4 +1,3 @@
-import { ORCHESTRATOR_LABEL } from '../ui-labels';
 import type { TelemetryToolCategory } from './index';
 
 export const TELEMETRY_TOOL_CATEGORY_LABELS = {
@@ -27,7 +26,7 @@ export const TELEMETRY_TOOL_CATEGORY_LABELS = {
   watcher: 'Watcher',
   canopy: 'Built-in',
   graph: 'Graph',
-  appAdvisor: ORCHESTRATOR_LABEL,
+  appAdvisor: 'Bots',
   pipelineEditor: 'Workflow editor',
   mcp: 'MCP',
   other: 'Other',

@@ -93,6 +93,7 @@ export interface ChatTranscriptProps {
   readonly liveRunKeys?: ReadonlySet<string>;
   readonly status: ChatThreadStatus;
   readonly error?: string | null;
+  readonly errorDetails?: string;
   readonly appIcon?: ReactNode;
   readonly emptyState?: ReactNode;
   readonly forkContext?: RemoteControlChatSummaryEntity['forkContext'];
@@ -235,6 +236,7 @@ export function ChatTranscript({
   liveRunKeys,
   status,
   error,
+  errorDetails,
   appIcon,
   emptyState,
   forkContext,
@@ -975,6 +977,7 @@ export function ChatTranscript({
                 errorSource="chat-transcript-error"
                 className=""
                 error={error}
+                details={errorDetails}
                 testId="chat-transcript-error"
               />
             </div>

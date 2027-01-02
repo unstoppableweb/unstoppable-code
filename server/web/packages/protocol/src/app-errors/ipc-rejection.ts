@@ -302,6 +302,26 @@ export function extractIpcErrorName(error: unknown): string | undefined {
   return name && name !== 'Error' ? name : undefined;
 }
 
+const LOGGED_CODE = /^[\w.:-]{1,80}$/;
+
+export function ipcErrorFacts(error: unknown): string {
+  const failure = safeErrorProperty(error, 'operationFailure');
+  const code = [
+    safeErrorProperty(failure, 'code'),
+    safeErrorProperty(safeErrorProperty(error, IPC_RESTORED_APP_ERROR), 'code'),
+    safeErrorProperty(error, 'code'),
+    safeErrorProperty(failure, 'kind'),
+  ].find(
+    (value): value is string =>
+      typeof value === 'string' && LOGGED_CODE.test(value),
+  );
+  const own = safeErrorProperty(error, 'name');
+  const name =
+    extractIpcErrorName(error) ??
+    (typeof own === 'string' && LOGGED_CODE.test(own) ? own : 'Error');
+  return `${name} ${code ?? 'no_code'}`;
+}
+
 export function projectDeletionRefusalMessage(
   error: unknown,
 ): string | undefined {

@@ -76,6 +76,7 @@ import {
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
 import { ChatComposer } from './ChatComposer';
+import { messageField } from './composer/message-field';
 import { QueuedEditComposerSlot } from './composer/QueuedEditComposerSlot';
 import {
   QueuedMessageComposer,
@@ -155,6 +156,7 @@ export interface ChatPanelProps {
   readonly emptyState?: ReactNode;
   readonly footerStatus?: ReactNode;
   readonly transcriptTail?: ReactNode;
+  readonly errorDetails?: ChatTranscriptProps['errorDetails'];
   readonly forkContext?: ChatTranscriptProps['forkContext'];
   readonly firstSendStartingEnabled?: boolean;
   readonly worktreeSetup?: ChatTranscriptProps['worktreeSetup'];
@@ -234,6 +236,7 @@ export function ChatPanel({
   emptyState,
   footerStatus,
   transcriptTail,
+  errorDetails,
   forkContext,
   firstSendStartingEnabled = true,
   worktreeSetup,
@@ -1032,11 +1035,7 @@ export function ChatPanel({
             requireLocalEdit={requireLocalEdit}
             editTokens={targetCapabilities.chatDeliveryEditTokens === true}
             onFocusedRowRemoved={() => {
-              composerContainer.current
-                ?.querySelector<HTMLElement>(
-                  '[contenteditable="true"], textarea',
-                )
-                ?.focus();
+              messageField(composerContainer.current)?.focus();
             }}
             onAction={(row, action, text) =>
               client
@@ -1185,6 +1184,7 @@ export function ChatPanel({
                     liveRunKeys={liveRunKeys}
                     status={status}
                     error={error}
+                    errorDetails={errorDetails}
                     appIcon={appIcon}
                     emptyState={emptyState}
                     forkContext={forkContext}

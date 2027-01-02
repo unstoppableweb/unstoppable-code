@@ -647,18 +647,13 @@ export function RemoteControlSharedActivityPanel({
   });
   const { cacheKey: fileTreeCacheKey, entries: fileTreeEntries } = fileTree;
   const hydratedState = useMemo(
-    () =>
-      fileTreeCacheKey === undefined ||
-      fileTreeEntries === undefined ||
-      projectedState.fileTree[fileTreeCacheKey] === fileTreeEntries
-        ? projectedState
-        : {
-            ...projectedState,
-            fileTree: {
-              ...projectedState.fileTree,
-              [fileTreeCacheKey]: [...fileTreeEntries],
-            },
-          },
+    () => ({
+      ...projectedState,
+      fileTree:
+        fileTreeCacheKey === undefined || fileTreeEntries === undefined
+          ? {}
+          : { [fileTreeCacheKey]: [...fileTreeEntries] },
+    }),
     [fileTreeCacheKey, fileTreeEntries, projectedState],
   );
   useEffect(() => hydrate(hydratedState), [hydrate, hydratedState]);
@@ -992,7 +987,14 @@ export function RemoteControlSharedActivityPanel({
       fileTreeDir={fileTree.relativeDir}
       filesEmptyState={filesStatus.emptyState}
       filesStatusBar={filesStatus.statusBar}
+      filesNotice={filesStatus.notice}
       filesDownloadNotice={fileTree.downloadNotice ?? undefined}
+      {...(cloudScope || commandsDisabled
+        ? {}
+        : {
+            onFilesReload: fileTree.onReload,
+            filesReloading: fileTree.reloading,
+          })}
       extraSections={extraSections}
       {...(sectionOverrides === undefined ? {} : { sectionOverrides })}
       {...(backgroundTasksSection === undefined

@@ -15,10 +15,8 @@ import {
   type CanopyAccountResponse,
 } from '@/lib/canopy-account';
 import { MEMORY_SEARCH_CAPABILITY } from '@canopy/protocol';
-import {
-  MEMORY_SYNC_CAPABILITY,
-  PROJECT_IDENTITY_CAPABILITY,
-} from '@canopy/protocol/memory-sync';
+import { MEMORY_SYNC_CAPABILITY } from '@canopy/protocol/memory-sync';
+import { PROJECT_IDENTITY_CAPABILITY } from '@canopy/protocol/project-identity';
 import {
   normalizeModelGatewayBaseUrl,
   type CanopyOrgBillingState,
@@ -30,13 +28,10 @@ import {
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
 import {
-  applyModelRoutingCapability,
-  isModelRoutingEnabledForApiUser,
-} from '@/lib/feature-flags/model-routing';
-import {
   applyMemorySyncCapabilities,
   isMemorySyncEnabledForApiUser,
 } from '@/lib/feature-flags/memory-sync';
+import { applyProjectIdentityCapability } from '@/lib/feature-flags/project-identity';
 import {
   toOrganizationApiItem,
   toOrganizationTeamApiItem,
@@ -163,14 +158,10 @@ export async function buildCanopyAccountResponseForApiUser(
       ? personalGatewayKind(personalOrganization.config)
       : null;
 
-  const [modelRoutingEnabled, memorySyncEnabled] = await Promise.all([
-    isModelRoutingEnabledForApiUser(user),
-    isMemorySyncEnabledForApiUser(user),
-  ]);
-
-  const capabilities = applyMemorySyncCapabilities(
-    applyModelRoutingCapability([...CANOPY_CAPABILITIES], modelRoutingEnabled),
-    memorySyncEnabled,
+  const rolloutEnabled = await isMemorySyncEnabledForApiUser(user);
+  const capabilities = applyProjectIdentityCapability(
+    applyMemorySyncCapabilities(CANOPY_CAPABILITIES, rolloutEnabled),
+    rolloutEnabled,
   );
   const isGuest = options.isGuest ?? isGuestPrincipal(user);
   const effectiveCapabilities = isGuest

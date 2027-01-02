@@ -25,18 +25,18 @@ import {
 } from 'react';
 import dynamic from 'next/dynamic';
 import { RemoteControlSavedDeliverableViewer } from './remote-control-saved-deliverable-viewer';
+import { cloudFileRootOf } from './remote-control-file-tree-helpers';
 import { SAVED_COPY_EXPLANATION } from './remote-control-files-status';
 import { useReadWhenShown } from './use-read-when-shown';
 import {
   SavedImagePreview,
   isSavedPreviewImageType,
 } from './saved-image-preview';
-import { useCanopyClient } from '@canopy/app-state';
+import { useCanopyClient, useFileViewerStore } from '@canopy/app-state';
 import { useBrandOptional } from '@/components/brand-provider';
 import { WebCoreCloudChatsContext } from '@/components/chat/web-core-cloud-chat-thread';
 import type { RemoteControlCodeViewerSelection } from '@canopy/protocol/remote-control/shell';
 import {
-  classifyCloudFileRootId,
   parseCloudChatAttachmentRelativePath,
   parseCloudWorkspaceFileRelativePath,
 } from '@canopy/protocol/cloud-session';
@@ -57,6 +57,7 @@ import {
   Surface,
   Button,
   ErrorBanner,
+  ErrorState,
   type ActionMenuItem,
 } from '@canopy/ui-shared/components';
 import { DownloadIcon } from '@canopy/ui-shared/icons/AppIcons';
@@ -363,6 +364,14 @@ export function RemoteControlCodeViewerPanel({
   const client = useCanopyClient();
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
   const appName = useBrandOptional()?.displayName;
+  const accessEnded = useFileViewerStore(({ endedProjects }) => {
+    if (selection.kind !== 'file')
+      return endedProjects[selection.request.workspaceId];
+    const { projectId, fileRootLocalId, repoId } = selection.request;
+    return isFilesOnlyRootId(fileRootLocalId ?? repoId)
+      ? undefined
+      : endedProjects[projectId];
+  });
   useReadWhenShown(selection.kind === 'file' ? selection.request : null);
   const resolveImageSrc = useCallback(
     async (
@@ -376,7 +385,10 @@ export function RemoteControlCodeViewerPanel({
   );
   const sandboxRoot =
     selection.kind === 'file'
-      ? classifyCloudFileRootId(selection.request.fileRootLocalId ?? '')
+      ? cloudFileRootOf(
+          selection.request.projectId,
+          selection.request.fileRootLocalId,
+        )
       : null;
   const deliverableLocator =
     sandboxRoot?.kind === 'sandbox' && selection.kind === 'file'
@@ -730,7 +742,13 @@ export function RemoteControlCodeViewerPanel({
       </>
     ) : undefined;
   const body =
-    selection.kind === 'file' && deliverableLocator !== null ? (
+    accessEnded !== undefined ? (
+      <ErrorState
+        space="panel"
+        testId="file-access-ended"
+        message={accessEnded}
+      />
+    ) : selection.kind === 'file' && deliverableLocator !== null ? (
       <RemoteControlSavedDeliverableViewer
         request={selection.request}
         reveal={selection.reveal}

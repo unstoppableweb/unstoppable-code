@@ -1,10 +1,6 @@
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
-import { SIDEBAR_ITEM_GROUP_COLORS } from '@canopy/protocol/sidebar';
-import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import type { BotColor, BotGlyph } from '@canopy/protocol/bot-glyph';
 
-export const BOT_STROKES = [1, 1.25, 1.5] as const;
-export type BotStroke = (typeof BOT_STROKES)[number];
-export const DEFAULT_BOT_STROKE: BotStroke = 1.5;
+export const BOT_GLYPH_STROKE = 1.5;
 
 export interface BotShape {
   readonly label: string;
@@ -15,7 +11,7 @@ export interface BotShape {
   readonly loop?: boolean;
 }
 
-export const BOT_SHAPES: readonly BotShape[] = [
+const BOT_SHAPES: readonly BotShape[] = [
   {
     label: 'Burst',
     path: 'M0-15V-5 M15 0H5 M0 15V5 M-15 0H-5',
@@ -389,46 +385,21 @@ export const BOT_SHAPES: readonly BotShape[] = [
   },
 ];
 
-export function shapeName(shape: BotShape, stroke: BotStroke): string {
+function shapeName(shape: BotShape, stroke: number): string {
   return `shape-${shape.label.toLowerCase()}-${stroke * 100}`;
 }
 
-export interface ShapeChoice {
-  readonly shape: BotShape;
-  readonly stroke: BotStroke;
+export function shapeGlyph(shape: BotShape, color: BotColor): BotGlyph {
+  return { kind: 'icon', name: shapeName(shape, BOT_GLYPH_STROKE), color };
 }
 
-const choices = new Map<string, ShapeChoice>();
+const shapesByName = new Map<string, BotShape>();
 for (const shape of BOT_SHAPES) {
-  for (const stroke of BOT_STROKES) {
-    choices.set(shapeName(shape, stroke), { shape, stroke });
+  for (const storedStroke of [1, 1.25, BOT_GLYPH_STROKE]) {
+    shapesByName.set(shapeName(shape, storedStroke), shape);
   }
 }
 
-export function readBotShape(value: BotGlyph): ShapeChoice | undefined {
-  return value.kind === 'icon' ? choices.get(value.name) : undefined;
-}
-
-const colors = SIDEBAR_ITEM_GROUP_COLORS.filter((key) => key !== 'neutral');
-
-export function sidebarBotGlyph(botId: string, glyph: BotGlyph): BotGlyph {
-  if (glyph.kind !== 'default') return glyph;
-  let hash = 0;
-  for (const char of botId)
-    hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
-  const shape =
-    BOT_SHAPES[botId === APP_ADVISOR_BOT_ID ? 0 : hash % BOT_SHAPES.length];
-  const key =
-    colors[
-      botId === APP_ADVISOR_BOT_ID
-        ? 0
-        : ((hash ^ (hash >>> 8)) >>> 0) % colors.length
-    ] ?? 'categorical-1';
-  return shape
-    ? {
-        kind: 'icon',
-        name: shapeName(shape, DEFAULT_BOT_STROKE),
-        color: { kind: 'theme', key },
-      }
-    : glyph;
+export function readBotShape(value: BotGlyph): BotShape | undefined {
+  return value.kind === 'icon' ? shapesByName.get(value.name) : undefined;
 }

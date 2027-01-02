@@ -25,7 +25,7 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../errors';
 import { WORKER_AGENT_GRANTS } from './agent-helpers';
-import { WorkerCodeGraphJsonValueSchema } from './code-graph-reads';
+import { WorkerJsonValueSchema } from './json-value';
 
 export const WORKER_AGENT_RUN_ERROR_CODES = [
   'worker.agent.runLaunchUnavailable',
@@ -227,7 +227,6 @@ export const WorkerAgentTurnLaunchSchema = z.strictObject({
   capabilities: z.strictObject({
     applyGlobalPluginDefaults: z.boolean().nullable(),
     deferredToolsAllowed: z.boolean().nullable(),
-    codeGraphToolsAdvertised: z.boolean().nullable(),
     rtkEnabled: z.boolean().nullable(),
   }),
   delegation: z
@@ -352,10 +351,9 @@ function fitsTranscriptPayload(value: unknown): boolean {
     return false;
   }
 }
-const transcriptPayload = WorkerCodeGraphJsonValueSchema.refine(
-  fitsTranscriptPayload,
-  { message: 'The transcript payload is too large.' },
-);
+const transcriptPayload = WorkerJsonValueSchema.refine(fitsTranscriptPayload, {
+  message: 'The transcript payload is too large.',
+});
 
 function fitsQuestion(value: unknown): boolean {
   try {
@@ -370,7 +368,7 @@ function fitsQuestion(value: unknown): boolean {
 export const WorkerAgentTurnQuestionSchema = z
   .strictObject({
     questions: z
-      .array(WorkerCodeGraphJsonValueSchema)
+      .array(WorkerJsonValueSchema)
       .min(1)
       .max(WORKER_AGENT_TURN_QUESTION_LIMITS.questions),
     toolUseId: id.optional(),
@@ -624,7 +622,7 @@ export const WORKER_AGENT_TURN_RUN_INSTRUCTION_DEFINITIONS =
     'worker.agent.turn.run': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
-      version: 2,
+      version: 3,
       placement: 'target-selectable',
       idempotency: 'keyed',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

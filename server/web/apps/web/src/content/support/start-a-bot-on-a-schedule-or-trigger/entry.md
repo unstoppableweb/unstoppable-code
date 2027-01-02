@@ -2,7 +2,7 @@
 title: 'Start a Bot on a schedule or trigger'
 description: 'Run a Bot on a schedule, or start it when a pull request changes, an email arrives, a webhook is called, or someone messages it on Telegram.'
 date: 2026-12-30
-updated: 2026-12-30
+updated: 2027-01-01
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -15,7 +15,7 @@ heroImage: /support/agents-and-models/start-a-bot-on-a-schedule-or-trigger/hero.
 draft: false
 ---
 
-A Bot starts when you message it. You can also start it on a schedule, or when something happens in GitHub, Gmail, a webhook, or Telegram. This article covers version 1.36.1 of the desktop app.
+A Bot starts when you message it. You can also start it on a schedule, or when something happens in GitHub, Gmail, a webhook, or Telegram. This article covers version 1.36.x of the desktop app.
 
 ## Before you start
 

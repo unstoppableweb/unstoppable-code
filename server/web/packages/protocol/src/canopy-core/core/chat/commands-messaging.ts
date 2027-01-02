@@ -339,6 +339,7 @@ const SAVE_ONLY_SEND_FIELDS: ReadonlySet<string> = new Set([
   'text',
   'hostAttachments',
   'saveOnly',
+  'writtenByPerson',
 ]);
 
 export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
@@ -388,6 +389,7 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
   pairedFullWindow: z.literal(true).optional(),
   agentSend: CoreChatMessageSendAgentSendFieldSchema.optional(),
   mayQueueAgentSend: z.literal(true).optional(),
+  writtenByPerson: z.literal(true).optional(),
   initiationSource: z.literal('hook').optional(),
   hostSend: CoreChatMessageSendHostSendSchema.optional(),
   botModeOrigins: CoreChatMessageSendBotModeOriginsSchema.optional(),
@@ -597,14 +599,6 @@ export const CoreChatMessageSendResultSchema =
   CoreChatCommandReceiptSchema.extend({
     sessionId: IdentifierSchema.optional(),
     modelDefinitionId: IdentifierSchema.nullable().optional(),
-    modelSelectionMode: z.enum(['auto', 'manual']).optional(),
-    autoRouting: z
-      .strictObject({
-        autoRoutedModel: IdentifierSchema,
-        autoRoutedModelLabel: z.string().optional(),
-      })
-      .optional(),
-    modelRoutingNotice: z.string().optional(),
     capabilities: CoreChatCapabilityStateSchema.optional(),
     turnDispatch: z.literal('failed').optional(),
     launchReceipt: CoreChatTurnLaunchReceiptSchema.optional(),

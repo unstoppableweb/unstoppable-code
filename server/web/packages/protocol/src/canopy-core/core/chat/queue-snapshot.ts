@@ -32,6 +32,7 @@ export const CoreChatQueueSnapshotGetParamsSchema = z.strictObject({
   launchingTurns: z.literal(true).optional(),
   backgroundWork: z.literal(true).optional(),
   keptWork: z.literal(true).optional(),
+  answering: z.literal(true).optional(),
 });
 export type CoreChatQueueSnapshotGetParams = z.output<
   typeof CoreChatQueueSnapshotGetParamsSchema
@@ -102,6 +103,14 @@ const CoreChatQueueRunningTurnSchema = z.strictObject({
   automation: z.literal(true).optional(),
 });
 
+const CoreChatQueueKeptWorkSchema = z.strictObject({
+  chatId: id,
+  answering: z.literal(true).optional(),
+});
+export type CoreChatQueueKeptWork = z.output<
+  typeof CoreChatQueueKeptWorkSchema
+>;
+
 const CoreChatQueueBackgroundWorkSchema = z.strictObject({
   chatId: id,
   liveTaskCount: z.number().int().nonnegative(),
@@ -114,7 +123,7 @@ export const CoreChatQueueSnapshotGetResultSchema = z.strictObject({
   launchingTurns: z.array(z.strictObject({ chatId: id.optional() })).optional(),
   unreadChatIds: z.array(id).min(1).optional(),
   backgroundWork: z.array(CoreChatQueueBackgroundWorkSchema).optional(),
-  keptWork: z.array(z.strictObject({ chatId: id })).optional(),
+  keptWork: z.array(CoreChatQueueKeptWorkSchema).optional(),
 });
 export type CoreChatQueueSnapshotGetResult = z.output<
   typeof CoreChatQueueSnapshotGetResultSchema

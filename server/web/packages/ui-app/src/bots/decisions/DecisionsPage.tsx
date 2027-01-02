@@ -3,16 +3,16 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type JSX,
+  type KeyboardEvent,
+  type MouseEvent,
 } from 'react';
 import type { BotsClient } from '@canopy/app-core';
-import type {
-  BotDecisionComment,
-  BotDecisionView,
-} from '@canopy/protocol/canopy-core';
+import type { BotDecisionView } from '@canopy/protocol/canopy-core';
 import { EmptyState, ErrorState, Surface } from '@canopy/ui-shared/components';
 import { useBotIdentity, useBotIdentityDirectory } from '@canopy/ui-shared';
 import { RaisedHandIcon } from '@canopy/ui-shared/icons/AppIcons';
@@ -27,32 +27,37 @@ import {
   filterDecisionsByBot,
   groupOpenDecisions,
   holdAnswer,
+  latestAnswer,
   nextDecisionId,
-  recommendedPicks,
   snoozeAnswer,
   snoozeUntil,
-  type DecisionPicks,
   type DecisionTab,
   type SnoozeChoice,
 } from './decisions-model';
 import {
+  draftFor,
+  useDecisionDrafts,
+  type DecisionDraft,
+} from './decision-drafts';
+import {
   decisionsStoreFor,
   projectDecisions,
+  unsettledAttempt,
   useDecisionClock,
   useDecisionsSnapshot,
 } from './decisions-store';
 import { settleDecisionFocus, useDecisionFocusRequest } from './decision-focus';
 import { DecisionList, type DecisionListSection } from './DecisionList';
 import { DecisionDetail, type DecisionLinkActions } from './DecisionDetail';
+import { DecisionStatusStrip, dropRepeatedClick } from './DecisionStatusStrip';
 import {
   DECISION_COMMENTS_MAX,
   DecisionArtifactPreview,
 } from './DecisionArtifactPreview';
 
-interface DecisionDraft {
-  readonly picks: DecisionPicks;
-  readonly note: string;
-  readonly comments: readonly BotDecisionComment[];
+interface DecisionSelection {
+  readonly decisionId: string | null;
+  readonly touched: boolean;
 }
 
 export interface DecisionsPageProps extends DecisionLinkActions {
@@ -60,37 +65,13 @@ export interface DecisionsPageProps extends DecisionLinkActions {
   readonly initialDecisionId?: string | null;
 }
 
-const EMPTY_DRAFT: DecisionDraft = { picks: {}, note: '', comments: [] };
-
-function touchedPicks(
-  decision: BotDecisionView,
-  touched: DecisionPicks,
-): DecisionPicks {
-  const picks: Record<string, string> = {};
-  for (const question of decision.content.questions) {
-    const optionId = touched[question.id];
-    if (
-      optionId !== undefined &&
-      question.options.some((option) => option.id === optionId)
-    )
-      picks[question.id] = optionId;
-  }
-  return picks;
-}
-
-function draftFor(
-  drafts: ReadonlyMap<string, DecisionDraft>,
-  decision: BotDecisionView,
-): DecisionDraft {
-  const stored = drafts.get(decision.decisionId) ?? EMPTY_DRAFT;
-  return {
-    ...stored,
-    picks: {
-      ...recommendedPicks(decision.content),
-      ...touchedPicks(decision, stored.picks),
-    },
-  };
-}
+const PASSING_KEYS: ReadonlySet<string> = new Set([
+  'Alt',
+  'CapsLock',
+  'Escape',
+  'Shift',
+  'Tab',
+]);
 
 function ConnectedDetail({
   decision,
@@ -115,6 +96,7 @@ export function DecisionsPage({
   onOpenChat,
   onOpenWorktree,
   onOpenUrl,
+  onOpenWork,
 }: DecisionsPageProps): JSX.Element {
   const store = decisionsStoreFor(bots);
   const snapshot = useDecisionsSnapshot(store);
@@ -123,13 +105,14 @@ export function DecisionsPage({
   const directory = useBotIdentityDirectory();
   const [tab, setTab] = useState<DecisionTab>('open');
   const [botFilter, setBotFilter] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(
-    initialDecisionId,
-  );
+  const [selection, setSelection] = useState<DecisionSelection>({
+    decisionId: initialDecisionId,
+    touched: false,
+  });
+  const selectedId = selection.decisionId;
+  const detailPane = useRef<HTMLDivElement>(null);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
-  const [drafts, setDrafts] = useState<ReadonlyMap<string, DecisionDraft>>(
-    () => new Map(),
-  );
+  const drafts = useDecisionDrafts(store?.drafts);
 
   const filtered = filterDecisionsByBot(decisions, botFilter);
   const groups = groupOpenDecisions(filtered, now);
@@ -167,35 +150,40 @@ export function DecisionsPage({
     [directory],
   );
 
-  const updateDraft = useCallback(
-    (
-      decision: BotDecisionView,
-      change: (draft: DecisionDraft) => DecisionDraft,
-    ): void => {
-      setDrafts((current) => {
-        const next = new Map(current);
-        next.set(
-          decision.decisionId,
-          change(current.get(decision.decisionId) ?? EMPTY_DRAFT),
-        );
-        return next;
-      });
-    },
-    [],
-  );
-  const clearDraft = useCallback((decisionId: string): void => {
-    setDrafts((current) => {
-      if (!current.has(decisionId)) return current;
-      const next = new Map(current);
-      next.delete(decisionId);
-      return next;
-    });
-  }, []);
+  const updateDraft = (
+    decision: BotDecisionView,
+    change: (draft: DecisionDraft) => DecisionDraft,
+  ): void => store?.drafts.update(decision.decisionId, change);
 
-  const select = useCallback((decisionId: string | null): void => {
-    setSelectedId(decisionId);
+  const show = useCallback((next: DecisionSelection): void => {
+    setSelection(next);
     setPreviewPath(null);
   }, []);
+  const select = useCallback(
+    (decisionId: string | null): void => show({ decisionId, touched: true }),
+    [show],
+  );
+  const openDecision = useCallback(
+    (decision: BotDecisionView, touched: boolean): void => {
+      setBotFilter((filter) =>
+        filter === null || filter === decision.botId ? filter : null,
+      );
+      setTab(decisionIsAnswerable(decision) ? 'open' : 'answered');
+      show({ decisionId: decision.decisionId, touched });
+    },
+    [show],
+  );
+  const openById = (decisionId: string, touched: boolean): void => {
+    const decision = decisions.find(
+      (candidate) => candidate.decisionId === decisionId,
+    );
+    if (decision === undefined) show({ decisionId, touched });
+    else openDecision(decision, touched);
+  };
+  const touch = (): void =>
+    setSelection((current) =>
+      current.touched ? current : { ...current, touched: true },
+    );
 
   const focus = useDecisionFocusRequest();
   const focusedDecision =
@@ -218,21 +206,21 @@ export function DecisionsPage({
       select(null);
       return;
     }
-    setBotFilter((filter) =>
-      filter === null || filter === focusedDecision.botId ? filter : null,
-    );
-    setTab(decisionIsAnswerable(focusedDecision) ? 'open' : 'answered');
-    select(focusedDecision.decisionId);
-  }, [focus, focusedDecision, select, snapshot.status]);
+    openDecision(focusedDecision, false);
+  }, [focus, focusedDecision, openDecision, select, snapshot.status]);
 
-  const seenOutcomes = useRef(snapshot.outcomes);
-  useEffect(() => {
-    const previous = seenOutcomes.current;
-    seenOutcomes.current = snapshot.outcomes;
-    for (const [decisionId, outcome] of snapshot.outcomes)
-      if (outcome.kind === 'sent' && previous.get(decisionId) !== outcome)
-        clearDraft(decisionId);
-  }, [snapshot.outcomes, clearDraft]);
+  const firstWaitingId = groups.waiting[0]?.decisionId ?? null;
+  const picksFirst =
+    snapshot.status === 'ready' &&
+    focus === null &&
+    tab === 'open' &&
+    selectedId === null;
+  useLayoutEffect(() => {
+    if (!picksFirst || firstWaitingId === null) return;
+    const pane = detailPane.current;
+    if (pane === null || getComputedStyle(pane).display === 'none') return;
+    show({ decisionId: firstWaitingId, touched: false });
+  }, [firstWaitingId, picksFirst, show]);
 
   if (snapshot.status === 'loading')
     return (
@@ -265,6 +253,17 @@ export function DecisionsPage({
     );
 
   const draft = selected === null ? null : draftFor(drafts, selected);
+  const moveOnFrom = (decisionId: string): void => {
+    const next =
+      nextDecisionId(groups.waiting, decisionId) ??
+      nextDecisionId(allGroups.waiting, decisionId);
+    if (next !== null) {
+      openById(next, false);
+      return;
+    }
+    setBotFilter(null);
+    select(null);
+  };
   const answer = (
     build: (input: DecisionDraft) => ReturnType<typeof holdAnswer> | null,
   ): void => {
@@ -278,7 +277,7 @@ export function DecisionsPage({
     const built = build(draft);
     if (built === null) return;
     store.answer(rawSelected, built);
-    setPreviewPath(null);
+    moveOnFrom(selected.decisionId);
   };
   const previewArtifact =
     selected === null || previewPath === null
@@ -301,6 +300,9 @@ export function DecisionsPage({
       : tab === 'open'
         ? DECISIONS_COPY.emptyOpenBody
         : DECISIONS_COPY.emptyAnsweredBody;
+  const listEmpty = sections.every((section) => section.decisions.length === 0);
+  const fillsPage = listEmpty && selectedId === null;
+  const caughtUp = tab === 'open' && allGroups.waiting.length === 0;
   const nextId =
     selected === null
       ? null
@@ -308,149 +310,219 @@ export function DecisionsPage({
 
   return (
     <div
-      className="@container flex h-full min-h-0 w-full"
+      className="flex h-full min-h-0 w-full flex-col"
       data-testid="decisions-page"
     >
-      <Surface
-        variant="pane"
-        boundary="right"
-        className={`${
-          selected === null ? 'flex' : 'hidden'
-        } ${previewing ? '' : '@3xl:flex'} min-h-0 w-full flex-col @3xl:w-80 @3xl:shrink-0 @5xl:w-96`}
-      >
-        <DecisionList
-          tab={tab}
-          onTabChange={(next): void => {
-            setTab(next);
-            select(null);
-          }}
-          openCount={allGroups.waiting.length}
-          sections={sections}
-          selectedId={selectedId}
-          onSelect={select}
-          botIds={botIds}
-          botFilter={botFilter}
-          onBotFilterChange={setBotFilter}
-          botName={botName}
-          now={now}
-          emptyTitle={emptyTitle}
-          emptyBody={emptyBody}
-        />
-      </Surface>
-      <div
-        className={`${
-          selected === null ? 'hidden @3xl:flex' : 'flex'
-        } min-h-0 min-w-0 flex-1`}
-      >
-        {selected === null || draft === null ? (
-          <div className="flex flex-1 items-center justify-center">
-            <EmptyState
-              title={
-                selectedId === null
-                  ? DECISIONS_COPY.selectTitle
-                  : DECISIONS_COPY.gone
-              }
-              subtitle={
-                selectedId === null ? DECISIONS_COPY.selectBody : undefined
-              }
-              testId="decisions-select"
-            />
-          </div>
-        ) : (
-          <>
-            <div
-              className={`${
-                previewing
-                  ? 'hidden @5xl:flex @5xl:w-96 @5xl:shrink-0'
-                  : 'flex flex-1'
-              } min-h-0 min-w-0 flex-col`}
-            >
-              <ConnectedDetail
-                key={selected.decisionId}
-                decision={selected}
-                now={now}
-                pending={snapshot.pending.get(selected.decisionId)}
-                outcome={snapshot.outcomes.get(selected.decisionId)}
-                picks={draft.picks}
-                onPick={(questionId, optionId): void =>
-                  updateDraft(selected, (current) => ({
-                    ...current,
-                    picks: { ...current.picks, [questionId]: optionId },
-                  }))
-                }
-                changed={changedPicks(selected.content, draft.picks).length > 0}
-                note={draft.note}
-                onNoteChange={(note): void =>
-                  updateDraft(selected, (current) => ({ ...current, note }))
-                }
-                comments={draft.comments}
-                onRemoveComment={(index): void =>
-                  updateDraft(selected, (current) => ({
-                    ...current,
-                    comments: current.comments.filter(
-                      (_, position) => position !== index,
-                    ),
-                  }))
-                }
-                onApprove={(): void =>
-                  answer((input) => approveRecommendedAnswer(input))
-                }
-                onApproveChanges={(): void =>
-                  answer((input) =>
-                    approveChangesAnswer(selected.content, input.picks, input),
-                  )
-                }
-                onHold={(): void => answer((input) => holdAnswer(input))}
-                onSnooze={(choice: SnoozeChoice): void =>
-                  answer((input) =>
-                    snoozeAnswer(snoozeUntil(choice, Date.now()), input),
-                  )
-                }
-                onUndo={(): void => store?.undo(selected.decisionId)}
-                onSendNow={(): void => store?.sendNow(selected.decisionId)}
-                onRetry={(): void => store?.retry(selected.decisionId)}
-                onDismissOutcome={(): void =>
-                  store?.clearOutcome(selected.decisionId)
-                }
-                previewPath={previewPath}
-                onPreview={(artifact): void => setPreviewPath(artifact.path)}
-                onBack={(): void => select(null)}
-                onNext={nextId === null ? null : (): void => select(nextId)}
-                onOpenReplacement={(decisionId): void => select(decisionId)}
-                {...(onOpenChat === undefined ? {} : { onOpenChat })}
-                {...(onOpenWorktree === undefined ? {} : { onOpenWorktree })}
-                {...(onOpenUrl === undefined ? {} : { onOpenUrl })}
-              />
-            </div>
-            {previewArtifact !== null && previewArtifact.kind === 'file' ? (
-              <Surface
-                variant="pane"
-                boundary="left"
-                className="flex min-h-0 min-w-0 flex-1 flex-col"
-              >
-                <DecisionArtifactPreview
-                  key={previewArtifact.path}
-                  bots={bots}
-                  decision={selected}
-                  path={previewArtifact.path}
-                  label={previewArtifact.label}
-                  commentsFull={draft.comments.length >= DECISION_COMMENTS_MAX}
-                  onComment={(comment): void =>
-                    updateDraft(selected, (current) => ({
-                      ...current,
-                      comments: [...current.comments, comment].slice(
-                        0,
-                        DECISION_COMMENTS_MAX,
-                      ),
-                    }))
+      <div className="@container flex min-h-0 w-full flex-1">
+        <Surface
+          variant="pane"
+          boundary={fillsPage ? 'none' : 'right'}
+          className={`${
+            selected === null ? 'flex' : 'hidden'
+          } ${previewing ? '' : '@3xl:flex'} min-h-0 w-full flex-col ${
+            fillsPage ? '' : '@3xl:w-80 @3xl:shrink-0 @5xl:w-96'
+          }`}
+        >
+          <DecisionList
+            tab={tab}
+            onTabChange={(next): void => {
+              setTab(next);
+              select(null);
+            }}
+            openCount={allGroups.waiting.length}
+            sections={sections}
+            selectedId={selectedId}
+            onSelect={select}
+            botIds={botIds}
+            botFilter={botFilter}
+            onBotFilterChange={(botId): void => {
+              setBotFilter(botId);
+              if (botId !== null && selected?.botId !== botId) select(null);
+            }}
+            botName={botName}
+            answerKind={(decision) =>
+              (unsettledAttempt(snapshot, decision) ?? latestAnswer(decision))
+                ?.answer.kind ?? null
+            }
+            now={now}
+            emptyTitle={emptyTitle}
+            emptyBody={emptyBody}
+            fillsPage={fillsPage}
+          />
+        </Surface>
+        {fillsPage ? null : (
+          <div
+            ref={detailPane}
+            onClickCapture={(event: MouseEvent): void => {
+              if (event.detail <= 1) touch();
+              else if (!selection.touched) dropRepeatedClick(event);
+            }}
+            onKeyDownCapture={(event: KeyboardEvent): void => {
+              if (
+                !event.metaKey &&
+                !event.ctrlKey &&
+                !PASSING_KEYS.has(event.key)
+              )
+                touch();
+            }}
+            className={`${
+              selected === null ? 'hidden @3xl:flex' : 'flex'
+            } min-h-0 min-w-0 flex-1`}
+          >
+            {selected === null || draft === null ? (
+              <div className="flex flex-1 items-center justify-center">
+                <EmptyState
+                  title={
+                    selectedId !== null
+                      ? DECISIONS_COPY.gone
+                      : caughtUp
+                        ? DECISIONS_COPY.emptyOpenTitle
+                        : DECISIONS_COPY.selectTitle
                   }
-                  onClose={(): void => setPreviewPath(null)}
+                  subtitle={
+                    selectedId !== null
+                      ? undefined
+                      : caughtUp
+                        ? DECISIONS_COPY.restInList
+                        : DECISIONS_COPY.selectBody
+                  }
+                  testId="decisions-select"
                 />
-              </Surface>
-            ) : null}
-          </>
+              </div>
+            ) : (
+              <>
+                <div
+                  className={`${
+                    previewing
+                      ? 'hidden @5xl:flex @5xl:w-96 @5xl:shrink-0'
+                      : 'flex flex-1'
+                  } min-h-0 min-w-0 flex-col`}
+                >
+                  <ConnectedDetail
+                    key={selected.decisionId}
+                    decision={selected}
+                    now={now}
+                    pending={snapshot.pending.get(selected.decisionId)}
+                    outcome={snapshot.outcomes.get(selected.decisionId)}
+                    picks={draft.picks}
+                    onPick={(questionId, optionId): void =>
+                      updateDraft(selected, (current) => ({
+                        ...current,
+                        picks: { ...current.picks, [questionId]: optionId },
+                      }))
+                    }
+                    changed={
+                      changedPicks(selected.content, draft.picks).length > 0
+                    }
+                    note={draft.note}
+                    onNoteChange={(note): void =>
+                      updateDraft(selected, (current) => ({ ...current, note }))
+                    }
+                    comments={draft.comments}
+                    onRemoveComment={(index): void =>
+                      updateDraft(selected, (current) => ({
+                        ...current,
+                        comments: current.comments.filter(
+                          (_, position) => position !== index,
+                        ),
+                      }))
+                    }
+                    onApprove={(): void =>
+                      answer((input) => approveRecommendedAnswer(input))
+                    }
+                    onApproveChanges={(): void =>
+                      answer((input) =>
+                        approveChangesAnswer(
+                          selected.content,
+                          input.picks,
+                          input,
+                        ),
+                      )
+                    }
+                    shortcutReady={selection.touched}
+                    onHold={(): void => answer((input) => holdAnswer(input))}
+                    onSnooze={(choice: SnoozeChoice): void =>
+                      answer((input) =>
+                        snoozeAnswer(snoozeUntil(choice, Date.now()), input),
+                      )
+                    }
+                    onUndo={(): void => store?.undo(selected.decisionId)}
+                    onSendNow={(): void => store?.sendNow(selected.decisionId)}
+                    previewPath={previewPath}
+                    onPreview={(artifact): void =>
+                      setPreviewPath(artifact.path)
+                    }
+                    onBack={(): void => select(null)}
+                    inList={sections.some((section) =>
+                      section.decisions.includes(selected),
+                    )}
+                    onNext={
+                      nextId === null
+                        ? null
+                        : (): void => openById(nextId, true)
+                    }
+                    onOpenReplacement={(decisionId): void =>
+                      openById(decisionId, true)
+                    }
+                    {...(onOpenChat === undefined ? {} : { onOpenChat })}
+                    {...(onOpenWorktree === undefined
+                      ? {}
+                      : { onOpenWorktree })}
+                    {...(onOpenUrl === undefined ? {} : { onOpenUrl })}
+                    {...(onOpenWork === undefined ? {} : { onOpenWork })}
+                  />
+                </div>
+                {previewArtifact !== null && previewArtifact.kind === 'file' ? (
+                  <Surface
+                    variant="pane"
+                    boundary="left"
+                    className="flex min-h-0 min-w-0 flex-1 flex-col"
+                  >
+                    <DecisionArtifactPreview
+                      key={previewArtifact.path}
+                      bots={bots}
+                      decision={selected}
+                      path={previewArtifact.path}
+                      label={previewArtifact.label}
+                      commentsFull={
+                        draft.comments.length >= DECISION_COMMENTS_MAX
+                      }
+                      onComment={(comment): void =>
+                        updateDraft(selected, (current) => ({
+                          ...current,
+                          comments: [...current.comments, comment].slice(
+                            0,
+                            DECISION_COMMENTS_MAX,
+                          ),
+                        }))
+                      }
+                      onClose={(): void => setPreviewPath(null)}
+                    />
+                  </Surface>
+                ) : null}
+              </>
+            )}
+          </div>
         )}
       </div>
+      {store === null ? null : (
+        <DecisionStatusStrip
+          snapshot={snapshot}
+          store={store}
+          selectedId={selectedId}
+          onOpen={(decision, attempt): void =>
+            openDecision(
+              decision,
+              attempt.revision === decision.revision &&
+                snapshot.outcomes.get(decision.decisionId)?.kind !== 'changed',
+            )
+          }
+          onRetry={(decisionId): void => {
+            store.retry(decisionId);
+            if (decisionId === selectedId) moveOnFrom(decisionId);
+          }}
+        />
+      )}
     </div>
   );
 }

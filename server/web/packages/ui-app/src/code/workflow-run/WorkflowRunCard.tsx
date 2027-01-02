@@ -17,6 +17,9 @@ import {
   type WorkflowRunCardState,
 } from './workflow-run-types';
 
+export const WORKFLOW_DETAILS_ELSEWHERE_LABEL =
+  'Workflow details are on the other computer.';
+
 export interface WorkflowRunCardProps {
   workflowName: string;
   summary: string;
@@ -77,7 +80,7 @@ export function WorkflowRunCard({
           <Surface variant="section" padding="section-compact">
             {detailsElsewhere ? (
               <div className="py-2 text-xs fg-secondary">
-                Workflow details are on the other computer.
+                {WORKFLOW_DETAILS_ELSEWHERE_LABEL}
               </div>
             ) : !launched ? (
               <div className="py-2 text-xs fg-secondary">

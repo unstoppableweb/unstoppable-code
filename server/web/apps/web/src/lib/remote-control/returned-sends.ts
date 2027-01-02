@@ -14,6 +14,10 @@ export interface ReturnedSend {
   readonly fileReferences: readonly SerializedFileReference[];
 }
 
+export type ChangeChatDraft = (
+  change: (draft: ReturnedSend) => ReturnedSend,
+) => boolean;
+
 export function refusedSend(error: unknown): {
   readonly reason: unknown;
   readonly chatId?: string;

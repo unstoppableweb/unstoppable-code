@@ -247,7 +247,6 @@ import {
   IconShieldAi,
   IconShieldCheck,
   IconShieldCheck3,
-  IconShimmer,
   IconShortcut,
   IconSidebar,
   IconSidebarHiddenLeftWide,
@@ -776,7 +775,6 @@ export const TriggerIcon = /* @__PURE__ */ createAppIcon(IconCursorClick);
 export const UnshareIcon = /* @__PURE__ */ createAppIcon(IconLinkOff);
 export const FastModeIcon = /* @__PURE__ */ createAppIcon(IconZap);
 export const FastModeOnIcon = /* @__PURE__ */ createAppIcon(IconZapFilled);
-export const AutoModelIcon = /* @__PURE__ */ createAppIcon(IconShimmer);
 export const UnarchiveIcon = /* @__PURE__ */ createAppIcon(IconUnarchive);
 export const WarningIcon = /* @__PURE__ */ createAppIcon(
   IconExclamationTriangle,

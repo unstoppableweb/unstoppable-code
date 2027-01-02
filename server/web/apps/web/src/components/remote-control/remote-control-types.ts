@@ -231,7 +231,6 @@ export interface RemoteControlWorktreeEntity {
   healthIssue?: { status: 'broken' | 'mismatch'; reason?: string };
   lastActivityAt?: string;
   availableModels?: ModelCatalog;
-  modelRoutingSupported?: true;
   providerAvailability?: RemoteControlChatProviderAvailability;
   diffStats?: { insertions: number; deletions: number };
   lastKnownPrStatus?: {
@@ -581,8 +580,6 @@ export interface RemoteControlChatSummaryEntity {
   lastMessageAt?: string;
   messageCount?: number;
   modelLabel?: string;
-  modelSelectionMode?: 'auto';
-  modelRoutingSupported?: true;
   providerType?: string;
   executionHarness?: AgentExecutionHarness;
   modelHarnessLocked?: boolean;
@@ -695,7 +692,6 @@ export interface RemoteControlChatTurnGroupEntity {
     claudeCount?: number;
     watcherCount?: number;
     canopyCount?: number;
-    graphCount?: number;
     computerUseCount?: number;
     otherCount?: number;
   };
@@ -833,6 +829,7 @@ export interface RemoteControlSessionShellState {
   prActionRows?: Record<string, RemoteControlPrActionRowEntity>;
   fileRoots: RemoteControlFileRootEntity[];
   fileRootsLoading?: Record<string, true>;
+  fileRootsFailed?: Record<string, true>;
   filePreviews: Record<string, RemoteControlFilePreviewEntity>;
   fileTree: Record<string, RemoteControlFileTreeNode[]>;
   fileTreeByScope?: Record<string, Record<string, RemoteControlFileTreeNode[]>>;
@@ -1258,12 +1255,14 @@ const QUEUED_MESSAGE_WAITING_REASONS: Readonly<
   settings_variables: true,
   gateway_settings: true,
   sign_in_check: true,
+  worktree_setup: true,
   model_needed: true,
   terminal_view: true,
   terminal_turn: true,
   plan_mode: true,
   usage_limit: true,
   memory: true,
+  turn_limit: true,
   billing_check: true,
 };
 
@@ -1647,7 +1646,7 @@ function pickPrReviewStatus(
   return undefined;
 }
 
-function pickChatProviderType(
+export function pickChatProviderType(
   obj: Record<string, unknown> | undefined,
 ): AgentExecutionHarness | undefined {
   const raw = pickString(obj, 'providerType');
@@ -1966,7 +1965,6 @@ function pickChatTurnGroups(
           claudeCount: pickNumber(summaryRaw, 'claudeCount'),
           watcherCount: pickNumber(summaryRaw, 'watcherCount'),
           canopyCount: pickNumber(summaryRaw, 'canopyCount'),
-          graphCount: pickNumber(summaryRaw, 'graphCount'),
           computerUseCount: pickNumber(summaryRaw, 'computerUseCount'),
           otherCount: pickNumber(summaryRaw, 'otherCount'),
         }
@@ -2337,9 +2335,6 @@ export function applyRemoteControlEntity(
         healthIssue: pickHealthIssue(payload),
         lastActivityAt: pickString(payload, 'lastActivityAt'),
         availableModels: pickModelCatalog(payload),
-        ...(pickBoolean(payload, 'modelRoutingSupported') === true
-          ? { modelRoutingSupported: true as const }
-          : {}),
         providerAvailability: pickProviderAvailability(payload),
         diffStats: pickDiffStats(payload),
         lastKnownPrStatus: pickLastKnownPrStatus(payload),
@@ -2746,12 +2741,6 @@ export function applyRemoteControlEntity(
         lastMessageAt: pickString(payload, 'lastMessageAt'),
         messageCount: pickNumber(payload, 'messageCount'),
         modelLabel: pickString(payload, 'modelLabel'),
-        ...(pickString(payload, 'modelSelectionMode') === 'auto'
-          ? { modelSelectionMode: 'auto' as const }
-          : {}),
-        ...(pickBoolean(payload, 'modelRoutingSupported') === true
-          ? { modelRoutingSupported: true as const }
-          : {}),
         providerType: pickString(payload, 'providerType'),
         executionHarness: pickExecutionHarness(payload),
         modelHarnessLocked: pickBoolean(payload, 'modelHarnessLocked'),
@@ -3416,7 +3405,6 @@ function retainWorktreeComposerControls(
   return {
     availableModels: previous.availableModels,
     providerAvailability: previous.providerAvailability,
-    modelRoutingSupported: previous.modelRoutingSupported,
     ...payload,
   };
 }
@@ -4119,9 +4107,6 @@ function projectWorktreeField(
     lastActivityAt: pickString(raw, 'lastActivityAt'),
     availableModels: pickModelCatalog(raw),
     providerAvailability: pickProviderAvailability(raw),
-    ...(pickBoolean(raw, 'modelRoutingSupported') === true
-      ? { modelRoutingSupported: true as const }
-      : {}),
     diffStats: pickDiffStats(raw),
     lastKnownPrStatus: pickLastKnownPrStatus(raw),
   };
@@ -4532,12 +4517,6 @@ function projectChatSummaryField(
     lastMessageAt: pickString(raw, 'lastMessageAt'),
     messageCount: pickNumber(raw, 'messageCount'),
     modelLabel: pickString(raw, 'modelLabel'),
-    ...(pickString(raw, 'modelSelectionMode') === 'auto'
-      ? { modelSelectionMode: 'auto' as const }
-      : {}),
-    ...(pickBoolean(raw, 'modelRoutingSupported') === true
-      ? { modelRoutingSupported: true as const }
-      : {}),
     providerType: pickString(raw, 'providerType'),
     executionHarness: pickExecutionHarness(raw),
     modelHarnessLocked: pickBoolean(raw, 'modelHarnessLocked'),

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { BotIdSchema } from './record';
+import { BotWorkItemIdSchema } from './work';
 
 export const BOT_DECISIONS_VERSION = 1;
 
@@ -22,6 +23,7 @@ export const BOT_DECISION_LIMITS = Object.freeze({
   artifactLabelChars: 120,
   artifactPathChars: 1024,
   urlChars: 2048,
+  workItems: 10,
   noteChars: 4000,
   comments: 10,
   commentChars: 2000,
@@ -158,6 +160,13 @@ export const BotDecisionLinksSchema = z.strictObject({
     .optional(),
   worktree: z
     .strictObject({ projectId: IdSchema, taskId: IdSchema })
+    .optional(),
+  workItemIds: z
+    .array(BotWorkItemIdSchema)
+    .max(BOT_DECISION_LIMITS.workItems)
+    .refine((ids) => new Set(ids).size === ids.length, {
+      message: 'Name each work item once.',
+    })
     .optional(),
 });
 export type BotDecisionLinks = z.infer<typeof BotDecisionLinksSchema>;
@@ -362,6 +371,32 @@ export const BotDecisionViewSchema = BotDecisionRecordSchema.extend({
   waitedMs: z.int().min(0),
 });
 export type BotDecisionView = z.infer<typeof BotDecisionViewSchema>;
+
+export const BotWorkDecisionWaitsSchema = z.object({
+  waitingItemIds: z.array(BotWorkItemIdSchema),
+  attentionItemIds: z.array(BotWorkItemIdSchema),
+});
+export type BotWorkDecisionWaits = z.infer<typeof BotWorkDecisionWaitsSchema>;
+
+export function botWorkDecisionWaits(
+  decisions: readonly BotDecisionView[],
+  now: number,
+): BotWorkDecisionWaits {
+  const waiting = new Set<string>();
+  const attention = new Set<string>();
+  for (const { state, snoozedUntil, content } of decisions) {
+    if (state !== 'open' && state !== 'held') continue;
+    const snoozed = snoozedUntil !== null && Date.parse(snoozedUntil) > now;
+    for (const itemId of content.links.workItemIds ?? []) {
+      waiting.add(itemId);
+      if (state === 'open' && !snoozed) attention.add(itemId);
+    }
+  }
+  return {
+    waitingItemIds: [...waiting],
+    attentionItemIds: [...attention],
+  };
+}
 
 export const BotDecisionOpenChangeSchema = z.strictObject({
   kind: z.literal('open'),

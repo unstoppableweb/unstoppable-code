@@ -560,11 +560,6 @@ export function sweptDebitMetadata(
 
 export async function runPendingSessionDebitSweep(
   batchSize = DEFAULT_BATCH_SIZE,
-  onSettled?: (input: {
-    userId: number;
-    amountCredits: Prisma.Decimal;
-    metadata: Prisma.InputJsonObject;
-  }) => Promise<void>,
 ): Promise<PendingSessionDebitSweepResult> {
   const now = new Date();
   const rows = await prisma.coworkSessionPendingDebit.findMany({
@@ -777,12 +772,6 @@ export async function runPendingSessionDebitSweep(
         metadata: sweptDebitMetadata(metadata, row.coreSessionId),
         replayable: true,
       });
-      await onSettled?.({
-        userId: row.userId,
-        amountCredits,
-        metadata,
-      });
-
       const finalized = await settlePendingSessionDebit({
         id: row.id,
         usageRequestId: row.usageRequestId,

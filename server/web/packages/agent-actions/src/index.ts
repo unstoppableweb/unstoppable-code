@@ -678,6 +678,19 @@ export {
 } from './families/shared-run-comments';
 
 export {
+  createSlackMessageActionFamily,
+  slackMessageActionCatalog,
+  slackMessageActionSchema,
+  slackMessageDispatchJsonSchema,
+  SLACK_MESSAGE_ACTION_TYPES,
+  type AgentSlackMessagePort,
+  type AgentSlackMessageRequest,
+  type SlackMessageAction,
+  type SlackMessageOutcome,
+  type SlackMessageRefusal,
+} from './families/slack-message';
+
+export {
   CAPABILITY_PACKAGE_ACTION_TYPES,
   capabilityPackageAnalyzeSchema,
   capabilityPackageActionCatalog,

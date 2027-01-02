@@ -12,7 +12,6 @@ export {
   formatBotActiveHours,
   formatBotClockTime,
   formatBotWorkTime,
-  groupBotWorkByDay,
   type BotWorkFilter,
 } from './bot-work-model';
 export {

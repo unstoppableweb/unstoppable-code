@@ -19,6 +19,8 @@ export * from './WorkflowsNotices';
 export * from './PipelineTriggers';
 export * from './workflow-history-model';
 export * from './WorkflowHistory';
+export * from './OrchestratorNamedControl';
+export * from './use-bots-on';
 export * from './SharedPipelineNotice';
 export * from './WorkflowAgentTakeoverNotice';
 export * from './WorkflowBrowserApprovalNotice';

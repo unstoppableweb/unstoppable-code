@@ -56,7 +56,7 @@ Want to be the one in charge of the route? Connect your own AI gateway, such as 
 
 Want the model off the internet entirely? Point the app at a local model and your prompts never leave your desk. I wrote up [private, AI-assisted development with Ollama](/blog/categories/education/article/ollama-private-ai-assisted-development) if you want to try it.
 
-If you use AI credits instead of your own subscription, requests do pass through our gateway on the way to the model provider. We keep a usage record (the model, token counts, cost, and the project and worktree names) so we can bill you correctly. We don't keep the prompts. The same goes for automatic model routing, which picks a model for you: a trimmed copy of your prompt and recent messages goes to a routing model to make the choice, and we keep which model it picked and a one-way hash, not the prompt.
+If you use AI credits instead of your own subscription, requests do pass through our gateway on the way to the model provider. We keep a usage record (the model, token counts, cost, and the project and worktree names) so we can bill you correctly. We don't keep the prompts.
 
 ## Sharing starts at Off
 
@@ -116,7 +116,7 @@ And the fine print, in one place:
 
 **Does Unstoppable build a profile of me?** The app's memory can build a short profile from your chat titles, such as the tools you use and the tasks you do most, so new chats start with useful context. It's saved in memory on your computer, as your own notes, not as a profile we keep about you.
 
-**Can Unstoppable see my prompts?** Not when you use your own Claude, ChatGPT or Cursor subscription or your own AI gateway, because those go straight from your computer to them. Prompts on AI credits or automatic model routing pass through our servers on the way to a model, and we keep the usage record but not the prompt.
+**Can Unstoppable see my prompts?** Not when you use your own Claude, ChatGPT or Cursor subscription or your own AI gateway, because those go straight from your computer to them. Prompts on AI credits pass through our servers on the way to a model, and we keep the usage record but not the prompt.
 
 **Can you read what I do with Remote Control?** No, not the chats, commands or results. Messages between your phone or browser and your computer are encrypted end to end, and the relay that carries them can't read or store them. The only exception is an outside agent you connect through External agents, such as Claude or ChatGPT, whose requests pass through our servers on the way to your computer.
 

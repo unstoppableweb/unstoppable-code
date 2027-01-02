@@ -15,18 +15,10 @@ import {
 import {
   Button,
   ConfirmDialog,
-  DataTableBody,
-  DataTableCell,
-  DataTableFrame,
-  DataTableHead,
-  DataTableHeaderCell,
-  DataTableRow,
-  Heading,
   Menu,
   MenuItem,
   StatusLabel,
   ToggleSwitch,
-  Tooltip,
 } from '@canopy/ui-shared/components';
 import {
   ChatIcon,
@@ -46,11 +38,7 @@ import { BotSourceLogo } from '../bot-starts-when';
 import { BOT_SCHEDULES_COPY, BOT_TRIGGERS_COPY } from '../bots-copy';
 import { friendlyTimeZone } from '../schedules/friendly-time-zone';
 import { SOURCE_GLYPHS } from './BotTriggersPanel';
-import {
-  BOTS_ICON_BOX_CLASS,
-  BOTS_TABLE_CELL_CLASS,
-  BOTS_TABLE_MUTED_LINE_CLASS,
-} from '../bots-table-rhythm';
+import { BOTS_ICON_BOX_CLASS } from '../bots-table-rhythm';
 
 export type BotTriggerKind =
   | 'schedule'
@@ -63,12 +51,9 @@ export type BotTriggerKind =
 export const BOT_TRIGGERS_TABLE_COPY = {
   title: 'Triggers',
   newTrigger: 'New trigger',
-  trigger: 'Trigger',
-  on: 'On',
   message: 'You message me',
   messageDetail: 'Always on',
   schedule: 'Schedule',
-  actions: 'Actions',
   moreActions: (name: string): string => `More actions for ${name}`,
   turn: (name: string): string => `${name} on`,
   edit: 'Edit',
@@ -324,7 +309,7 @@ function NewTriggerButton({
       <Button
         ref={ref}
         type="button"
-        variant="secondary"
+        variant="ghost"
         size="compact"
         leadingIcon
         aria-haspopup="menu"
@@ -340,7 +325,7 @@ function NewTriggerButton({
         open={open}
         onOpenChange={setOpen}
         anchorRef={ref}
-        placement="bottom-right"
+        placement="bottom-left"
         aria-label={BOT_TRIGGERS_TABLE_COPY.newTrigger}
         data-testid={`${testId}-menu`}
         className="min-w-40"
@@ -365,6 +350,107 @@ function NewTriggerButton({
   );
 }
 
+function rowMenuItems(
+  row: BotTriggerRow,
+  onConfirmDelete: () => void,
+): WorkflowsRowMenuItem[] {
+  const { onEdit, onDelete } = row;
+  return [
+    ...(onEdit === undefined
+      ? []
+      : [
+          {
+            id: 'edit',
+            label: BOT_TRIGGERS_TABLE_COPY.edit,
+            icon: <PencilIcon size="sm" aria-hidden />,
+            onSelect: onEdit,
+          },
+        ]),
+    ...(onDelete === undefined
+      ? []
+      : [
+          {
+            id: 'delete',
+            label: BOT_TRIGGERS_TABLE_COPY.delete,
+            icon: <TrashIcon size="sm" aria-hidden />,
+            destructive: true,
+            onSelect:
+              row.confirmDelete === undefined ? onDelete : onConfirmDelete,
+          },
+        ]),
+  ];
+}
+
+function TriggerSwitch({
+  row,
+  testId,
+}: {
+  readonly row: BotTriggerRow;
+  readonly testId: string;
+}): JSX.Element | null {
+  if (row.on === undefined) return null;
+  const label = BOT_TRIGGERS_TABLE_COPY.turn(row.name);
+  if (row.alwaysOn === true)
+    return (
+      <ToggleSwitch
+        checked
+        disabled
+        size="sm"
+        label={label}
+        onChange={(): void => undefined}
+        dataTestId={testId}
+      />
+    );
+  if (row.onToggle === undefined) return null;
+  return (
+    <ToggleSwitch
+      checked={row.on}
+      size="sm"
+      busy={row.busy === true}
+      label={label}
+      onChange={row.onToggle}
+      dataTestId={testId}
+    />
+  );
+}
+
+function TriggerRow({
+  row,
+  testId,
+  onConfirmDelete,
+}: {
+  readonly row: BotTriggerRow;
+  readonly testId: string;
+  readonly onConfirmDelete: () => void;
+}): JSX.Element {
+  const items = rowMenuItems(row, onConfirmDelete);
+  return (
+    <div
+      role="listitem"
+      className="flex min-h-15 items-center gap-2"
+      data-testid={testId}
+    >
+      <span className={BOTS_ICON_BOX_CLASS}>{row.icon}</span>
+      <span
+        className={`flex min-w-0 flex-1 items-baseline gap-2 text-xs ${row.masked === true ? REPLAY_MASK_CLASS : ''}`}
+      >
+        <span className="max-w-full shrink-0 truncate fg-primary">
+          {row.title}
+        </span>
+        <span className="min-w-0 truncate fg-tertiary">{row.detail}</span>
+      </span>
+      {items.length === 0 ? null : (
+        <WorkflowsRowMenu
+          label={BOT_TRIGGERS_TABLE_COPY.moreActions(row.name)}
+          items={items}
+          testId={`${testId}-menu`}
+        />
+      )}
+      <TriggerSwitch row={row} testId={`${testId}-switch`} />
+    </div>
+  );
+}
+
 export function BotTriggersTable({
   rows,
   newKinds = NEW_KINDS,
@@ -379,135 +465,32 @@ export function BotTriggersTable({
   const prefix = `${testIdPrefix}-triggers-table`;
   const [deleting, setDeleting] = useState<BotTriggerRow | null>(null);
   return (
-    <div className="flex flex-col gap-3" data-testid={prefix}>
-      <div className="flex min-w-0 items-center justify-between gap-3">
-        <Heading level={3} variant="label">
-          {BOT_TRIGGERS_TABLE_COPY.title}
-        </Heading>
-        {onNew === undefined || newKinds.length === 0 ? null : (
-          <NewTriggerButton
-            kinds={newKinds}
-            onNew={onNew}
-            testId={`${prefix}-new`}
-          />
-        )}
-      </div>
-      <DataTableFrame
-        appearance="plain"
-        layout="fixed"
-        testId={`${prefix}-frame`}
+    <div className="flex flex-col divide-y" data-testid={prefix}>
+      <div
+        role="list"
+        aria-label={BOT_TRIGGERS_TABLE_COPY.title}
+        className="flex flex-col divide-y"
       >
-        <DataTableHead>
-          <DataTableHeaderCell>
-            {BOT_TRIGGERS_TABLE_COPY.trigger}
-          </DataTableHeaderCell>
-          <DataTableHeaderCell width="4rem" align="right">
-            {BOT_TRIGGERS_TABLE_COPY.on}
-          </DataTableHeaderCell>
-          <DataTableHeaderCell width="2.5rem" labelHidden>
-            {BOT_TRIGGERS_TABLE_COPY.actions}
-          </DataTableHeaderCell>
-        </DataTableHead>
-        <DataTableBody>
-          {rows.map((row) => {
-            const items: WorkflowsRowMenuItem[] = [
-              ...(row.onEdit === undefined
-                ? []
-                : [
-                    {
-                      id: 'edit',
-                      label: BOT_TRIGGERS_TABLE_COPY.edit,
-                      icon: <PencilIcon size="sm" aria-hidden />,
-                      onSelect: row.onEdit,
-                    },
-                  ]),
-              ...(row.onDelete === undefined
-                ? []
-                : [
-                    {
-                      id: 'delete',
-                      label: BOT_TRIGGERS_TABLE_COPY.delete,
-                      icon: <TrashIcon size="sm" aria-hidden />,
-                      destructive: true,
-                      onSelect: (): void => {
-                        if (row.confirmDelete === undefined) row.onDelete?.();
-                        else setDeleting(row);
-                      },
-                    },
-                  ]),
-            ];
-            return (
-              <DataTableRow
-                key={row.id}
-                verticalAlign="top"
-                data-testid={`${prefix}-row-${row.id}`}
-              >
-                <DataTableCell rowHeader overflow="wrap">
-                  <span
-                    className={`flex min-w-0 items-start gap-2.5 ${BOTS_TABLE_CELL_CLASS}`}
-                  >
-                    <span className={`mt-0.5 ${BOTS_ICON_BOX_CLASS}`}>
-                      {row.icon}
-                    </span>
-                    <span
-                      className={`flex min-w-0 flex-col ${row.masked === true ? REPLAY_MASK_CLASS : ''}`}
-                    >
-                      <span className="truncate text-s leading-5 fg-primary">
-                        {row.title}
-                      </span>
-                      <span className={BOTS_TABLE_MUTED_LINE_CLASS}>
-                        {row.detail}
-                      </span>
-                    </span>
-                  </span>
-                </DataTableCell>
-                <DataTableCell align="right" overflow="nowrap">
-                  <span
-                    className={`box-content flex h-5 items-center justify-end ${BOTS_TABLE_CELL_CLASS}`}
-                  >
-                    {row.on === undefined ? null : row.alwaysOn === true ? (
-                      <Tooltip label={BOT_TRIGGERS_TABLE_COPY.messageDetail}>
-                        <span className="inline-flex">
-                          <ToggleSwitch
-                            checked
-                            disabled
-                            size="sm"
-                            label={BOT_TRIGGERS_TABLE_COPY.turn(row.name)}
-                            onChange={(): void => undefined}
-                            dataTestId={`${prefix}-row-${row.id}-switch`}
-                          />
-                        </span>
-                      </Tooltip>
-                    ) : row.onToggle === undefined ? null : (
-                      <ToggleSwitch
-                        checked={row.on}
-                        size="sm"
-                        busy={row.busy === true}
-                        label={BOT_TRIGGERS_TABLE_COPY.turn(row.name)}
-                        onChange={row.onToggle}
-                        dataTestId={`${prefix}-row-${row.id}-switch`}
-                      />
-                    )}
-                  </span>
-                </DataTableCell>
-                <DataTableCell overflow="nowrap" align="right">
-                  <span
-                    className={`box-content flex h-5 items-center justify-end ${BOTS_TABLE_CELL_CLASS}`}
-                  >
-                    {items.length === 0 ? null : (
-                      <WorkflowsRowMenu
-                        label={BOT_TRIGGERS_TABLE_COPY.moreActions(row.name)}
-                        items={items}
-                        testId={`${prefix}-row-${row.id}-menu`}
-                      />
-                    )}
-                  </span>
-                </DataTableCell>
-              </DataTableRow>
-            );
-          })}
-        </DataTableBody>
-      </DataTableFrame>
+        {rows.map((row) => (
+          <TriggerRow
+            key={row.id}
+            row={row}
+            testId={`${prefix}-row-${row.id}`}
+            onConfirmDelete={(): void => setDeleting(row)}
+          />
+        ))}
+      </div>
+      {onNew === undefined || newKinds.length === 0 ? null : (
+        <div className="py-4">
+          <div className="-ml-2.5 flex">
+            <NewTriggerButton
+              kinds={newKinds}
+              onNew={onNew}
+              testId={`${prefix}-new`}
+            />
+          </div>
+        </div>
+      )}
       {deleting === null || deleting.confirmDelete === undefined ? null : (
         <ConfirmDialog
           title={deleting.confirmDelete.title}

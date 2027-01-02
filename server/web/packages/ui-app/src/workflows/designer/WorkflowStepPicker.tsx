@@ -13,6 +13,7 @@ import {
   type WorkflowStepChoice,
   type WorkflowStepPickerOption,
 } from './step-catalog';
+import { useBotsOn } from '../use-bots-on';
 
 interface PickerRow {
   readonly option: WorkflowStepPickerOption;
@@ -36,12 +37,14 @@ export function WorkflowStepPicker({
   onChoose,
   offerSplit = false,
 }: WorkflowStepPickerProps): JSX.Element {
+  const botsOn = useBotsOn();
   const rows = useMemo(
     (): readonly PickerRow[] =>
-      workflowStepPickerSections('', { offerSplit }).flatMap((section) =>
-        section.options.map((option) => ({ option, section: section.label })),
+      workflowStepPickerSections('', { offerSplit, botsOn }).flatMap(
+        (section) =>
+          section.options.map((option) => ({ option, section: section.label })),
       ),
-    [offerSplit],
+    [offerSplit, botsOn],
   );
   return (
     <Picker

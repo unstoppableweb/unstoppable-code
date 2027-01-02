@@ -22,6 +22,7 @@ import {
   type HostTaskChatUpdateInput,
   type HostTaskChatUpdateResult,
 } from '../../host-wire/task-chat';
+import { withoutSavedAuto } from '../../saved-auto-setting';
 import {
   toolError,
   toolSuccessResult,
@@ -52,7 +53,6 @@ const OPERATION = 'task_chat_update';
 const SUCCESS_TEXT = 'Updated chat settings.';
 const settingFieldSchema = z.enum([
   'model',
-  'auto',
   'providerType',
   'thinkingLevel',
   'speed',
@@ -61,7 +61,6 @@ const settingFieldSchema = z.enum([
 ]);
 const selectionSchema = z.object({
   modelDefinitionId: z.string().nullable(),
-  modelSelectionMode: z.enum(['MANUAL', 'AUTO']),
   thinkingLevel: z.string().nullable(),
   fastMode: z.boolean().nullable(),
 });
@@ -108,7 +107,9 @@ function unavailable() {
 }
 
 function stored(input: HostTaskChatUpdateInput, value: unknown) {
-  const parsed = hostTaskChatUpdateResultSchemaForInput(input).safeParse(value);
+  const parsed = hostTaskChatUpdateResultSchemaForInput(input).safeParse(
+    withoutSavedAuto(value),
+  );
   return parsed.success ? parsed.data : null;
 }
 
@@ -228,7 +229,7 @@ async function run(
       });
       await writeReceiptedFieldProgress(context, { ...receipt, progress });
     } else {
-      progress = progressSchema.parse(saved);
+      progress = progressSchema.parse(withoutSavedAuto(saved));
       const target = await resolveCloudTaskChat(context, input, {
         mode: 'write',
       });
@@ -304,11 +305,7 @@ async function run(
           supported = modelSupported;
           if (supported) modelFacts = await facts(context, input.chatId, model);
         }
-      } else if (
-        field === 'auto' ||
-        field === 'thinkingLevel' ||
-        field === 'speed'
-      ) {
+      } else if (field === 'thinkingLevel' || field === 'speed') {
         modelFacts = await facts(
           context,
           input.chatId,
@@ -346,19 +343,13 @@ async function run(
               ) => ({ ...state, prepared }),
             }),
         commit: async (tx, prepared) => {
-          if (field === 'model' || field === 'auto') {
+          if (field === 'model') {
             if (!supported || modelFacts === null) return 'failed';
             const result = await setManagedChatModelSelection(tx, {
               user: context.user.id,
               chatExternalId: input.chatId,
-              target:
-                field === 'auto'
-                  ? { kind: 'auto' }
-                  : {
-                      kind: 'manual',
-                      modelDefinitionId: input.settings.model ?? null,
-                    },
-              expected: current,
+              modelDefinitionId: input.settings.model ?? null,
+              expectedModelDefinitionId: current.modelDefinitionId,
               resolved: modelFacts,
             });
             if (result.status !== 'applied') return 'failed';
@@ -474,7 +465,9 @@ async function authorizeCollection(
           ),
         };
       const completed = stored(input, row.resultJson);
-      const pending = progressSchema.safeParse(row.resultJson);
+      const pending = progressSchema.safeParse(
+        withoutSavedAuto(row.resultJson),
+      );
       const projectId =
         completed?.receipt.projectId ??
         (pending.success ? pending.data.projectId : null);

@@ -59,7 +59,6 @@ import {
   isAppActionToolName,
   getToolRowInput,
   isAskUserQuestionToolName,
-  isCodeGraphToolName,
   parseAskUserQuestionTexts,
   remoteControlAskUserQuestionRecordState,
   readToolCallResult,
@@ -577,7 +576,6 @@ const TOOL_FAMILIES: ReadonlySet<RemoteControlChatToolFamily> =
     'claude',
     'watcher',
     'canopy',
-    'graph',
     'app-advisor',
     'pipeline-editor',
     'computer-use',
@@ -803,9 +801,7 @@ function PartRenderer({
       toolDisplayScope,
     );
     const icon =
-      brand &&
-      isAppActionToolName(toolName, toolDisplayScope) &&
-      !isCodeGraphToolName(toolName, toolDisplayScope) ? (
+      brand && isAppActionToolName(toolName, toolDisplayScope) ? (
         <BrandLogo brand={brand} size={14} aria-hidden={true} />
       ) : undefined;
     const appIcon = brand ? (

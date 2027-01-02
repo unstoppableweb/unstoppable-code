@@ -20,13 +20,13 @@ export type FileLinkFailure =
 export const REFUSED_FILE_LINK_CODES: readonly string[] = [
   'worker.filesystem.link.outsideRoots',
   'worker.filesystem.link.symlinkEscape',
-  'worker.filesystem.link.unsupported',
 ];
 
 export const MISSING_FILE_LINK_CODE = 'worker.filesystem.link.notFound';
 
+const UNSUPPORTED_FILE_LINK_CODE = 'worker.filesystem.link.unsupported';
+
 export interface FileLinkRefusal {
-  readonly kind: string;
   readonly code?: string;
   readonly details?: unknown;
 }
@@ -45,10 +45,11 @@ export function classifyFileLinkRefusal(
       ).copy,
     };
   if (refusal.code === MISSING_FILE_LINK_CODE) return { kind: 'missing' };
+  if (refusal.code === UNSUPPORTED_FILE_LINK_CODE)
+    return { kind: 'link-failed' };
   if (
-    refusal.kind === 'not_found' ||
-    (refusal.code !== undefined &&
-      REFUSED_FILE_LINK_CODES.includes(refusal.code))
+    refusal.code !== undefined &&
+    REFUSED_FILE_LINK_CODES.includes(refusal.code)
   )
     return { kind: 'refused' };
   return { kind: 'failed' };
@@ -111,13 +112,21 @@ export function fileLinkFailureOf(error: unknown): FileLinkFailure | null {
   }
 }
 
+export function isDeadFileLink(failure: FileLinkFailure | null): boolean {
+  return (
+    failure?.kind === 'missing' ||
+    failure?.kind === 'refused' ||
+    failure?.kind === 'link-failed'
+  );
+}
+
 export async function fileLinkTargetOrNull<T>(
   resolving: Promise<T | null>,
 ): Promise<T | null> {
   try {
     return await resolving;
   } catch (error) {
-    if (fileLinkFailureOf(error)?.kind === 'missing') return null;
+    if (isDeadFileLink(fileLinkFailureOf(error))) return null;
     throw error;
   }
 }

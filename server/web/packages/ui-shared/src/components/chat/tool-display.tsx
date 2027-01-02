@@ -1,4 +1,3 @@
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { JSX, ReactNode } from 'react';
 import {
   DocumentIcon,
@@ -8,7 +7,6 @@ import {
   DocumentSearchIcon,
   MagnifyingGlassIcon,
   GlobeIcon,
-  GraphIcon,
   QuestionMarkIcon,
   StopIcon,
   StopwatchIcon,
@@ -293,33 +291,6 @@ const APP_ACTION_TOOL_ALIASES: ReadonlySet<string> = new Set([
   legacyMcpToolName('LoadDeferredTools'),
   legacyCodexToolName('load_deferred_tools'),
   'LoadDeferredTools',
-  legacyMcpToolName('GetCodeGraphContext'),
-  legacyCodexToolName('get_code_graph_context'),
-  'GetCodeGraphContext',
-  legacyMcpToolName('BuildOrUpdateCodeGraph'),
-  legacyCodexToolName('build_or_update_code_graph'),
-  'BuildOrUpdateCodeGraph',
-  legacyMcpToolName('QueryCodeGraph'),
-  legacyCodexToolName('query_code_graph'),
-  'QueryCodeGraph',
-  legacyMcpToolName('SearchCodeGraph'),
-  legacyCodexToolName('search_code_graph'),
-  'SearchCodeGraph',
-  legacyMcpToolName('ExplainCodeSymbol'),
-  legacyCodexToolName('explain_code_symbol'),
-  'ExplainCodeSymbol',
-  legacyMcpToolName('GetImpactRadius'),
-  legacyCodexToolName('get_impact_radius'),
-  'GetImpactRadius',
-  legacyMcpToolName('DetectChangedSymbols'),
-  legacyCodexToolName('detect_changed_symbols'),
-  'DetectChangedSymbols',
-  legacyMcpToolName('CompareChangeImpact'),
-  legacyCodexToolName('compare_change_impact'),
-  'CompareChangeImpact',
-  legacyMcpToolName('GetReviewContext'),
-  legacyCodexToolName('get_review_context'),
-  'GetReviewContext',
   legacyMcpToolName('AddFeedEntry'),
   legacyCodexToolName('add_feed_entry'),
   legacyCursorToolTitle('AddFeedEntry'),
@@ -394,15 +365,6 @@ const APP_MCP_DISPLAY_TO_CAPABILITY: ReadonlyMap<
   ['StartBranchedAgent', 'start_branched_agent'],
   ['SearchDeferredTools', 'search_deferred_tools'],
   ['LoadDeferredTools', 'load_deferred_tools'],
-  ['GetCodeGraphContext', 'get_code_graph_context'],
-  ['BuildOrUpdateCodeGraph', 'build_or_update_code_graph'],
-  ['QueryCodeGraph', 'query_code_graph'],
-  ['SearchCodeGraph', 'search_code_graph'],
-  ['ExplainCodeSymbol', 'explain_code_symbol'],
-  ['GetImpactRadius', 'get_impact_radius'],
-  ['DetectChangedSymbols', 'detect_changed_symbols'],
-  ['CompareChangeImpact', 'compare_change_impact'],
-  ['GetReviewContext', 'get_review_context'],
   ['AddFeedEntry', 'add_ledger_entry'],
   ['SearchFeedEntries', 'search_ledger_entries'],
   ['UpdateFeedEntry', 'update_ledger_entry'],
@@ -460,15 +422,6 @@ const APP_CODEX_SUFFIX_TO_CAPABILITY: ReadonlyMap<
   ['search_deferred_tools', 'search_deferred_tools'],
   ['load_deferred_tools', 'load_deferred_tools'],
   ['immediate_turn_restart', 'immediate_turn_restart'],
-  ['get_code_graph_context', 'get_code_graph_context'],
-  ['build_or_update_code_graph', 'build_or_update_code_graph'],
-  ['query_code_graph', 'query_code_graph'],
-  ['search_code_graph', 'search_code_graph'],
-  ['explain_code_symbol', 'explain_code_symbol'],
-  ['get_impact_radius', 'get_impact_radius'],
-  ['detect_changed_symbols', 'detect_changed_symbols'],
-  ['compare_change_impact', 'compare_change_impact'],
-  ['get_review_context', 'get_review_context'],
   ['add_feed_entry', 'add_ledger_entry'],
   ['search_feed_entries', 'search_ledger_entries'],
   ['update_feed_entry', 'update_ledger_entry'],
@@ -565,7 +518,7 @@ function getBrandedAppCapability(
   }
 
   const codexMatch = toolName.match(
-    /^(.+?)_(ask_user_question|get_script_output|spawn_delegate|watch_delegates|get_delegate_output|wait_delegates|inspect_delegate|list_delegates|stop_delegate|manage_delegate_worktree|message_delegate|request_steering|manage_delegate|set_chat_auto_archive|set_auto_archive|set_work_entry_auto_delete|set_base_branch|start_forked_agent|start_branched_agent|archive_chat|show_files|show_capabilities|show_visual|preview_visual|get_file_comments|respond_to_file_comment|search_actions|dispatch_action|get_git_preferences|save_memory|search_memory|search_chats|read_chat_excerpt|read_memory|read_pipeline_yaml|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|delete_watchers|search_deferred_tools|load_deferred_tools|immediate_turn_restart|get_code_graph_context|build_or_update_code_graph|query_code_graph|search_code_graph|explain_code_symbol|get_impact_radius|detect_changed_symbols|compare_change_impact|get_review_context|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry)$/,
+    /^(.+?)_(ask_user_question|get_script_output|spawn_delegate|watch_delegates|get_delegate_output|wait_delegates|inspect_delegate|list_delegates|stop_delegate|manage_delegate_worktree|message_delegate|request_steering|manage_delegate|set_chat_auto_archive|set_auto_archive|set_work_entry_auto_delete|set_base_branch|start_forked_agent|start_branched_agent|archive_chat|show_files|show_capabilities|show_visual|preview_visual|get_file_comments|respond_to_file_comment|search_actions|dispatch_action|get_git_preferences|save_memory|search_memory|search_chats|read_chat_excerpt|read_memory|read_pipeline_yaml|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|delete_watchers|search_deferred_tools|load_deferred_tools|immediate_turn_restart|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry)$/,
   );
   if (codexMatch) {
     const namespace = codexMatch[1];
@@ -771,15 +724,6 @@ type CanopyActionCapability =
   | 'search_deferred_tools'
   | 'load_deferred_tools'
   | 'immediate_turn_restart'
-  | 'get_code_graph_context'
-  | 'build_or_update_code_graph'
-  | 'query_code_graph'
-  | 'search_code_graph'
-  | 'explain_code_symbol'
-  | 'get_impact_radius'
-  | 'detect_changed_symbols'
-  | 'compare_change_impact'
-  | 'get_review_context'
   | 'add_ledger_entry'
   | 'search_ledger_entries'
   | 'update_ledger_entry';
@@ -1072,36 +1016,6 @@ const APP_ACTION_TOOL_NAME_TO_CAPABILITY: ReadonlyMap<
   [legacyMcpToolName('LoadDeferredTools'), 'load_deferred_tools'],
   [legacyCodexToolName('load_deferred_tools'), 'load_deferred_tools'],
   ['LoadDeferredTools', 'load_deferred_tools'],
-  [legacyMcpToolName('GetCodeGraphContext'), 'get_code_graph_context'],
-  [legacyCodexToolName('get_code_graph_context'), 'get_code_graph_context'],
-  ['GetCodeGraphContext', 'get_code_graph_context'],
-  [legacyMcpToolName('BuildOrUpdateCodeGraph'), 'build_or_update_code_graph'],
-  [
-    legacyCodexToolName('build_or_update_code_graph'),
-    'build_or_update_code_graph',
-  ],
-  ['BuildOrUpdateCodeGraph', 'build_or_update_code_graph'],
-  [legacyMcpToolName('QueryCodeGraph'), 'query_code_graph'],
-  [legacyCodexToolName('query_code_graph'), 'query_code_graph'],
-  ['QueryCodeGraph', 'query_code_graph'],
-  [legacyMcpToolName('SearchCodeGraph'), 'search_code_graph'],
-  [legacyCodexToolName('search_code_graph'), 'search_code_graph'],
-  ['SearchCodeGraph', 'search_code_graph'],
-  [legacyMcpToolName('ExplainCodeSymbol'), 'explain_code_symbol'],
-  [legacyCodexToolName('explain_code_symbol'), 'explain_code_symbol'],
-  ['ExplainCodeSymbol', 'explain_code_symbol'],
-  [legacyMcpToolName('GetImpactRadius'), 'get_impact_radius'],
-  [legacyCodexToolName('get_impact_radius'), 'get_impact_radius'],
-  ['GetImpactRadius', 'get_impact_radius'],
-  [legacyMcpToolName('DetectChangedSymbols'), 'detect_changed_symbols'],
-  [legacyCodexToolName('detect_changed_symbols'), 'detect_changed_symbols'],
-  ['DetectChangedSymbols', 'detect_changed_symbols'],
-  [legacyMcpToolName('CompareChangeImpact'), 'compare_change_impact'],
-  [legacyCodexToolName('compare_change_impact'), 'compare_change_impact'],
-  ['CompareChangeImpact', 'compare_change_impact'],
-  [legacyMcpToolName('GetReviewContext'), 'get_review_context'],
-  [legacyCodexToolName('get_review_context'), 'get_review_context'],
-  ['GetReviewContext', 'get_review_context'],
   [legacyMcpToolName('AddFeedEntry'), 'add_ledger_entry'],
   [legacyCodexToolName('add_feed_entry'), 'add_ledger_entry'],
   [legacyCursorToolTitle('AddFeedEntry'), 'add_ledger_entry'],
@@ -1127,31 +1041,6 @@ const APP_ACTION_TOOL_NAME_TO_CAPABILITY: ReadonlyMap<
   [legacyCursorToolTitle('UpdateLedgerEntry'), 'update_ledger_entry'],
   ['UpdateLedgerEntry', 'update_ledger_entry'],
 ]);
-
-const CODE_GRAPH_CAPABILITIES: ReadonlySet<AppInjectedCapability> = new Set([
-  'get_code_graph_context',
-  'build_or_update_code_graph',
-  'query_code_graph',
-  'search_code_graph',
-  'explain_code_symbol',
-  'get_impact_radius',
-  'detect_changed_symbols',
-  'compare_change_impact',
-  'get_review_context',
-]);
-
-export function isCodeGraphToolName(
-  toolName: string | null | undefined,
-  scope?: ToolDisplayScope,
-): boolean {
-  if (typeof toolName !== 'string') {
-    return false;
-  }
-  const capability =
-    APP_ACTION_TOOL_NAME_TO_CAPABILITY.get(toolName) ??
-    getBrandedAppCapability(toolName, scope);
-  return capability != null && CODE_GRAPH_CAPABILITIES.has(capability);
-}
 
 export function isDispatchActionToolName(
   toolName: string | null | undefined,
@@ -1199,17 +1088,6 @@ function isWatcherToolName(toolName: string): boolean {
 
 function baseName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
-}
-
-function shortenGraphTarget(target: string): string {
-  const trimmed = target.trim();
-  const sepIndex = trimmed.indexOf('::');
-  if (sepIndex >= 0) {
-    const filePart = trimmed.slice(0, sepIndex);
-    const symbolPart = trimmed.slice(sepIndex + 2);
-    return `${baseName(filePart)}::${symbolPart}`;
-  }
-  return baseName(trimmed);
 }
 
 const CLEAN_DETAIL_CLASS = 'fg-tertiary';
@@ -2128,7 +2006,7 @@ const renderAppAdvisorTool: ToolDisplayRenderer = (parsed, input, toolName) => {
       toolName,
     );
   }
-  return { icon: <WrenchIcon />, label: ORCHESTRATOR_LABEL };
+  return { icon: <WrenchIcon />, label: 'Bots' };
 };
 
 const renderPipelineEditorList: ToolDisplayRenderer = () => ({
@@ -2287,137 +2165,6 @@ const renderPipelineEditorTool: ToolDisplayRenderer = (
   return { icon: <PipelineIcon />, label: 'Workflow editor' };
 };
 
-const renderGetCodeGraphContext: ToolDisplayRenderer = () => ({
-  icon: <GraphIcon />,
-  label: 'Code Graph context',
-});
-
-const renderBuildOrUpdateCodeGraph: ToolDisplayRenderer = () => ({
-  icon: <GraphIcon />,
-  label: 'Build Code Graph',
-});
-
-const renderQueryCodeGraph: ToolDisplayRenderer = (parsed) => {
-  const mode = asString(parsed.mode);
-  const target = asString(parsed.target);
-  return {
-    icon: <GraphIcon />,
-    label: (
-      <>
-        Query Code Graph
-        {mode && <MutedSnippet>{mode}</MutedSnippet>}
-        {target && (
-          <>
-            {' '}
-            <CodeChunk>{shortenGraphTarget(target)}</CodeChunk>
-          </>
-        )}
-      </>
-    ),
-  };
-};
-
-const renderSearchCodeGraph: ToolDisplayRenderer = (parsed) => {
-  const query = asString(parsed.query);
-  return {
-    icon: <GraphIcon />,
-    label: query ? (
-      <>
-        Search Code Graph <CodeChunk>{truncate(query, 60)}</CodeChunk>
-      </>
-    ) : (
-      'Search Code Graph'
-    ),
-  };
-};
-
-const renderExplainCodeSymbol: ToolDisplayRenderer = (parsed) => {
-  const qualifiedName = asString(parsed.qualifiedName);
-  return {
-    icon: <GraphIcon />,
-    label: qualifiedName ? (
-      <>
-        Explain symbol{' '}
-        <CodeChunk>{shortenGraphTarget(qualifiedName)}</CodeChunk>
-      </>
-    ) : (
-      'Explain symbol'
-    ),
-  };
-};
-
-const renderGetImpactRadius: ToolDisplayRenderer = (parsed) => {
-  const target = asString(parsed.target);
-  const maxDepth = asNumberLabel(parsed.maxDepth);
-  return {
-    icon: <GraphIcon />,
-    label: target ? (
-      <>
-        Impact radius <CodeChunk>{shortenGraphTarget(target)}</CodeChunk>
-        {maxDepth && <MutedSnippet>{`depth ${maxDepth}`}</MutedSnippet>}
-      </>
-    ) : (
-      'Impact radius'
-    ),
-  };
-};
-
-const renderDetectChangedSymbols: ToolDisplayRenderer = (parsed) => {
-  const baseRef = asString(parsed.baseRef);
-  return {
-    icon: <GraphIcon />,
-    label: (
-      <>
-        Detect changed symbols
-        {baseRef && (
-          <>
-            {' '}
-            vs <CodeChunk>{baseRef}</CodeChunk>
-          </>
-        )}
-      </>
-    ),
-  };
-};
-
-const renderCompareChangeImpact: ToolDisplayRenderer = (parsed) => {
-  const baseRef = asString(parsed.baseRef);
-  const maxDepth = asNumberLabel(parsed.maxDepth);
-  return {
-    icon: <GraphIcon />,
-    label: (
-      <>
-        Compare change impact
-        {baseRef && (
-          <>
-            {' '}
-            vs <CodeChunk>{baseRef}</CodeChunk>
-          </>
-        )}
-        {maxDepth && <MutedSnippet>{`depth ${maxDepth}`}</MutedSnippet>}
-      </>
-    ),
-  };
-};
-
-const renderGetReviewContext: ToolDisplayRenderer = (parsed) => {
-  const baseRef = asString(parsed.baseRef);
-  return {
-    icon: <GraphIcon />,
-    label: (
-      <>
-        Review context
-        {baseRef && (
-          <>
-            {' '}
-            vs <CodeChunk>{baseRef}</CodeChunk>
-          </>
-        )}
-      </>
-    ),
-  };
-};
-
 const renderAddLedgerEntry: ToolDisplayRenderer = (parsed) => {
   const title = asString(parsed.title);
   return {
@@ -2562,15 +2309,6 @@ const APP_ACTION_RENDERERS: Record<
   search_deferred_tools: renderSearchDeferredTools,
   load_deferred_tools: renderLoadDeferredTools,
   immediate_turn_restart: renderImmediateTurnRestart,
-  get_code_graph_context: renderGetCodeGraphContext,
-  build_or_update_code_graph: renderBuildOrUpdateCodeGraph,
-  query_code_graph: renderQueryCodeGraph,
-  search_code_graph: renderSearchCodeGraph,
-  explain_code_symbol: renderExplainCodeSymbol,
-  get_impact_radius: renderGetImpactRadius,
-  detect_changed_symbols: renderDetectChangedSymbols,
-  compare_change_impact: renderCompareChangeImpact,
-  get_review_context: renderGetReviewContext,
   add_ledger_entry: renderAddLedgerEntry,
   search_ledger_entries: renderSearchLedgerEntries,
   update_ledger_entry: renderUpdateLedgerEntry,
@@ -2627,8 +2365,7 @@ const renderAppActionTool: ToolDisplayRenderer = (
       capability === 'watch_github_items' ||
       capability === 'watch_command' ||
       capability === 'schedule_wakeup' ||
-      capability === 'delete_watchers' ||
-      CODE_GRAPH_CAPABILITIES.has(capability)
+      capability === 'delete_watchers'
       ? rendered
       : { ...rendered, icon: <WrenchIcon /> };
   }
@@ -3488,7 +3225,6 @@ export function getToolFamilyFromName(
   if (isAskUserQuestionToolName(toolName)) return 'ask-user';
   if (isGetScriptOutputToolName(toolName)) return 'script-output';
   if (isSetAutoArchiveToolName(toolName)) return 'canopy';
-  if (isCodeGraphToolName(toolName, scope)) return 'graph';
   if (isAppActionToolName(toolName, scope)) return 'canopy';
   const direct = NAME_TO_FAMILY[toolName];
   if (direct) return direct;

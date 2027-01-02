@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -14,6 +15,11 @@ import { OverlayScrollArea } from '../../primitives/OverlayScrollArea';
 import { HAIRLINE_INSET_RING_CLASS } from '../../lib/row-chips';
 import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
 import { formatShortcut } from '../../lib/shortcuts';
+import {
+  BUBBLE_MUTED_SURFACE_CLASS,
+  BUBBLE_SPEAKER_CORNER_CLASS,
+  BUBBLE_SURFACE_CLASS,
+} from '../bubble-badge';
 import { CtaLabel } from './CtaLabel';
 import {
   drawerEasing,
@@ -54,6 +60,8 @@ export interface OnboardingStepView {
   readonly privateTitle?: boolean;
   readonly subtitle?: string;
   readonly description: string;
+  readonly asked?: string;
+  readonly speech?: readonly ReactNode[];
   readonly mark: ReactNode;
   readonly detail?: ReactNode;
   readonly foot?: ReactNode;
@@ -238,11 +246,14 @@ export function SplitStepOnboardingDialog({
     };
   }, [closingPanel]);
 
+  const fieldFormId = useId();
   const primary = gate !== null ? gate.primary : step.parts.primary;
   const isIntro = step.parts.intro === true;
   const enterRuns = gate === null && isIntro;
   const actionButton = primary ? (
     <Button
+      type="submit"
+      form={fieldFormId}
       variant={primary.quiet === true ? 'secondary' : 'primary'}
       size="lg"
       shortcut={enterRuns ? formatShortcut('dialog-confirm') : undefined}
@@ -278,7 +289,17 @@ export function SplitStepOnboardingDialog({
       }
       underlay={isIntro}
       hint={step.parts.hint}
-      field={step.parts.field}
+      field={
+        step.parts.field === undefined ? undefined : (
+          <form
+            id={fieldFormId}
+            noValidate
+            onSubmit={(event): void => event.preventDefault()}
+          >
+            {step.parts.field}
+          </form>
+        )
+      }
       action={actionButton}
       bleed={step.parts.bleed}
     >
@@ -298,6 +319,12 @@ export function SplitStepOnboardingDialog({
       primary.run();
       return;
     }
+    if (
+      event.key === 'Enter' &&
+      event.repeat &&
+      event.target instanceof HTMLInputElement
+    )
+      event.preventDefault();
   };
 
   const keyHandler = useRef(onKeyDown);
@@ -432,6 +459,34 @@ export function SplitStepOnboardingDialog({
                   <p className="pt-1 text-s fg-secondary text-pretty">
                     {step.description}
                   </p>
+                )}
+                {step.asked !== undefined && (
+                  <div
+                    className="-mr-8 flex justify-end pt-1"
+                    data-testid="onboarding-asked"
+                  >
+                    <p
+                      className={`max-w-17/20 break-words text-s fg-primary ${BUBBLE_SURFACE_CLASS}`}
+                    >
+                      <span className="sr-only">You: </span>
+                      {step.asked}
+                    </p>
+                  </div>
+                )}
+                {step.speech !== undefined && (
+                  <div
+                    className="-mr-8 flex flex-col items-start gap-1 pt-1"
+                    data-testid="onboarding-speech"
+                  >
+                    {step.speech.map((message, index) => (
+                      <div
+                        key={index}
+                        className={`flex max-w-full flex-col gap-2 break-words text-s fg-primary ${BUBBLE_MUTED_SURFACE_CLASS} ${index === 0 ? BUBBLE_SPEAKER_CORNER_CLASS : ''}`}
+                      >
+                        {message}
+                      </div>
+                    ))}
+                  </div>
                 )}
                 {step.detail !== undefined && (
                   <div className={isIntro ? 'my-auto py-4' : 'pt-4'}>

@@ -2,6 +2,7 @@ import type { CodexSpeed } from '@canopy/protocol/automations';
 import type {
   RemoteControlAskUserQuestion,
   RemoteControlAskUserQuestionAnswer,
+  RemoteControlFileRoot,
 } from '@canopy/protocol/remote-control/shell';
 import type { PlanRecord, PlanSource } from '@canopy/protocol/canopy-core';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
@@ -31,6 +32,7 @@ export interface WireFileTreeRoot {
   readonly repoId: string;
   readonly repoName: string;
   readonly absolutePath: string;
+  readonly rootKind?: RemoteControlFileRoot['rootKind'];
 }
 
 export interface WireFileTreeRoots {

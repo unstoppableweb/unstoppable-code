@@ -7,6 +7,12 @@ export const FILES_ONLY_SELECTED_MESSAGE = `${FILES_ONLY_PROJECT_LABEL}. Choose 
 
 export const FILES_ONLY_CHAT_MESSAGE = `${FILES_ONLY_PROJECT_LABEL}, so you can't send messages here.`;
 
+export const PAIRED_CHAT_READ_ONLY_MESSAGE =
+  "You can read chats on this computer, but you can't send messages from here yet.";
+
+export const PAIRED_CHAT_NOT_UPDATING_MESSAGE =
+  "This chat isn't updating because too many chats are open. Close one to continue.";
+
 export const FILES_ONLY_PANE_MESSAGE = `${FILES_ONLY_PROJECT_LABEL}, so this can't be shown here.`;
 
 export const FILES_ONLY_NEW_TASK_MESSAGE =

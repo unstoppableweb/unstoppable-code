@@ -1,5 +1,6 @@
 'use client';
 
+import { WebBotModeLabel } from '@/components/bots/web-bot-mode-label';
 import { resolveModelSelectionMetadata } from '@canopy/protocol/models';
 
 import {
@@ -97,6 +98,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -104,6 +106,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
 } from 'react';
 import {
   invalidatePendingAttachmentUpload,
@@ -124,6 +127,7 @@ import {
 import {
   refusedSend,
   withReturnedSends,
+  type ChangeChatDraft,
 } from '@/lib/remote-control/returned-sends';
 import {
   applyComposerRecovery,
@@ -176,7 +180,7 @@ import {
   isCloudAttachmentFilename,
   isCloudAttachmentMediaType,
 } from '@canopy/protocol/cloud-attachments';
-import type { ModelCatalog, ModelPickerAutoOption } from '@canopy/ui-shared';
+import type { ModelCatalog } from '@canopy/ui-shared';
 import {
   type AgentExecutionHarness,
   type ModelLibraryAccess,
@@ -255,7 +259,6 @@ import {
 } from '@canopy/ui-app';
 import { useAccountMcpSeam } from './AccountMcpConnection';
 import { isCapabilityInvocableEnableRef } from '@/lib/capabilities/invocable-inventory-contract';
-import { useBrowserModelRoutingAvailability } from './use-model-routing-availability';
 import { resolveCapabilityHarness } from '@/lib/capabilities/capability-harness-resolver';
 import type { RemoteControlSlateEditorHandle } from './remote-control-slate-editor';
 import {
@@ -492,6 +495,7 @@ interface ChatInputProps {
   composerKey?: string;
   voiceModeChatId?: string;
   insertChatId?: string;
+  changeDraftRef?: Ref<ChangeChatDraft>;
   composerText: string;
   initialText?: string;
   onDraftReady?: (
@@ -529,9 +533,10 @@ interface ChatInputProps {
   attachmentsEnabled?: boolean;
   cloudAttachmentChatId?: string;
   deferAttachmentUploads?: boolean;
-  onStop?: () => void | Promise<void>;
+  onStop?: () => void | Promise<boolean>;
   sessionId?: string;
   workspaceLocalId?: string;
+  computer?: string | null;
   worktreeLocalId?: string;
   standaloneInventoryChatId?: string;
   searchCloudFileMentions?: (query: string) => Promise<FileMentionOption[]>;
@@ -551,9 +556,6 @@ interface ChatInputProps {
     modelId: string,
     harness?: AgentExecutionHarness,
   ) => void | Promise<boolean>;
-  modelSelectionMode?: 'auto';
-  modelRoutingSupported?: boolean;
-  onSelectAuto?: () => void;
   pluginSelections?: RemoteControlChatTabPluginSelections;
   inheritWorkspacePluginSelections?: boolean;
   inheritedPluginSelections?: RemoteControlChatTabPluginSelections;
@@ -654,6 +656,7 @@ function ChatInputContent({
   composerKey,
   voiceModeChatId = chatId,
   insertChatId = chatId,
+  changeDraftRef,
   composerText,
   initialText,
   onDraftReady,
@@ -686,6 +689,7 @@ function ChatInputContent({
   onStop,
   sessionId,
   workspaceLocalId,
+  computer,
   worktreeLocalId,
   standaloneInventoryChatId,
   searchCloudFileMentions,
@@ -702,9 +706,6 @@ function ChatInputContent({
   modelHarnessLocked,
   usage,
   onSelectModel,
-  modelSelectionMode,
-  modelRoutingSupported = false,
-  onSelectAuto,
   pluginSelections,
   inheritWorkspacePluginSelections = false,
   inheritedPluginSelections,
@@ -765,17 +766,23 @@ function ChatInputContent({
     setPlanApprovalErrorScope({ chatId, turnInFlight });
     setPlanApprovalError(undefined);
   }
-  const [stopSentScope, setStopSentScope] = useState<string | null>(null);
+  const [stopPress, setStopPress] = useState<{ scope: string } | null>(null);
   const stopScope = turnInFlight ? (chatId ?? '') : null;
-  const stopSent = stopScope !== null && stopSentScope === stopScope;
-  if (stopSentScope !== null && stopSentScope !== stopScope) {
-    setStopSentScope(null);
+  const stopSent = stopScope !== null && stopPress?.scope === stopScope;
+  if (stopPress !== null && stopPress.scope !== stopScope) {
+    setStopPress(null);
   }
+  const handleStop = async (): Promise<void> => {
+    const press = { scope: stopScope ?? '' };
+    setStopPress(press);
+    if ((await onStop?.()) === false)
+      setStopPress((current) => (current === press ? null : current));
+  };
   useEffect(() => {
-    if (stopSentScope === null) return undefined;
-    const lapse = setTimeout(() => setStopSentScope(null), STOP_SENT_LAPSE_MS);
+    if (stopPress === null) return undefined;
+    const lapse = setTimeout(() => setStopPress(null), STOP_SENT_LAPSE_MS);
     return (): void => clearTimeout(lapse);
-  }, [stopSentScope]);
+  }, [stopPress]);
   const voiceMode = useComposerVoiceMode(
     workspaceLocalId && worktreeLocalId && voiceModeChatId
       ? {
@@ -1595,19 +1602,28 @@ function ChatInputContent({
     if (accepted.text === composerText)
       onDraftReadyRef.current?.(accepted, () => handle.focus());
   }, [chatId, composerText, initialFileReferences, draftScope]);
+  const changeDraft = useCallback<ChangeChatDraft>(
+    (change) => {
+      const handle = editorRef.current;
+      if (typeof handle?.replaceDraft !== 'function') return false;
+      const draft = change(handle.serialize());
+      handle.replaceDraft(draft.text, [...draft.fileReferences]);
+      handleDraftChange(draft);
+      return true;
+    },
+    [handleDraftChange],
+  );
+  useImperativeHandle(changeDraftRef, () => changeDraft, [changeDraft]);
   const takeReturned = useCallback((): void => {
-    const handle = editorRef.current;
     if (
       insertChatId === undefined ||
-      typeof handle?.replaceDraft !== 'function'
+      typeof editorRef.current?.replaceDraft !== 'function'
     )
       return;
     const returned = takeReturnedSends(draftKeyOf(insertChatId));
     if (returned.length === 0) return;
-    const draft = withReturnedSends(handle.serialize(), returned);
-    handle.replaceDraft(draft.text, [...draft.fileReferences]);
-    handleDraftChange(draft);
-  }, [draftKeyOf, handleDraftChange, insertChatId]);
+    changeDraft((draft) => withReturnedSends(draft, returned));
+  }, [changeDraft, draftKeyOf, insertChatId]);
   const takeReturnedRef = useRef(takeReturned);
   useLayoutEffect(() => {
     takeReturnedRef.current = takeReturned;
@@ -1758,8 +1774,6 @@ function ChatInputContent({
       thinkingProviderHint,
     ],
   );
-  const autoSelected =
-    onSelectAuto !== undefined && modelSelectionMode === 'auto';
   const cloudWallet = useCloudComposerWallet();
   const isCloudScope = Boolean(
     workspaceLocalId && isCloudLocalId(workspaceLocalId),
@@ -1784,7 +1798,6 @@ function ChatInputContent({
       canSelectModel: onSelectModel !== undefined,
       hasModelNotice: gatewayNotice !== undefined,
       commandsDisabled,
-      autoSelected,
       pluginSelections,
     },
     effectiveThinkingLevels,
@@ -1891,9 +1904,6 @@ function ChatInputContent({
     identityKey: cloudWallet?.identityKey ?? '',
     turnInFlight,
   });
-  const autoAvailability = useBrowserModelRoutingAvailability(
-    isCloudScope || modelRoutingSupported,
-  );
   const composerModelLibrary = useComposerModelLibrary({
     catalog: availableModels,
     access: modelLibraryAccess,
@@ -1913,30 +1923,6 @@ function ChatInputContent({
     !composerModelLibrary.loading &&
     availableModels?.length === 0 &&
     gatewayNotice !== undefined;
-  const autoOption = useMemo<ModelPickerAutoOption | undefined>(() => {
-    if (
-      !onSelectAuto ||
-      (!autoAvailability.offered && modelSelectionMode !== 'auto')
-    ) {
-      return undefined;
-    }
-    return {
-      selected: modelSelectionMode === 'auto',
-      onSelect: onSelectAuto,
-      ...(autoAvailability.unavailableReason
-        ? { unavailableReason: autoAvailability.unavailableReason }
-        : {}),
-      ...(autoAvailability.unavailableAction
-        ? { unavailableAction: autoAvailability.unavailableAction }
-        : {}),
-    };
-  }, [
-    autoAvailability.offered,
-    autoAvailability.unavailableAction,
-    autoAvailability.unavailableReason,
-    modelSelectionMode,
-    onSelectAuto,
-  ]);
   const canQueryCapabilityCatalog = isCloudScope
     ? Boolean(sessionId && workspaceLocalId)
     : canQueryEditorCatalog;
@@ -3046,7 +3032,6 @@ function ChatInputContent({
             capturedHarness={
               modelHarnessLocked === false ? undefined : capturedHarness
             }
-            autoOption={showGatewayNotice ? undefined : autoOption}
             modelLibrary={composerModelLibrary.modelLibrary}
             libraryAccess={composerModelLibrary.labelAccess}
             hideBilling={hideModelBilling}
@@ -3171,7 +3156,6 @@ function ChatInputContent({
         thinkingDefaultSelected,
         canSelectModel: onSelectModel !== undefined,
         commandsDisabled,
-        autoSelected,
         pluginSelections: data.pluginSelections,
       }),
       availableModels: data.availableModels,
@@ -3416,6 +3400,8 @@ function ChatInputContent({
   const composerEditor = (
     <RemoteControlComposerEditor
       key={editorScopeKey}
+      workspaceLocalId={workspaceLocalId}
+      computer={computer}
       ref={attachEditorRef}
       disabled={editorDisabled}
       typeToFocus
@@ -3757,10 +3743,7 @@ function ChatInputContent({
                   ) : turnInFlight ? (
                     <ComposerSendButton
                       kind="stop"
-                      onStop={() => {
-                        setStopSentScope(stopScope);
-                        void onStop?.();
-                      }}
+                      onStop={() => void handleStop()}
                       stopSent={stopSent}
                       disabled={commandsDisabled || onStop === undefined}
                       dataTestId="remote-control-chat-stop"
@@ -3815,7 +3798,12 @@ function ChatInputContent({
                 ) : null}
               </>
             }
-            end={<ComposerAccessUsage usage={usageIndicatorNode} />}
+            end={
+              <ComposerAccessUsage
+                access={<WebBotModeLabel projectId={workspaceLocalId} />}
+                usage={usageIndicatorNode}
+              />
+            }
           />
         ) : null}
         {isPhoneComposer && footerStatus ? (

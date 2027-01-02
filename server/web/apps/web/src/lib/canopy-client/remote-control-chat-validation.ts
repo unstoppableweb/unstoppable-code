@@ -56,7 +56,6 @@ const TOOL_FAMILY_FLAGS: Record<RemoteControlChatToolFamily, true> = {
   claude: true,
   watcher: true,
   canopy: true,
-  graph: true,
   'app-advisor': true,
   'pipeline-editor': true,
   'computer-use': true,
@@ -70,7 +69,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function isRemoteControlChatPart(
+export function readRemoteControlChatPart(
+  value: unknown,
+): RemoteControlChatPart | undefined {
+  if (isRemoteControlChatPart(value)) return value;
+  if (!isRecord(value) || typeof value['toolFamily'] !== 'string')
+    return undefined;
+  const { toolFamily: _unknownFamily, ...part } = value;
+  void _unknownFamily;
+  return isRemoteControlChatPart(part) ? part : undefined;
+}
+
+function isRemoteControlChatPart(
   value: unknown,
 ): value is RemoteControlChatPart {
   if (!isRecord(value)) return false;
@@ -94,7 +104,8 @@ export function filterRemoteControlChatParts(
 ): RemoteControlChatPart[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const filtered = value
-    .filter(isRemoteControlChatPart)
+    .map(readRemoteControlChatPart)
+    .filter((part) => part !== undefined)
     .map(validateToolIdentity);
   return filtered.length > 0 || value.length === 0 ? filtered : undefined;
 }

@@ -43,6 +43,8 @@ export function createWebhookCopy(context: {
       "Couldn't continue this conversation on your computer. Send the message without a conversation ID to start a new one.",
     desktopRefused: () =>
       `Your computer couldn't start this request. Open ${product} on it, check that it's listening for webhook messages, and send the message again.`,
+    busy: () =>
+      "Your computer is still working on an earlier message in this conversation, so it can't take this one yet. Send it again when that work is done.",
     gaveUp: () =>
       "Couldn't reach your computer just now. Send the message again in a few minutes.",
     greeting: () =>

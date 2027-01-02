@@ -148,6 +148,7 @@ export interface BotTelegramTrigger {
   readonly link: BotTelegramLinkState;
   readonly botUsername: string;
   readonly answers: boolean | 'unknown' | null;
+  readonly answersUnnamed?: boolean;
   readonly onAnswersChange?: (answers: boolean) => void;
   readonly onOpenConnections?: () => void;
   readonly onRetry: () => void;

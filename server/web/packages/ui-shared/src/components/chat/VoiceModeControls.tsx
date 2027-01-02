@@ -153,11 +153,7 @@ function VoiceModeGlow({
   );
 }
 
-export type DictationRowPhase =
-  | 'preparing'
-  | 'starting'
-  | 'listening'
-  | 'finishing';
+type DictationRowPhase = 'preparing' | 'starting' | 'listening' | 'finishing';
 
 export interface DictationComposerRowProps {
   readonly phase: DictationRowPhase;

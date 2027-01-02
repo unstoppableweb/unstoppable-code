@@ -34,6 +34,7 @@ export interface AutomationReadDetailProps {
   readonly settings?: ReactNode;
   readonly related?: ReactNode;
   readonly dataTestId?: string;
+  readonly botsOn?: boolean;
 }
 
 export function AutomationReadDetail({
@@ -57,6 +58,7 @@ export function AutomationReadDetail({
   settings,
   related,
   dataTestId = 'automation-detail',
+  botsOn = false,
 }: AutomationReadDetailProps): JSX.Element {
   const marks = useItemStateMarks();
   return (
@@ -126,7 +128,10 @@ export function AutomationReadDetail({
         }}
         contents={
           !contentsNotice && definition ? (
-            <AutomationDefinitionSummary automation={definition} />
+            <AutomationDefinitionSummary
+              automation={definition}
+              botsOn={botsOn}
+            />
           ) : (
             <ComponentSection title="What it does">
               {contentsNotice ??

@@ -84,6 +84,8 @@ export function createTelegramCopy(context: TelegramCopyContext): ChannelCopy {
         : "Couldn't pick up this conversation on your computer. Mention me in a new message to start over.",
     desktopRefused: (surface) =>
       `Your computer couldn't start this request. Open ${product} on it and check that the Bot can run, then ${again(surface)}.`,
+    busy: () =>
+      "I'm still working on an earlier request, so messages you send here won't reach me until I'm done. Send them again then.",
     gaveUp: (surface) =>
       `Couldn't reach your computer just now. ${againSentence(surface)} in a few minutes.`,
     greeting: (eventKey) => {

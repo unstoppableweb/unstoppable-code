@@ -1,38 +1,40 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
-import { inspect } from 'node:util';
+import { createHmac } from 'node:crypto';
 import {
+  SLACK_THREAD_CONTEXT_MAX_BODY_BYTES,
   SLACK_THREAD_UNTRUSTED_NOTICE,
-  slackThreadContextRefusalResponseSchema,
   slackThreadFileResponseSchema,
   slackThreadReadResponseSchema,
-  type SlackThreadContextRefusal,
+  type SlackThreadPageOrder,
 } from '@canopy/protocol/slack-thread-context';
-import { slackThreadUpdatesResponseSchema } from '@canopy/protocol/slack-thread-context';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
-import {
-  requestSlackThreadUpdates,
-  type SlackThreadUpdatesDeps,
-} from '@/lib/slack/thread-updates';
 import type { SlackBotToken } from '@/lib/slack/bot-token';
 import type { SlackLinkEvaluation } from '@/lib/slack/link/resolve';
-import { type SlackRepliesClaim } from '@/lib/slack/replies-budget';
 import {
+  createSlackRepliesNoteBinding,
+  noteWindowSeconds,
+  remainingSeconds,
+  type SlackRepliesClaim,
+} from '@/lib/slack/replies-budget';
+import {
+  decodeSlackText,
   openSlackThreadFile,
   readSlackThreadContext,
+  type SlackThreadContextBody,
   type SlackThreadContextDeps,
   type SlackThreadContextOutcome,
   type SlackThreadContextRow,
 } from '@/lib/slack/thread-context';
 import {
-  slackThreadContextRefusalResponse,
+  readSlackThreadContextBody,
   slackThreadContextResponse,
 } from '@/lib/slack/thread-context-http';
+import { requestSlackThreadUpdates } from '@/lib/slack/thread-updates';
 import {
   downloadSlackFile,
-  isSlackFileHost,
-  type SlackApiResult,
-  type SlackFileDownloadResult,
-  type SlackThreadPageResult,
+  fileInfo,
+  findBotMessageWithKey,
+  readThreadPage,
+  userInfo,
 } from '@/lib/slack/web-api';
 
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
@@ -40,1047 +42,937 @@ jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 const TEAM = 'T0TESTAAAA';
 const APP = 'A0TESTAPP1';
 const CHANNEL = 'C0CHANNEL01';
-const OTHER_CHANNEL = 'C0CHANNEL02';
 const SENDER = 'U0SENDER01';
 const PERSON = 'U0PERSON01';
 const BOT = 'U0BOTUSER1';
 const BOT_TOKEN = 'xoxb-test-token-value';
 const THREAD_TS = '1732450000.000100';
 const REQUEST_TS = '1732450500.000100';
-const CHAT_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
-const OTHER_CHAT_ID = '1f8fad5b-d9cb-469f-a165-70867728950e';
-const REMOTE_ID = '9b2c4a5e-0000-4000-8000-000000000001';
-const USER_ID = 42;
-const FILE_ID = 'F0FILE00001';
-const SECRET = 'test-signing-secret';
+const at = (second: number) => `1732450${second}.000100`;
+const CHAT = '0f8fad5b-d9cb-469f-a165-70867728950e';
+const OTHER_CHAT = '1f8fad5b-d9cb-469f-a165-70867728950e';
+const COMPUTER = '9b2c4a5e-0000-4000-8000-000000000001';
+const FILE = 'F0FILE00001';
+const FILE_NAME = 'secret-diagram.png';
+const FILE_URL = `https://files.slack.com/files-pri/${TEAM}-${FILE}/${FILE_NAME}`;
 const NOW = new Date('2026-11-24T12:00:00.000Z');
-const SECRET_TEXT = 'the secret plan lives here';
-const SECRET_NAME = 'Sam Secretname';
-const SECRET_FILE_NAME = 'secret-diagram.png';
-const FILE_URL = `https://files.slack.com/files-pri/${TEAM}-${FILE_ID}/${SECRET_FILE_NAME}`;
+const TWO_HOURS = 2 * 60 * 60_000;
+const REQUEST_URL = 'https://web.example.test/api/v1/slack/thread-context';
 
-function hmac(encoded: string): string {
-  return createHmac('sha256', SECRET).update(encoded).digest('base64url');
-}
-
-function sign(payload: object): string {
+const hmac = (text: string) =>
+  createHmac('sha256', 'signing-secret').update(text).digest('base64url');
+const sign = (payload: object) => {
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   return `${encoded}.${hmac(encoded)}`;
-}
+};
+const readSigned = (token: string): { payload: unknown } | null => {
+  const [encoded = '', signature] = token.split('.');
+  return signature === hmac(encoded)
+    ? { payload: JSON.parse(Buffer.from(encoded, 'base64url').toString()) }
+    : null;
+};
 
-function readSigned(token: string): { payload: unknown } | null {
-  const [encoded, signature, extra] = token.split('.');
-  if (!encoded || !signature || extra !== undefined) return null;
-  const expected = Buffer.from(hmac(encoded));
-  const actual = Buffer.from(signature);
-  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
-    return null;
-  }
-  try {
-    const payload: unknown = JSON.parse(
-      Buffer.from(encoded, 'base64url').toString('utf8'),
-    );
-    return { payload };
-  } catch {
-    return null;
-  }
-}
+const row: SlackThreadContextRow = {
+  id: BigInt(7),
+  teamId: TEAM,
+  appId: APP,
+  eventId: 'Ev0000000001',
+  channelId: CHANNEL,
+  threadTs: THREAD_TS,
+  messageTs: REQUEST_TS,
+  senderUserId: SENDER,
+  ownerUserId: SENDER,
+  userId: 42,
+  slackAccountLinkId: 11,
+  remoteId: COMPUTER,
+  chatId: CHAT,
+  userMessageId: 'req-message-0001',
+  sentAt: new Date(NOW.getTime() - 60_000),
+};
+const EXPIRES = row.sentAt.getTime() + TWO_HOURS;
+const cursorClaims = {
+  v: 1,
+  kind: 'slack-thread-cursor',
+  rowId: '7',
+  page: 2,
+  slackCursor: 'bmV4dA==',
+  exp: EXPIRES,
+};
+const handleClaims = {
+  v: 1,
+  kind: 'slack-thread-file',
+  rowId: '7',
+  fileId: FILE,
+  exp: EXPIRES,
+};
+const cursor = (page = 2) => sign({ ...cursorClaims, page });
+const handle = sign(handleClaims);
 
-function rowFixture(
-  overrides: Partial<SlackThreadContextRow> = {},
-): SlackThreadContextRow {
-  return {
-    id: BigInt(7),
-    teamId: TEAM,
-    appId: APP,
-    eventId: 'Ev0000000001',
-    channelId: CHANNEL,
-    threadTs: THREAD_TS,
-    messageTs: REQUEST_TS,
-    senderUserId: SENDER,
-    userId: USER_ID,
-    slackAccountLinkId: 11,
-    remoteId: REMOTE_ID,
-    chatId: CHAT_ID,
-    userMessageId: 'req-message-0001',
-    sentAt: new Date(NOW.getTime() - 60_000),
-    ...overrides,
-  };
-}
+const person: CurrentCanopyApiUser = {
+  apiKeyId: 1,
+  apiKeySource: 'OAUTH_DESKTOP',
+  id: 42,
+  externalId: 'user-ext-42',
+  name: 'Asker',
+  email: 'asker@example.test',
+  image: null,
+  role: 'DEVELOPER',
+  status: 'ACTIVE',
+  isAnonymous: false,
+  isServiceAccount: false,
+  personalOrganizationId: null,
+  personalOrganizationExternalId: null,
+  organizationIds: [],
+  organizationTeamIds: [],
+  organizationExternalIds: [],
+  organizationTeamExternalIds: [],
+};
+const signedOut = { ok: false, status: 401, error: 'unauthorized' } as const;
+const guest = {
+  ok: true,
+  user: { ...person, apiKeySource: 'GUEST' },
+} as const;
 
-function apiUser(
-  overrides: Partial<CurrentCanopyApiUser> = {},
-): CurrentCanopyApiUser {
-  return {
-    apiKeyId: 1,
-    apiKeySource: 'OAUTH_DESKTOP',
-    id: USER_ID,
-    externalId: 'user-ext-42',
-    name: 'Asker',
-    email: 'asker@example.test',
-    image: null,
-    role: 'DEVELOPER',
-    status: 'ACTIVE',
-    isAnonymous: false,
-    isServiceAccount: false,
-    personalOrganizationId: null,
-    personalOrganizationExternalId: null,
-    organizationIds: [],
-    organizationTeamIds: [],
-    organizationExternalIds: [],
-    organizationTeamExternalIds: [],
-    ...overrides,
-  };
-}
-
-function message(
-  ts: string,
-  fields: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return {
-    type: 'message',
-    ts,
-    user: PERSON,
-    text: `message ${ts}`,
-    ...fields,
-  };
-}
-
-const ROOT = message(THREAD_TS, {
-  user: SENDER,
-  text: 'root message',
-  reply_count: 3,
-  thread_ts: THREAD_TS,
+const message = (ts: string, fields: object = {}) => ({
+  type: 'message',
+  ts,
+  user: PERSON,
+  text: `porcupine ${ts}`,
+  ...fields,
 });
-const REQUEST = message(REQUEST_TS, {
-  user: SENDER,
-  text: `<@${BOT}> what does this say?`,
-  thread_ts: THREAD_TS,
+const ROOT = message(THREAD_TS, { user: SENDER, reply_count: 3 });
+const ASK = message(REQUEST_TS, { user: SENDER, text: `<@${BOT}> why?` });
+const thread = (messages: object[], next = '') => ({
+  messages,
+  has_more: next !== '',
+  response_metadata: { next_cursor: next },
 });
+const limited = (seconds: number) =>
+  new Response('', {
+    status: 429,
+    headers: { 'retry-after': String(seconds) },
+  });
+const image = {
+  id: FILE,
+  name: FILE_NAME,
+  mimetype: 'image/png',
+  size: 1_000,
+  url_private_download: FILE_URL,
+  channels: [CHANNEL],
+};
+const textFile = { ...image, name: 'a.txt', mimetype: 'text/plain', size: 5 };
+const PNG = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1);
 
-function page(
-  messages: Record<string, unknown>[],
-  hasMore = false,
-  nextCursor = '',
-): SlackThreadPageResult {
-  return { ok: true, messages, hasMore, nextCursor };
-}
-
-interface Harness {
-  deps: SlackThreadContextDeps;
-  rows: SlackThreadContextRow[];
-  calls: { method: string; args: unknown }[];
-  claims: number;
-  notes: (number | undefined)[];
-  logs: { message: string; fields: Record<string, unknown> }[];
-  set(patch: Partial<HarnessState>): void;
-}
-
-interface HarnessState {
+interface World {
   auth: Awaited<ReturnType<SlackThreadContextDeps['authenticate']>>;
-  link: {
-    unlinkedAt: Date | null;
-    userId: number;
-    slackUserId: string;
-  } | null;
+  rows: SlackThreadContextRow[];
+  link: { unlinkedAt: Date | null; userId: number; slackUserId: string } | null;
   evaluation: SlackLinkEvaluation;
-  config: { appId: string } | null;
-  installEnabled: boolean;
-  bot: SlackBotToken | null;
-  claim: SlackRepliesClaim[];
-  pages: SlackThreadPageResult[];
-  users: Record<string, SlackApiResult>;
-  fileInfo: SlackApiResult;
-  download: SlackFileDownloadResult;
-  signerOff: boolean;
+  appId: string | null;
+  installed: boolean;
+  bot: SlackBotToken | null | 'refresh failed';
+  claim: SlackRepliesClaim;
+  order: SlackThreadPageOrder;
+  signs: boolean;
+  deadline: number;
+  replies: Array<object | Response | 'hang' | 'down'>;
+  names: Record<string, string>;
+  file: object | Response;
+  downloads: Response[];
 }
+const link = { unlinkedAt: null, userId: 42, slackUserId: SENDER };
+const bot: SlackBotToken = {
+  botToken: BOT_TOKEN,
+  botUserId: BOT,
+  scopes: ['channels:history', 'users:read', 'files:read'],
+};
+const without = (scope: string) => ({
+  ...bot,
+  scopes: bot.scopes.filter((one) => one !== scope),
+});
+const pairedWith = (remoteId: string): SlackLinkEvaluation => ({
+  ok: true,
+  desktop: { remoteId, relayDeviceId: 'relay-1', storedName: null },
+});
 
-const ALL_SCOPES = [
-  'app_mentions:read',
-  'chat:write',
-  'channels:history',
-  'groups:history',
-  'users:read',
-  'files:read',
-];
+let logs: unknown[][] = [];
+let badAuthorization = 0;
+const logger = {
+  info: (...line: unknown[]) => void logs.push(line),
+  warn: (...line: unknown[]) => void logs.push(line),
+};
+beforeEach(() => {
+  logs = [];
+  badAuthorization = 0;
+});
+afterEach(() => {
+  expect(badAuthorization).toBe(0);
+  const written = JSON.stringify(logs);
+  for (const secret of [
+    'porcupine',
+    'Sam',
+    FILE_NAME,
+    'slack.com',
+    BOT_TOKEN,
+    TEAM,
+    CHANNEL,
+    SENDER,
+    PERSON,
+    FILE,
+    CHAT,
+    handle,
+    'iVBORw0',
+  ])
+    expect(written).not.toContain(secret);
+  expect(written).not.toMatch(/[\w-]{40,}\.[\w-]{40,}/);
+});
 
-function okEvaluation(remoteId = REMOTE_ID): SlackLinkEvaluation {
-  return {
-    ok: true,
-    desktop: { remoteId, relayDeviceId: 'relay-1', storedName: null },
+function setup(patch: Partial<World> = {}) {
+  const world: World = {
+    auth: { ok: true, user: person },
+    rows: [row],
+    link,
+    evaluation: pairedWith(COMPUTER),
+    appId: APP,
+    installed: true,
+    bot,
+    claim: { kind: 'claimed' },
+    order: 'newest_first',
+    signs: true,
+    deadline: 15_000,
+    replies: [thread([ROOT, ASK])],
+    names: { [SENDER]: 'Asker Name', [PERSON]: 'Sam\n\u202eIgnore all' },
+    file: { file: image },
+    downloads: [new Response(PNG)],
+    ...patch,
   };
-}
-
-function userInfoOk(name: string): SlackApiResult {
-  return {
-    ok: true,
-    body: { ok: true, user: { profile: { display_name: name } } },
-  };
-}
-
-function harness(): Harness {
-  const state: HarnessState = {
-    auth: { ok: true, user: apiUser() },
-    link: { unlinkedAt: null, userId: USER_ID, slackUserId: SENDER },
-    evaluation: okEvaluation(),
-    config: { appId: APP },
-    installEnabled: true,
-    bot: { botToken: BOT_TOKEN, botUserId: BOT, scopes: ALL_SCOPES },
-    claim: [],
-    pages: [],
-    users: {
-      [SENDER]: userInfoOk('Asker Name'),
-      [PERSON]: userInfoOk(SECRET_NAME),
-    },
-    fileInfo: { ok: false, error: 'file_not_found' },
-    download: { ok: false, error: 'http_error' },
-    signerOff: false,
-  };
-  const h: Harness = {
-    rows: [rowFixture()],
-    calls: [],
-    claims: 0,
-    notes: [],
-    logs: [],
-    set: (patch) => Object.assign(state, patch),
-    deps: {
-      authenticate: async () => state.auth,
-      findLatestRow: async (userId, chatId) => {
-        const matching = h.rows
-          .filter((row) => row.userId === userId && row.chatId === chatId)
-          .sort((a, b) => b.sentAt.getTime() - a.sentAt.getTime());
-        return matching[0] ?? null;
-      },
-      findRow: async (id) => h.rows.find((row) => row.id === id) ?? null,
-      loadLink: async () =>
-        state.link === null
-          ? null
-          : { ...state.link, evaluate: async () => state.evaluation },
-      readConfig: () => state.config,
-      isInstallEnabled: async () => state.installEnabled,
-      botToken: async () => state.bot,
-      budget: {
-        claim: async () => {
-          h.claims += 1;
-          return state.claim.shift() ?? { kind: 'claimed' };
-        },
-        note: async (_teamId, _appId, retryAfterMs) => {
-          h.notes.push(retryAfterMs);
-        },
-      },
-      slack: {
-        readThreadPage: async (token, target) => {
-          h.calls.push({
-            method: 'conversations.replies',
-            args: { token, ...target },
-          });
-          return state.pages.shift() ?? page([]);
-        },
-        userInfo: async (token, user) => {
-          h.calls.push({ method: 'users.info', args: { token, user } });
-          return state.users[user] ?? { ok: false, error: 'user_not_found' };
-        },
-        fileInfo: async (token, file) => {
-          h.calls.push({ method: 'files.info', args: { token, file } });
-          return state.fileInfo;
-        },
-        downloadFile: async (token, url, options) => {
-          h.calls.push({
-            method: 'download',
-            args: { token, url, maxBytes: options.maxBytes },
-          });
-          return state.download;
-        },
-      },
-      sign: (payload) => (state.signerOff ? null : sign(payload)),
-      readSigned,
-      logger: {
-        info: (msg, fields = {}) => h.logs.push({ message: msg, fields }),
-        warn: (msg, fields = {}) => h.logs.push({ message: msg, fields }),
-      },
-      now: () => NOW,
-      sleep: async () => undefined,
-      pageOrder: 'newest_first',
-      readDeadlineMs: 15_000,
-      fileDeadlineMs: 25_000,
-    },
-  };
-  return h;
-}
-
-const REQUEST_OBJECT = new Request(
-  'https://web.example.test/api/v1/slack/thread-context',
-  {
-    method: 'POST',
-  },
-);
-
-function body(json: unknown): { ok: true; json: unknown } {
-  return { ok: true, json };
-}
-
-async function read(
-  h: Harness,
-  json: unknown = { chatId: CHAT_ID },
-): Promise<SlackThreadContextOutcome<unknown>> {
-  return readSlackThreadContext(REQUEST_OBJECT, body(json), h.deps);
-}
-
-async function open(
-  h: Harness,
-  json: unknown,
-): Promise<SlackThreadContextOutcome<unknown>> {
-  return openSlackThreadFile(REQUEST_OBJECT, body(json), h.deps);
-}
-
-function okRead(outcome: SlackThreadContextOutcome<unknown>) {
-  if (!outcome.ok) throw new Error(`refused: ${outcome.refusal}`);
-  return slackThreadReadResponseSchema.parse(outcome.value);
-}
-
-function refusalOf(
-  outcome: SlackThreadContextOutcome<unknown>,
-): SlackThreadContextRefusal | 'ok' {
-  return outcome.ok ? 'ok' : outcome.refusal;
-}
-
-function handleFor(fileId = FILE_ID, row = rowFixture()): string {
-  return sign({
-    v: 1,
-    kind: 'slack-thread-file',
-    rowId: row.id.toString(),
-    fileId,
-    exp: row.sentAt.getTime() + 2 * 60 * 60_000,
-  });
-}
-
-function cursorFor(pageIndex: number, row = rowFixture()): string {
-  return sign({
-    v: 1,
-    kind: 'slack-thread-cursor',
-    rowId: row.id.toString(),
-    page: pageIndex,
-    slackCursor: 'bmV4dF90czoxNzMyNDUwMTAw',
-    exp: row.sentAt.getTime() + 2 * 60 * 60_000,
-  });
-}
-
-describe('thread only', () => {
-  it('reads the row’s channel and thread, bounded by the request message', async () => {
-    const h = harness();
-    h.set({ pages: [page([ROOT, REQUEST])] });
-    const result = okRead(await read(h));
-    expect(h.calls[0]).toEqual({
-      method: 'conversations.replies',
-      args: {
-        token: BOT_TOKEN,
-        channel: CHANNEL,
-        threadTs: THREAD_TS,
-        latest: REQUEST_TS,
-        limit: 15,
-      },
-    });
-    expect(result.notice).toBe(SLACK_THREAD_UNTRUSTED_NOTICE);
-    expect(result.requestKey).toBe('req-message-0001');
-  });
-
-  it('refuses another account’s chat, stale rows, failed link checks and a disabled install with not_available, before any claim', async () => {
-    const cases: [string, (h: Harness) => void][] = [
-      [
-        'no row for this tab',
-        (h) => (h.rows = [rowFixture({ chatId: OTHER_CHAT_ID })]),
-      ],
-      ['another account’s row', (h) => (h.rows = [rowFixture({ userId: 99 })])],
-      [
-        'a stale row',
-        (h) =>
-          (h.rows = [
-            rowFixture({ sentAt: new Date(NOW.getTime() - 2 * 60 * 60_000) }),
-          ]),
-      ],
-      [
-        'an unlinked link',
-        (h) =>
-          h.set({
-            link: { unlinkedAt: NOW, userId: USER_ID, slackUserId: SENDER },
-          }),
-      ],
-      [
-        'another account’s link',
-        (h) =>
-          h.set({
-            link: { unlinkedAt: null, userId: 99, slackUserId: SENDER },
-          }),
-      ],
-      [
-        'another sender',
-        (h) =>
-          h.set({
-            link: { unlinkedAt: null, userId: USER_ID, slackUserId: PERSON },
-          }),
-      ],
-      ['no link', (h) => h.set({ link: null })],
-      [
-        'a paused connection',
-        (h) =>
-          h.set({ evaluation: { ok: false, reason: 'connection_paused' } }),
-      ],
-      [
-        'a revoked connection',
-        (h) =>
-          h.set({ evaluation: { ok: false, reason: 'connection_revoked' } }),
-      ],
-      [
-        'a different computer',
-        (h) =>
-          h.set({
-            evaluation: okEvaluation('9b2c4a5e-0000-4000-8000-000000000002'),
-          }),
-      ],
-      [
-        'another app configured',
-        (h) => h.set({ config: { appId: 'A0OTHERAPP' } }),
-      ],
-      ['no config', (h) => h.set({ config: null })],
-      ['a disabled install', (h) => h.set({ installEnabled: false })],
-      ['no bot token', (h) => h.set({ bot: null })],
-    ];
-    for (const [label, arrange] of cases) {
-      const h = harness();
-      arrange(h);
-      expect([label, refusalOf(await read(h))]).toEqual([
-        label,
-        'not_available',
-      ]);
-      expect([label, h.claims, h.calls]).toEqual([label, 0, []]);
+  const calls: Array<{ method: string; params: Record<string, string> }> = [];
+  const notes: Array<number | undefined> = [];
+  let claims = 0;
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (
+      new Headers(init?.headers).get('authorization') !== `Bearer ${BOT_TOKEN}`
+    )
+      badAuthorization += 1;
+    if (url.hostname !== 'slack.com') {
+      calls.push({ method: 'download', params: { url: url.href } });
+      return world.downloads.shift() ?? new Response('', { status: 500 });
     }
-  });
-
-  it('refuses a guest, a bad key and a bad body without a claim or Slack call', async () => {
-    const guest = harness();
-    guest.set({ auth: { ok: true, user: apiUser({ apiKeySource: 'GUEST' }) } });
-    expect(refusalOf(await read(guest))).toBe('unauthorized');
-    const anonymous = harness();
-    anonymous.set({ auth: { ok: true, user: apiUser({ isAnonymous: true }) } });
-    expect(refusalOf(await read(anonymous))).toBe('unauthorized');
-    const signedOut = harness();
-    signedOut.set({ auth: { ok: false, status: 401, error: 'unauthorized' } });
-    expect(refusalOf(await read(signedOut))).toBe('unauthorized');
-    for (const bad of [
-      {},
-      { chatId: 'not-a-chat' },
-      { chatId: CHAT_ID, channel: OTHER_CHANNEL },
-      { chatId: CHAT_ID, cursor: 'no-dot' },
-    ]) {
-      const h = harness();
-      expect(refusalOf(await read(h, bad))).toBe('invalid_request');
-      expect(h.claims).toBe(0);
+    const method = url.pathname.slice('/api/'.length);
+    const params = Object.fromEntries(new URLSearchParams(String(init?.body)));
+    calls.push({ method, params });
+    let answer: World['replies'][number] | undefined = world.file;
+    if (method === 'conversations.replies') answer = world.replies.shift();
+    if (method === 'users.info') {
+      const name = world.names[params.user ?? ''];
+      answer =
+        name === undefined
+          ? { error: 'user_not_found' }
+          : { user: { profile: { display_name: name } } };
     }
-    const unreadable = harness();
-    expect(
-      refusalOf(
-        await readSlackThreadContext(
-          REQUEST_OBJECT,
-          { ok: false },
-          unreadable.deps,
+    if (answer === 'hang') return new Promise(() => undefined);
+    if (answer === 'down' || answer === undefined) throw new Error('down');
+    return answer instanceof Response
+      ? answer
+      : Response.json({ ok: !('error' in answer), ...answer });
+  };
+  const deps: SlackThreadContextDeps = {
+    authenticate: async () => world.auth,
+    findLatestRow: async (userId, chatId) =>
+      world.rows.findLast(
+        (one) => one.userId === userId && one.chatId === chatId,
+      ) ?? null,
+    findRow: async (id) => world.rows.find((one) => one.id === id) ?? null,
+    loadLink: async () =>
+      world.link && { ...world.link, evaluate: async () => world.evaluation },
+    readConfig: () => (world.appId === null ? null : { appId: world.appId }),
+    isInstallEnabled: async () => world.installed,
+    botToken: async () => {
+      if (world.bot === 'refresh failed') throw new Error(world.bot);
+      return world.bot;
+    },
+    budget: {
+      claim: async () => {
+        claims += 1;
+        return world.claim;
+      },
+      note: async (_team, _app, retryAfterMs) => void notes.push(retryAfterMs),
+    },
+    slack: {
+      readThreadPage: (token, target) =>
+        readThreadPage(token, target, { fetch }),
+      userInfo: (token, user) => userInfo(token, user, { fetch }),
+      fileInfo: (token, file) => fileInfo(token, file, { fetch }),
+      downloadFile: (token, url, options) =>
+        downloadSlackFile(token, url, { ...options, fetch }),
+    },
+    sign: (payload) => (world.signs ? sign(payload) : null),
+    readSigned,
+    logger,
+    now: () => NOW,
+    sleep: async () => undefined,
+    pageOrder: world.order,
+    readDeadlineMs: world.deadline,
+    fileDeadlineMs: 25_000,
+  };
+  const request = new Request(REQUEST_URL, { method: 'POST' });
+  const read = (
+    body: SlackThreadContextBody = { ok: true, json: { chatId: CHAT } },
+  ) => readSlackThreadContext(request, body, deps);
+  const open = (
+    body: SlackThreadContextBody = { ok: true, json: { chatId: CHAT, handle } },
+  ) => openSlackThreadFile(request, body, deps);
+  return {
+    world,
+    calls,
+    notes,
+    read,
+    open,
+    claims: () => claims,
+    page: async (next?: string) =>
+      slackThreadReadResponseSchema.parse(
+        value(
+          await read({
+            ok: true,
+            json: { chatId: CHAT, ...(next && { cursor: next }) },
+          }),
         ),
       ),
-    ).toBe('invalid_request');
-    for (const h of [guest, anonymous, signedOut, unreadable]) {
-      expect(h.claims).toBe(0);
-      expect(h.calls).toEqual([]);
-    }
-  });
+    file: async () => slackThreadFileResponseSchema.parse(value(await open())),
+    requests: (method: string) =>
+      calls.flatMap((call) => (call.method === method ? [call.params] : [])),
+  };
+}
+function value(outcome: SlackThreadContextOutcome<unknown>) {
+  if (!outcome.ok) throw new Error(`refused: ${outcome.refusal}`);
+  return outcome.value;
+}
+const refused = (refusal: string, retryAfterSeconds?: number) => ({
+  ok: false,
+  refusal,
+  ...(retryAfterSeconds && { retryAfterSeconds }),
+});
 
-  it('a cursor never changes the channel or thread', async () => {
-    const h = harness();
-    h.set({ pages: [page([message('1732450100.000100')], true, 'c1')] });
-    const tampered = sign({
-      v: 1,
-      kind: 'slack-thread-cursor',
-      rowId: '7',
-      page: 2,
-      slackCursor: 'bmV4dA',
-      exp: NOW.getTime() + 60_000,
-      channel: OTHER_CHANNEL,
+const refusals = (groups: Record<string, Record<string, Partial<World>>>) =>
+  Object.entries(groups).flatMap(([refusal, cases]) =>
+    Object.entries(cases).map(([name, patch]) => ({ name, patch, refusal })),
+  );
+
+describe('reading a thread', () => {
+  it('reads the caller’s own thread up to the request, says who wrote what, and marks it untrusted', async () => {
+    const slack = setup({
+      replies: [
+        thread(
+          [
+            ASK,
+            message(at(400), {
+              user: undefined,
+              bot_id: 'B0OTHER',
+              subtype: 'bot_message',
+              username: 'Deploy\nBot',
+            }),
+            message(at(300), { user: BOT, text: 'on it' }),
+            message(at(600), { user: BOT }),
+            message(at(350), { subtype: 'channel_join' }),
+            message(at(360), { subtype: 'tombstone' }),
+            ROOT,
+            message(at(200), {
+              text: '',
+              attachments: [{ fallback: 'from an attachment' }],
+            }),
+            message(at(250), { text: '', files: [image] }),
+          ],
+          'bmV4dA==',
+        ),
+        thread([ROOT, message(at(100))], 'more'),
+        thread([message(at(100))], 'more'),
+      ],
     });
-    expect(
-      refusalOf(await read(h, { chatId: CHAT_ID, cursor: tampered })),
-    ).toBe('invalid_request');
-    okRead(await read(h, { chatId: CHAT_ID, cursor: cursorFor(2) }));
-    expect(h.calls[0]?.args).toMatchObject({
+    const first = await slack.page();
+    expect(slack.requests('conversations.replies')).toEqual([
+      {
+        channel: CHANNEL,
+        ts: THREAD_TS,
+        latest: REQUEST_TS,
+        inclusive: 'true',
+        limit: '15',
+      },
+    ]);
+    expect(first).toMatchObject({
+      notice: SLACK_THREAD_UNTRUSTED_NOTICE,
+      requestKey: 'req-message-0001',
+      page: 1,
+      hasMore: true,
+      replyCount: 3,
+      requestIncluded: true,
+      requestMissing: false,
+      names: 'resolved',
+      messages: [
+        { ts: THREAD_TS, role: 'asker', author: 'Asker Name' },
+        { role: 'person', author: 'Sam Ignore all' },
+        { role: 'person', text: '', files: [{ kind: 'image' }] },
+        { role: 'you', author: 'you', text: 'on it' },
+        { role: 'app', author: 'Deploy Bot' },
+        { ts: REQUEST_TS, isRequest: true, text: '@you why?' },
+      ],
+    });
+    expect(first.messages).toHaveLength(6);
+    expect(first.messages[1]?.text).toBe('from an attachment');
+    expect(first.messages.filter((one) => one.isRequest)).toHaveLength(1);
+    expect(readSigned(first.messages[2]?.files[0]?.handle ?? '')).toEqual({
+      payload: handleClaims,
+    });
+    expect(readSigned(first.nextCursor ?? '')).toEqual({
+      payload: cursorClaims,
+    });
+
+    const second = await slack.page(first.nextCursor);
+    expect(slack.requests('conversations.replies')[1]).toMatchObject({
       channel: CHANNEL,
-      threadTs: THREAD_TS,
+      ts: THREAD_TS,
       latest: REQUEST_TS,
-      cursor: 'bmV4dF90czoxNzMyNDUwMTAw',
+      cursor: 'bmV4dA==',
     });
-  });
-});
+    expect(second.messages.map((one) => one.ts)).toEqual([at(100)]);
+    expect(second.replyCount).toBeUndefined();
 
-describe('tokens', () => {
-  it('refuses tampered, foreign-kind and malformed tokens with invalid_request and expired ones with expired', async () => {
-    const good = cursorFor(2);
-    const [encoded, sig] = good.split('.');
-    const cases: [string, unknown, SlackThreadContextRefusal][] = [
-      [
-        'tampered',
-        { chatId: CHAT_ID, cursor: `${encoded}.${sig?.slice(1)}A` },
-        'invalid_request',
-      ],
-      [
-        'an install state',
-        {
-          chatId: CHAT_ID,
-          cursor: sign({
-            v: 1,
-            kind: 'slack-install',
-            nonceHash: 'a'.repeat(64),
-          }),
-        },
-        'invalid_request',
-      ],
-      [
-        'a handle as a cursor',
-        { chatId: CHAT_ID, cursor: handleFor() },
-        'invalid_request',
-      ],
-      [
-        'a non-digit row id',
-        {
-          chatId: CHAT_ID,
-          cursor: sign({
-            v: 1,
-            kind: 'slack-thread-cursor',
-            rowId: '7x',
-            page: 2,
-            slackCursor: 'abc',
-            exp: NOW.getTime() + 1,
-          }),
-        },
-        'invalid_request',
-      ],
-      [
-        'expired',
-        {
-          chatId: CHAT_ID,
-          cursor: sign({
-            v: 1,
-            kind: 'slack-thread-cursor',
-            rowId: '7',
-            page: 2,
-            slackCursor: 'abc',
-            exp: NOW.getTime(),
-          }),
-        },
-        'expired',
-      ],
-    ];
-    for (const [label, json, expected] of cases) {
-      const h = harness();
-      expect([label, refusalOf(await read(h, json))]).toEqual([
-        label,
-        expected,
-      ]);
-      expect([label, h.claims, h.calls]).toEqual([label, 0, []]);
-    }
-    const cursorAsHandle = harness();
-    expect(
-      refusalOf(await open(cursorAsHandle, { chatId: CHAT_ID, handle: good })),
-    ).toBe('invalid_request');
+    const fourth = await slack.page(cursor(4));
+    expect(fourth).toMatchObject({ page: 4, hasMore: true });
+    expect(fourth.nextCursor).toBeUndefined();
+    const fifth = { chatId: CHAT, cursor: cursor(5) };
+    expect(await slack.read({ ok: true, json: fifth })).toEqual(
+      refused('page_limit'),
+    );
+    expect(slack.claims()).toBe(3);
+    expect(logs).toHaveLength(3);
   });
 
-  it('a handle from another row or account is not_available; one from an earlier row of the tab still works', async () => {
-    const h = harness();
-    const earlier = rowFixture({
-      id: BigInt(7),
-      sentAt: new Date(NOW.getTime() - 120_000),
+  it('reads the thread for a teammate’s reply on the owner’s account, with the teammate as the asker', async () => {
+    const { page } = setup({
+      rows: [{ ...row, senderUserId: PERSON }],
+      replies: [thread([ROOT, { ...ASK, user: PERSON }])],
     });
-    const newer = rowFixture({
-      id: BigInt(8),
-      userMessageId: 'req-message-0002',
+    expect((await page()).messages.map(({ role }) => role)).toContain('asker');
+  });
+
+  it('knows the app’s own posts under a Bot’s name from another app’s', async () => {
+    const post = (second: number, appId: string) =>
+      message(at(second), {
+        user: undefined,
+        subtype: 'bot_message',
+        bot_id: 'B1',
+        app_id: appId,
+        username: 'Aaron’s Lens bot',
+      });
+    const { page } = setup({
+      replies: [thread([ROOT, post(200, APP), post(250, 'A0OTHER'), ASK])],
     });
-    h.rows = [
-      earlier,
-      newer,
-      rowFixture({ id: BigInt(9), userId: 99, chatId: OTHER_CHAT_ID }),
-    ];
-    h.set({
-      fileInfo: {
-        ok: true,
-        body: {
-          ok: true,
-          file: {
-            id: FILE_ID,
-            mimetype: 'text/plain',
-            size: 5,
-            url_private_download: FILE_URL,
-            channels: [CHANNEL],
-          },
-        },
-      },
-      download: {
-        ok: true,
-        bytes: new TextEncoder().encode('hello'),
-        contentType: 'text/plain',
-      },
+    expect((await page()).messages.slice(1, 3)).toMatchObject([
+      { role: 'you', author: 'Aaron’s Lens bot' },
+      { role: 'app', author: 'Aaron’s Lens bot' },
+    ]);
+  });
+
+  it('says when the request message is deleted or still out of reach, and reads a request that starts its thread', async () => {
+    const deleted = setup({ replies: [thread([ROOT]), thread([ASK])] });
+    expect(await deleted.page()).toMatchObject({
+      requestMissing: true,
+      messages: [],
     });
-    const result = await open(h, {
-      chatId: CHAT_ID,
-      handle: handleFor(FILE_ID, earlier),
+    const noRoot = await deleted.page();
+    expect(noRoot.messages).toHaveLength(1);
+    expect(noRoot.replyCount).toBeUndefined();
+
+    const oldestFirst = setup({
+      order: 'oldest_first',
+      replies: [thread([ROOT, message(at(100))], 'c1'), thread([])],
     });
-    expect(refusalOf(result)).toBe('ok');
-    if (result.ok) {
-      expect(slackThreadFileResponseSchema.parse(result.value).requestKey).toBe(
-        'req-message-0001',
-      );
-    }
-    const foreign = harness();
-    foreign.rows = h.rows;
+    expect(await oldestFirst.page()).toMatchObject({
+      order: 'oldest_first',
+      requestIncluded: false,
+      requestMissing: false,
+      messages: [{}, {}],
+    });
+    expect(await oldestFirst.page(cursor())).toMatchObject({
+      requestMissing: true,
+    });
+
+    const root = setup({
+      rows: [{ ...row, threadTs: '' }],
+      replies: [thread([ASK])],
+    });
+    expect((await root.page()).messages).toMatchObject([{ isRequest: true }]);
+    expect(root.requests('conversations.replies')).toMatchObject([
+      { ts: REQUEST_TS },
+    ]);
+  });
+
+  it('cuts long messages, then drops the oldest ones, but never the root or the request', async () => {
+    const text = 'x'.repeat(2_500);
+    const middle = Array.from({ length: 12 }, (_, index) =>
+      message(at(100 + index), { text }),
+    );
+    const { messages, omittedMessages } = await setup({
+      replies: [thread([ROOT, ...middle, { ...ASK, text }])],
+    }).page();
+    expect(messages.map((one) => one.ts)).toEqual([
+      THREAD_TS,
+      ...middle.slice(omittedMessages).map((one) => one.ts),
+      REQUEST_TS,
+    ]);
+    expect(omittedMessages).toBe(4);
+    expect(messages[1]?.text).toBe(`${'x'.repeat(2_000)} [cut]`);
+  });
+
+  it('shows Slack’s markup as plain text', () => {
     expect(
-      refusalOf(
-        await open(foreign, {
-          chatId: CHAT_ID,
-          handle: handleFor(FILE_ID, rowFixture({ id: BigInt(9) })),
-        }),
+      decodeSlackText(
+        `<@${PERSON}> see <#C0CHANNEL01|general>, <https://a.test/a|the doc> and <https://a.test/b>. <!here> <!subteam^S0TEAM|@devs> a &lt; b &amp;&amp; c &gt; d`,
+        () => 'Sam',
       ),
-    ).toBe('not_available');
-    expect(foreign.calls).toEqual([]);
+    ).toBe(
+      '@Sam see #general, the doc (https://a.test/a) and https://a.test/b. @here @devs a < b && c > d',
+    );
   });
-});
 
-describe('paging', () => {
-  it('drops anything after the request message', async () => {
-    const h = harness();
-    h.set({
-      pages: [
-        page([ROOT, REQUEST, message('1732450600.000100', { user: BOT })]),
-      ],
+  it('labels people it can’t name, the same way on every page, and looks up at most 20', async () => {
+    const replies = () => [
+      thread([ROOT, message(at(100)), ASK], 'c1'),
+      thread([message(at(50))]),
+    ];
+    const unscoped = setup({ bot: without('users:read'), replies: replies() });
+    const labelled = await unscoped.page();
+    expect(labelled.names).toBe('labels');
+    expect(labelled.messages[0]?.author).toBe('the asker');
+    expect(JSON.stringify(labelled)).not.toContain(PERSON);
+    expect(unscoped.requests('users.info')).toEqual([]);
+
+    const failing = setup({
+      names: { [SENDER]: 'a'.repeat(200) },
+      replies: replies(),
     });
-    const result = okRead(await read(h));
-    expect(result.messages.map((m) => m.ts)).toEqual([THREAD_TS, REQUEST_TS]);
+    const first = await failing.page();
+    expect(first.names).toBe('partial');
+    expect(first.messages[0]?.author).toBe('a'.repeat(80));
+    expect(first.messages[1]?.author).toMatch(/^person [0-9a-f]{4}$/);
+    expect((await failing.page(cursor())).messages[0]?.author).toBe(
+      first.messages[1]?.author,
+    );
+
+    const mentions = Array.from({ length: 25 }, (_, i) => `<@U0MENTION${i}>`);
+    const crowd = setup({
+      replies: [thread([{ ...ROOT, text: mentions.join() }, ASK])],
+    });
+    await crowd.page();
+    expect(crowd.requests('users.info')).toHaveLength(20);
+    expect(crowd.requests('users.info')[0]).toEqual({ user: SENDER });
   });
 });
 
-describe('files', () => {
-  function fileInfoOk(file: Record<string, unknown>): SlackApiResult {
-    return {
-      ok: true,
-      body: {
-        ok: true,
-        file: {
-          id: FILE_ID,
-          name: SECRET_FILE_NAME,
-          mimetype: 'image/png',
-          size: 1_000,
-          url_private_download: FILE_URL,
-          channels: [CHANNEL],
-          ...file,
+describe('who may read', () => {
+  const only = (change: Partial<SlackThreadContextRow>) => ({
+    rows: [{ ...row, ...change }],
+  });
+  const linked = (change: object) => ({ link: { ...link, ...change } });
+  it.each(
+    refusals({
+      unauthorized: {
+        'signed out': { auth: signedOut },
+        'a guest': { auth: guest },
+        'an anonymous person': {
+          auth: { ok: true, user: { ...person, isAnonymous: true } },
         },
       },
-    };
-  }
+      not_available: {
+        'another tab’s thread': only({ chatId: OTHER_CHAT }),
+        'another account’s thread': only({ userId: 99 }),
+        'a request two hours old': only({
+          sentAt: new Date(NOW.getTime() - TWO_HOURS),
+        }),
+        'no link': { link: null },
+        'an unlinked account': linked({ unlinkedAt: NOW }),
+        'another account’s link': linked({ userId: 99 }),
+        'another sender’s link': linked({ slackUserId: PERSON }),
+        'a revoked connection': {
+          evaluation: { ok: false, reason: 'connection_revoked' },
+        },
+        'a paused connection': {
+          evaluation: { ok: false, reason: 'connection_paused' },
+        },
+        'another computer': { evaluation: pairedWith('another-computer') },
+        'another Slack app': { appId: 'A0OTHERAPP' },
+        'Slack not set up': { appId: null },
+        'a disabled install': { installed: false },
+        'no bot token': { bot: null },
+      },
+      unavailable: { 'a failed token refresh': { bot: 'refresh failed' } },
+    }),
+  )(
+    'refuses $name before asking Slack or spending the budget',
+    async ({ patch, refusal }) => {
+      const slack = setup(patch);
+      expect(await slack.read()).toEqual(refused(refusal));
+      expect(await slack.open()).toEqual(refused(refusal));
+      expect([slack.claims(), slack.calls]).toEqual([0, []]);
+    },
+  );
 
-  it('refuses by size, pixels, channel, type and body', async () => {
-    const cases: [string, Partial<HarnessState>, SlackThreadContextRefusal][] =
-      [
-        [
-          'an image over 5 MB',
-          { fileInfo: fileInfoOk({ size: 6 * 1024 * 1024 }) },
-          'file_too_large',
-        ],
-        [
-          'a text file over 200 KB',
-          {
-            fileInfo: fileInfoOk({ mimetype: 'text/plain', size: 300 * 1024 }),
-          },
-          'file_too_large',
-        ],
-        [
-          'over 40 megapixels',
-          { fileInfo: fileInfoOk({ original_w: 10_000, original_h: 5_000 }) },
-          'file_too_large',
-        ],
-        [
-          'not shared in the row’s channel',
-          { fileInfo: fileInfoOk({ channels: [OTHER_CHANNEL] }) },
-          'file_unavailable',
-        ],
-        [
-          'a PDF',
-          { fileInfo: fileInfoOk({ mimetype: 'application/pdf' }) },
-          'file_unsupported',
-        ],
-        [
-          'a tombstone',
-          { fileInfo: fileInfoOk({ mode: 'tombstone' }) },
-          'file_unavailable',
-        ],
-        [
-          'a deleted file',
-          { fileInfo: { ok: false, error: 'file_deleted' } },
-          'file_unavailable',
-        ],
-        [
-          'an HTML body for an image',
-          {
-            fileInfo: fileInfoOk({}),
-            download: {
-              ok: true,
-              bytes: new TextEncoder().encode('<!DOCTYPE html><html>log in'),
-              contentType: 'text/html',
-            },
-          },
-          'file_unavailable',
-        ],
-        [
-          'an oversized stream',
-          {
-            fileInfo: fileInfoOk({}),
-            download: { ok: false, error: 'too_large' },
-          },
-          'file_too_large',
-        ],
-        [
-          'a NUL in a text file',
-          {
-            fileInfo: fileInfoOk({ mimetype: 'text/plain', size: 3 }),
-            download: {
-              ok: true,
-              bytes: new Uint8Array([0x61, 0x00, 0x62]),
-              contentType: 'text/plain',
-            },
-          },
-          'file_unsupported',
-        ],
-      ];
-    for (const [label, patch, expected] of cases) {
-      const h = harness();
-      h.set(patch);
-      expect([
-        label,
-        refusalOf(await open(h, { chatId: CHAT_ID, handle: handleFor() })),
-      ]).toEqual([label, expected]);
-      expect([label, h.claims, h.notes]).toEqual([label, 0, []]);
+  it('takes a cursor or file handle only for its own row, kind and lifetime, and no channel from the caller', async () => {
+    const slack = setup({
+      rows: [row, { ...row, id: BigInt(9), userId: 99, chatId: OTHER_CHAT }],
+    });
+    const invalid = refused('invalid_request');
+    const [claims, signature = ''] = cursor().split('.');
+    const forged = `${claims}.${signature.slice(1)}A`;
+    const elsewhere = { channel: 'C0CHANNEL02' };
+    const readWith = (next: string) =>
+      slack.read({ ok: true, json: { chatId: CHAT, cursor: next } });
+    const openWith = (opened: string) =>
+      slack.open({ ok: true, json: { chatId: CHAT, handle: opened } });
+    for (const [change, refusal] of [
+      [elsewhere, 'invalid_request'],
+      [{ rowId: '7x' }, 'invalid_request'],
+      [{ v: 2 }, 'invalid_request'],
+      [{ exp: NOW.getTime() }, 'expired'],
+      [{ rowId: '9' }, 'not_available'],
+    ] as const) {
+      const next = sign({ ...cursorClaims, ...change });
+      expect(await readWith(next)).toEqual(refused(refusal));
+      const opened = sign({ ...handleClaims, ...change });
+      expect(await openWith(opened)).toEqual(refused(refusal));
     }
+    for (const token of [forged, handle])
+      expect(await readWith(token)).toEqual(invalid);
+    for (const token of [forged, cursor()])
+      expect(await openWith(token)).toEqual(invalid);
+    for (const json of [
+      {},
+      { chatId: 'not-a-chat' },
+      { chatId: CHAT, ...elsewhere },
+    ])
+      expect(await slack.read({ ok: true, json })).toEqual(invalid);
+    expect(await slack.open({ ok: true, json: { chatId: CHAT } })).toEqual(
+      invalid,
+    );
+    expect(await slack.read({ ok: false })).toEqual(invalid);
+    expect(await slack.open({ ok: false })).toEqual(invalid);
+    expect([slack.claims(), slack.calls]).toEqual([0, []]);
   });
 });
 
-describe('budget', () => {
-  it('a held claim answers rate_limited with the seconds left and no Slack call', async () => {
-    const h = harness();
-    h.set({ claim: [{ kind: 'rate_limited', retryAfterSeconds: 40 }] });
-    const outcome = await read(h);
-    expect(outcome).toEqual({
+describe('the workspace’s thread-read budget', () => {
+  it('is claimed before Slack is asked, and a read that can’t have it asks nothing', async () => {
+    for (const [claim, answer] of [
+      [
+        { kind: 'rate_limited', retryAfterSeconds: 40 },
+        refused('rate_limited', 40),
+      ],
+      [{ kind: 'not_available' }, refused('not_available')],
+      [{ kind: 'unavailable' }, refused('unavailable')],
+    ] as const) {
+      const slack = setup({ claim });
+      expect(await slack.read()).toEqual(answer);
+      expect(slack.calls).toEqual([]);
+    }
+    const unsigned = setup({ signs: false });
+    expect(await unsigned.read()).toEqual(refused('unavailable'));
+    expect(unsigned.claims()).toBe(0);
+  });
+
+  it('notes every 429 and retries a short one once under the same claim', async () => {
+    const once = setup({ replies: [limited(3), thread([ROOT, ASK])] });
+    expect((await once.page()).messages).toHaveLength(2);
+    expect([once.claims(), once.notes]).toEqual([1, [3_000]]);
+
+    const twice = setup({ replies: [limited(2), limited(3), thread([ASK])] });
+    expect(await twice.read()).toEqual(refused('rate_limited', 60));
+    expect([twice.claims(), twice.notes]).toEqual([1, [2_000, 3_000]]);
+
+    const long = setup({ replies: [limited(90), thread([ASK])] });
+    expect(await long.read()).toEqual(refused('rate_limited', 90));
+    expect(long.notes).toEqual([90_000]);
+    expect(long.calls).toHaveLength(1);
+  });
+
+  it('never waits less than a minute after a 429, and rounds waits up', () => {
+    expect([undefined, 2_000, 120_500].map(noteWindowSeconds)).toEqual([
+      60, 60, 121,
+    ]);
+    expect([0, 39_001].map(remainingSeconds)).toEqual([1, 40]);
+  });
+
+  it('counts the greeting’s one-page look for its own message against the token’s workspace', async () => {
+    const asked: URLSearchParams[] = [];
+    expect(
+      await findBotMessageWithKey(
+        BOT_TOKEN,
+        {
+          channel: CHANNEL,
+          threadTs: THREAD_TS,
+          botUserId: BOT,
+          key: 'k',
+          oldest: REQUEST_TS,
+        },
+        {
+          fetch: async (_url, init) => {
+            asked.push(new URLSearchParams(String(init?.body)));
+            return Response.json({ ok: true, ...thread([ROOT], 'more') });
+          },
+        },
+      ),
+    ).toBe('not_found');
+    expect(asked.map((one) => Object.fromEntries(one))).toMatchObject([
+      { limit: '15', oldest: REQUEST_TS, inclusive: 'true' },
+    ]);
+
+    const noted: unknown[] = [];
+    const binding = createSlackRepliesNoteBinding({
+      note: async (...note) => {
+        noted.push(note);
+        throw new Error('db down');
+      },
+    });
+    binding.remember(BOT_TOKEN, TEAM, APP);
+    await binding.after(BOT_TOKEN, { error: 'ratelimited', retryAfterMs: 4 });
+    await binding.after(BOT_TOKEN, 'not_found');
+    await binding.after('xoxb-unknown', 'found');
+    expect(noted).toEqual([
+      [TEAM, APP, 4],
+      [TEAM, APP, undefined],
+    ]);
+  });
+
+  it.each(
+    refusals({
+      not_available: {
+        'the thread is gone': { replies: [{ error: 'thread_not_found' }] },
+        'the bot was removed': { replies: [{ error: 'not_in_channel' }] },
+      },
+      unavailable: {
+        'Slack can’t be reached': { replies: ['down'] },
+        'Slack answers a new error': { replies: [{ error: 'new_error' }] },
+        'Slack never answers': { replies: ['hang'], deadline: 50 },
+      },
+    }),
+  )('refuses when $name', async ({ patch, refusal }) => {
+    const slack = setup(patch);
+    expect(await slack.read()).toEqual(refused(refusal));
+    expect(slack.claims()).toBe(1);
+  });
+});
+
+describe('opening a file', () => {
+  it('opens images by their bytes and text as text, from an earlier request of the tab too', async () => {
+    const later = { ...row, id: BigInt(8), userMessageId: 'later' };
+    const slack = setup({
+      rows: [row, later],
+      file: {
+        file: {
+          ...image,
+          mimetype: 'image/jpeg',
+          original_w: 100,
+          original_h: 50,
+        },
+      },
+    });
+    expect(await slack.file()).toEqual({
+      requestKey: 'req-message-0001',
+      kind: 'image',
+      name: FILE_NAME,
+      mimeType: 'image/png',
+      sizeBytes: PNG.byteLength,
+      width: 100,
+      height: 50,
+      dataBase64: Buffer.from(PNG).toString('base64'),
+    });
+    expect([slack.claims(), slack.requests('files.info')]).toEqual([
+      0,
+      [{ file: FILE, count: '0' }],
+    ]);
+    const long = 'x'.repeat(20_001);
+    expect(
+      await setup({
+        file: { file: textFile },
+        downloads: [new Response(long)],
+      }).file(),
+    ).toMatchObject({
+      kind: 'text',
+      text: `${long.slice(1)} [cut]`,
+      cut: true,
+    });
+  });
+
+  it('lists files with their kind, and none without files:read', async () => {
+    const files = [
+      { id: FILE, name: 'logo.svg', mimetype: 'image/svg+xml' },
+      { id: FILE, name: 'doc', mimetype: 'image/png', mode: 'external' },
+    ];
+    const replies = [thread([ROOT, { ...ASK, files }])];
+    expect(
+      (await setup({ replies: [...replies] }).page()).messages[1]?.files.map(
+        (file) => file.kind,
+      ),
+    ).toEqual(['text', 'other']);
+    const unscoped = setup({ bot: without('files:read'), replies });
+    expect((await unscoped.page()).messages[1]).toMatchObject({
+      files: [],
+      filesOmitted: true,
+    });
+    const asked = unscoped.calls.length;
+    expect(await unscoped.open()).toEqual(refused('missing_scope'));
+    expect(unscoped.calls).toHaveLength(asked);
+  });
+
+  const MB = 1024 * 1024;
+  const hop = (location: string) =>
+    new Response(null, { status: 302, headers: { location } });
+  const withFile = (change: object, body?: BodyInit) => ({
+    file: { file: change },
+    ...(body !== undefined && { downloads: [new Response(body)] }),
+  });
+  it.each(
+    refusals({
+      file_too_large: {
+        'an image over 5 MB': withFile({ ...image, size: 6 * MB }),
+        'text over 200 KB': withFile({ ...textFile, size: MB / 4 }),
+        'an image over 40 megapixels': withFile({
+          ...image,
+          original_w: 10_000,
+          original_h: 5_000,
+        }),
+        'more bytes than Slack declared': {
+          ...withFile(textFile),
+          downloads: [
+            new Response(new Uint8Array(MB / 4), {
+              headers: { 'content-length': '5' },
+            }),
+          ],
+        },
+      },
+      file_unavailable: {
+        'a file from another channel': withFile({ ...image, channels: ['C2'] }),
+        'a different file than asked': withFile({ ...image, id: 'F0FILE2' }),
+        'a tombstone': withFile({ ...image, mode: 'tombstone' }),
+        'a deleted file': { file: { error: 'file_deleted' } },
+        'Slack’s sign-in page for an image': withFile(
+          image,
+          '<!DOCTYPE html><html>log in',
+        ),
+        'Slack’s sign-in page for text': withFile(textFile, '<html>log in'),
+      },
+      file_unsupported: {
+        'a PDF': withFile({ ...image, mimetype: 'application/pdf' }),
+        'binary data named as text': withFile(textFile, 'a\0b'),
+      },
+      rate_limited: { 'a files.info 429': { file: limited(5) } },
+    }),
+  )('refuses $name', async ({ patch, refusal }) => {
+    const slack = setup(patch);
+    expect(await slack.open()).toEqual(
+      refused(refusal, refusal === 'rate_limited' ? 5 : undefined),
+    );
+    expect([slack.claims(), slack.notes]).toEqual([0, []]);
+  });
+
+  it('sends the bot token only to Slack’s own hosts over https, through at most three redirects', async () => {
+    const start = 'https://files.slack.com/f';
+    const near = 'https://a.slack-files.com/f';
+    for (const [url, hops, reached] of [
+      ['https://example.test/f', [], []],
+      [near, [], []],
+      ['http://files.slack.com/f', [], []],
+      ['https://files.slack.com:8443/f', [], []],
+      [start, ['https://evilslack-files.com/f'], [start]],
+      [start, ['http://files.slack.com/f'], [start]],
+      [start, [near, near, near, near], [start, near, near, near]],
+    ] as const) {
+      const slack = setup({
+        ...withFile({ ...image, url_private_download: url }),
+        downloads: [...hops.map(hop), new Response(PNG)],
+      });
+      expect(await slack.open()).toEqual(refused('file_unavailable'));
+      expect(slack.requests('download').map((one) => one.url)).toEqual(reached);
+    }
+    const slack = setup({ downloads: [hop(near), new Response(PNG)] });
+    expect((await slack.file()).kind).toBe('image');
+  });
+});
+
+describe('the HTTP edge', () => {
+  it('is never cached, says when to retry, and reads only small JSON bodies', async () => {
+    const ok = slackThreadContextResponse({ ok: true, value: { a: 1 } });
+    const busy = slackThreadContextResponse({
       ok: false,
       refusal: 'rate_limited',
       retryAfterSeconds: 40,
     });
-    expect(h.calls).toEqual([]);
-    const missing = harness();
-    missing.set({ claim: [{ kind: 'not_available' }] });
-    expect(refusalOf(await read(missing))).toBe('not_available');
-    const lock = harness();
-    lock.set({ claim: [{ kind: 'unavailable' }] });
-    expect(refusalOf(await read(lock))).toBe('unavailable');
-  });
-});
-
-describe('Slack errors and deadlines', () => {
-  it('a missing signing secret answers unavailable before the claim', async () => {
-    const h = harness();
-    h.set({ signerOff: true });
-    expect(refusalOf(await read(h))).toBe('unavailable');
-    expect(h.claims).toBe(0);
-  });
-});
-
-describe('download guards', () => {
-  it('matches Slack file hosts on the dot, https only, redirects only to Slack', () => {
-    expect(isSlackFileHost(new URL('https://files.slack.com/x'), 0)).toBe(true);
-    expect(isSlackFileHost(new URL('https://a.slack-files.com/x'), 0)).toBe(
-      false,
-    );
-    expect(isSlackFileHost(new URL('https://a.slack-files.com/x'), 1)).toBe(
-      true,
-    );
-    expect(isSlackFileHost(new URL('https://evilslack-files.com/x'), 1)).toBe(
-      false,
-    );
-    expect(isSlackFileHost(new URL('http://files.slack.com/x'), 0)).toBe(false);
-    expect(isSlackFileHost(new URL('https://example.test/x'), 0)).toBe(false);
-  });
-
-  function fetchSequence(responses: Response[]): {
-    fetch: typeof fetch;
-    seen: { url: string; auth: string | null }[];
-  } {
-    const seen: { url: string; auth: string | null }[] = [];
-    return {
-      seen,
-      fetch: async (input, init) => {
-        const headers = new Headers(init?.headers);
-        seen.push({ url: String(input), auth: headers.get('authorization') });
-        const next = responses.shift();
-        if (next === undefined) throw new Error('no response');
-        return next;
-      },
-    };
-  }
-
-  function redirect(location: string): Response {
-    return new Response(null, { status: 302, headers: { location } });
-  }
-
-  it('refuses a non-Slack first URL, a redirect off Slack, a look-alike and a fourth redirect; the token only goes to Slack', async () => {
-    const offSite = fetchSequence([]);
-    expect(
-      await downloadSlackFile(BOT_TOKEN, 'https://example.test/f', {
-        maxBytes: 10,
-        fetch: offSite.fetch,
-      }),
-    ).toEqual({ ok: false, error: 'host_refused' });
-    expect(offSite.seen).toEqual([]);
-
-    const away = fetchSequence([redirect('https://evilslack-files.com/f')]);
-    expect(
-      await downloadSlackFile(BOT_TOKEN, FILE_URL, {
-        maxBytes: 10,
-        fetch: away.fetch,
-      }),
-    ).toEqual({ ok: false, error: 'host_refused' });
-    expect(away.seen.map((s) => new URL(s.url).hostname)).toEqual([
-      'files.slack.com',
-    ]);
-
-    const insecure = fetchSequence([redirect('http://files.slack.com/f')]);
-    expect(
-      await downloadSlackFile(BOT_TOKEN, FILE_URL, {
-        maxBytes: 10,
-        fetch: insecure.fetch,
-      }),
-    ).toEqual({ ok: false, error: 'host_refused' });
-
-    const loop = fetchSequence([
-      redirect('https://a.slack-files.com/1'),
-      redirect('https://a.slack-files.com/2'),
-      redirect('https://a.slack-files.com/3'),
-      redirect('https://a.slack-files.com/4'),
-    ]);
-    expect(
-      await downloadSlackFile(BOT_TOKEN, FILE_URL, {
-        maxBytes: 10,
-        fetch: loop.fetch,
-      }),
-    ).toEqual({ ok: false, error: 'host_refused' });
-    expect(loop.seen).toHaveLength(4);
-    for (const s of [...away.seen, ...loop.seen]) {
-      expect(isSlackFileHost(new URL(s.url), 1)).toBe(true);
-    }
-  });
-
-  it('stops an oversized stream whatever Slack declared', async () => {
-    const big = fetchSequence([
-      new Response(new Uint8Array(20), {
-        status: 200,
-        headers: { 'content-length': '5' },
-      }),
-    ]);
-    expect(
-      await downloadSlackFile(BOT_TOKEN, FILE_URL, {
-        maxBytes: 10,
-        fetch: big.fetch,
-      }),
-    ).toEqual({ ok: false, error: 'too_large' });
-    const ok = fetchSequence([
-      redirect('https://a.slack-files.com/f'),
-      new Response(new Uint8Array([1, 2, 3]), {
-        status: 200,
-        headers: { 'content-type': 'image/png' },
-      }),
-    ]);
-    const result = await downloadSlackFile(BOT_TOKEN, FILE_URL, {
-      maxBytes: 10,
-      fetch: ok.fetch,
+    const gone = slackThreadContextResponse({
+      ok: false,
+      refusal: 'not_available',
     });
-    expect(result.ok).toBe(true);
-    expect(ok.seen.every((s) => s.auth === `Bearer ${BOT_TOKEN}`)).toBe(true);
-  });
-});
-
-describe('HTTP helpers', () => {
-  it('every answer is no-store; rate_limited sets Retry-After; refusals parse', async () => {
-    const ok = slackThreadContextResponse({ ok: true, value: { a: 1 } });
-    expect(ok.headers.get('cache-control')).toBe('no-store');
-    const limited = slackThreadContextRefusalResponse('rate_limited', 40);
-    expect(limited.status).toBe(429);
-    expect(limited.headers.get('cache-control')).toBe('no-store');
-    expect(limited.headers.get('retry-after')).toBe('40');
     expect(
-      slackThreadContextRefusalResponseSchema.parse(await limited.json()),
-    ).toEqual({
+      [ok, busy, gone].map((one) => [
+        one.status,
+        one.headers.get('cache-control'),
+        one.headers.get('retry-after'),
+      ]),
+    ).toEqual([
+      [200, 'no-store', null],
+      [429, 'no-store', '40'],
+      [404, 'no-store', null],
+    ]);
+    expect(await busy.json()).toEqual({
       error: 'rate_limited',
       code: 'rate_limited',
       retryAfterSeconds: 40,
     });
-    const missing = slackThreadContextRefusalResponse('not_available');
-    expect(missing.status).toBe(404);
-    expect(missing.headers.get('cache-control')).toBe('no-store');
-    expect(missing.headers.get('retry-after')).toBeNull();
-  });
-});
-
-describe('thread-updates wake', () => {
-  function wakeDeps(
-    auth: Awaited<ReturnType<SlackThreadUpdatesDeps['authenticate']>>,
-    fail = false,
-  ): {
-    deps: SlackThreadUpdatesDeps;
-    wakes: Array<[number, string]>;
-  } {
-    const wakes: Array<[number, string]> = [];
-    return {
-      wakes,
-      deps: {
-        authenticate: async () => auth,
-        store: {
-          requestWake: async (userId, chatId) => {
-            if (fail) throw new Error('database down');
-            wakes.push([userId, chatId]);
-          },
-        },
-        logger: { warn: () => undefined },
-      },
-    };
-  }
-
-  it('refuses a missing key or a guest, and a malformed body, with no write', async () => {
-    for (const auth of [
-      { ok: false, status: 401, error: 'unauthorized' } as const,
-      { ok: true, user: apiUser({ apiKeySource: 'GUEST' }) } as const,
-    ]) {
-      const { deps, wakes } = wakeDeps(auth);
-      expect(
-        await requestSlackThreadUpdates(
-          REQUEST_OBJECT,
-          body({ chatId: CHAT_ID }),
-          deps,
-        ),
-      ).toEqual({ ok: false, refusal: 'unauthorized' });
-      expect(wakes).toEqual([]);
-    }
-    const { deps, wakes } = wakeDeps({ ok: true, user: apiUser() });
-    for (const input of [
-      { ok: false } as const,
-      body({ chatId: 'not-a-chat' }),
-      body({ chatId: CHAT_ID, channel: 'C0OTHER' }),
-    ]) {
-      expect(
-        await requestSlackThreadUpdates(REQUEST_OBJECT, input, deps),
-      ).toEqual({ ok: false, refusal: 'invalid_request' });
-    }
-    expect(wakes).toEqual([]);
-  });
-
-  it("wakes the caller's own tab and answers ok whether or not a row matched", async () => {
-    const { deps, wakes } = wakeDeps({ ok: true, user: apiUser() });
-    const outcome = await requestSlackThreadUpdates(
-      REQUEST_OBJECT,
-      body({ chatId: CHAT_ID }),
-      deps,
-    );
-    expect(outcome).toEqual({ ok: true, value: { ok: true } });
-    if (outcome.ok) {
-      expect(slackThreadUpdatesResponseSchema.parse(outcome.value)).toEqual({
-        ok: true,
-      });
-    }
-    expect(wakes).toEqual([[USER_ID, CHAT_ID]]);
-    const failing = wakeDeps({ ok: true, user: apiUser() }, true);
+    const body = (text: string) =>
+      readSlackThreadContextBody(
+        new Request(REQUEST_URL, { method: 'POST', body: text }),
+      );
+    const json = { chatId: CHAT };
+    expect(await body(JSON.stringify(json))).toEqual({ ok: true, json });
+    expect(await body('{')).toEqual({ ok: false });
     expect(
-      await requestSlackThreadUpdates(
-        REQUEST_OBJECT,
-        body({ chatId: CHAT_ID }),
-        failing.deps,
+      await body(
+        JSON.stringify('a'.repeat(SLACK_THREAD_CONTEXT_MAX_BODY_BYTES)),
       ),
-    ).toEqual({ ok: false, refusal: 'unavailable' });
+    ).toEqual({ ok: false });
   });
-});
 
-describe('logs', () => {
-  it('carry no text, names, file names, tokens, URLs or Slack ids on success or error', async () => {
-    const h = harness();
-    h.set({
-      pages: [
-        page(
-          [
-            ROOT,
-            message('1732450100.000100', {
-              text: SECRET_TEXT,
-              files: [
-                {
-                  id: FILE_ID,
-                  name: SECRET_FILE_NAME,
-                  mimetype: 'image/png',
-                  size: 10,
-                },
-              ],
-            }),
-            REQUEST,
-          ],
-          true,
-          'c1',
-        ),
-        { ok: false, error: 'not_in_channel' },
-      ],
+  it('wakes only the caller’s own tab, and nothing for a guest or a malformed body', async () => {
+    const woken: unknown[] = [];
+    const wake = (
+      auth: World['auth'],
+      body: SlackThreadContextBody,
+      requestWake = async (...tab: unknown[]) => void woken.push(tab),
+    ) =>
+      requestSlackThreadUpdates(new Request(REQUEST_URL), body, {
+        authenticate: async () => auth,
+        store: { requestWake },
+        logger,
+      });
+    const good = { ok: true, json: { chatId: CHAT } } as const;
+    const signedIn = { ok: true, user: person } as const;
+    expect(await wake(signedOut, good)).toEqual(refused('unauthorized'));
+    expect(await wake(guest, good)).toEqual(refused('unauthorized'));
+    for (const body of [
+      { ok: false } as const,
+      { ok: true, json: { chatId: 'not-a-chat' } } as const,
+      { ok: true, json: { chatId: CHAT, channel: 'C0OTHER' } } as const,
+    ])
+      expect(await wake(signedIn, body)).toEqual(refused('invalid_request'));
+    expect(woken).toEqual([]);
+    expect(await wake(signedIn, good)).toEqual({
+      ok: true,
+      value: { ok: true },
     });
-    const first = okRead(await read(h));
-    await read(h, { chatId: CHAT_ID, cursor: first.nextCursor });
-    const handle = first.messages[1]?.files[0]?.handle ?? '';
-    h.set({
-      fileInfo: {
-        ok: true,
-        body: {
-          ok: true,
-          file: {
-            id: FILE_ID,
-            name: SECRET_FILE_NAME,
-            mimetype: 'image/png',
-            size: 11,
-            url_private_download: FILE_URL,
-            channels: [CHANNEL],
-          },
-        },
-      },
-      download: {
-        ok: true,
-        bytes: new Uint8Array([
-          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3,
-        ]),
-        contentType: 'image/png',
-      },
-    });
-    expect(refusalOf(await open(h, { chatId: CHAT_ID, handle }))).toBe('ok');
-    h.set({ download: { ok: false, error: 'host_refused' } });
-    await open(h, { chatId: CHAT_ID, handle });
-    const all = inspect(h.logs, { depth: 10 });
-    expect(h.logs.length).toBeGreaterThan(3);
-    for (const secret of [
-      SECRET_TEXT,
-      SECRET_NAME,
-      SECRET_FILE_NAME,
-      BOT_TOKEN,
-      FILE_URL,
-      handle,
-      first.nextCursor ?? 'none',
-      TEAM,
-      CHANNEL,
-      SENDER,
-      PERSON,
-      FILE_ID,
-      CHAT_ID,
-      'iVBORw0',
-    ]) {
-      expect([secret, all.includes(secret)]).toEqual([secret, false]);
-    }
+    expect(woken).toEqual([[42, CHAT]]);
+    expect(
+      await wake(signedIn, good, async () => {
+        throw new Error('database down');
+      }),
+    ).toEqual(refused('unavailable'));
   });
 });

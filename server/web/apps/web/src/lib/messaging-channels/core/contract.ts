@@ -186,6 +186,7 @@ export interface ChannelCopy {
   offline(computerName: string, surface: ChannelSurface): string;
   threadRefused(surface: ChannelSurface): string;
   desktopRefused(surface: ChannelSurface): string;
+  busy(surface: ChannelSurface): string;
   gaveUp(surface: ChannelSurface): string;
   greeting(
     eventKey: string,

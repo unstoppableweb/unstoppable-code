@@ -592,11 +592,7 @@ async function runManaged(
 
   let firstChatSettings: Pick<
     CreateCloudChatForActorInput,
-    | 'modelDefinitionId'
-    | 'modelSelectionMode'
-    | 'thinkingLevel'
-    | 'fastMode'
-    | 'pluginSelections'
+    'modelDefinitionId' | 'thinkingLevel' | 'fastMode' | 'pluginSelections'
   > = {};
   if (!effectOccurred) {
     let mappedSettings;
@@ -633,9 +629,6 @@ async function runManaged(
       ...(firstChat.modelDefinitionId === undefined
         ? {}
         : { modelDefinitionId: firstChat.modelDefinitionId }),
-      ...(firstChat.modelSelectionMode === undefined
-        ? {}
-        : { modelSelectionMode: firstChat.modelSelectionMode }),
       ...(firstChat.thinkingLevel === undefined
         ? {}
         : { thinkingLevel: firstChat.thinkingLevel }),

@@ -9,6 +9,7 @@ import {
 } from 'react';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { Count } from './Badge';
+import { Tooltip } from './Tooltip';
 
 export interface TabBarItem<T extends string> {
   readonly id: T;
@@ -19,6 +20,7 @@ export interface TabBarItem<T extends string> {
   readonly tone?: 'default' | 'destructive';
   readonly dataTestId?: string;
   readonly countTestId?: string;
+  readonly disabledReason?: string;
   readonly tabId?: string;
   readonly panelId?: string;
   readonly replay?: 'mask';
@@ -28,7 +30,7 @@ export type TabBarChangeSource = 'pointer' | 'keyboard';
 
 export type TabBarOrientation = 'horizontal' | 'vertical';
 
-export type TabBarDensity = 'default' | 'compact';
+export type TabBarDensity = 'default' | 'compact' | 'field';
 
 export type TabBarInset = 'none' | 'dialog';
 
@@ -81,6 +83,7 @@ export function tabNavigationIndex(
 const LABEL_CLASS_NAME: Readonly<Record<TabBarDensity, string>> = {
   default: 'text-s',
   compact: 'text-xs font-medium',
+  field: 'text-s font-medium',
 };
 
 const INSET_CLASS_NAME: Readonly<Record<TabBarInset, string>> = {
@@ -201,7 +204,7 @@ export function TabBar<T extends string>({
     const next = items[nextIndex];
     if (next === undefined) return;
     tabRefs.current.get(next.id)?.focus();
-    onChange(next.id, 'keyboard');
+    if (!next.disabledReason) onChange(next.id, 'keyboard');
   };
 
   const tabbableId = items.some((item) => item.id === value)
@@ -216,12 +219,13 @@ export function TabBar<T extends string>({
       aria-labelledby={labelledBy}
       aria-orientation={orientation === 'vertical' ? 'vertical' : undefined}
       data-testid={dataTestId}
+      data-density={density}
       className={listClassName(orientation, scrollable, inset, className)}
     >
       {items.map((item) => {
         const selected = item.id === value;
         const count = item.count;
-        return (
+        const button = (
           <button
             key={item.id}
             ref={(element): void => {
@@ -230,14 +234,18 @@ export function TabBar<T extends string>({
             }}
             type="button"
             role="tab"
+            aria-disabled={item.disabledReason ? true : undefined}
+            aria-description={item.disabledReason}
             id={item.tabId}
             data-testid={item.dataTestId}
             aria-selected={selected}
             aria-controls={item.panelId ?? panelId}
             tabIndex={item.id === tabbableId ? 0 : -1}
-            onClick={(): void => onChange(item.id, 'pointer')}
+            onClick={(): void => {
+              if (!item.disabledReason) onChange(item.id, 'pointer');
+            }}
             onKeyDown={onKeyDown}
-            className={`${tabClassName(
+            className={`aria-disabled:cursor-not-allowed aria-disabled:opacity-55 ${tabClassName(
               orientation,
               density,
               scrollable,
@@ -253,6 +261,13 @@ export function TabBar<T extends string>({
               <Count value={88} aria-hidden className="invisible" />
             ) : null}
           </button>
+        );
+        return item.disabledReason ? (
+          <Tooltip key={item.id} label={item.disabledReason} showOnTouch>
+            {button}
+          </Tooltip>
+        ) : (
+          button
         );
       })}
     </div>

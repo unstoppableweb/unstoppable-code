@@ -4,7 +4,7 @@ import {
   formatCloudProjectEventCursor,
   type CloudProjectLifecycleEvent,
   type CloudProjectLifecycleEventsPage,
-} from '@canopy/protocol/memory-sync';
+} from '@canopy/protocol/project-identity';
 import type { ProjectLifecycleRealtimeSignal } from '@canopy/protocol/realtime';
 import { loggerFor } from '@/lib/logger';
 import { publishRealtimeEvent } from '@/lib/realtime/publish';

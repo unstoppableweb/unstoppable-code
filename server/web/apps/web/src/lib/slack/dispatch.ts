@@ -25,6 +25,10 @@ import {
   type ChannelSendRefusalClass,
 } from '@/lib/messaging-channels/core/dispatch';
 import type { SlackSessionOpenResult } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
+import type {
+  decryptSlackAgentPostText,
+  SlackAgentThreadStore,
+} from './agent-thread-store';
 import type { SlackAttributionResolver } from './attribution';
 import type {
   SlackConversationMembersCall,
@@ -146,6 +150,7 @@ export interface SlackDispatchDeps {
   readonly dispatches: SlackDispatchStore;
   readonly notices: SlackSetupNoticeStore;
   readonly followUps: SlackFollowUpDispatchStore;
+  readonly agentThreads: SlackAgentThreadStore;
   readonly members: SlackMemberDispatchStore;
   resolve(input: SlackMentionInput): Promise<SlackMentionTarget>;
   markConnectionUsed(connectionId: number): Promise<void>;
@@ -159,6 +164,9 @@ export interface SlackDispatchDeps {
   readonly attribution: SlackAttributionResolver;
   publishReply(job: SlackReplyJob): Promise<PublishResult>;
   decryptText(key: SlackEventKey, textEnc: string, keyVersion: string): string;
+  decryptAgentPost(
+    post: Parameters<typeof decryptSlackAgentPostText>[0],
+  ): string;
   readonly copy: SlackCopyContext;
   readonly logger: SlackDispatchLogger;
   now(): Date;

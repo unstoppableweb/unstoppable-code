@@ -208,6 +208,7 @@
   --animate-slide-in-right: slide-in-right 0.25s cubic-bezier(0, 0, 0.2, 1);
   --animate-comet-spin: comet-spin 1.2s linear infinite;
   --animate-glyph-spin: comet-spin 2.4s linear infinite;
+  --animate-ring-spin: comet-spin 1.8s linear infinite;
   --animate-progress-indeterminate: progress-indeterminate 1.2s
     cubic-bezier(0.4, 0, 0.2, 1) infinite;
 
@@ -453,7 +454,7 @@
 .canopy-tab-list {
   position: relative;
   border-bottom: 0;
-  column-gap: 32px !important;
+  column-gap: var(--tab-list-gap, 32px) !important;
   scrollbar-width: none;
 }
 
@@ -522,9 +523,18 @@
   position: relative;
   border: 0;
   padding-right: 0 !important;
-  padding-bottom: 16px !important;
+  padding-bottom: var(--tab-bottom, 16px) !important;
   padding-left: 0 !important;
   touch-action: manipulation;
+}
+
+.canopy-tab-list[data-density='field'] {
+  --tab-list-gap: 22px;
+  --tab-bottom: 10px;
+}
+
+.canopy-tab-list[data-density='field'] .canopy-tab-trigger {
+  padding-top: 0;
 }
 
 .canopy-tab-trigger::before {
@@ -533,7 +543,7 @@
   content: '';
 }
 
-.canopy-tab-trigger[aria-selected='true']::after {
+.canopy-tab-trigger[aria-selected='true']:not([aria-disabled='true'])::after {
   position: absolute;
   right: 0;
   bottom: 0;

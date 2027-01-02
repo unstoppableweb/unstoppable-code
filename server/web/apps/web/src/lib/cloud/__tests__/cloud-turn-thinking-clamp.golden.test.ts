@@ -3,7 +3,9 @@ import type { OwnedChat } from '@/lib/cloud/cloud-service';
 
 const SESSION_ID = 'session-1';
 
-jest.mock('@/lib/prisma', () => ({ prisma: {} }));
+jest.mock('@/lib/prisma', () => ({
+  prisma: { modelRoutingDecision: { findUnique: async () => null } },
+}));
 
 const mockGetAgentSession = jest.fn();
 const mockListModelDefinitions = jest.fn();
@@ -37,7 +39,6 @@ jest.mock('@/lib/cloud/cloud-service', () => ({
     mockPostConversationTurn(...args),
   resolveEffectiveChatModelDefinitionId: (...args: unknown[]) =>
     mockResolveEffectiveModel(...args),
-  prepareChatModelLibraryForTurn: async (chat: unknown) => chat,
   nameChatFromFirstMessage: async () => undefined,
 }));
 jest.mock('@/lib/model-policy/model-policy-service', () => ({
@@ -51,11 +52,6 @@ jest.mock('@/lib/cloud/cloud-workspace-files', () => ({
 }));
 jest.mock('@/lib/feature-flags/cloud-agent-tasks', () => ({
   isCloudAgentTasksEnabledForChat: async () => false,
-}));
-jest.mock('@/lib/cloud/auto-model-routing', () => ({
-  resolveCloudAutoModel: async () => {
-    throw new Error('auto routing is not used here');
-  },
 }));
 jest.mock('@/lib/cloud/cloud-latency', () => ({
   measureCloudLatency: async (

@@ -87,4 +87,5 @@ export type UnifiedEntryRef =
       type: 'provider-connector';
       displayName: string;
       curatedKey?: string;
-    };
+    }
+  | { type: 'claude-code-mcp'; serverName: string; curatedKey?: string };

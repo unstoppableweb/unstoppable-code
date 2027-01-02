@@ -18,6 +18,7 @@ export const REMOTE_IPC_CHANNELS = {
   appAdvisorToolResponse: 'app-advisor:tool-response',
   appAdvisorWatcherDelete: 'app-advisor:watcher-delete',
   appAdvisorWindowRendererReady: 'app-advisor:window-renderer-ready',
+  botsChanged: 'bots:changed',
   botsList: 'bots:list',
   botsArchive: 'bots:archive',
   botsArchiveProgress: 'bots:archive-progress',

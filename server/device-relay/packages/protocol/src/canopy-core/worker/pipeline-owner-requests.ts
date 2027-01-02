@@ -1,3 +1,4 @@
+import { AGENT_SETTINGS_RULES_MAX } from '../../claude-mods';
 import { HarnessCompatibilityInputSchema } from '../core/catalog/mcp-curated';
 import { AppAdvisorDiscoverySchema } from '../core/appAdvisor/settings-view';
 import { z } from 'zod';
@@ -214,6 +215,9 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.agentStep.toolCall',
   'owner.agentStep.watch',
   'owner.agentStep.close',
+  'owner.agentSettings.note',
+  'owner.agentSettings.end',
+  'owner.agentSettings.check',
   'owner.claude.modAdmission',
   'owner.claude.displacedLaunch.admit',
   'owner.claude.displacedLaunch.secrets',
@@ -1421,6 +1425,22 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
     action: z.literal('owner.agentStep.close'),
     stepKey: id,
     cancelled: z.boolean(),
+  }),
+  z.strictObject({
+    action: z.literal('owner.agentSettings.note'),
+    folder: hostPath,
+    pid: z.number().int().positive(),
+    contained: z.boolean(),
+  }),
+  z.strictObject({
+    action: z.literal('owner.agentSettings.end'),
+    noteId: id,
+    commands: z.enum(['nothing ran', 'over', 'running']),
+  }),
+  z.strictObject({
+    action: z.literal('owner.agentSettings.check'),
+    folder: hostPath,
+    reader: z.literal('codex').optional(),
   }),
   z.strictObject({
     action: z.literal('owner.claude.modAdmission'),
@@ -3580,6 +3600,22 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
       z.strictObject({ status: z.literal('unknown'), code: id }),
     ]),
   }),
+  z.strictObject({
+    kind: z.literal('agentSettings.note'),
+    noteId: id.nullable(),
+  }),
+  z.strictObject({ kind: z.literal('agentSettings.end') }),
+  z.strictObject({
+    kind: z.literal('agentSettings.check'),
+    withheld: z
+      .strictObject({
+        files: z.array(z.string()).max(200),
+        unsearched: z.boolean(),
+        deny: z.array(z.string()).max(AGENT_SETTINGS_RULES_MAX),
+        ask: z.array(z.string()).max(AGENT_SETTINGS_RULES_MAX),
+      })
+      .nullable(),
+  }),
 ]);
 export type WorkerPipelineOwnerResult = z.output<
   typeof WorkerPipelineOwnerResultSchema
@@ -3619,6 +3655,9 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.agentStep.toolCall': 'agentStep.toolCall',
   'owner.agentStep.watch': 'agentStep.watch',
   'owner.agentStep.close': 'agentStep.close',
+  'owner.agentSettings.note': 'agentSettings.note',
+  'owner.agentSettings.end': 'agentSettings.end',
+  'owner.agentSettings.check': 'agentSettings.check',
   'owner.claude.modAdmission': 'claude.modAdmission',
   'owner.claude.displacedLaunch.admit': 'claude.displacedLaunch.admit',
   'owner.claude.displacedLaunch.secrets': 'claude.displacedLaunch.secrets',

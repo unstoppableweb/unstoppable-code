@@ -172,6 +172,7 @@ export function findSecretSpans(text: string): SecretSpan[] {
   if (text.length === 0) return [];
   const spans: SecretSpan[] = [];
   for (const { pattern, secretGroup = 0 } of SECRET_REDACTION_PASSES) {
+    if (text.search(pattern) < 0) continue;
     const scan = new RegExp(pattern.source, pattern.flags);
     for (const match of text.matchAll(scan)) {
       const secret = match[secretGroup];

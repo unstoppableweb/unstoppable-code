@@ -587,7 +587,6 @@ function oneWindowCommandValuesAllowed(
         Object.keys(patch).length > 0 &&
         onlyFields(patch, ONE_WINDOW_TAB_PATCH_FIELDS) &&
         (patch.modelSelectionMode === undefined ||
-          patch.modelSelectionMode === 'auto' ||
           patch.modelSelectionMode === null) &&
         (patch.pluginSelections === undefined ||
           isHostedPluginSelections(patch.pluginSelections))
@@ -1376,10 +1375,20 @@ function oneWindowToolOutputAllowed(
       onlyFields(request, new Set(['requestId'])) &&
       typeof request.requestId === 'string'
     );
+  return toolOutputReadAllowed(args, isOwnWorktree);
+}
+
+function toolOutputReadAllowed(
+  args: readonly unknown[],
+  isTask: (request: Record<string, unknown>) => boolean,
+): boolean {
+  const request = args[0];
   return (
+    args.length === 1 &&
+    isRecord(request) &&
     onlyFields(request, ONE_WINDOW_TOOL_OUTPUT_READ_FIELDS) &&
     typeof request.requestId === 'string' &&
-    isOwnWorktree(request) &&
+    isTask(request) &&
     isToolResultRead(
       request,
       (value) => PersistedToolOutputReferenceSchema.safeParse(value).success,
@@ -1387,6 +1396,17 @@ function oneWindowToolOutputAllowed(
       4,
     )
   );
+}
+
+const isPhoneTask = (request: Record<string, unknown>): boolean =>
+  isOwnWorktree(request) || isBotTask(request);
+
+export function mobileToolOutputReadAllowed(args: readonly unknown[]): boolean {
+  return toolOutputReadAllowed(args, isPhoneTask);
+}
+
+export function mobileImageBlockReadAllowed(args: readonly unknown[]): boolean {
+  return imageBlockReadAllowed(args, isPhoneTask);
 }
 
 const ONE_WINDOW_VISUAL_READ_CHANNEL = 'chat:read-visual';
@@ -1417,10 +1437,7 @@ function visualReadAllowed(
 }
 
 export function mobileVisualReadAllowed(args: readonly unknown[]): boolean {
-  return visualReadAllowed(
-    args,
-    (request) => isOwnWorktree(request) || isBotTask(request),
-  );
+  return visualReadAllowed(args, isPhoneTask);
 }
 
 function isBotTask({
@@ -1461,13 +1478,16 @@ const ONE_WINDOW_IMAGE_BLOCK_FIELDS: ReadonlySet<string> = new Set([
   'blockOrdinal',
 ]);
 
-function oneWindowImageBlockReadAllowed(args: readonly unknown[]): boolean {
+function imageBlockReadAllowed(
+  args: readonly unknown[],
+  isTask: (request: Record<string, unknown>) => boolean,
+): boolean {
   const request = args[0];
   return (
     args.length === 1 &&
     isRecord(request) &&
     onlyFields(request, ONE_WINDOW_IMAGE_BLOCK_FIELDS) &&
-    isOwnWorktree(request) &&
+    isTask(request) &&
     isOwnId(request.chatId) &&
     isOwnId(request.messageId) &&
     typeof request.blockOrdinal === 'number' &&
@@ -1566,7 +1586,7 @@ export function oneWindowInvocationAllowed(
   if (channel === ONE_WINDOW_IMAGE_BLOCK_CHANNEL)
     return (
       (capabilities === undefined || capabilities.has('images')) &&
-      oneWindowImageBlockReadAllowed(args)
+      imageBlockReadAllowed(args, isOwnWorktree)
     );
   if (channel === ONE_WINDOW_CHAT_COMMAND_CHANNEL)
     return oneWindowChatCommandAllowed(args, capabilities);

@@ -57,6 +57,24 @@ export function createBotIdentityDirectory(
 
 const DirectoryContext = createContext<BotIdentityDirectory | null>(null);
 
+const ImagesWithheldContext = createContext(false);
+
+export function BotImagesWithheldProvider({
+  children,
+}: {
+  children: ReactNode;
+}): JSX.Element {
+  return (
+    <ImagesWithheldContext.Provider value={true}>
+      {children}
+    </ImagesWithheldContext.Provider>
+  );
+}
+
+export function useBotImagesWithheld(): boolean {
+  return useContext(ImagesWithheldContext);
+}
+
 export function BotIdentityDirectoryProvider({
   directory,
   children,

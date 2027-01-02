@@ -11,7 +11,7 @@ import {
 } from '@canopy/protocol/delegation';
 import type { RemoteControlChatPart } from '@canopy/protocol/remote-control/shell';
 import type { SubagentRootChatSummary } from '@canopy/ui-app/subagents';
-import { isRemoteControlChatPart } from '@/lib/canopy-client/remote-control-chat-validation';
+import { readRemoteControlChatPart } from '@/lib/canopy-client/remote-control-chat-validation';
 import type {
   RemoteControlChatMessageView,
   RemoteControlChatSummaryEntity,
@@ -68,8 +68,8 @@ function validSubBlocks(value: unknown): RemoteControlChatPart[] {
   if (!Array.isArray(value)) return [];
   const parts: RemoteControlChatPart[] = [];
   for (const candidate of value) {
-    if (isRemoteControlChatPart(candidate))
-      parts.push(sanitizedSubBlock(candidate));
+    const part = readRemoteControlChatPart(candidate);
+    if (part) parts.push(sanitizedSubBlock(part));
   }
   return parts;
 }
@@ -304,8 +304,9 @@ export function buildRemoteControlSubagentTreeData(
   }
 
   const nativePartsByNodeId = new Map<string, RemoteControlChatPart>();
-  for (const [nodeId, part] of [...claudeNativeParts, ...codexNativeParts]) {
-    if (isRemoteControlChatPart(part)) nativePartsByNodeId.set(nodeId, part);
+  for (const [nodeId, value] of [...claudeNativeParts, ...codexNativeParts]) {
+    const part = readRemoteControlChatPart(value);
+    if (part) nativePartsByNodeId.set(nodeId, part);
   }
 
   return {

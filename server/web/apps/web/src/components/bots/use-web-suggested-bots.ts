@@ -90,7 +90,9 @@ export function useWebSuggestedBots({
       if (document.visibilityState === 'visible') trigger();
     };
     readAgain.current = trigger;
-    const unsubscribe = scope.bots.subscribe(trigger);
+    const unsubscribe =
+      scope.bots.subscribeSuggestedBots?.(trigger) ??
+      scope.bots.subscribe(trigger);
     document.addEventListener('visibilitychange', onVisible);
     trigger();
     return (): void => {

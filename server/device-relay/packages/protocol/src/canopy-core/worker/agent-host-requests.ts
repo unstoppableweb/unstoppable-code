@@ -3,6 +3,7 @@ import { CORE_CHAT_PINNED_RESUME_REFUSALS } from '../core/chat/pinned-resume';
 import {
   WorkerAgentTurnMcpLeaseSchema,
   WorkerAgentTurnMcpServersReleaseRequestSchema,
+  WORKER_AGENT_TURN_MCP_SERVERS_MAX,
   WorkerAgentTurnMcpServersSchema,
 } from './agent-turn-mcp-servers';
 import {
@@ -86,6 +87,9 @@ export const WORKER_AGENT_HOST_REQUEST_CODEX_OWN_KEY_REVISION = 62 as const;
 export const WORKER_AGENT_HOST_REQUEST_SKIPPED_PICKS_REVISION = 63 as const;
 export const WORKER_AGENT_HOST_REQUEST_UNRECORDED_STARTERS_REVISION =
   64 as const;
+export const WORKER_AGENT_HOST_REQUEST_LOGIN_PICKS_REVISION = 65 as const;
+export const WORKER_AGENT_HOST_REQUEST_BILLED_HELPERS_REVISION = 66 as const;
+export const WORKER_AGENT_HOST_REQUEST_UNREADY_PICKS_REVISION = 67 as const;
 
 export const WORKER_AGENT_HOST_REQUEST_KINDS = [
   'helper.policy.check',
@@ -112,7 +116,6 @@ export const WORKER_AGENT_HOST_REQUEST_KINDS = [
   'owner.model.default',
   'claudeTerminal.launch.credentials',
   'claudeTerminal.approval.card',
-  'claudeTerminal.codeGraph.context',
   'claudeTerminal.prompt.facts',
   'claudeTerminal.botMode.check',
   'claudeTerminal.hook.observed',
@@ -227,6 +230,7 @@ export const WorkerAgentHelperRouteResolveRequestSchema = z.strictObject({
   workOwner: boundOwner,
   routing: WorkerAgentHelperRoutingSchema,
   voice: WorkerAgentVoiceRouteSchema.optional(),
+  leaseBilledRoute: z.literal(true).optional(),
 });
 
 export const WorkerAgentHelperRouteReleaseRequestSchema = z.strictObject({
@@ -447,16 +451,6 @@ export const WorkerAgentClaudeTerminalApprovalCardRequestSchema =
 
 export const WORKER_AGENT_CLAUDE_TERMINAL_ADVISORY_MAX = 65_536;
 
-export const WorkerAgentClaudeTerminalCodeGraphRequestSchema = z.strictObject({
-  kind: z.literal('claudeTerminal.codeGraph.context'),
-  ...claudeTerminalScope,
-  hookEventName: z.enum(['PreToolUse', 'SubagentStart']),
-  toolName: z.string().min(1).max(256).optional(),
-  toolInput: canopyJsonValueSchemaWithin(
-    WORKER_AGENT_CLAUDE_WORKER_TOOL_INPUT_MAX,
-  ).optional(),
-});
-
 export const WorkerAgentClaudeTerminalPromptFactsRequestSchema = z.strictObject(
   {
     kind: z.literal('claudeTerminal.prompt.facts'),
@@ -598,6 +592,7 @@ export type WorkerAgentShowFilesResult = z.output<
 export const WORKER_AGENT_TURN_CAPABILITY_ITEMS_MAX = 512;
 export const WORKER_AGENT_TURN_CAPABILITY_REASONS_MAX = 32;
 export const WORKER_AGENT_TURN_CAPABILITY_REASON_MAX = 1_024;
+export const WORKER_AGENT_TURN_UNREADY_PICK_NAME_MAX = 200;
 export const WORKER_AGENT_TURN_CAPABILITY_DESCRIPTION_MAX = 16_384;
 export const WORKER_AGENT_TURN_CAPABILITIES_UNCHECKED =
   "The app couldn't check this chat's skills and plugins.";
@@ -720,6 +715,8 @@ export type WorkerAgentTurnModelGatewayRequest = z.output<
   typeof WorkerAgentTurnModelGatewayRequestSchema
 >;
 
+const turnMcpServerMark = z.string().regex(/^[0-9a-f]{64}$/);
+
 export const WorkerAgentTurnCapabilitiesSchema = z.strictObject({
   skills: z
     .array(
@@ -759,6 +756,27 @@ export const WorkerAgentTurnCapabilitiesSchema = z.strictObject({
     .max(WORKER_AGENT_TURN_CAPABILITY_ITEMS_MAX)
     .optional(),
   skippedPicks: z.array(SkippedPickSchema).max(SKIPPED_PICKS_MAX).optional(),
+  mcpServerMarks: z
+    .array(
+      z.strictObject({
+        name: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+        mark: turnMcpServerMark,
+      }),
+    )
+    .max(WORKER_AGENT_TURN_MCP_SERVERS_MAX)
+    .optional(),
+  unreadyPicks: z
+    .array(
+      z.strictObject({
+        kind: z.enum(['skill', 'plugin', 'mcp-server']),
+        name: z.string().min(1).max(WORKER_AGENT_TURN_UNREADY_PICK_NAME_MAX),
+        reason: z.string().min(1).max(WORKER_AGENT_TURN_CAPABILITY_REASON_MAX),
+        mark: turnMcpServerMark.optional(),
+      }),
+    )
+    .min(1)
+    .max(WORKER_AGENT_TURN_CAPABILITY_REASONS_MAX)
+    .optional(),
   unprepared: z
     .array(z.string().min(1).max(WORKER_AGENT_TURN_CAPABILITY_REASON_MAX))
     .max(WORKER_AGENT_TURN_CAPABILITY_REASONS_MAX),
@@ -1149,7 +1167,6 @@ export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
   WorkerAgentModelDefaultRequestSchema,
   WorkerAgentClaudeTerminalCredentialsRequestSchema,
   WorkerAgentClaudeTerminalApprovalCardRequestSchema,
-  WorkerAgentClaudeTerminalCodeGraphRequestSchema,
   WorkerAgentClaudeTerminalPromptFactsRequestSchema,
   WorkerAgentClaudeTerminalBotModeCheckRequestSchema,
   WorkerAgentClaudeTerminalHookObservedRequestSchema,
@@ -1662,14 +1679,6 @@ export const WorkerAgentHostResultSchema = z.discriminatedUnion('status', [
     decision: WorkerAgentClaudeTerminalCardDecisionSchema.nullable(),
   }),
   z.strictObject({
-    status: z.literal('claudeTerminal.codeGraph.facts'),
-    context: z
-      .string()
-      .max(WORKER_AGENT_CLAUDE_TERMINAL_ADVISORY_MAX)
-      .nullable(),
-    orientationCurrent: flag,
-  }),
-  z.strictObject({
     status: z.literal('claudeTerminal.prompt.facts'),
     ledgerHint: z
       .string()
@@ -1721,8 +1730,7 @@ export const WORKER_AGENT_HOST_REQUEST_COWORK_MCP_SERVERS_REVISION =
   53 as const;
 
 export const WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS = {
-  'worker.agent.hostRequests':
-    WORKER_AGENT_HOST_REQUEST_UNRECORDED_STARTERS_REVISION,
+  'worker.agent.hostRequests': WORKER_AGENT_HOST_REQUEST_UNREADY_PICKS_REVISION,
 } as const;
 
 export const WORKER_AGENT_HOST_REQUEST_OFFER_FLAGS_REVISION = 7 as const;
@@ -1803,6 +1811,7 @@ export const WorkerAgentHostRequestsParamsSchema = z.strictObject({
   cursorFeedback: z.literal(true).optional(),
   copilotTurns: z.literal(true).optional(),
   unrecordedStarters: z.literal(true).optional(),
+  billedHelperRoutes: z.literal(true).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
@@ -1840,7 +1849,7 @@ export const WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS =
     'worker.agent.hostRequest.respond': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
-      version: 4,
+      version: 5,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_AGENT_GRANTS.host],
@@ -1855,7 +1864,7 @@ export const WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS =
     'worker.agent.hostRequests': defineCanopyStream({
       plane: 'worker',
       domain: 'agent',
-      version: 54,
+      version: 55,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_AGENT_GRANTS.host],

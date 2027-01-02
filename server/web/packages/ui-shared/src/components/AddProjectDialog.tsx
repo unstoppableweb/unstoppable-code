@@ -4,13 +4,15 @@ import { useRef, useState, type JSX, type ReactNode } from 'react';
 import {
   BackIcon,
   SingleRepoWorkspaceIcon,
+  ProjectGitIcon,
   ProjectMarkIcon,
   projectMarks,
   RefreshIcon,
   ChevronRightMediumIcon,
   type AppIcon,
 } from '../icons/AppIcons';
-import { Divider } from '../primitives/Surface';
+import { Divider, Surface } from '../primitives/Surface';
+import { TabBar } from '../primitives/TabBar';
 import { Tooltip } from '../primitives/Tooltip';
 import type {
   ProjectAppearance,
@@ -377,7 +379,10 @@ export function ProjectRepositoryInput({
   browseTestId,
   addLabel = 'Add',
   maxLength,
-  placeholder = 'Paste a Git URL',
+  placeholder,
+  label = 'GitHub',
+  localGit,
+  children,
 }: {
   readonly id: string;
   readonly value: string;
@@ -388,49 +393,154 @@ export function ProjectRepositoryInput({
   readonly browseTestId?: string;
   readonly addLabel?: string;
   readonly maxLength?: number;
+  readonly label?: string;
+  readonly localGit?:
+    | {
+        readonly selected: boolean;
+        readonly plainFolder?: boolean;
+        readonly gitCheckFailed?: boolean;
+        readonly hasSources?: boolean;
+        readonly onChange: (selected: boolean) => void;
+      }
+    | undefined;
+  readonly children?: ReactNode;
   readonly placeholder?: string;
 }): JSX.Element {
   const adding = Boolean(value.trim());
-  return (
-    <FormField
+  const input = (
+    <TextInput
       id={id}
-      label={<OptionalProjectLabel>GitHub</OptionalProjectLabel>}
-    >
-      <TextInput
-        id={id}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        disabled={disabled}
-        autoComplete="off"
-        spellCheck={false}
-        maxLength={maxLength}
-        placeholder={placeholder}
-        onKeyDown={(event) => {
-          if (
-            event.key === 'Enter' &&
-            adding &&
-            !event.nativeEvent.isComposing
-          ) {
-            event.preventDefault();
-            onAdd();
-          }
-        }}
-        trailing={
-          !disabled && (adding || onBrowse) ? (
-            <span className="text-xs font-medium">
-              <Button
-                type="button"
-                variant="link"
-                touchArea="expanded"
-                data-testid={adding ? undefined : browseTestId}
-                onClick={adding ? onAdd : onBrowse}
-              >
-                {adding ? addLabel : 'Browse'}
-              </Button>
-            </span>
-          ) : null
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+      disabled={disabled}
+      autoComplete="off"
+      spellCheck={false}
+      maxLength={maxLength}
+      aria-label={localGit ? 'Git repository URL (optional)' : undefined}
+      placeholder={
+        placeholder ??
+        (localGit ? 'Paste a Git URL (optional)' : 'Paste a Git URL')
+      }
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' && adding && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          onAdd();
         }
+      }}
+      trailing={
+        !disabled && (adding || onBrowse) ? (
+          <span className="text-xs font-medium">
+            <Button
+              type="button"
+              variant="link"
+              touchArea="expanded"
+              data-testid={adding ? undefined : browseTestId}
+              onClick={adding ? onAdd : onBrowse}
+            >
+              {adding ? addLabel : 'Browse'}
+            </Button>
+          </span>
+        ) : null
+      }
+    />
+  );
+  if (!localGit) {
+    const field = (
+      <FormField
+        id={id}
+        label={<OptionalProjectLabel>{label}</OptionalProjectLabel>}
+      >
+        {input}
+      </FormField>
+    );
+    return children ? (
+      <Stack gap="inline">
+        {field}
+        {children}
+      </Stack>
+    ) : (
+      field
+    );
+  }
+  const existingTab = id + '-existing-tab';
+  const createTab = id + '-create-tab';
+  const existingPanel = id + '-existing-panel';
+  const createPanel = id + '-create-panel';
+  return (
+    <div className="@container/git flex flex-col gap-2.5">
+      <TabBar
+        label="Git repository"
+        density="field"
+        items={[
+          {
+            id: 'existing',
+            label: 'Existing Git',
+            tabId: existingTab,
+            disabledReason: localGit.plainFolder
+              ? 'Remove this folder to add a Git repository.'
+              : undefined,
+            panelId: existingPanel,
+          },
+          {
+            id: 'create',
+            label: 'Create new',
+            dataTestId: 'add-workspace-init-git',
+            tabId: createTab,
+            disabledReason: localGit.hasSources
+              ? 'Remove the selected sources to create a new repository.'
+              : undefined,
+            panelId: createPanel,
+          },
+        ]}
+        value={localGit.selected ? 'create' : 'existing'}
+        onChange={(next) => localGit.onChange(next === 'create')}
       />
-    </FormField>
+      <div
+        role="tabpanel"
+        id={existingPanel}
+        aria-labelledby={existingTab}
+        hidden={localGit.selected}
+      >
+        <Stack gap="inline">
+          {localGit.plainFolder ? (
+            <Surface variant="depth" padding="section-compact">
+              <div
+                role="status"
+                className="flex min-h-5 items-center gap-2 text-xs fg-secondary pointer-coarse:min-h-7"
+              >
+                <ProjectGitIcon size="md" />
+                {localGit.gitCheckFailed
+                  ? 'Couldn’t check Git. You can add this folder on its own.'
+                  : 'This folder doesn’t use Git.'}
+              </div>
+            </Surface>
+          ) : (
+            input
+          )}
+          {children}
+        </Stack>
+      </div>
+      <div
+        role="tabpanel"
+        id={createPanel}
+        aria-labelledby={createTab}
+        hidden={!localGit.selected}
+        tabIndex={0}
+      >
+        <Surface variant="depth" padding="section-compact">
+          <div className="flex min-h-5 items-center gap-2 text-xs text-pretty fg-secondary pointer-coarse:min-h-7">
+            <span className="flex shrink-0">
+              <ProjectGitIcon size="md" />
+            </span>
+            <span className="@max-[22rem]/git:hidden">
+              A new Git repo will be created on this computer.
+            </span>
+            <span className="hidden @max-[22rem]/git:inline">
+              Creates a local Git repository.
+            </span>
+          </div>
+        </Surface>
+      </div>
+    </div>
   );
 }

@@ -234,7 +234,6 @@ const WORKTREE_ROW_OVERRIDE_KEYS = [
   'pipelineStatus',
   'scriptStatus',
   'hookStatus',
-  'graphBuildStatus',
   'lastKnownPrStatus',
   'doneLabel',
   'isCreatingPr',

@@ -19,6 +19,21 @@ export const BOT_TARGET_OPTION_KEY = 'workspace-dropdown:bot';
 export interface BotTarget {
   readonly name: string;
   readonly glyph: BotGlyphValue;
+  readonly botId?: string;
+}
+
+function BotTargetGlyph({
+  target,
+}: {
+  readonly target: BotTarget;
+}): JSX.Element {
+  return (
+    <BotGlyph
+      value={target.glyph}
+      size="xs"
+      {...(target.botId === undefined ? {} : { botId: target.botId })}
+    />
+  );
 }
 
 function BotTargetName({ name }: { readonly name: string }): JSX.Element {
@@ -42,7 +57,7 @@ export function BotTargetLabel({
 }): JSX.Element {
   return (
     <span className="flex min-w-0 items-center gap-2">
-      <BotGlyph value={target.glyph} size="xs" />
+      <BotTargetGlyph target={target} />
       <span className="flex min-w-0 fg-primary">
         <BotTargetName name={target.name} />
       </span>
@@ -70,7 +85,7 @@ export function BotTargetOption({
       aria-selected={selected}
     >
       <PickerOptionLeading tone="primary">
-        <BotGlyph value={target.glyph} size="xs" />
+        <BotTargetGlyph target={target} />
       </PickerOptionLeading>
       <PickerOptionContent>
         <PickerOptionLabel>

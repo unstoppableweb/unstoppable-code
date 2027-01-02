@@ -143,6 +143,7 @@ import {
   type ProviderConnectorInput,
 } from './providerConnectorRows';
 import {
+  CLAUDE_CODE_MCP_SOURCE,
   MCP_PROVIDER_CONNECTOR_LABELS,
   mcpProviderRoutesDescription,
 } from './mcpConnectionCopy';
@@ -391,7 +392,7 @@ function emptyComponents(): UnifiedPluginEntry['components'] {
 
 function availabilityLabel(state: UnifiedEntryState): string {
   if (state === 'installed') return 'Installed';
-  if (state === 'needs-auth') return 'Needs attention';
+  if (state === 'needs-auth') return 'Needs login';
   return 'Available';
 }
 
@@ -723,6 +724,14 @@ function mcpStateFromStatus(
 type McpConfigAuthStatus =
   McpServerStatusEntry['configs'][number]['authStatus'];
 
+function signedOutState(server: McpServerIndexEntry): UnifiedEntryState {
+  return server.updatedAt !== '' ||
+    (server.accountConnection?.kind === 'CUSTOM' &&
+      server.accountConnection.status === 'DISCONNECTED')
+    ? 'needs-auth'
+    : 'available';
+}
+
 function accountLifecycleState(
   server: McpServerIndexEntry,
   ownAuthStatus: McpConfigAuthStatus | undefined,
@@ -730,14 +739,14 @@ function accountLifecycleState(
   switch (server.accountConnection?.status) {
     case 'PENDING':
     case 'DISCONNECTED':
-      return 'available';
+      return signedOutState(server);
     case 'REAUTH_REQUIRED':
       return 'needs-auth';
     case 'CONNECTED':
       return undefined;
     case undefined:
       return server.scope === 'account' && ownAuthStatus === 'not_connected'
-        ? 'available'
+        ? signedOutState(server)
         : undefined;
   }
 }
@@ -3577,6 +3586,7 @@ function attachPluginProvenance(
 
 interface IntegrationFacts extends ProvenanceFacts {
   marketplacePlugins: ReadonlyMap<string, UnifiedMarketplacePluginInput>;
+  claudeCodeHosts: ReadonlyMap<string, string | undefined>;
 }
 
 function definedStrings(values: readonly (string | undefined)[]): string[] {
@@ -3646,6 +3656,17 @@ function integrationSource(
         names: definedStrings([entry.name, entry.ref.displayName]),
         publisherUrls: [],
         mcpEndpoints: catalogUrl(entry.ref.curatedKey),
+      };
+    case 'claude-code-mcp':
+      return {
+        id: entry.id,
+        kind: 'installed',
+        names: definedStrings([entry.name, entry.ref.serverName]),
+        publisherUrls: [],
+        mcpEndpoints: [
+          ...definedStrings([facts.claudeCodeHosts.get(entry.ref.serverName)]),
+          ...catalogUrl(entry.ref.curatedKey),
+        ],
       };
     case 'local-mcp': {
       const server = facts.mcpServers.get(entry.ref.serverId);
@@ -3879,6 +3900,10 @@ export function buildUnifiedPluginEntries(
       curatedPlugins.folded,
       connectors.folded,
     ).filter(notOwned),
+    ...buildClaudeCodeMcpEntries(
+      inputs.providerConnectors,
+      inputs.curatedMcpServers,
+    ),
     ...buildSkillEntries(inputs.installedSkills),
     ...buildSharedSkillEntries(
       inputs.sharedSkills ?? [],
@@ -3970,6 +3995,11 @@ export function buildUnifiedPluginEntries(
       {
         ...provenanceFacts,
         marketplacePlugins: marketplacePluginsById(inputs.marketplaces),
+        claudeCodeHosts: new Map(
+          inputs.providerConnectors
+            .flatMap((result) => result.claudeCodeServers ?? [])
+            .map((server) => [server.name, server.host]),
+        ),
       },
     ),
     inputs.marketplaces,
@@ -4069,6 +4099,54 @@ function sameServiceLogo(
     ...(bundled !== undefined ? { bundledLogo: bundled } : {}),
     ...(entry.logoUrl ? { logoUrl: entry.logoUrl } : {}),
   };
+}
+
+function buildClaudeCodeMcpEntries(
+  results: readonly ProviderConnectorInput[],
+  curated: readonly CuratedMcpServerEntry[],
+): UnifiedPluginEntry[] {
+  return results
+    .flatMap((result) => result.claudeCodeServers ?? [])
+    .map((server): UnifiedPluginEntry => {
+      const sameHost =
+        server.host === undefined
+          ? []
+          : curated.filter(
+              (entry) =>
+                URL.canParse(entry.url) &&
+                new URL(entry.url).host === server.host,
+            );
+      const catalogEntry = sameHost.length === 1 ? sameHost[0] : undefined;
+      return {
+        id: `mcp-claude-code:${server.name}`,
+        kind: 'app',
+        origin: 'installed-standalone',
+        name: catalogEntry?.name ?? server.name,
+        description: catalogEntry?.shortDescription ?? CLAUDE_CODE_MCP_SOURCE,
+        ...(catalogEntry ? sameServiceLogo(catalogEntry) : {}),
+        categories: catalogEntry ? [...catalogEntry.categories] : [],
+        authorName: undefined,
+        typeLabel: 'MCP server',
+        sourceLabel: CLAUDE_CODE_MCP_SOURCE,
+        components: mcpAppComponents(),
+        providerSupport: { claude: true, codex: false },
+        state: server.status === 'needs_login' ? 'needs-auth' : 'installed',
+        connection: {
+          status:
+            server.status === 'connected'
+              ? 'connected'
+              : server.status === 'needs_login'
+                ? 'auth_required'
+                : 'unreachable',
+        },
+        recommended: false,
+        ref: {
+          type: 'claude-code-mcp',
+          serverName: server.name,
+          ...(catalogEntry ? { curatedKey: catalogEntry.key } : {}),
+        },
+      };
+    });
 }
 
 interface ProviderConnectorProjection {

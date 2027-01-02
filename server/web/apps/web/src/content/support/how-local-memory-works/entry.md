@@ -2,7 +2,7 @@
 title: 'How local memory works'
 description: 'Local memory is on by default. Agents save what is worth keeping, see a short memory excerpt with each message, and the app tidies it up in the background.'
 date: 2026-12-17
-updated: 2026-12-28
+updated: 2027-01-01
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -47,8 +47,8 @@ New notes and imports wait as **Recent notes** until the app consolidates them. 
 - **When it runs.** After a chat finishes, the app waits until the project has been quiet for 5 minutes. It then consolidates that project's memory and your personal memory, at most once an hour each, and only when something new is waiting.
 - **Which model runs it.** The **Memory** row in **Settings** > **Models** > **Per-task models** picks the model. **Automatic** uses a Codex model when the app's model list includes one, and a Claude model otherwise. You can also choose **Same as default** or a specific model, including a local Ollama model. If the chosen model can't run, the app skips the run instead of switching to another provider. Consolidation runs on your subscription or AI gateway for that model, or on AI credits when your credits settings send that provider's work there. Unlike other background jobs, it doesn't move to AI credits because you aren't signed in to the model's provider.
 - **Size limits.** The index is kept to 200 lines and 25 KB. Topic files that agents haven't used or changed in 90 days are removed.
-- **Fitting the model.** In version 1.36.1, each run sends up to 192 KB each of topic files, recent notes, and imports, plus the index. It takes up to 200 recent notes at a time. It doesn't check the model's context window, so a run can be too large for a model with a small one. To see which version you have, open **Settings** and select **About**.
-- **Fitting the model, in versions after 1.36.1.** Each consolidation request is sized to the context window of the model on the **Memory** row, with room left for the instructions and the model's answer. When more is waiting than one request can hold, a run splits it across up to 4 requests and saves the result of each before the next starts. Anything still waiting stays in **Recent notes** for the next run, so no note is dropped. If a request to the model fails, later runs send smaller requests, down to a quarter of the model's window, as long as the instructions and the index still fit. A run that catches up goes back to the full window.
+- **Fitting the model.** In version 1.36.x, each run sends up to 192 KB each of topic files, recent notes, and imports, plus the index. It takes up to 200 recent notes at a time. It doesn't check the model's context window, so a run can be too large for a model with a small one. To see which version you have, open **Settings** and select **About**.
+- **Fitting the model, in versions after 1.36.x.** Each consolidation request is sized to the context window of the model on the **Memory** row, with room left for the instructions and the model's answer. When more is waiting than one request can hold, a run splits it across up to 4 requests and saves the result of each before the next starts. Anything still waiting stays in **Recent notes** for the next run, so no note is dropped. If a request to the model fails, later runs send smaller requests, down to a quarter of the model's window, as long as the instructions and the index still fit. A run that catches up goes back to the full window.
 
 To start over from your saved notes and imports, choose **Rebuild memories…** from the menu in your memory list. The app saves a snapshot of the current index and topics first. A rebuild can take several minutes.
 
@@ -78,13 +78,13 @@ For chats in projects that an organization owns, the app sends your message and 
 
 Any model the **Memory** row offers can consolidate memory, including Claude, Codex, and local Ollama models. A local Ollama model set to a small context window can cut a request short without an error. Give the model you use for memory at least 128K tokens of context.
 
-In versions after 1.36.1, the app reads the model's context window from its model list. When the list doesn't give one, as with many Ollama models, it assumes 128K tokens. A model with a larger context window consolidates more per request, so a large memory finishes in fewer runs. A model with a very small context window, such as 8K tokens, can't hold even the instructions and the index. The run then stops before it sends anything, and your notes stay saved.
+In versions after 1.36.x, the app reads the model's context window from its model list. When the list doesn't give one, as with many Ollama models, it assumes 128K tokens. A model with a larger context window consolidates more per request, so a large memory finishes in fewer runs. A model with a very small context window, such as 8K tokens, can't hold even the instructions and the index. The run then stops before it sends anything, and your notes stay saved.
 
 ## If consolidation can't run
 
 When a run fails, **Settings** > **Memory** > **Your memories** shows why, usually after "Couldn't consolidate memories:". Your recent notes and imports stay saved until a run can consolidate them.
 
-In version 1.36.1 and earlier, a run with a lot to send can fail with an error that the prompt or input is too long. In versions after 1.36.1, a run that can't fit the selected model stops before it sends anything. The next run doesn't send the same oversized request again.
+In version 1.36.x and earlier, a run with a lot to send can fail with an error that the prompt or input is too long. In versions after 1.36.x, a run that can't fit the selected model stops before it sends anything. The next run doesn't send the same oversized request again.
 
 These steps help in every version:
 

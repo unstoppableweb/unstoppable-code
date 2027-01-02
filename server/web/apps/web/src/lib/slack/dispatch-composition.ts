@@ -7,6 +7,10 @@ import type { HostedSessionPool } from '@/lib/mcp-server/remotes/direct/session-
 import { openSlackOrchestratorSession } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
 import { touchConnectionLastUsed } from '@/lib/oauth-server/bearer';
 import { canonicalOriginFor } from '@/lib/oauth-server/issuer';
+import {
+  decryptSlackAgentPostText,
+  PRISMA_SLACK_AGENT_THREAD_STORE,
+} from './agent-thread-store';
 import { slackAttributionResolver } from './attribution-composition';
 import { getSlackBotToken } from './bot-token';
 import { abortableSleep } from './worker-composition';
@@ -88,6 +92,7 @@ export function createSlackDispatchConsumer(
     dispatches: CHANNEL_SLACK_DISPATCH_STORE,
     notices: CHANNEL_SLACK_SETUP_NOTICE_STORE,
     followUps: CHANNEL_SLACK_FOLLOW_UP_STORE,
+    agentThreads: PRISMA_SLACK_AGENT_THREAD_STORE,
     members: CHANNEL_SLACK_MEMBER_STORE,
     resolve: (input) => resolveSlackMentionTarget(input),
     markConnectionUsed: (connectionId) => touchConnectionLastUsed(connectionId),
@@ -121,6 +126,7 @@ export function createSlackDispatchConsumer(
     attribution: slackAttributionResolver(),
     publishReply: publishSlackReplyJob,
     decryptText: decryptSlackEventText,
+    decryptAgentPost: decryptSlackAgentPostText,
     copy,
     logger: loggerFor('slack/dispatch'),
     now: () => new Date(),

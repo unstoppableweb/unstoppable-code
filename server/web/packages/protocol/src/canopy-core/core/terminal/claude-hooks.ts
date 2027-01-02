@@ -229,7 +229,6 @@ export const CoreTerminalClaudeSessionOpenParamsSchema = z.strictObject({
     .max(CORE_TERMINAL_CLAUDE_SESSION_FILES_MAX),
   approval: CoreTerminalClaudeSessionApprovalSchema,
   advisories: z.strictObject({
-    codeGraph: z.boolean(),
     ledger: z.boolean(),
   }),
   _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
@@ -326,6 +325,7 @@ export const CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.terminal.claude.session.open': defineCanopyInstruction({
       ...base,
+      version: 2,
       params: CoreTerminalClaudeSessionOpenParamsSchema,
       result: CoreTerminalClaudeSessionOpenResultSchema,
     }),

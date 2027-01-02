@@ -386,38 +386,6 @@ const results = memoized(() => {
     components: z.array(ObservedCostComponentSchema),
   });
 
-  const ModelRoutingAttributionSchema = z.object({
-    schemaVersion: z.literal(1),
-    selectionMode: z.literal('auto'),
-    outcome: z.enum(['selected', 'fallback']),
-    executionLane: z.enum(['provider_subscription', 'ai_credits']),
-    benchmarkModelId: z.string().optional(),
-    selectedModelId: z.string(),
-    routingCostUsd: optionalCount,
-    routingCredits: optionalCount,
-    cacheMissContextTokens: optionalCount,
-    savings: z
-      .object({
-        status: z.enum([
-          'computed',
-          'default_unavailable',
-          'unpriced_model',
-          'incomplete_usage',
-          'incomparable_basis',
-          'unresolved_routing_cost',
-        ]),
-        pricingRevision: z.string().optional(),
-        selectedCostBasis: z
-          .enum(['gateway_actual', 'api_equivalent'])
-          .optional(),
-        benchmarkEstimatedExecutionCostUsd: optionalCount,
-        selectedExecutionCostUsd: optionalCount,
-        actualWithAutoCostUsd: optionalCount,
-        netEstimatedSavingsUsd: optionalCount,
-      })
-      .optional(),
-  });
-
   const LinkTargetSchema = z.object({
     page: z.enum(['main', 'chat', 'pipelines', 'audit', 'usage']),
     kind: z.enum([
@@ -485,7 +453,6 @@ const results = memoized(() => {
     agentId: z.string().optional(),
     totalCostUsd: optionalCount,
     observedCost: ObservedCostSchema.optional(),
-    modelRouting: ModelRoutingAttributionSchema.optional(),
     serviceTier: z.string().optional(),
     billableToolCounts: z
       .object({ openAiWebSearchCalls: optionalCount })

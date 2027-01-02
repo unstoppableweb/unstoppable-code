@@ -1,6 +1,5 @@
 import { z } from 'zod';
 
-import type { RemoteControlAskUserQuestion } from '../../../remote-control/shell';
 import { BotIdSchema } from './record';
 
 export const BOT_WORK_VERSION = 1;
@@ -171,19 +170,6 @@ export const BotWorkItemSchema = z.strictObject({
 });
 export type BotWorkItem = z.infer<typeof BotWorkItemSchema>;
 
-export interface BotWorkQuestion {
-  readonly chatId: string;
-  readonly requestId: string;
-  readonly question: RemoteControlAskUserQuestion;
-}
-
-export function botWorkQuestionId(
-  botId: string,
-  item: Pick<BotWorkItem, 'itemId' | 'revision'>,
-): string {
-  return `work:${botId}:${item.itemId}:${String(item.revision)}`;
-}
-
 export const BotSuggestionSchema = z.strictObject({
   suggestionId: BotSuggestionIdSchema,
   at: IsoSchema,
@@ -260,13 +246,6 @@ export type BotWorkDeleteChange = z.infer<typeof BotWorkDeleteChangeSchema>;
 export const BotWorkChangeSchema = z.discriminatedUnion('kind', [
   BotWorkTrackChangeSchema,
   BotWorkSetStatusChangeSchema,
-  z.strictObject({
-    kind: z.literal('question'),
-    itemId: BotWorkItemIdSchema,
-    outcome: z.enum(['answered', 'withdrawn']),
-    answerRequestKey: IdSchema.optional(),
-    expectedRevision: z.int().min(1),
-  }),
   BotWorkDeleteChangeSchema,
 ]);
 export type BotWorkChange = z.infer<typeof BotWorkChangeSchema>;

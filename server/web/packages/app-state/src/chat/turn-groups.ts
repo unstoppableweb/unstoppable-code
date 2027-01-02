@@ -91,7 +91,6 @@ const TOOL_FAMILY_TO_SUMMARY_FIELD: Readonly<
   claude: 'claudeCount',
   watcher: 'watcherCount',
   canopy: 'canopyCount',
-  graph: 'graphCount',
   skill: 'otherCount',
   monitor: 'otherCount',
   'app-advisor': 'otherCount',

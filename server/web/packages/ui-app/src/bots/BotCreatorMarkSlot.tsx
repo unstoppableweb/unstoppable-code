@@ -57,6 +57,7 @@ export function BotCreatorMarkSlot({
   return (
     <BotCreatorMark
       glyph={identity.glyph}
+      botId={botId}
       name={identity.name}
       copy={{
         open: BOT_CREATOR_COPY.open,

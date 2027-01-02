@@ -894,6 +894,16 @@ export const BotBrowserProfileGetResultSchema = z.strictObject({
   browserProfile: BotBrowserProfileSettingSchema,
 });
 
+export const BotCheckInsGetParamsSchema = z.strictObject({
+  botId: BotIdSchema,
+});
+
+export const BotCheckInsGetResultSchema = z.strictObject({
+  checkIns: BotCheckInsSettingSchema,
+  activeHours: BotActiveHoursSchema.nullable(),
+  suggestionsPerDay: BotSuggestionsPerDaySchema,
+});
+
 export const BotTriggersGetResultSchema = z.strictObject({
   triggers: BotTriggerSettingsSchema,
   answersTelegram: z.boolean().optional(),
@@ -1214,6 +1224,8 @@ export type BotSharedUpdateDismissResult = z.output<
 >;
 export type BotSettingsGetParams = z.output<typeof BotSettingsGetParamsSchema>;
 export type BotSettingsGetResult = z.output<typeof BotSettingsGetResultSchema>;
+export type BotCheckInsGetParams = z.output<typeof BotCheckInsGetParamsSchema>;
+export type BotCheckInsGetResult = z.output<typeof BotCheckInsGetResultSchema>;
 export type BotTriggersGetParams = z.output<typeof BotTriggersGetParamsSchema>;
 export type BotTriggersGetResult = z.output<typeof BotTriggersGetResultSchema>;
 export type BotBrowserProfileSetting = z.output<

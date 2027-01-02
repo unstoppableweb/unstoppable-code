@@ -157,6 +157,7 @@ export interface FilesTabProps {
   readonly touchTarget?: boolean;
   readonly emptyState?: ReactNode;
   readonly statusBar?: ReactNode;
+  readonly notice?: ReactNode;
   readonly truncated?: boolean;
 }
 
@@ -191,6 +192,7 @@ export function FilesTab({
   touchTarget,
   emptyState,
   statusBar,
+  notice,
   truncated = false,
 }: FilesTabProps): JSX.Element {
   const dir = currentDir ?? '';
@@ -962,6 +964,7 @@ export function FilesTab({
         </Surface>
       )}
       {statusBar}
+      {notice}
       {truncated && (
         <Surface variant="section" boundary="bottom">
           <div className="px-3 py-1 text-2xs fg-secondary">

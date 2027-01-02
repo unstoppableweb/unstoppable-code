@@ -68,7 +68,13 @@ export function BotMonitorListRow({
   const title = monitor.title ?? BOT_MONITOR_LIST_COPY.untitledTask;
   const testId = `automations-panel-overview-monitor-${monitor.botId}-${monitor.taskId}`;
   const content = {
-    icon: <BotGlyph value={identity?.glyph ?? { kind: 'default' }} size="xs" />,
+    icon: (
+      <BotGlyph
+        value={identity?.glyph ?? { kind: 'default' }}
+        {...(identity === null ? {} : { botId: identity.botId })}
+        size="xs"
+      />
+    ),
     description: (
       <span className="block min-w-0 truncate">
         {BOT_MONITOR_LIST_COPY.kind} · {BOT_MONITOR_LIST_COPY.monitoredBy}{' '}

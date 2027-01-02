@@ -182,6 +182,7 @@ import {
 import {
   createShellCommandHandlers,
   isChannelUnavailable,
+  type WorkflowText,
 } from './shell-commands';
 import { createTerminalHandlers } from './terminal';
 import {
@@ -713,7 +714,7 @@ class PortableIpcCanopyClient implements CanopyClient {
       'chat.checkFailedTurnRetry': shell.recovery.checkFailedTurnRetry,
     };
     this.commandHandlers = {
-      ...this.createCommandHandlers(terminal),
+      ...this.createCommandHandlers(terminal, shell.workflowText),
       ...shell.commands,
       'chat.attachments.upload': shell.uploadAttachment,
       'chat.resolvePlanExit': shell.recovery.resolvePlanExit,
@@ -947,6 +948,7 @@ class PortableIpcCanopyClient implements CanopyClient {
       worktreeLocalId: args.worktreeId,
       fileRootLocalId: root.repoId,
       label: root.repoName,
+      ...(root.rootKind === undefined ? {} : { rootKind: root.rootKind }),
       absolutePath: root.absolutePath,
     }));
   }
@@ -1498,6 +1500,7 @@ class PortableIpcCanopyClient implements CanopyClient {
 
   private createCommandHandlers(
     terminal: TerminalHandlers,
+    workflowText: WorkflowText,
   ): Omit<
     CommandHandlers,
     | ShellCommandName
@@ -2380,6 +2383,20 @@ class PortableIpcCanopyClient implements CanopyClient {
           throw new Error(detail.error ?? 'Unable to load pipeline.');
         }
         const modelConfig = toAgentModelConfig(args);
+        const taskText = args.eventData?.task_ready?.task_text;
+        const eventData =
+          taskText === undefined
+            ? args.eventData
+            : {
+                ...args.eventData,
+                task_ready: {
+                  task_text: workflowText(
+                    taskText,
+                    args.fileReferences ?? [],
+                    cwd,
+                  ),
+                },
+              };
         const result = await channels.invoke(
           C.pipelinesExecute,
           isIpcResult<unknown>(),
@@ -2403,6 +2420,10 @@ class PortableIpcCanopyClient implements CanopyClient {
               ? { definitionWorktreeId: args.definitionWorktreeId }
               : {}),
             ...(args.targetId !== undefined ? { targetId: args.targetId } : {}),
+            ...(args.eventName !== undefined
+              ? { eventName: args.eventName }
+              : {}),
+            ...(eventData !== undefined ? { eventData } : {}),
           },
         );
         if (!result.success) {

@@ -11,6 +11,7 @@ import {
 } from '@canopy/ui-shared/primitives/Notice';
 import { RaisedHandIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { hasUnsentAnswer } from './decision-drafts';
 import { DECISIONS_COPY } from './decisions-copy';
 import {
   approveRecommendedAnswer,
@@ -24,9 +25,11 @@ import {
   projectDecisions,
   useDecisionClock,
   useDecisionsSnapshot,
+  type DecisionAnswerAttempt,
   type DecisionSendOutcome,
   type PendingDecisionAnswer,
 } from './decisions-store';
+import { AnswerDetails } from './DecisionAnswerSummary';
 import { DecisionDeliveryLine } from './DecisionDeliveryLine';
 
 const snoozeFormat = new Intl.DateTimeFormat(undefined, {
@@ -79,12 +82,12 @@ function outcomeProblem(
 
 function DecisionClosedState({
   decision,
-  pending,
+  attempt,
 }: {
   readonly decision: BotDecisionView;
-  readonly pending: PendingDecisionAnswer | undefined;
+  readonly attempt: DecisionAnswerAttempt | undefined;
 }): JSX.Element | null {
-  const answer = pending?.answer ?? latestAnswer(decision)?.answer ?? null;
+  const answer = attempt?.answer ?? latestAnswer(decision)?.answer ?? null;
   if (decision.state === 'withdrawn')
     return <Badge tone="neutral">{DECISIONS_COPY.withdrawn}</Badge>;
   if (decision.state === 'replaced')
@@ -120,7 +123,15 @@ export function DecisionChatCard({
     outcome?.kind !== 'sending';
   const approvable =
     answerable && recommendedOptionLabel(decision.content) !== null;
-  const settled = pending !== undefined || !decisionIsAnswerable(decision);
+  const sending = outcome?.kind === 'sending' ? outcome.attempt : undefined;
+  const settled =
+    pending !== undefined ||
+    sending !== undefined ||
+    !decisionIsAnswerable(decision);
+  const answered =
+    settled && decision.state !== 'withdrawn' && decision.state !== 'replaced'
+      ? ((pending ?? sending ?? latestAnswer(decision))?.answer ?? null)
+      : null;
   const snoozed = decisionIsSnoozed(decision, now);
   const meta = cardMeta(decision, botName);
   return (
@@ -166,7 +177,10 @@ export function DecisionChatCard({
               className="flex flex-wrap items-center gap-2"
               data-testid="decision-chat-card-answer"
             >
-              <DecisionClosedState decision={decision} pending={pending} />
+              <DecisionClosedState
+                decision={decision}
+                attempt={pending ?? sending}
+              />
               {settled ? (
                 <DecisionDeliveryLine
                   decision={decision}
@@ -179,6 +193,9 @@ export function DecisionChatCard({
               ) : null}
             </div>
           ) : null}
+          {answered === null ? null : (
+            <AnswerDetails decision={decision} answer={answered} />
+          )}
           {outcomeProblem(outcome) === null ? null : (
             <p
               role="status"
@@ -248,9 +265,14 @@ export function ConnectedDecisionChatCard({
       pending={snapshot.pending.get(decisionId)}
       outcome={snapshot.outcomes.get(decisionId)}
       onOpen={(): void => onOpen(decision)}
-      onApprove={(): void =>
-        store.answer(raw, approveRecommendedAnswer({ note: '', comments: [] }))
-      }
+      onApprove={(): void => {
+        if (hasUnsentAnswer(store.drafts.getSnapshot(), raw)) onOpen(decision);
+        else
+          store.answer(
+            raw,
+            approveRecommendedAnswer({ note: '', comments: [] }),
+          );
+      }}
       onUndo={(): void => store.undo(decisionId)}
       onSendNow={(): void => store.sendNow(decisionId)}
     />

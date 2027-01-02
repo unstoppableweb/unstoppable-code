@@ -2,6 +2,10 @@
 import { useQueuedHeldOn } from '@/components/chat/direct-remote-control-provider';
 import { useCloudChatLive } from './use-cloud-chat-live';
 import {
+  PairedChatUpdatingContext,
+  usePairedChatThread,
+} from '@/components/chat/paired-chat-thread';
+import {
   canRestoreComposerDraft,
   createComposerRecoveryStore,
   composerRefusedUserMessageId,
@@ -168,6 +172,7 @@ import {
   ComposerNoticeRank,
   ComposerNoticeScope,
   ComposerNoticeStack,
+  ErrorState,
   Notice,
   OlderFormatChatNotice,
   TurnWorkHeader,
@@ -470,7 +475,7 @@ export interface RemoteControlSharedChatPanelProps {
     text: string,
     context: ChatPanelSendContext,
   ) => void | Promise<void>;
-  readonly onStop?: () => void;
+  readonly onStop?: () => void | Promise<boolean>;
   readonly onCancelQueuedMessage?: (messageId: string) => boolean;
   readonly pendingQueuedMessageIds?: ReadonlySet<string>;
   readonly onQueueReordered?: () => void;
@@ -498,9 +503,6 @@ export interface RemoteControlSharedChatPanelProps {
     modelId: string,
     harness?: AgentExecutionHarness,
   ) => void | Promise<boolean>;
-  readonly modelSelectionMode?: 'auto';
-  readonly modelRoutingSupported?: boolean;
-  readonly onSelectAuto?: () => void;
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
   readonly inheritedPluginSelections?: RemoteControlChatTabPluginSelections;
   readonly pluginDefaultsRevision?: string;
@@ -587,7 +589,7 @@ export function RemoteControlSharedChatPanel({
   onCancelQueuedMessage,
   pendingQueuedMessageIds,
   onQueueReordered,
-  historyLoading = false,
+  historyLoading: hostHistoryLoading = false,
   emptyState: hostEmptyState,
   historyLoadingLabel = 'Loading conversation…',
   firstSendInFlight = false,
@@ -606,9 +608,6 @@ export function RemoteControlSharedChatPanel({
   usage,
   streamingStatus,
   onSelectModel,
-  modelSelectionMode,
-  modelRoutingSupported,
-  onSelectAuto,
   pluginSelections,
   inheritedPluginSelections,
   pluginDefaultsRevision,
@@ -1587,10 +1586,14 @@ export function RemoteControlSharedChatPanel({
   const setPlanMode = useChatStore((state) => state.setPlanMode);
   const pendingPlanMutations = useRef(new Map<string, symbol>());
   const paneVisible = useContext(ChatThreadVisibleContext);
-  const cloudThread = useCloudChatLive(chatId, paneVisible, {
+  const webCoreThread = useCloudChatLive(chatId, paneVisible, {
     workspaceLocalId,
     worktreeLocalId,
   });
+  const paired = usePairedChatThread(chatId, paneVisible);
+  const cloudThread = webCoreThread ?? paired.thread;
+  const historyLoading = hostHistoryLoading || paired.loading;
+  const shellTurnActive = paired.listed ? undefined : turnActive;
   const hostTurnActive = useRef<{ chatId: string; active: boolean } | null>(
     null,
   );
@@ -1682,17 +1685,17 @@ export function RemoteControlSharedChatPanel({
     appliedEpochs.set(chatId, transcriptEpoch);
     const turnEnded =
       cloudThread !== null &&
-      turnActive === false &&
+      shellTurnActive === false &&
       hostTurnActive.current?.chatId === chatId &&
       hostTurnActive.current.active;
-    if (turnActive !== undefined)
-      hostTurnActive.current = { chatId, active: turnActive };
+    if (shellTurnActive !== undefined)
+      hostTurnActive.current = { chatId, active: shellTurnActive };
     hydrate(chatId, snapshotMessages, {
       replaceMessages,
       hasOlderMessages:
         cloudThread === null ? snapshotHasOlderMessages : undefined,
       ...(turnEnded ? { status: 'idle' as const } : {}),
-      turnActive,
+      turnActive: shellTurnActive,
       queuedMessages,
       waitingDelegationIds: stableWaitingDelegationIds,
       inputDelivery,
@@ -1714,7 +1717,7 @@ export function RemoteControlSharedChatPanel({
     snapshotMessages,
     snapshotHasOlderMessages,
     transcriptEpoch,
-    turnActive,
+    shellTurnActive,
     queuedMessages,
     stableWaitingDelegationIds,
     inputDelivery,
@@ -1727,8 +1730,8 @@ export function RemoteControlSharedChatPanel({
   ]);
 
   const loadOlder = async (): Promise<void> => {
-    if (!chatId?.startsWith('cloud:')) return;
     if (cloudThread !== null) return cloudThread.loadOlder();
+    if (!chatId?.startsWith('cloud:')) return;
     const page = historyPage.current;
     if (page.loading || page.cursor === null) return;
     const requestedIdentity = {
@@ -1870,8 +1873,14 @@ export function RemoteControlSharedChatPanel({
     <div data-testid="remote-control-chat-history-loading" className="h-full">
       <ChatTranscriptSkeleton slowNote={historyLoadingLabel} />
     </div>
-  ) : (
+  ) : paired.failure === null ? (
     hostEmptyState
+  ) : (
+    <ErrorState
+      space="panel"
+      message={paired.failure}
+      details={paired.reason}
+    />
   );
 
   const workingStatusLabel =
@@ -1939,10 +1948,13 @@ export function RemoteControlSharedChatPanel({
                       composerWorkDrawer
                       key={`${workspaceLocalId ?? ''}:${worktreeLocalId ?? ''}:${composerGeneration}`}
                       onLoadOlder={
-                        chatId.startsWith('cloud:') ? loadOlder : undefined
+                        chatId.startsWith('cloud:') || paired.thread !== null
+                          ? loadOlder
+                          : undefined
                       }
                       olderPagesKey={transcriptEpoch}
                       chatId={chatId}
+                      errorDetails={paired.reason}
                       forkContext={forkContext}
                       transcriptTail={
                         modLogs.length > 0 ? (
@@ -2056,7 +2068,11 @@ export function RemoteControlSharedChatPanel({
                                     />
                                   </ComposerNoticeRank>
                                 ) : null}
-                                {composerNotice}
+                                <PairedChatUpdatingContext.Provider
+                                  value={paired.updating}
+                                >
+                                  {composerNotice}
+                                </PairedChatUpdatingContext.Provider>
                                 {!promptingEnabled ? (
                                   <Notice
                                     icon={null}
@@ -2466,13 +2482,6 @@ export function RemoteControlSharedChatPanel({
                                           ? onSelectModel(modelId)
                                           : onSelectModel(modelId, harness);
                                       }
-                                    : undefined
-                                }
-                                modelSelectionMode={modelSelectionMode}
-                                modelRoutingSupported={modelRoutingSupported}
-                                onSelectAuto={
-                                  ownerControlsEnabled
-                                    ? onSelectAuto
                                     : undefined
                                 }
                                 pluginSelections={

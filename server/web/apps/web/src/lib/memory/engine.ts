@@ -3,7 +3,7 @@ import { loggerFor } from '@/lib/logger';
 import { getMemoryConfig } from './config';
 import { GatewayEmbedder } from './embedder';
 import { hashMemoryText } from './hash';
-import { GatewayLlmJson } from './llm';
+import { GatewayLlmJson } from '@/lib/ai-gateway/llm';
 import { GatewayReranker } from './reranker';
 import { PrismaMemoryStore } from './store';
 

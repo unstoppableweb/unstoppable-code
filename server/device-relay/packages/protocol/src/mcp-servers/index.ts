@@ -242,11 +242,18 @@ export interface ProviderAlternateRoute {
   serverName: string;
 }
 
+export interface ClaudeCodeMcpServer {
+  name: string;
+  host?: string;
+  status: 'connected' | 'needs_login' | 'failed';
+}
+
 export interface ProviderConnectorListResult {
   provider: ProviderConnectorProvider;
   connectors: ProviderConnectorEntry[];
   snapshotAt?: string;
   alternateRoutes?: ProviderAlternateRoute[];
+  claudeCodeServers?: ClaudeCodeMcpServer[];
   unavailableReason?: ProviderConnectorUnavailableReason;
   detail?: string;
 }

@@ -200,10 +200,6 @@ export const CoreChatSavedTabSchema = z.object({
     )
     .max(CORE_CHAT_SAVED_TURNS_MAX)
     .optional(),
-  autoRoutedModels: z
-    .array(z.object({ userMessageId: id, model: z.string().min(1).max(256) }))
-    .max(CORE_CHAT_SAVED_ENTRIES_MAX)
-    .optional(),
   agentUsage: z
     .array(
       z.object({
@@ -251,6 +247,9 @@ export const CoreChatSavedTabSchema = z.object({
       resumePointRequired: z.boolean().optional(),
       modelContext: z.enum(['fresh', 'visible-transcript']).optional(),
     })
+    .optional(),
+  adhocMigrationSource: z
+    .object({ projectId: id, worktreeId: id, tabId: id })
     .optional(),
   memoryByMessageId: z
     .array(
@@ -476,6 +475,7 @@ export const CoreChatSnapshotGetResultSchema = z.object({
           chatId: id,
           questions: z.array(CanopyJsonValueSchema),
           toolUseId: id.optional(),
+          dismissOnly: z.literal(true).optional(),
         })
         .catchall(CanopyJsonValueSchema),
     )

@@ -5,7 +5,7 @@ import {
 } from '@/lib/tracked-workspaces/bearer-support';
 import { parseJsonBody } from '@/lib/teams/route-support';
 import { consumeOrgProjectBearerRateLimit } from '@/lib/tracked-workspaces/bearer-rate-limit';
-import { isMemorySyncEnabledForApiUser } from '@/lib/feature-flags/memory-sync';
+import { isProjectIdentityEnabledForApiUser } from '@/lib/feature-flags/project-identity';
 import {
   getPersonalCatalogGeneration,
   registerPersonalCatalog,
@@ -43,7 +43,7 @@ async function handle(request: Request): Promise<Response> {
     if (!body.ok) return body.response;
     return Response.json(
       await registerPersonalCatalog(auth.user, body.body, {
-        mergeDuplicates: await isMemorySyncEnabledForApiUser(auth.user),
+        mergeDuplicates: await isProjectIdentityEnabledForApiUser(auth.user),
       }),
     );
   } catch (error) {

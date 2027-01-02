@@ -12,10 +12,10 @@ import { RemoteControlMobileTopBar } from './remote-control-mobile-top-bar';
 import { WebSlackConnectionSlotProvider } from './web-slack-connection-slot';
 
 import { applyNewTaskModelHarness } from '@/lib/remote-control/new-task-model-setup';
-import {
-  FILES_ONLY_CHAT_MESSAGE,
-  offersFilesOnly,
-} from '@/lib/remote-control/files-only-computer';
+import { offersFilesOnly } from '@/lib/remote-control/files-only-computer';
+import { usePairedChatsServed } from '@/components/chat/paired-chat-thread';
+import { PairedChatNotice } from '@/components/chat/paired-chat-notice';
+import { PairedChatView } from '@/components/chat/paired-chats-empty';
 import { AutoDeleteAttentionPanel } from '@canopy/ui-app/auto-delete-attention';
 
 import {
@@ -74,13 +74,11 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type ReactNode,
   type RefObject,
 } from 'react';
 import type { SharedMultiRepoCreationStatus } from '@canopy/protocol/org-projects';
 import type {
-  BotModeRead,
   BotSchedulesRead,
   BotTriggersRead,
   CanopyCapabilities,
@@ -173,15 +171,14 @@ import {
   WorktreeCreatePendingError,
 } from './new-task-create-errors';
 import {
+  NEW_TASK_ATTACHMENTS_UNAVAILABLE,
   RemoteControlNewTaskView,
   type NewTaskWorkspaceRequest,
   type RemoteControlNewTaskDraft,
 } from './RemoteControlNewTaskView';
-import {
-  COMPOSER_HERO_APP_FRAME_CLASSNAME,
-  COMPOSER_HERO_CHROME_ROW_CLASSNAME,
-} from './composer-hero-layout';
+import { COMPOSER_HERO_CHROME_ROW_CLASSNAME } from './composer-hero-layout';
 import { ComposerLegalFootnote } from './composer-legal-footnote';
+import { RemoteControlShellFrame } from './remote-control-shell-frame';
 import {
   botIdOfOpenIntent,
   type RemoteControlOpenIntent,
@@ -234,7 +231,10 @@ import {
   botPinNames,
   WebBotTriggersTab,
 } from '@/components/bots/web-bot-triggers-tab';
-import { WebBotModeSetting } from '@/components/bots/web-bot-mode-setting';
+import {
+  WebBotModeContext,
+  type WebBotModeSource,
+} from '@/components/bots/web-bot-mode-label';
 import { WebBotSchedulesTab } from '@/components/bots/web-bot-schedules-tab';
 import { WebBotEmptyState } from '@/components/bots/web-bot-empty-state';
 import { LifecycleJournalQuarantineHost } from '@canopy/ui-app/lifecycle-journal';
@@ -2407,11 +2407,10 @@ function RemoteControlShellContent({
 
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
   const stageNewTaskAttachments = useCallback(
-    (chatId: string, files: readonly File[], remote: boolean) =>
+    (chatId: string, files: readonly File[]) =>
       attachmentDeliveries.current.stage({
         chatId,
         files,
-        remote,
         webCore,
       }),
     [webCore],
@@ -2425,6 +2424,7 @@ function RemoteControlShellContent({
       canopyClient.capabilities,
     [canopyClient],
   );
+  const pairedChats = usePairedChatsServed(targetWorkspaceLocalId) === true;
   const targetFilesOnly =
     targetWorkspaceLocalId !== undefined &&
     offersFilesOnly(capabilitiesForWorkspace(targetWorkspaceLocalId));
@@ -2446,10 +2446,6 @@ function RemoteControlShellContent({
       workspaceLocalId: submission.workspaceLocalId,
       chatId,
     };
-    const files = submission.cloudAttachmentFiles ?? [];
-    let delivery:
-      | Awaited<ReturnType<typeof stageNewTaskAttachments>>
-      | undefined;
     let rebound: {
       text: string;
       fileReferences: RemoteControlChatFileReference[];
@@ -2457,13 +2453,9 @@ function RemoteControlShellContent({
       text: submission.text,
       fileReferences: [],
     };
-    if (
-      files.length > 0 ||
-      submission.fileReferences.length > 0 ||
-      submission.executionHarness
-    ) {
+    if (submission.fileReferences.length > 0 || submission.executionHarness) {
       if (
-        (files.length > 0 || submission.fileReferences.length > 0) &&
+        submission.fileReferences.length > 0 &&
         capabilitiesForWorkspace(submission.workspaceLocalId)
           .standaloneChatCreate !== true
       )
@@ -2494,7 +2486,7 @@ function RemoteControlShellContent({
       ) {
         throw new Error(
           created.error ??
-            'Desktop chat creation has not been confirmed. Your attachments have not been uploaded.',
+            'Desktop chat creation has not been confirmed. Your message has not been sent.',
         );
       }
       rebound = await rebindNewTaskFileReferences({
@@ -2507,8 +2499,6 @@ function RemoteControlShellContent({
         },
         sendCommand: onSendCommand,
       });
-      if (hasNewTaskFiles(submission))
-        delivery = await stageNewTaskAttachments(chatId, files, true);
     }
     if (submission.executionHarness && submission.model) {
       await applyNewTaskModelHarness({
@@ -2527,24 +2517,6 @@ function RemoteControlShellContent({
       modelConfig.fastMode = submission.fastMode;
     }
     const hasModelConfig = Object.keys(modelConfig).length > 0;
-    const sendSignature = JSON.stringify({
-      projectLocalId: submission.workspaceLocalId,
-      chatId,
-      message: submission.text,
-      fileReferences: rebound.fileReferences,
-      modelConfig,
-      model: submission.model,
-      providerType: submission.providerType,
-      executionHarness: submission.executionHarness,
-    });
-    if (delivery?.sendStarted && delivery.sendSignature !== sendSignature)
-      throw new RetryableNewTaskDeliveryError(
-        'Check the previous send in that chat before changing this draft. Try the original draft again to check its result.',
-      );
-    if (delivery) {
-      delivery.sendSignature = sendSignature;
-      delivery.sendStarted = true;
-    }
     const confirmCreatedItem =
       chatsDraft?.workspaceLocalId === submission.workspaceLocalId &&
       chatsDraft.sidebarItemGroupId
@@ -2553,7 +2525,7 @@ function RemoteControlShellContent({
             chatsDraft.sidebarItemGroupId,
           )
         : undefined;
-    const userMessageId = delivery?.userMessageId ?? generateClientChatId();
+    const userMessageId = generateClientChatId();
     const response = await onSendCommand({
       type: 'portal.standalone_chat.send',
       target: { standaloneChatLocalId: chatId },
@@ -2566,7 +2538,6 @@ function RemoteControlShellContent({
         chatId,
         message: rebound.text,
         userMessageId,
-        ...(delivery ? { cloudAttachments: delivery.attachments } : {}),
         ...(submission.fileReferences.length > 0
           ? { fileReferences: rebound.fileReferences }
           : {}),
@@ -2629,7 +2600,6 @@ function RemoteControlShellContent({
       },
     }).catch(() => {});
     await completion;
-    attachmentDeliveries.current.forget(chatId);
   };
 
   const handleSubmitNewTask = async (
@@ -2644,6 +2614,11 @@ function RemoteControlShellContent({
         'The selected project is no longer available. Choose another project and try again.',
       );
     }
+    if (
+      !isCloudLocalId(submission.workspaceLocalId) &&
+      (submission.cloudAttachmentFiles?.length ?? 0) > 0
+    )
+      throw new Error(NEW_TASK_ATTACHMENTS_UNAVAILABLE);
     if (
       chatsDraft &&
       chatsDraft.workspaceLocalId !== submission.workspaceLocalId
@@ -2846,11 +2821,10 @@ function RemoteControlShellContent({
         rewritten = rebound;
       }
       const delivery =
-        hasNewTaskFiles(submission) && cloudAttachmentChatId
+        !remote && hasNewTaskFiles(submission) && cloudAttachmentChatId
           ? await stageNewTaskAttachments(
               cloudAttachmentChatId,
               stagedCloudFiles,
-              remote,
             )
           : undefined;
       const cloudAttachments = delivery?.attachments ?? [];
@@ -2889,9 +2863,6 @@ function RemoteControlShellContent({
       }
       if (submission.model && !submission.executionHarness)
         payload.model = submission.model;
-      if (submission.modelSelectionMode === 'auto') {
-        payload.modelSelectionMode = 'auto';
-      }
       if (submission.providerType && !submission.executionHarness) {
         payload.providerType = submission.providerType;
       }
@@ -2914,13 +2885,6 @@ function RemoteControlShellContent({
           worktreeLocalId,
         },
         payload,
-      }).catch((error: unknown) => {
-        if (!remote || !delivery) throw error;
-        throw new RetryableNewTaskDeliveryError(
-          error instanceof Error
-            ? error.message
-            : 'The desktop send response was lost. Try the saved task again to check its result.',
-        );
       });
       if (response.error) throw new Error(response.error);
       if (response.ok === true && cloudAttachmentChatId)
@@ -2938,7 +2902,10 @@ function RemoteControlShellContent({
         submission: pending.submission,
         canonicalChatId: pending.canonicalChatId,
       });
-      if (pending.submission.fileReferences.length === 0) {
+      if (
+        !isCloudLocalId(pending.worktreeLocalId) ||
+        pending.submission.fileReferences.length === 0
+      ) {
         return;
       }
       void requestNewTaskWorktreeState({
@@ -3305,6 +3272,7 @@ function RemoteControlShellContent({
       return;
     }
     const needsFileRootHydration =
+      isCloudLocalId(pendingNewTaskDelivery.worktreeLocalId) &&
       pendingNewTaskDelivery.submission.fileReferences.length > 0;
     if (needsFileRootHydration) {
       if (!pendingNewTaskDelivery.hydrationCommandId) {
@@ -3345,10 +3313,7 @@ function RemoteControlShellContent({
         root.workspaceLocalId === pendingNewTaskDelivery.workspaceLocalId &&
         root.worktreeLocalId === pendingNewTaskDelivery.worktreeLocalId,
     );
-    if (
-      pendingNewTaskDelivery.submission.fileReferences.length > 0 &&
-      targetRoots.length === 0
-    ) {
+    if (needsFileRootHydration && targetRoots.length === 0) {
       queueMicrotask(() => {
         setPendingNewTaskDelivery((current) => {
           if (
@@ -4269,6 +4234,12 @@ function RemoteControlShellContent({
     workspaceFilesSurfaceEnabled();
   const showStandaloneWorkspacePanel =
     !newTaskOpen && effectiveTarget.kind === 'standalone-chat';
+  const rightDrawerOpen =
+    isMobile &&
+    openDrawer === 'right' &&
+    (showActivityRail ||
+      showStandaloneWorkspacePanel ||
+      showCloudWorkspaceFiles);
   const activityPanelName = targetFilesOnly ? 'Files' : 'Activity';
   const rightPanelName = showActivityRail ? activityPanelName : 'Project';
   const standaloneChatId =
@@ -4554,13 +4525,16 @@ function RemoteControlShellContent({
     const client = botsClient;
     return (botId) => client.botSchedules?.(botId) ?? Promise.resolve(null);
   }, [botsClient]);
-  const botModeRead = useMemo(():
-    | ((botId: string) => Promise<BotModeRead | null>)
-    | undefined => {
+  const botModeConnected = remoteControlStatus === 'active';
+  const botModeSource = useMemo((): WebBotModeSource | undefined => {
     if (botsClient?.botMode === undefined) return undefined;
     const client = botsClient;
-    return (botId) => client.botMode?.(botId) ?? Promise.resolve(null);
-  }, [botsClient]);
+    return {
+      connected: botModeConnected,
+      read: (botId) => client.botMode?.(botId) ?? Promise.resolve(null),
+      subscribe: (listener) => client.subscribe(listener),
+    };
+  }, [botsClient, botModeConnected]);
   const { close: closeBotArchive } = botsArchive;
   useEffect(() => {
     closeBotArchive();
@@ -5372,6 +5346,11 @@ function RemoteControlShellContent({
   const openBotSettings = (botId: string): void => {
     sidebarDrawer.close();
     onCloseArchived?.();
+    if (botId === APP_ADVISOR_BOT_ID) {
+      setAppAdvisorOpen(true);
+      setAppAdvisorSettingsOpen(true);
+      return;
+    }
     if (!(centerOverlay === 'bot' && shownBotId === botId)) {
       setShownBotId(botId);
       setShownBotOpening((current) => ({ nonce: current.nonce + 1 }));
@@ -5419,7 +5398,11 @@ function RemoteControlShellContent({
       onOpenBotsList={(): void => openBotsList(null)}
       actions={botsSidebarActions}
       onOpenBotSettings={openBotSettings}
-      canOpenBotSettings={canOpenWebBotSettings}
+      canOpenBotSettings={(bot) =>
+        bot.botId === APP_ADVISOR_BOT_ID
+          ? appAdvisorAvailable
+          : canOpenWebBotSettings(bot)
+      }
       touch={isMobile}
       {...(suggestedBots === undefined ? {} : { suggestions: suggestedBots })}
       {...(renderBotHoverPreview === undefined
@@ -5803,6 +5786,7 @@ function RemoteControlShellContent({
               ),
             })}
         workspaceBadge={workspaceBadge}
+        workspaceName={badgeWorkspace?.name}
         branchLabel={worktree?.branch ?? ''}
         baseBranchLabel={baseBranchLabel}
         launchScript={launchScript}
@@ -6029,18 +6013,6 @@ function RemoteControlShellContent({
               snapshot={botsSnapshot}
               botId={shownBot.botId}
               projects={botsListProjects}
-              {...(botModeRead === undefined
-                ? {}
-                : {
-                    mode: (
-                      <WebBotModeSetting
-                        key={shownBot.botId}
-                        read={botModeRead}
-                        botId={shownBot.botId}
-                        layout="field"
-                      />
-                    ),
-                  })}
               {...(botTriggersRead === undefined
                 ? {}
                 : {
@@ -6136,18 +6108,6 @@ function RemoteControlShellContent({
           <RemoteControlAppAdvisorSettingsModal
             onClose={(): void => setAppAdvisorSettingsOpen(false)}
             onLoad={handleLoadAppAdvisorSettings}
-            {...(botModeRead === undefined
-              ? {}
-              : {
-                  mode: (
-                    <WebBotModeSetting
-                      key={remoteAuthorityId ?? ''}
-                      read={botModeRead}
-                      botId={APP_ADVISOR_BOT_ID}
-                      layout="field"
-                    />
-                  ),
-                })}
             {...(defaultBot === null || botTriggersRead === undefined
               ? {}
               : {
@@ -6462,7 +6422,10 @@ function RemoteControlShellContent({
               />
             </div>
           ) : (
-            <>
+            <PairedChatView
+              workspaceId={targetWorkspaceLocalId}
+              shown={centerOpen && codeSelection === null && !rightDrawerOpen}
+            >
               <RemoteControlChatView
                 failureRetrySupported={
                   remoteControlStatus === 'active' &&
@@ -6495,11 +6458,7 @@ function RemoteControlShellContent({
                 emptyState={chatEmptyState}
                 composerNotice={
                   targetFilesOnly
-                    ? () => (
-                        <Notice composerRank="files-only-computer">
-                          {FILES_ONLY_CHAT_MESSAGE}
-                        </Notice>
-                      )
+                    ? () => <PairedChatNotice readsChats={pairedChats} />
                     : renderComposerNotice
                 }
                 onRetargetCreditRecovery={onRetargetCreditRecovery}
@@ -6513,7 +6472,7 @@ function RemoteControlShellContent({
                 olderFormatChatIds={olderFormatChatIds}
                 accessLostSharedChatContainers={accessLostSharedChatContainers}
               />
-            </>
+            </PairedChatView>
           )}
         </div>
         {codeSelection && (
@@ -6667,26 +6626,40 @@ function RemoteControlShellContent({
         );
   };
 
-  const responsiveShell = (regions: CodeShellRegions): ReactNode => {
-    if (isMobile) {
-      return (
-        <div className={COMPOSER_HERO_APP_FRAME_CLASSNAME}>
-          {mobileHeader}
+  const responsiveShell = (regions: CodeShellRegions): ReactNode => (
+    <RemoteControlShellFrame
+      compact={isMobile}
+      layoutRef={layoutRef}
+      header={isMobile ? mobileHeader : framelessGuestHeader}
+      banner={
+        isMobile ? (
           <RemoteControlShellCompactBanner
             brandDisplayName={brandDisplayName}
             visibleStatus={visibleStatus}
           />
-          {regions.worktreeTopBar}
-          {regions.center}
-
+        ) : null
+      }
+      topBar={regions.worktreeTopBar}
+      center={regions.center}
+      sidePanel={
+        !isMobile &&
+        (showStandaloneWorkspacePanel || showCloudWorkspaceFiles) ? (
+          <div className={archivedOpen ? 'hidden' : 'contents'}>
+            <ResizablePanelDivider
+              ariaLabel="Resize project panel"
+              containerRef={layoutRef}
+              side="right"
+              cssVariable={rightRailVariable}
+            />
+            {renderRightPanel('rail', openCodeViewer)}
+          </div>
+        ) : null
+      }
+      drawer={
+        isMobile ? (
           <Sheet
             side="right"
-            open={
-              openDrawer === 'right' &&
-              (showActivityRail ||
-                showStandaloneWorkspacePanel ||
-                showCloudWorkspaceFiles)
-            }
+            open={rightDrawerOpen}
             onClose={() => setOpenDrawer(null)}
             ariaLabel={`${rightPanelName} panel`}
             dataTestId="remote-control-mobile-right-drawer"
@@ -6696,49 +6669,10 @@ function RemoteControlShellContent({
               {renderRightPanel('drawer', handleDrawerOpenCode)}
             </div>
           </Sheet>
-        </div>
-      );
-    }
-    const desktopBody = (
-      <div
-        ref={layoutRef}
-        className="relative flex min-h-0 flex-1 flex-col lg:flex-row"
-        style={
-          {
-            '--activity-panel-width': '28%',
-            '--standalone-workspace-panel-width': '25%',
-          } as CSSProperties
-        }
-      >
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {regions.worktreeTopBar}
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row">
-            {regions.center}
-
-            {(showStandaloneWorkspacePanel || showCloudWorkspaceFiles) && (
-              <div className={archivedOpen ? 'hidden' : 'contents'}>
-                <ResizablePanelDivider
-                  ariaLabel="Resize project panel"
-                  containerRef={layoutRef}
-                  side="right"
-                  cssVariable={rightRailVariable}
-                />
-                {renderRightPanel('rail', openCodeViewer)}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-    );
-    return framelessGuestHeader ? (
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {framelessGuestHeader}
-        {desktopBody}
-      </div>
-    ) : (
-      desktopBody
-    );
-  };
+        ) : null
+      }
+    />
+  );
 
   const mobileHeader = isMobile ? (
     <RemoteControlMobileTopBar>
@@ -6836,9 +6770,13 @@ function RemoteControlShellContent({
               worktreeLocalId,
             })
           }
-          centerContent={wrapCenterWithAppAdvisor(
-            isMobile ? renderChatCenter(true) : renderDesktopCenter(),
-          )}
+          centerContent={
+            <WebBotModeContext.Provider value={botModeSource}>
+              {wrapCenterWithAppAdvisor(
+                isMobile ? renderChatCenter(true) : renderDesktopCenter(),
+              )}
+            </WebBotModeContext.Provider>
+          }
           worktreeTopBar={
             archivedOpen || centerCovered ? undefined : worktreeTopBarNode
           }

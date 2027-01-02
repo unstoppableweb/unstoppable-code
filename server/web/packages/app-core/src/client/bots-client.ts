@@ -21,6 +21,7 @@ import type {
   BotActiveHours,
   BotDecisionAnswer,
   BotDecisionView,
+  BotWorkDecisionWaits,
   BotWorkItem,
   BotWorkPersonStatus,
 } from '@canopy/protocol/canopy-core';
@@ -173,6 +174,7 @@ export interface BotsClient {
   suggestedBots?(
     request: RemoteSuggestedBotsRequest,
   ): Promise<RemoteSuggestedBotsReply['bots'] | null>;
+  subscribeSuggestedBots?(listener: () => void): Unsubscribe;
   botTriggers?(botId: string): Promise<BotTriggersRead | null>;
   gmailTriggerStatus?(): Promise<GmailTriggerStatusReply>;
   checkGmailTriggers?(): Promise<GmailTriggerStatusReply>;
@@ -254,6 +256,7 @@ export type BotWorkRead =
       readonly status: 'ok';
       readonly items: readonly BotWorkItem[];
       readonly checkIns: BotWorkCheckIns;
+      readonly decisionWaits?: BotWorkDecisionWaits;
     }
   | { readonly status: 'unsupported' };
 

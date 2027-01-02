@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { BotWorkDecisionWaitsSchema } from '../canopy-core/core/bots/decisions';
 import { BotIdSchema } from '../canopy-core/core/bots/record';
 import {
   BotActiveHoursSchema,
@@ -23,6 +24,7 @@ export const RemoteBotWorkReadReplySchema = z.discriminatedUnion('status', [
       offerDismissed: z.boolean(),
       activeHours: BotActiveHoursSchema.nullable(),
     }),
+    decisionWaits: BotWorkDecisionWaitsSchema.optional(),
   }),
   z.object({ status: z.literal('off') }),
   z.object({ status: z.literal('unreadable') }),

@@ -12,7 +12,11 @@ import {
   BotDecisionPatchSchema,
   BotNameSchema,
 } from '@canopy/protocol/canopy-core';
-import { BOT_ICON_NAMES, isWritableBotGlyph } from '@canopy/protocol/bot-glyph';
+import {
+  BOT_ICON_NAMES,
+  BOT_PORTRAIT_NAMES,
+  isWritableBotGlyph,
+} from '@canopy/protocol/bot-glyph';
 import {
   projectsGetLastAgentResponseActionSchema,
   projectsGetLastUserMessageActionSchema,
@@ -228,7 +232,7 @@ export const botWakeCheckAutomationIdSchema = z.string().min(1).max(200);
 export const BOT_GLYPH_FORMAT = {
   glyph:
     'glyph must be { kind: icon, name, color }, { kind: emoji, emoji, color } or { kind: default }, with no other fields.',
-  name: `glyph.name must be one of the icon names, such as ${BOT_ICON_NAMES.slice(0, 3).join(', ')}. SearchActions for bots.propose lists them all in its notes.`,
+  name: `glyph.name must be an icon or portrait name, such as ${BOT_ICON_NAMES.slice(0, 3).join(', ')}. SearchActions for bots.propose lists them all in its notes.`,
   emoji: 'glyph.emoji must be a single emoji, such as \u{1F680}.',
   color: `glyph.color must be { kind: theme, key } with key one of ${BOT_THEME_COLORS.join(', ')}, or { kind: custom, hex } with hex as # and six lowercase hex digits, such as #3366cc.`,
 } as const;
@@ -263,7 +267,9 @@ const newGlyphSchema = z.discriminatedUnion(
     z.strictObject(
       {
         kind: z.literal('icon'),
-        name: z.enum(BOT_ICON_NAMES, { error: BOT_GLYPH_FORMAT.name }),
+        name: z.enum([...BOT_ICON_NAMES, ...BOT_PORTRAIT_NAMES], {
+          error: BOT_GLYPH_FORMAT.name,
+        }),
         color: newGlyphColorSchema,
       },
       glyphError,

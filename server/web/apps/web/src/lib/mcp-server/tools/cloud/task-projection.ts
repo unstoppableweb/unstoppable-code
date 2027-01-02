@@ -221,7 +221,6 @@ function projectSettings(
   if (settings === undefined || settings === null) return {};
   return {
     ...(settings.model === undefined ? {} : { model: settings.model }),
-    ...(settings.auto === undefined ? {} : { auto: settings.auto }),
     ...(settings.providerType === undefined
       ? {}
       : { providerType: settings.providerType }),

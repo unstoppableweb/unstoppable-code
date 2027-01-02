@@ -83,7 +83,7 @@ import {
   resolvePolicyOwner,
 } from '@/lib/model-policy/model-policy-service';
 import { loggerFor } from '@/lib/logger';
-import { GatewayLlmJson } from '@/lib/memory/llm';
+import { GatewayLlmJson } from '@/lib/ai-gateway/llm';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
 import { Prisma } from '../../../generated/client';
 import type {
@@ -387,16 +387,9 @@ export class CloudCapabilityDeliveryBusyError extends Error {
 }
 
 export class CloudInvalidModelError extends Error {
-  constructor() {
-    super('model is not available');
+  constructor(message = 'model is not available') {
+    super(message);
     this.name = 'CloudInvalidModelError';
-  }
-}
-
-export class CloudModelRoutingUnavailableError extends Error {
-  constructor() {
-    super('Model routing is unavailable');
-    this.name = 'CloudModelRoutingUnavailableError';
   }
 }
 
@@ -577,26 +570,6 @@ async function cloudAccess(
   )(verifiedWorkOwnerForWorkspace(ownerOrganization));
 }
 
-export async function prepareChatModelLibraryForTurn(
-  chat: OwnedChat,
-): Promise<OwnedChat> {
-  const access = chat.resolveModelLibraryAccess
-    ? await chat.resolveModelLibraryAccess()
-    : await cloudAccess(
-        chat.userId,
-        chat.ownerIsGuest,
-        chat.workspaceOwnerOrganization,
-      );
-  if (access !== 'unlocked' && chat.modelSelectionMode === 'auto') {
-    await prisma.cloudChat.updateMany({
-      where: { externalId: chat.chatId, modelSelectionMode: 'AUTO' },
-      data: { modelSelectionMode: 'MANUAL' },
-    });
-    return { ...chat, modelSelectionMode: undefined };
-  }
-  return chat;
-}
-
 export async function assertCloudModelSelectableForUser(
   userId: number,
   modelDefinitionId: string | undefined,
@@ -643,14 +616,13 @@ export async function requestedChatModelDefinitionId(
   },
   input: {
     readonly modelDefinitionId?: string | undefined;
-    readonly modelSelectionMode?: string | undefined;
   },
   policyOwner: VerifiedWorkOwner | undefined,
   modelLibrary?: ModelLibraryAccess,
 ): Promise<string | undefined> {
   if (input.modelDefinitionId !== undefined) return input.modelDefinitionId;
   const defaultModel = workspace.defaultModelDefinitionId;
-  if (input.modelSelectionMode === 'auto' || !defaultModel) return undefined;
+  if (!defaultModel) return undefined;
   const catalog = await loadCloudModelCatalogForUser(userId, {
     owner: policyOwner,
     workOwner: verifiedWorkOwnerForWorkspace(workspace.ownerOrganization),
@@ -704,7 +676,6 @@ export interface CloudChatSummary {
   readonly taskChatExternalId: string | null;
   readonly worktreeId?: string | null;
   readonly modelDefinitionId: string | null;
-  readonly modelSelectionMode?: 'auto';
   readonly thinkingLevel: string | null;
   readonly fastMode?: boolean;
   readonly coreAgentSessionId: string;
@@ -880,7 +851,6 @@ export interface OwnedChat {
   readonly continuedFromCoreSessionId?: string | null;
   readonly streamAfter?: string | null;
   readonly modelDefinitionId?: string | null;
-  readonly modelSelectionMode?: 'auto';
   readonly thinkingLevel?: string | null;
   readonly fastMode?: boolean;
   readonly accountId: string;
@@ -985,7 +955,6 @@ export function toChatSummary(chat: {
   title: string | null;
   taskChatExternalId: string | null;
   modelDefinitionId: string | null;
-  modelSelectionMode?: 'MANUAL' | 'AUTO';
   thinkingLevel: string | null;
   fastMode: boolean | null;
   coreAgentSessionId: string;
@@ -1005,9 +974,6 @@ export function toChatSummary(chat: {
     taskChatExternalId: chat.taskChatExternalId,
     ...(chat.worktree == null ? {} : { worktreeId: chat.worktree.externalId }),
     modelDefinitionId: chat.modelDefinitionId,
-    ...(chat.modelSelectionMode === 'AUTO'
-      ? { modelSelectionMode: 'auto' as const }
-      : {}),
     thinkingLevel: chat.thinkingLevel,
     ...(chat.fastMode === null ? {} : { fastMode: chat.fastMode }),
     coreAgentSessionId: chat.coreAgentSessionId,
@@ -1717,7 +1683,6 @@ export async function listWorkspaces(
           title: true,
           taskChatExternalId: true,
           modelDefinitionId: true,
-          modelSelectionMode: true,
           thinkingLevel: true,
           fastMode: true,
           coreAgentSessionId: true,
@@ -2944,7 +2909,6 @@ interface ChatClaim {
   readonly id: number;
   readonly externalId: string;
   readonly modelDefinitionId: string | undefined;
-  readonly modelSelectionMode: 'manual' | 'auto';
   readonly thinkingLevel: CoreThinkingUpdate | undefined;
   readonly fastMode: boolean | undefined;
   readonly protocolVersion: 1 | 2;
@@ -2987,7 +2951,6 @@ async function provisionChat(
     billingOwnerEmail?: string;
     billingOwnerExternalId?: string;
     modelDefinitionId?: string;
-    modelSelectionMode?: 'manual' | 'auto';
     sessionModelDefinitionId?: string;
     thinkingLevel?: CoreThinkingUpdate;
     fastMode?: boolean;
@@ -3095,8 +3058,6 @@ async function provisionChat(
       provisioningState: 'PENDING',
       title: input.title,
       modelDefinitionId: input.modelDefinitionId ?? null,
-      modelSelectionMode:
-        input.modelSelectionMode === 'auto' ? 'AUTO' : 'MANUAL',
       thinkingLevel: input.thinkingLevel ?? null,
       fastMode: input.fastMode ?? null,
       protocolVersion,
@@ -3205,8 +3166,6 @@ async function provisionChat(
       modelDefinitionId,
       thinkingLevel,
       fastMode,
-      modelSelectionMode:
-        input.modelSelectionMode === 'auto' ? 'auto' : 'manual',
       protocolVersion,
       catalogBrand:
         catalogBrandId === null ? null : (input.catalogBrand ?? null),
@@ -3671,9 +3630,6 @@ export async function createChat(
       readonly acceptedMessageId: string;
     }) => void | Promise<void>;
     modelDefinitionId?: string;
-    modelSelectionMode?: 'auto';
-    assertAutoModelRoutingAvailable?: () => Promise<void>;
-    resolveAutoModelDefinitionId?: () => Promise<string>;
     thinkingLevel?: CoreThinkingUpdate;
     fastMode?: boolean;
     requireConversationV2?: boolean;
@@ -3779,8 +3735,6 @@ export async function createChat(
         id: existing.id,
         externalId: existing.externalId,
         modelDefinitionId: existing.modelDefinitionId ?? undefined,
-        modelSelectionMode:
-          existing.modelSelectionMode === 'AUTO' ? 'auto' : 'manual',
         thinkingLevel: isCoreThinkingLevel(existing.thinkingLevel)
           ? existing.thinkingLevel
           : undefined,
@@ -3811,14 +3765,6 @@ export async function createChat(
     assertCloudExecutionTarget({ workspace, worktree: worktreeTarget });
   }
 
-  if (
-    claim === undefined &&
-    input.modelSelectionMode === 'auto' &&
-    input.assertAutoModelRoutingAvailable !== undefined
-  ) {
-    await input.assertAutoModelRoutingAvailable();
-  }
-
   const creationAccess = await cloudAccess(
     userId,
     input.ownerIsGuest === true,
@@ -3827,15 +3773,11 @@ export async function createChat(
       ? undefined
       : () => Promise.resolve(input.modelLibraryRequiresPurchase === true),
   );
-  if (
-    claim === undefined &&
-    (input.modelDefinitionId !== undefined ||
-      input.modelSelectionMode === 'auto')
-  ) {
+  if (claim === undefined && input.modelDefinitionId !== undefined) {
     await assertModelLibrarySelection(
       userId,
       input.ownerIsGuest === true,
-      input.modelSelectionMode === 'auto' ? undefined : input.modelDefinitionId,
+      input.modelDefinitionId,
       creationAccess,
       workspaceOwner,
     );
@@ -3849,7 +3791,7 @@ export async function createChat(
         policyOwner,
         creationAccess,
       );
-  let provisioningModelDefinitionId =
+  const provisioningModelDefinitionId =
     creationAccess !== 'unlocked'
       ? await resolveGuestProvisioningModelDefinitionId(
           userId,
@@ -3904,19 +3846,6 @@ export async function createChat(
     }),
   );
 
-  if (claim === undefined && input.resolveAutoModelDefinitionId !== undefined) {
-    provisioningModelDefinitionId = await measureCloudLatency(
-      'create_auto_model_routing',
-      { workspaceId: workspace.externalId },
-      input.resolveAutoModelDefinitionId,
-    );
-    sessionModelDefinitionId = await assertCloudModelSelectableForUser(
-      userId,
-      provisioningModelDefinitionId,
-      policyOwner,
-      workspaceOwner,
-    );
-  }
   const protocolVersion = claim
     ? claim.protocolVersion
     : await selectNewChatProtocolVersion(workspace.coreContextAccountId);
@@ -3962,11 +3891,6 @@ export async function createChat(
     billingOwnerEmail: input.billingOwnerEmail,
     billingOwnerExternalId: input.billingOwnerExternalId,
     modelDefinitionId: provisioningModelDefinitionId,
-    modelSelectionMode:
-      claim?.modelSelectionMode === 'auto' ||
-      input.modelSelectionMode === 'auto'
-        ? 'auto'
-        : 'manual',
     sessionModelDefinitionId,
     thinkingLevel: input.thinkingLevel,
     fastMode: input.fastMode,
@@ -4162,9 +4086,6 @@ export async function getOwnedChat(
     continuedFromCoreSessionId: chat.continuedFromCoreSessionId,
     streamAfter: chat.streamAfter,
     modelDefinitionId: chat.modelDefinitionId,
-    ...(chat.modelSelectionMode === 'AUTO'
-      ? { modelSelectionMode: 'auto' as const }
-      : {}),
     thinkingLevel: chat.thinkingLevel,
     ...(chat.fastMode === null ? {} : { fastMode: chat.fastMode }),
     ...cloudOwnerIdentity(chat.workspace.account),
@@ -4359,6 +4280,7 @@ interface PostTurnOptions<TResult extends PostTurnReceipt> {
   readonly resolveModelDefinitionId?: (
     acceptedModelDefinitionId?: string,
   ) => Promise<string | undefined>;
+  readonly recoverAcceptedModelDefinitionId?: () => Promise<string | undefined>;
   readonly after?: (callback: () => Promise<void>) => void;
   readonly keepChatSettings?: boolean;
   readonly postMessage?: PostTurnCore<TResult>;
@@ -4399,6 +4321,7 @@ async function replayAcceptedTurn<TResult extends PostTurnReceipt>(
   if (input.clientRequestId === undefined) return undefined;
   let isLatestTurn = options?.acceptedRetry?.isLatest ?? false;
   let replayModel: { readonly accepted: string | undefined } | undefined;
+  let keepChatSettings = options?.keepChatSettings === true;
   let replaySender: PostMessageInput['sender'];
   if (options?.acceptedRetry === undefined) {
     let messages: readonly CoreMessage[];
@@ -4407,7 +4330,8 @@ async function replayAcceptedTurn<TResult extends PostTurnReceipt>(
         chat.accountId,
         chat.coreAgentSessionId,
       );
-    } catch {
+    } catch (error) {
+      if (options?.recoverAcceptedModelDefinitionId !== undefined) throw error;
       return undefined;
     }
     const acceptedIndex = messages.findIndex(
@@ -4417,9 +4341,14 @@ async function replayAcceptedTurn<TResult extends PostTurnReceipt>(
     isLatestTurn = !messages
       .slice(acceptedIndex + 1)
       .some((message) => message.role === 'USER');
-    replayModel = {
-      accepted: acceptedTurnModelDefinitionId(messages, acceptedIndex),
-    };
+    const answered = acceptedTurnModelDefinitionId(messages, acceptedIndex);
+    const recovered =
+      answered === undefined
+        ? await options?.recoverAcceptedModelDefinitionId?.()
+        : undefined;
+    if (options?.recoverAcceptedModelDefinitionId !== undefined)
+      keepChatSettings = true;
+    replayModel = { accepted: answered ?? recovered };
     replaySender =
       input.sender === undefined
         ? undefined
@@ -4488,7 +4417,10 @@ async function replayAcceptedTurn<TResult extends PostTurnReceipt>(
   }
   options?.onEffect?.();
   if (isLatestTurn) {
-    await persistAcceptedTurn(chat, input, result, options);
+    await persistAcceptedTurn(chat, input, result, {
+      ...options,
+      keepChatSettings,
+    });
   }
   const replayResult = isLatestTurn
     ? result
@@ -5961,7 +5893,6 @@ export async function getOwnedChatRow(
   accountId: string;
   title: string | null;
   modelDefinitionId: string | null;
-  modelSelectionMode: 'MANUAL' | 'AUTO';
   thinkingLevel: string | null;
   fastMode: boolean | null;
   taskChatExternalId: string | null;
@@ -6030,7 +5961,6 @@ export async function getOwnedChatRow(
     accountId: chat.workspace.account.coreContextAccountId,
     title: chat.title,
     modelDefinitionId: chat.modelDefinitionId,
-    modelSelectionMode: chat.modelSelectionMode,
     thinkingLevel: chat.thinkingLevel,
     fastMode: chat.fastMode,
     taskChatExternalId: chat.taskChatExternalId,
@@ -6425,7 +6355,6 @@ interface BranchForkRow {
   readonly archivedAt: Date | null;
   readonly title: string | null;
   readonly modelDefinitionId: string | null;
-  readonly modelSelectionMode: 'MANUAL' | 'AUTO';
   readonly thinkingLevel: string | null;
   readonly fastMode: boolean | null;
   readonly taskChatExternalId: string | null;
@@ -6538,7 +6467,6 @@ export async function forkCloudChat(
     streamAfter: null,
     billedThroughCoreMessageId: null,
     title,
-    modelSelectionMode: source.modelSelectionMode,
     thinkingLevel: source.thinkingLevel,
     fastMode: source.fastMode,
     taskChatExternalId: null,
@@ -7050,7 +6978,6 @@ async function setChatModelWith(
   if (modelDefinitionId === null) {
     const { updated, feedRevision } = await write(row.id, {
       modelDefinitionId: null,
-      modelSelectionMode: 'MANUAL',
       ...(row.fastMode ? { fastMode: false } : {}),
     });
     return {
@@ -7088,7 +7015,6 @@ async function setChatModelWith(
 
   const { updated, feedRevision } = await write(row.id, {
     modelDefinitionId,
-    modelSelectionMode: 'MANUAL',
     ...(option.thinkingLevels?.length === 0 ? { thinkingLevel: null } : {}),
     ...(row.fastMode && option.fastModeSupported !== true
       ? { fastMode: false }
@@ -7098,27 +7024,6 @@ async function setChatModelWith(
     summary: toChatSummary({ ...updated, worktree: row.worktree }),
     feedRevision,
   };
-}
-
-export async function setChatModelSelectionMode(
-  userId: number,
-  chatExternalId: string,
-  mode: 'manual' | 'auto',
-): Promise<CloudChatSummary> {
-  const row = await getOwnedChatRow(userId, chatExternalId);
-  if (mode === 'auto')
-    await assertModelLibrarySelection(
-      userId,
-      row.ownerIsGuest,
-      undefined,
-      await row.resolveModelLibraryAccess(),
-      verifiedWorkOwnerForWorkspace(row.ownerOrganization),
-    );
-  const updated = await prisma.cloudChat.update({
-    where: { id: row.id },
-    data: { modelSelectionMode: mode === 'auto' ? 'AUTO' : 'MANUAL' },
-  });
-  return toChatSummary({ ...updated, worktree: row.worktree });
 }
 
 export async function archiveChat(

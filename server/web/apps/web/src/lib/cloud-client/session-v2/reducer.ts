@@ -977,7 +977,6 @@ export function initialConversationV2State(
     sharedSince: undefined,
     actor: undefined,
     turnAuthors: {},
-    autoRoutingByTurnId: {},
     pendingTurnCount: 0,
     hasMoreHistory: false,
     historyCursor: null,
@@ -1376,21 +1375,10 @@ function reduceConversationV2Event(
           ),
         };
       }
-      const autoRoutingByTurnId =
-        event.receipt.autoRouting === undefined
-          ? state.autoRoutingByTurnId
-          : {
-              ...state.autoRoutingByTurnId,
-              [event.receipt.turn.turnId]: event.receipt.autoRouting,
-            };
       const present = state.outbox.some(
         (entry) => entry.clientRequestId === event.clientRequestId,
       );
-      if (!present) {
-        return autoRoutingByTurnId === state.autoRoutingByTurnId
-          ? state
-          : { ...state, autoRoutingByTurnId };
-      }
+      if (!present) return state;
       if (
         event.observedMessageIds?.has(event.receipt.message.id) === true ||
         (state.historySnapshotStateVersion !== null &&
@@ -1401,7 +1389,6 @@ function reduceConversationV2Event(
       ) {
         return {
           ...state,
-          autoRoutingByTurnId,
           outbox: state.outbox.filter(
             (entry) => entry.clientRequestId !== event.clientRequestId,
           ),
@@ -1409,7 +1396,6 @@ function reduceConversationV2Event(
       }
       return {
         ...state,
-        autoRoutingByTurnId,
         outbox: state.outbox.map((entry) =>
           entry.clientRequestId === event.clientRequestId
             ? {

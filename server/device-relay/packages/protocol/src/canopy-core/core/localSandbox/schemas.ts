@@ -7,6 +7,12 @@ import {
 const id = z.string().min(1).max(512);
 const revision = z.number().int().nonnegative();
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
+const hostname = z
+  .string()
+  .max(253)
+  .regex(
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i,
+  );
 const entryName = z
   .string()
   .min(1)
@@ -47,6 +53,7 @@ export const LocalSandboxReadinessSchema = z.discriminatedUnion('kind', [
       'namespace_probe_failed',
       'seatbelt_probe_failed',
       'unsupported_architecture',
+      'unsupported_distro',
       'artifact_missing',
       'artifact_invalid',
     ]),
@@ -54,6 +61,60 @@ export const LocalSandboxReadinessSchema = z.discriminatedUnion('kind', [
 ]);
 export type LocalSandboxReadiness = z.output<
   typeof LocalSandboxReadinessSchema
+>;
+
+export const LocalSandboxAccessEntriesSchema = z.array(
+  z.union([
+    z.strictObject({
+      kind: z.literal('host'),
+      host: hostname,
+    }),
+    z.strictObject({
+      kind: z.enum(['read-path', 'protected-exception', 'protected-extra']),
+      pathRef: sha256,
+      displayLabel: z
+        .string()
+        .min(1)
+        .max(512)
+        .regex(new RegExp(String.raw`^(?![a-zA-Z]:)[^/\\\u0000]+$`)),
+    }),
+  ]),
+);
+export type LocalSandboxAccessList = z.output<
+  typeof LocalSandboxAccessEntriesSchema
+>;
+
+export const LocalSandboxLabsStatusSchema = z.union([
+  LocalSandboxReadinessSchema,
+  z.strictObject({
+    kind: z.enum(['pending', 'unavailable', 'unsupported', 'coming_soon']),
+  }),
+]);
+export type LocalSandboxLabsStatus = z.output<
+  typeof LocalSandboxLabsStatusSchema
+>;
+export const LocalSandboxUnsandboxedChatSchema = z.strictObject({
+  projectId: id,
+  worktreeId: id,
+  chatId: id,
+  title: z.string().max(500).optional(),
+  state: z.enum(['open', 'archived', 'deleted', 'unknown']),
+  appliesThisRun: z.boolean(),
+  resetPending: z.boolean(),
+});
+export type LocalSandboxUnsandboxedChat = z.output<
+  typeof LocalSandboxUnsandboxedChatSchema
+>;
+export const LocalSandboxUnsandboxedChatsSchema = z
+  .array(LocalSandboxUnsandboxedChatSchema)
+  .max(1000);
+
+export const LocalSandboxLabsProjectionSchema = z.strictObject({
+  enabled: z.boolean().nullable(),
+  status: LocalSandboxLabsStatusSchema,
+});
+export type LocalSandboxLabsProjection = z.output<
+  typeof LocalSandboxLabsProjectionSchema
 >;
 
 export const CoreLocalSandboxEnvironmentSchema = z.strictObject({
@@ -193,12 +254,7 @@ export const CoreLocalSandboxProtectedFileReviewResolveResultSchema =
 export const CoreLocalSandboxGrantTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('host'),
-    hostname: z
-      .string()
-      .max(253)
-      .regex(
-        /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i,
-      ),
+    hostname,
   }),
   z.strictObject({
     kind: z.literal('readOnlyPath'),

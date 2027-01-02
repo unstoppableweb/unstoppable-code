@@ -12,7 +12,6 @@ import {
   type ConversationBinding,
   type ConversationStreamFrame,
 } from '../transport/conversation-v2-transport-contract';
-import type { RemoteControlTurnTimerAutoRoutedModel } from '@canopy/protocol/remote-control/shell';
 import type {
   CloudAgentTask,
   CloudCoreToolActivity,
@@ -114,9 +113,6 @@ export interface ConversationV2State {
         readonly image?: string;
       }
     >
-  >;
-  readonly autoRoutingByTurnId: Readonly<
-    Record<string, RemoteControlTurnTimerAutoRoutedModel>
   >;
   readonly pendingTurnCount: number;
   readonly historyIncomplete?: boolean;

@@ -255,6 +255,45 @@ export const CoreIntegrationMcpOAuthSignInCancelResultSchema = z.strictObject({
   status: z.enum(['completed', 'failed', 'cancelled', 'unknown']),
 });
 
+const CLAUDE_CODE_SERVER_NAME_PATTERN = /^(?!-)[^\p{Cc}]+$/u;
+
+export const CORE_INTEGRATION_MCP_OAUTH_CLAUDE_SETTINGS_REVISION = 2;
+export const CoreIntegrationMcpOAuthClaudeCodeSignInRunParamsSchema =
+  z.strictObject({
+    revision: z
+      .literal(CORE_INTEGRATION_MCP_OAUTH_CLAUDE_SETTINGS_REVISION)
+      .optional(),
+    signInId: z.uuid(),
+    serverName: z
+      .string()
+      .min(1)
+      .max(256)
+      .regex(CLAUDE_CODE_SERVER_NAME_PATTERN),
+    worktree: z
+      .strictObject({
+        workspaceId: z.string().min(1).max(512),
+        worktreeId: z.string().min(1).max(512),
+      })
+      .optional(),
+  });
+export const CoreIntegrationMcpOAuthClaudeCodeSignInRunResultSchema =
+  z.strictObject({
+    status: z.enum([
+      'signed_in',
+      'failed',
+      'expired',
+      'cancelled',
+      'busy',
+      'settings_changed',
+      'settings_unavailable',
+    ]),
+  });
+
+export const CoreIntegrationMcpOAuthClaudeCodeSignInCancelParamsSchema =
+  z.strictObject({ signInId: z.uuid() });
+export const CoreIntegrationMcpOAuthClaudeCodeSignInCancelResultSchema =
+  z.strictObject({ cancelled: z.boolean() });
+
 export const CoreIntegrationMcpOAuthTokenClearParamsSchema = z.strictObject({
   serverId: SafeServerId,
   configId: SafeConfigId,
@@ -376,6 +415,12 @@ export type CoreIntegrationMcpOAuthSignInCompleteParams = z.output<
 export type CoreIntegrationMcpOAuthSignInCompleteResult = z.output<
   typeof CoreIntegrationMcpOAuthSignInCompleteResultSchema
 >;
+export type CoreIntegrationMcpOAuthClaudeCodeSignInRunParams = z.output<
+  typeof CoreIntegrationMcpOAuthClaudeCodeSignInRunParamsSchema
+>;
+export type CoreIntegrationMcpOAuthClaudeCodeSignInRunResult = z.output<
+  typeof CoreIntegrationMcpOAuthClaudeCodeSignInRunResultSchema
+>;
 export type CoreIntegrationMcpOAuthStatusFacts = z.output<
   typeof CoreIntegrationMcpOAuthStatusFactsSchema
 >;
@@ -447,6 +492,26 @@ export const CORE_INTEGRATION_MCP_OAUTH_INSTRUCTION_DEFINITIONS =
       }),
       idempotency: 'inherent',
     }),
+    'core.integration.mcpOAuth.claudeCode.signIn.run': defineCanopyInstruction({
+      ...peerOnly,
+      version: 2,
+      params: CoreIntegrationMcpOAuthClaudeCodeSignInRunParamsSchema,
+      result: CoreIntegrationMcpOAuthClaudeCodeSignInRunResultSchema,
+      error: CanopyErrorPayloadSchema.omit({ code: true }).extend({
+        retry: z.strictObject({ kind: z.literal('never') }),
+      }),
+      idempotency: 'none',
+    }),
+    'core.integration.mcpOAuth.claudeCode.signIn.cancel':
+      defineCanopyInstruction({
+        ...peerOnly,
+        params: CoreIntegrationMcpOAuthClaudeCodeSignInCancelParamsSchema,
+        result: CoreIntegrationMcpOAuthClaudeCodeSignInCancelResultSchema,
+        error: CanopyErrorPayloadSchema.omit({ code: true }).extend({
+          retry: CanopyQueryRetryDirectiveSchema,
+        }),
+        idempotency: 'inherent',
+      }),
     'core.integration.mcpOAuth.token.clear': defineCanopyInstruction({
       ...peerOnly,
       params: CoreIntegrationMcpOAuthTokenClearParamsSchema,

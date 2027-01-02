@@ -12,6 +12,7 @@ import {
 export type SurfaceLevel =
   | 'outline'
   | 'dashed'
+  | 'depth'
   | 'sunken'
   | 'subtle'
   | 'base'
@@ -180,6 +181,7 @@ export type SurfacePadding =
 export const SURFACE_LEVEL_CLASS: Readonly<Record<SurfaceLevel, string>> = {
   outline: `${HAIRLINE_INSET_RING_CLASS} ring-line-base`,
   dashed: 'border border-dashed border-line-secondary',
+  depth: 'bg-depth',
   sunken: 'bg-base shadow-2xs',
   subtle: `bg-secondary ${HAIRLINE_INSET_RING_CLASS} ring-line-base`,
   base: 'bg-card shadow-xs',

@@ -37,6 +37,7 @@ import {
   resolveWebCoreSession,
   type WebCoreSession,
 } from '@/lib/web-core/connections';
+import { WEB_CORE_ERROR_STATUS } from '@/lib/web-core/error-status';
 import { callWebCoreOperation } from '@/lib/web-core/in-process';
 import { WebCoreError } from '@/lib/web-core/operations';
 import { isSharedArtifactPublicationDisabled } from './config';
@@ -816,27 +817,9 @@ function isRouteOperation(method: string): method is RouteOperation {
 
 export const MAX_SHARED_ARTIFACT_OPERATION_BODY_BYTES = 16 * 1024;
 
-export const SHARED_ARTIFACT_OPERATION_STATUS: Readonly<
-  Record<CanopyErrorPayload['kind'], number>
-> = {
-  invalid_argument: 400,
-  unauthenticated: 401,
-  permission_denied: 403,
-  not_found: 404,
-  capability_unavailable: 404,
-  already_exists: 409,
-  conflict: 409,
-  failed_precondition: 409,
-  resource_exhausted: 429,
-  cancelled: 503,
-  deadline_exceeded: 504,
-  unavailable: 503,
-  internal: 500,
-};
-
 function operationFailure(
   payload: CanopyErrorPayload,
-  status: number = SHARED_ARTIFACT_OPERATION_STATUS[payload.kind],
+  status: number = WEB_CORE_ERROR_STATUS[payload.kind],
   extra: Record<string, string> = {},
 ): Response {
   return json(status, { error: payload }, extra);

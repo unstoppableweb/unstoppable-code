@@ -78,7 +78,6 @@ import {
   interruptChatConversationTurn,
   renameChatInFeed,
   setChatModelInFeed,
-  setChatModelSelectionMode,
   type OwnedChat,
 } from '@/lib/cloud/cloud-service';
 import { readCoreMessageModel } from '@/lib/cloud/core-wire';
@@ -109,7 +108,6 @@ import {
   adoptOwnerRequestCatalogBrand,
   resolveOwnChatCapabilityProducerContext,
 } from '@/lib/capabilities/cloud-chat-capability-request';
-import { isModelRoutingEnabledForBrowserUser } from '@/lib/feature-flags/model-routing';
 import { sendCloudConversationTurnForActor } from '@/lib/cloud/cloud-conversation-turn-for-actor';
 import { CloudWorktreeError } from '@/lib/cloud/cloud-worktree-errors';
 import { cloudForkRouteErrorResponse } from '@/lib/cloud/cloud-fork-route-error';
@@ -701,7 +699,7 @@ function tabSettings(
     model: chat.modelDefinitionId ?? null,
     providerId: null,
     executionHarness,
-    modelSelectionMode: chat.modelSelectionMode === 'auto' ? 'auto' : 'manual',
+    modelSelectionMode: 'manual',
     thinkingLevel: chat.thinkingLevel ?? null,
     speed: null,
     planMode: false,
@@ -889,8 +887,6 @@ function cloudCreateRequest(action: CreateChatTab) {
     fastMode: action.modelConfig?.fastMode,
     pluginSelections: action.pluginSelections,
     sidebarItemGroupId: action.sidebarItemGroupId,
-    modelSelectionMode:
-      action.modelSelectionMode === 'auto' ? 'AUTO' : undefined,
     worktreeId: action.cloudWorktreeId,
   });
   if (!parsed.ok) throw refuse('invalid_argument', parsed.error);
@@ -1063,18 +1059,10 @@ const SEND_CAPABILITIES =
 function acceptedFacts(
   accepted: Awaited<ReturnType<typeof sendCloudConversationTurnForActor>>,
 ): Partial<CoreChatMessageSendResult> {
-  const {
-    capabilityBundles,
-    capabilityBundleStateVersion,
-    autoRouting,
-    modelRoutingNotice,
-  } = accepted;
+  const { capabilityBundles, capabilityBundleStateVersion } = accepted;
   return {
     sessionId: accepted.sessionId,
     modelDefinitionId: accepted.modelDefinitionId,
-    modelSelectionMode: accepted.modelSelectionMode,
-    ...(autoRouting === undefined ? {} : { autoRouting }),
-    ...(modelRoutingNotice === undefined ? {} : { modelRoutingNotice }),
     ...(capabilityBundles === undefined ||
     capabilityBundleStateVersion === undefined
       ? {}
@@ -2528,6 +2516,8 @@ const update = defineWebCoreOperation(
       ...extraFields(action, PATCH_FIELDS, 'action.'),
       ...extraFields(action.patch, SETTINGS, 'action.patch.'),
     ];
+    if (action.patch.modelSelectionMode === 'auto')
+      unsupported.push('action.patch.modelSelectionMode');
     if (unsupported.length > 0) throw unservedFields(unsupported);
     if (settings.length !== 1)
       throw unservedFields(
@@ -2545,20 +2535,7 @@ const update = defineWebCoreOperation(
           chat.chatId,
           patch.customTitle,
         ));
-      else if (patch.modelSelectionMode !== undefined) {
-        if (
-          patch.modelSelectionMode === 'auto' &&
-          !(await isModelRoutingEnabledForBrowserUser(session.user))
-        )
-          throw unservedFields(['action.patch.modelSelectionMode'], {
-            reason: 'model_routing_unavailable',
-          });
-        await setChatModelSelectionMode(
-          session.user.id,
-          chat.chatId,
-          patch.modelSelectionMode ?? 'manual',
-        );
-      } else
+      else if (patch.pluginSelections !== undefined)
         capabilities = await swapCapabilities(
           session,
           chat,

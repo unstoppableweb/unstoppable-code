@@ -42,8 +42,14 @@ import { useDirectOrchestrator } from './use-direct-orchestrator';
 import { useDirectChatProjection } from './use-direct-chat-projection';
 import { useDirectActivityProjection } from './use-direct-activity-projection';
 import { useDirectProviderUsage } from './use-direct-provider-usage';
-import { useDirectFilesOnlyFiles } from './use-direct-files-only-files';
+import { useDirectFiles } from './use-direct-files';
 import { useFilesOnlyRecheck } from './use-files-only-recheck';
+import type { PairedChatSource } from './paired-chat-thread';
+import {
+  usePairedChats,
+  type PairedChats,
+  type PairedCore,
+} from './use-paired-chats';
 
 export function shellStateFromSessionViewModel(
   snapshot: SessionViewModel,
@@ -118,6 +124,48 @@ export function shellStateFromFilesOnly(
             })),
     ),
   };
+}
+
+export function pairedChatsOf(
+  core: PairedCore | null,
+  chats: PairedChats,
+  filesOnly: RemoteFilesOnlyFeature | undefined,
+): PairedChatSource | null {
+  if (core === null || filesOnly === undefined || chats.served === undefined)
+    return null;
+  const shared = chats.served
+    ? filesOnly.projects.filter((project) => !isFilesOnlyHomeProject(project))
+    : [];
+  return {
+    core,
+    chats,
+    sharesChats: shared.length > 0,
+    serves: (workspaceId) => shared.some(({ id }) => id === workspaceId),
+  };
+}
+
+function pairedChatPlace(
+  filesOnly: RemoteFilesOnlyFeature | undefined,
+  selected: UseDirectRemoteSessionInput['selectedWorktree'],
+): { readonly workspaceId: string; readonly worktreeId: string } | null {
+  if (filesOnly === undefined)
+    return selected === undefined
+      ? null
+      : {
+          workspaceId: selected.workspaceLocalId,
+          worktreeId: selected.worktreeLocalId,
+        };
+  const project = filesOnly.projects.find(
+    ({ id }) => id === selected?.workspaceLocalId,
+  );
+  const worktree = project?.worktrees.find(
+    ({ id }) => id === selected?.worktreeLocalId,
+  );
+  return project === undefined ||
+    worktree === undefined ||
+    isFilesOnlyHomeProject(project)
+    ? null
+    : { workspaceId: project.id, worktreeId: worktree.id };
 }
 
 export function firstFilesOnlyWorktree(
@@ -370,9 +418,34 @@ export function useDirectRemoteSession({
     open: servesChats,
     epoch: openEpoch,
   });
+  const { client: directClient } = direct;
+  const sharesFilesOnly = filesOnly !== undefined;
+  const pairedCore = useMemo(
+    () =>
+      directClient === null || deviceId === null
+        ? null
+        : directClient.core(deviceId),
+    [directClient, deviceId],
+  );
+  const pairedChats = usePairedChats({
+    core: pairedCore,
+    open: open && sharesFilesOnly,
+    epoch: openEpoch,
+    place: pairedChatPlace(filesOnly, selectedWorktree),
+  });
+  const pairedChatSource = useMemo(
+    () => pairedChatsOf(pairedCore, pairedChats, filesOnly),
+    [pairedCore, pairedChats, filesOnly],
+  );
   const filesOnlyShell = useMemo(
-    () => (filesOnly === undefined ? null : shellStateFromFilesOnly(filesOnly)),
-    [filesOnly],
+    () =>
+      filesOnly === undefined
+        ? null
+        : {
+            ...shellStateFromFilesOnly(filesOnly),
+            chatSummaries: [...pairedChats.summaries],
+          },
+    [filesOnly, pairedChats.summaries],
   );
   const currentShell =
     shell !== null && shell.child === child && shell.epoch === openEpoch && open
@@ -393,9 +466,10 @@ export function useDirectRemoteSession({
     currentShell === null &&
     overviewFailed?.child === child &&
     overviewFailed.epoch === openEpoch;
-  const files = useDirectFilesOnlyFiles({
+  const files = useDirectFiles({
     child,
-    open: open && filesOnly !== undefined,
+    open,
+    filesOnly: filesOnly !== undefined,
     epoch: openEpoch,
     settle,
   });
@@ -609,7 +683,9 @@ export function useDirectRemoteSession({
           : recheck.failed
             ? recheck.ask
             : files.retryRoots,
-      filesOnlyRoots: files.roots,
+      filesOnlyRoots: filesOnly === undefined ? undefined : files.roots,
+      pairedChats: pairedChatSource,
+      pairedChatsPending: pairedChats.pending,
       transcriptReads,
       client: child,
       pairable: child === null && pairable,
@@ -632,6 +708,8 @@ export function useDirectRemoteSession({
       files.rootsFailed,
       files.retryRoots,
       files.roots,
+      pairedChatSource,
+      pairedChats.pending,
       recheck.failed,
       recheck.ask,
       transcriptReads,

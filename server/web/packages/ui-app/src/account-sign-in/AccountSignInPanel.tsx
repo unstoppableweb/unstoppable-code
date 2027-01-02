@@ -547,7 +547,12 @@ export function AccountSignInPanel({
   if (step.kind === 'verify') {
     return (
       <Stack
+        as="form"
         gap="group"
+        onSubmit={(event) => {
+          event.preventDefault();
+          verifyCode(code);
+        }}
         className="w-full"
         data-testid="account-sign-in-verify"
       >
@@ -591,10 +596,10 @@ export function AccountSignInPanel({
         </Stack>
         {errorBanner}
         <Button
+          type="submit"
           variant="primary"
           size="lg"
           disabled={busy || code.length !== EMAIL_CODE_LENGTH}
-          onClick={() => verifyCode(code)}
           data-testid="account-sign-in-verify-submit"
         >
           {submitting ? 'Verifying…' : 'Verify email'}

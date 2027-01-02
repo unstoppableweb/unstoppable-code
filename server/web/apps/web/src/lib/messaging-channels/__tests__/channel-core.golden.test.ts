@@ -12,13 +12,14 @@ import {
   createChannelWorkers,
   type ChannelTableRow,
   type ChannelTableStores,
-  type ChannelWorkers,
 } from '@/lib/messaging-channels/core/channel-workers';
 import type {
   ChannelAdapter,
   ChannelCallResult,
+  ChannelMessageKind,
   ChannelPostAuthor,
   ChannelReplyTarget,
+  InboundMessage,
 } from '@/lib/messaging-channels/core/contract';
 import {
   channelCommandId,
@@ -27,33 +28,22 @@ import {
   channelUserMessageId,
   type ChannelEventKey,
 } from '@/lib/messaging-channels/core/ids';
-import {
-  CHANNEL_EVENT_FILE_COUNT_MAX,
-  receiveChannelWebhook,
-  receiveTrustedChannelEvent,
-  type ChannelDispatchJobBody,
-  type ChannelEventRecord,
-  type ChannelReplyJobBody,
+import type {
+  ChannelDispatchJobBody,
+  ChannelEventRecord,
+  ChannelReplyJobBody,
 } from '@/lib/messaging-channels/core/ingress';
 import {
   isFollowUpEligible,
   type ChannelFollowUpWindow,
 } from '@/lib/messaging-channels/core/follow-up-window';
 import type { ChannelLinkTarget } from '@/lib/messaging-channels/core/link-evaluation';
-import type {
-  ChannelOrchestratorMessage,
-  ChannelTurnStatus,
-} from '@/lib/messaging-channels/core/orchestrator-session';
+import type { ChannelOrchestratorMessage } from '@/lib/messaging-channels/core/orchestrator-session';
 import type {
   ChannelDispatchInsert,
   ChannelReplyFinalKind,
-  ChannelReplyResultKind,
 } from '@/lib/messaging-channels/core/ports';
-import {
-  pickRelevanceWinner,
-  runRelevanceCompetition,
-  type RelevanceAsk,
-} from '@/lib/messaging-channels/core/relevance';
+import { runRelevanceCompetition } from '@/lib/messaging-channels/core/relevance';
 import {
   prepareInterestTerms,
   preparePost,
@@ -63,42 +53,81 @@ import {
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
 const SECRET = 'test-adapter-secret';
-const REALM = 'bot-1';
-const CHAT = 'chat-42';
 const SENDER = 'person-7';
 const TEXT = 'please summarize the open pull requests';
 const START = Date.parse('2026-12-03T12:00:00Z');
-const DISPATCH_TOOL = 'DispatchAction';
+const PUBLISHED: PublishResult = {
+  status: 'published',
+  eventId: 'p',
+  messageId: 'p',
+};
+const KEY: ChannelEventKey = {
+  channel: 'test',
+  realm: 'bot-1',
+  eventKey: 'update-1',
+};
+const ADDRESS = {
+  channel: 'test' as const,
+  realm: 'bot-1',
+  conversationId: 'chat-42',
+  threadId: 'msg-1',
+  senderId: SENDER,
+};
+const TARGET: ChannelReplyTarget = {
+  conversationId: 'chat-42',
+  threadId: 'msg-1',
+  messageId: 'msg-1',
+  senderId: SENDER,
+};
+const OWNER: ChannelPostAuthor = {
+  userId: 42,
+  agent: { kind: 'orchestrator' },
+};
 
-interface AdapterCall {
-  readonly call: string;
-  readonly target: ChannelReplyTarget;
-  readonly text?: string;
-  readonly key?: string;
-  readonly author?: ChannelPostAuthor;
+interface StoredEvent {
+  readonly record: ChannelEventRecord;
+  readonly native: ChannelTableRow;
+  publishedAt: Date | null;
+  sendStartedAt: Date | null;
+  statusPostedAt: Date | null;
+  completedAt: Date | null;
+  outcome: string | null;
+  sent: ChannelDispatchInsert | null;
+  finalKind: ChannelReplyFinalKind | null;
+  finalPostedAt: Date | null;
+  repliedAt: Date | null;
 }
-
-let calls: AdapterCall[] = [];
 
 const NO_FOLLOW_UPS: ChannelFollowUpWindow = { open: null, anchor: null };
-let followUpWindow = NO_FOLLOW_UPS;
+let followUps = NO_FOLLOW_UPS;
+let clock = START;
+let events: StoredEvent[] = [];
+let posts: unknown[][] = [];
+let notices = new Map<string, Date>();
+let sends: ChannelOrchestratorMessage[] = [];
+let answer: RemoteControlChatMessage[] = [];
+let sessions = 0;
+let dispatchJobs: ChannelDispatchJobBody[] = [];
+let replyJobs: ChannelReplyJobBody[] = [];
+let completed: unknown[] = [];
+let logs: unknown[] = [];
+let target: ChannelLinkTarget;
+let sendRejection: string | null = null;
+let enabled: () => Promise<boolean>;
+let publish: () => Promise<PublishResult>;
 
-const ok = (ref: string | null = null): ChannelCallResult => ({
-  ok: true,
-  ref,
-});
+const post = async (...entry: unknown[]): Promise<ChannelCallResult> => {
+  posts.push(entry);
+  return { ok: true, ref: 'posted' };
+};
+const quiet = async (): Promise<ChannelCallResult> => ({ ok: true, ref: null });
+const unexpected = async (): Promise<never> => {
+  throw new Error('not part of these flows');
+};
+const sign = (body: string): string =>
+  createHmac('sha256', SECRET).update(body).digest('hex');
 
-function kindOf(value: string): 'mention' | 'follow_up' | 'direct_message' {
-  return value === 'mention' || value === 'follow_up'
-    ? value
-    : 'direct_message';
-}
-
-function sign(body: string): string {
-  return createHmac('sha256', SECRET).update(body).digest('hex');
-}
-
-const testAdapter: ChannelAdapter<string> = {
+const adapter: ChannelAdapter<string> = {
   id: 'test',
   capabilities: {
     threads: 'none',
@@ -115,36 +144,10 @@ const testAdapter: ChannelAdapter<string> = {
         ? { ok: true }
         : { ok: false, reason: 'bad_signature' },
     parse: (rawBody) => {
-      const body: unknown = JSON.parse(rawBody);
-      if (typeof body !== 'object' || body === null) {
-        return { kind: 'ignored', reason: 'malformed' };
-      }
-      const field = (name: string): string =>
-        String(Reflect.get(body, name) ?? '');
-      if (field('type') === 'challenge') {
-        return { kind: 'challenge', body: field('challenge') };
-      }
-      return {
-        kind: 'message',
-        message: {
-          eventKey: field('eventKey'),
-          address: {
-            channel: field('channel') === 'slack' ? 'slack' : 'test',
-            realm: REALM,
-            conversationId: CHAT,
-            threadId: field('messageId'),
-            senderId: field('sender'),
-          },
-          messageId: field('messageId'),
-          kind: kindOf(field('kind')),
-          text: field('text'),
-          fileCount: 0,
-          sentAt: new Date(clock),
-          ...(field('senderRealm') === ''
-            ? {}
-            : { senderRealm: field('senderRealm') }),
-        },
-      };
+      const { challenge, ...fields } = JSON.parse(rawBody);
+      return challenge === undefined
+        ? { kind: 'message', message: inbound(fields) }
+        : { kind: 'challenge', body: challenge };
     },
   },
   prepareText: (raw) => raw.replace(/^@bot\s*/, '').trim(),
@@ -153,6 +156,7 @@ const testAdapter: ChannelAdapter<string> = {
     offline: (name) => `${name} is offline`,
     threadRefused: () => 'refused',
     desktopRefused: () => 'desktop refused',
+    busy: () => 'busy',
     gaveUp: () => 'gave up',
     greeting: () => 'hello',
     setupNotice: (notice) => `notice:${notice.kind}`,
@@ -160,63 +164,37 @@ const testAdapter: ChannelAdapter<string> = {
     sessionTitle: () => null,
     replyBodyMax: 2_000,
     statusLineMax: 200,
-    render: (markdown, budget) => ({
-      body: markdown.slice(0, budget),
-      truncated: markdown.length > budget,
-    }),
+    render: (markdown) => ({ body: markdown, truncated: false }),
     truncationNote: () => '(cut)',
-    handoffNote: (title) => `task:${title ?? ''}`,
+    handoffNote: () => 'task',
     handoffTitle: (title) => title,
     mentionPrefix: () => '',
     approval: () => 'waiting for approval',
     status: (_target, _surface, kind) => `status:${kind}`,
     statusLine: (raw) => raw,
-    cardText: (base, line) => (line === undefined ? base : `${base}\n${line}`),
+    cardText: (base) => base,
     cardBase: (text) => text,
-    trackingLine: (kind) => `tracking:${kind}`,
-    trackingExpiredPost: () => 'tracking expired',
-    trackingTurnStopped: () => 'tracking turn stopped',
+    trackingLine: (kind) => kind,
+    trackingExpiredPost: () => 'expired',
+    trackingTurnStopped: () => 'stopped',
   },
   dispatch: {
-    postPrivate: async (_token, target, text, ...rest: unknown[]) => {
-      expect(rest.slice(1)).toEqual([]);
-      calls.push({ call: 'postPrivate', target, text });
-      return ok();
-    },
-    postKeyed: async (_token, target, text, key, author) => {
-      calls.push({ call: 'postKeyed', target, text, key, author });
-      return ok('posted');
-    },
+    postPrivate: (_token, _target, text) => post('private', text),
+    postKeyed: (_token, to, text, key, author) =>
+      post('public', text, key, author, to),
     findKeyed: async () => 'not_found',
-    mark: async (_token, target, mark) => {
-      calls.push({ call: `mark:${mark}`, target });
-      return ok();
-    },
-    setWorking: async (_token, target) => {
-      calls.push({ call: 'setWorking', target });
-      return ok();
-    },
+    mark: quiet,
+    setWorking: quiet,
     classifyFailure: () => 'transient',
     isWorkingUnavailable: () => false,
   },
   reply: {
-    postKeyed: async (_token, target, text, key, author) => {
-      calls.push({ call: 'reply.postKeyed', target, text, key, author });
-      return ok(`ref-${calls.length}`);
-    },
+    postKeyed: (_token, to, text, key, author) =>
+      post('reply', text, key, author, to),
     findPosted: async () => ({ found: false }),
-    editPosted: async (_token, target, _ref, text, author) => {
-      calls.push({ call: 'editPosted', target, text, author });
-      return ok();
-    },
-    clearPending: async (_token, target) => {
-      calls.push({ call: 'clearPending', target });
-      return ok();
-    },
-    endWorking: async (_token, target) => {
-      calls.push({ call: 'endWorking', target });
-      return ok();
-    },
+    editPosted: unexpected,
+    clearPending: quiet,
+    endWorking: quiet,
     isUnknownDelivery: () => false,
     isPermanent: () => false,
     isPermanentEdit: () => false,
@@ -224,1600 +202,747 @@ const testAdapter: ChannelAdapter<string> = {
   },
 };
 
-type MemRow = ChannelTableRow;
-
-interface EventState {
-  readonly record: ChannelEventRecord;
-  readonly native: MemRow;
-  publishedAt: Date | null;
-  claimToken: string | null;
-  claimedAt: number | null;
-  attempts: number;
-  sendStartedAt: Date | null;
-  statusPostedAt: Date | null;
-  completedAt: Date | null;
-  outcome: string | null;
-}
-
-interface MappingState {
-  readonly key: ChannelEventKey;
-  readonly native: MemRow;
-  readonly insert: ChannelDispatchInsert;
-  claimToken: string | null;
-  claimedAt: number | null;
-  attempts: number;
-  finalKind: ChannelReplyFinalKind | null;
-  finalReservedAt: Date | null;
-  finalPostedAt: Date | null;
-  approvalReservedAt: Date | null;
-  approvalPostedAt: Date | null;
-  pendingMarkedAt: Date | null;
-  resultExpectedAt: Date | null;
-  resultMessageId: string | null;
-  resultKind: ChannelReplyResultKind | null;
-  resultReservedAt: Date | null;
-  resultPostedAt: Date | null;
-  retryAt: Date | null;
-  completedAt: Date | null;
-  outcome: string | null;
-}
-
-let clock = START;
-let settles: string[] = [];
-let events: EventState[] = [];
-let mappings: MappingState[] = [];
-let notices = new Map<string, { sentAt: Date; reason: string }>();
-let tokenSeq = 0;
-
-const same = (a: ChannelEventKey, b: ChannelEventKey): boolean =>
-  a.channel === b.channel && a.realm === b.realm && a.eventKey === b.eventKey;
-const eventOf = (key: ChannelEventKey): EventState | undefined =>
-  events.find((event) => same(event.record, key));
-const mappingOf = (key: ChannelEventKey): MappingState | undefined =>
-  mappings.find((mapping) => same(mapping.key, key));
-
-function heldMapping(key: ChannelEventKey, token: string): MappingState | null {
-  const mapping = mappingOf(key);
-  return mapping !== undefined && mapping.claimToken === token ? mapping : null;
-}
-
-function guarded(
-  key: ChannelEventKey,
-  token: string,
-  write: (mapping: MappingState) => boolean,
-): Promise<'ok' | 'claim_lost'> {
-  const mapping = heldMapping(key, token);
-  return Promise.resolve(
-    mapping !== null && write(mapping) ? 'ok' : 'claim_lost',
+const find = (key: ChannelEventKey): StoredEvent | undefined =>
+  events.find(
+    ({ record }) =>
+      record.channel === key.channel &&
+      record.realm === key.realm &&
+      record.eventKey === key.eventKey,
   );
-}
+const stored = (key: ChannelEventKey): StoredEvent => {
+  const event = find(key);
+  if (event === undefined) throw new Error(`no event ${key.eventKey}`);
+  return event;
+};
+const targetOf = (row: ChannelTableRow): ChannelReplyTarget => ({
+  conversationId: row.conversationId,
+  threadId: row.threadId,
+  messageId: row.messageId,
+  senderId: row.senderId,
+});
 
-const stores: ChannelTableStores<MemRow> = {
+const stores: ChannelTableStores<ChannelTableRow> = {
   events: {
     insert: async (record) => {
-      if (eventOf(record) !== undefined) return 'duplicate';
+      if (find(record) !== undefined) return 'duplicate';
       events.push({
         record,
-        native: {
-          id: BigInt(events.length + 1),
-          channel: record.channel,
-          realm: record.realm,
-          eventKey: record.eventKey,
-          eventTime: record.eventTime,
-          conversationId: record.conversationId,
-          threadId: record.threadId,
-          messageId: record.messageId,
-          senderId: record.senderId,
-        },
+        native: { ...record, id: BigInt(events.length + 1) },
         publishedAt: null,
-        claimToken: null,
-        claimedAt: null,
-        attempts: 0,
         sendStartedAt: null,
         statusPostedAt: null,
         completedAt: null,
         outcome: null,
+        sent: null,
+        finalKind: null,
+        finalPostedAt: null,
+        repliedAt: null,
       });
       return 'inserted';
     },
     markPublished: async (key, at) => {
-      const event = eventOf(key);
-      if (event !== undefined) event.publishedAt ??= at;
+      stored(key).publishedAt = at;
     },
   },
   dispatchEvents: {
     load: async (key) => {
-      const event = eventOf(key);
-      if (event === undefined) return null;
+      const event = stored(key);
       return {
         eventType: event.record.kind,
         eventTime: event.record.eventTime,
-        target: {
-          conversationId: event.record.conversationId,
-          threadId: event.record.threadId,
-          messageId: event.record.messageId,
-          senderId: event.record.senderId,
-        },
+        target: targetOf(event.native),
         textEnc: event.record.textEnc,
         keyVersion: event.record.keyVersion,
         fileCount: event.record.fileCount,
         abandonedAt: null,
-        dispatchAttempts: event.attempts,
+        dispatchAttempts: 0,
         dispatchSendStartedAt: event.sendStartedAt,
         statusPostedAt: event.statusPostedAt,
         dispatchCompletedAt: event.completedAt,
         native: event.native,
       };
     },
-    claim: async (key, token, leaseMs) => {
-      const event = eventOf(key);
-      if (event === undefined || event.completedAt !== null) {
-        return { ok: false, reason: 'completed' };
-      }
-      if (event.claimedAt !== null && clock - event.claimedAt < leaseMs) {
-        return {
-          ok: false,
-          reason: 'held',
-          remainingMs: event.claimedAt + leaseMs - clock,
-        };
-      }
-      event.claimToken = token;
-      event.claimedAt = clock;
-      event.attempts += 1;
-      return { ok: true, token, attempts: event.attempts };
-    },
-    release: async (key, token) => {
-      const event = eventOf(key);
-      if (event?.claimToken === token) {
-        event.claimToken = null;
-        event.claimedAt = null;
-      }
-    },
-    markSendStarted: async (key, token, now) => {
-      const event = eventOf(key);
-      if (event?.claimToken !== token) return 'claim_lost';
-      event.sendStartedAt ??= now;
+    claim: async (key, token) =>
+      stored(key).completedAt === null
+        ? { ok: true, token, attempts: 1 }
+        : { ok: false, reason: 'completed' },
+    release: async () => undefined,
+    markSendStarted: async (key, _token, now) => {
+      stored(key).sendStartedAt = now;
       return 'ok';
     },
-    reserveStatusPost: async (key, token, now) => {
-      const event = eventOf(key);
-      if (event?.claimToken !== token) return 'claim_lost';
-      if (event.statusPostedAt !== null) return 'already_posted';
-      event.statusPostedAt = now;
+    reserveStatusPost: async (key, _token, now) => {
+      stored(key).statusPostedAt = now;
       return 'reserved';
     },
-    clearStatusPost: async (key, token, stampedAt) => {
-      const event = eventOf(key);
-      if (event?.claimToken === token && event.statusPostedAt === stampedAt) {
-        event.statusPostedAt = null;
-      }
+    clearStatusPost: async (key) => {
+      stored(key).statusPostedAt = null;
     },
-    complete: async (key, token, outcome, now) => {
-      const event = eventOf(key);
-      if (event?.claimToken !== token || event.completedAt !== null) {
-        return 'claim_lost';
-      }
-      event.completedAt = now;
-      event.outcome = outcome;
-      event.claimToken = null;
-      event.claimedAt = null;
+    complete: async (key, _token, outcome, now) => {
+      Object.assign(stored(key), { completedAt: now, outcome });
       return 'ok';
     },
   },
   dispatches: {
-    hasMapping: async (key) => mappingOf(key) !== undefined,
-    insertMapping: async (key, token, insert) => {
-      const event = eventOf(key);
-      if (event?.claimToken !== token) {
-        return mappingOf(key) !== undefined ? 'recorded' : 'claim_lost';
-      }
-      if (mappingOf(key) !== undefined) return 'recorded';
-      if (
-        mappings.some((m) => m.insert.userMessageId === insert.userMessageId)
-      ) {
-        return 'duplicate_message';
-      }
-      mappings.push({
-        key,
-        native: event.native,
-        insert,
-        claimToken: null,
-        claimedAt: null,
-        attempts: 0,
-        finalKind: null,
+    hasMapping: async (key) => stored(key).sent !== null,
+    insertMapping: async (key, _token, insert) => {
+      stored(key).sent = insert;
+      return 'inserted';
+    },
+  },
+  notices: {
+    reserve: async (row, _reason, now) => {
+      const last = notices.get(row.senderId);
+      if (last !== undefined && +now - +last < 86_400_000)
+        return { reserved: false };
+      notices.set(row.senderId, now);
+      return { reserved: true, previous: null };
+    },
+    revert: unexpected,
+  },
+  followUps: {
+    isEligible: async ({ eventTime }) =>
+      isFollowUpEligible(followUps, eventTime),
+    stopConversation: unexpected,
+    settleAmbientOwner: unexpected,
+  },
+  replies: {
+    load: async (key) => {
+      const { native, sent, ...event } = stored(key);
+      if (sent === null) return null;
+      return {
+        ...sent,
+        id: native.id,
+        target: targetOf(native),
+        finalKind: event.finalKind,
         finalReservedAt: null,
-        finalPostedAt: null,
+        finalPostedAt: event.finalPostedAt,
+        finalMessageRef: null,
+        finalCardBase: null,
         approvalReservedAt: null,
-        approvalPostedAt: null,
         pendingMarkedAt: null,
         resultExpectedAt: null,
         resultMessageId: null,
         resultKind: null,
         resultReservedAt: null,
         resultPostedAt: null,
-        retryAt: null,
-        completedAt: null,
-        outcome: null,
-      });
-      return 'inserted';
-    },
-  },
-  notices: {
-    reserve: async (row, reason, now) => {
-      const id = `${row.channel}/${row.realm}/${row.senderId}`;
-      const previous = notices.get(id) ?? null;
-      if (
-        previous !== null &&
-        now.getTime() - previous.sentAt.getTime() < 24 * 60 * 60_000
-      ) {
-        return { reserved: false };
-      }
-      notices.set(id, { sentAt: now, reason });
-      return { reserved: true, previous };
-    },
-    revert: async (row, _sentAt, previous) => {
-      const id = `${row.channel}/${row.realm}/${row.senderId}`;
-      if (previous === null) notices.delete(id);
-      else notices.set(id, previous);
-    },
-  },
-  followUps: {
-    isEligible: async (row) =>
-      isFollowUpEligible(followUpWindow, row.eventTime),
-    stopConversation: async () => undefined,
-    settleAmbientOwner: async (row) => {
-      settles.push(row.eventKey);
-      return { kind: 'owner', row };
-    },
-  },
-  replies: {
-    load: async (key) => {
-      const m = mappingOf(key);
-      if (m === undefined) return null;
-      return {
-        id: m.native.id,
-        target: {
-          conversationId: m.native.conversationId,
-          threadId: m.native.threadId,
-          messageId: m.native.messageId,
-          senderId: m.native.senderId,
-        },
-        userId: m.insert.userId,
-        linkId: m.insert.linkId,
-        remoteId: m.insert.remoteId,
-        relayDeviceId: m.insert.relayDeviceId,
-        chatId: m.insert.chatId,
-        userMessageId: m.insert.userMessageId,
-        sentAt: m.insert.sentAt,
-        source: m.insert.source,
-        finalKind: m.finalKind,
-        finalReservedAt: m.finalReservedAt,
-        finalPostedAt: m.finalPostedAt,
-        finalMessageRef: null,
-        finalCardBase: null,
-        approvalReservedAt: m.approvalReservedAt,
-        pendingMarkedAt: m.pendingMarkedAt,
-        resultExpectedAt: m.resultExpectedAt,
-        resultMessageId: m.resultMessageId,
-        resultKind: m.resultKind,
-        resultReservedAt: m.resultReservedAt,
-        resultPostedAt: m.resultPostedAt,
-        platformRetryAt: m.retryAt,
-        replyCompletedAt: m.completedAt,
+        platformRetryAt: null,
+        replyCompletedAt: event.repliedAt,
         trackingState: null,
         trackingStartedAt: null,
         trackingCardEditedAt: null,
         trackingPostCount: 0,
-        native: m.native,
+        native,
       };
     },
-    claim: async (key, token, leaseMs) => {
-      const m = mappingOf(key);
-      if (m === undefined || m.completedAt !== null) {
-        return { ok: false, reason: 'completed' };
-      }
-      if (m.claimedAt !== null && clock - m.claimedAt < leaseMs) {
-        return { ok: false, reason: 'held' };
-      }
-      m.claimToken = token;
-      m.claimedAt = clock;
-      m.attempts += 1;
-      return { ok: true, attempts: m.attempts };
-    },
-    release: async (key, token) => {
-      const m = heldMapping(key, token);
-      if (m !== null) {
-        m.claimToken = null;
-        m.claimedAt = null;
-      }
-    },
-    reserveFinal: async (key, token, kind, now) => {
-      const m = heldMapping(key, token);
-      if (m === null) return { result: 'claim_lost' };
-      if (m.finalKind !== null) return { result: 'already' };
-      m.finalKind = kind;
-      m.finalReservedAt = now;
+    claim: async (key) =>
+      stored(key).repliedAt === null
+        ? { ok: true, attempts: 1 }
+        : { ok: false, reason: 'completed' },
+    release: async () => undefined,
+    reserveFinal: async (key, _token, kind) => {
+      stored(key).finalKind = kind;
       return { result: 'reserved' };
     },
-    restampFinal: (key, token, now) =>
-      guarded(key, token, (m) => {
-        m.finalReservedAt = now;
-        return true;
-      }),
-    confirmFinal: (key, token, _ref, now) =>
-      guarded(key, token, (m) => {
-        m.finalPostedAt = now;
-        return true;
-      }),
-    clearFinal: (key, token) =>
-      guarded(key, token, (m) => {
-        m.finalKind = null;
-        m.finalReservedAt = null;
-        return true;
-      }),
-    reserveApproval: async (key, token, now) => {
-      const m = heldMapping(key, token);
-      if (m === null) return 'claim_lost';
-      if (m.approvalReservedAt !== null) return 'already';
-      m.approvalReservedAt = now;
-      return 'reserved';
+    restampFinal: async () => 'ok',
+    confirmFinal: async (key, _token, _ref, now) => {
+      stored(key).finalPostedAt = now;
+      return 'ok';
     },
-    confirmApproval: (key, token, now) =>
-      guarded(key, token, (m) => {
-        m.approvalPostedAt = now;
-        return true;
-      }),
-    clearApproval: (key, token) =>
-      guarded(key, token, (m) => {
-        m.approvalReservedAt = null;
-        return true;
-      }),
-    reservePendingMark: async (key, token, now) => {
-      const m = heldMapping(key, token);
-      if (m === null) return 'claim_lost';
-      if (m.pendingMarkedAt !== null) return 'already';
-      m.pendingMarkedAt = now;
-      return 'reserved';
-    },
-    expectResult: (key, token, now) =>
-      guarded(key, token, (m) => {
-        m.resultExpectedAt = now;
-        return true;
-      }),
-    claimResultMessage: async (key, token, messageId) => {
-      const m = heldMapping(key, token);
-      if (m === null) return 'claim_lost';
-      if (
-        mappings.some(
-          (other) => other !== m && other.resultMessageId === messageId,
-        )
-      ) {
-        return 'taken';
-      }
-      m.resultMessageId ??= messageId;
-      return m.resultMessageId === messageId ? 'claimed' : 'taken';
-    },
-    reserveResult: async (key, token, kind, now) => {
-      const m = heldMapping(key, token);
-      if (m === null) return 'claim_lost';
-      if (m.resultKind !== null) return 'already';
-      m.resultKind = kind;
-      m.resultReservedAt = now;
-      return 'reserved';
-    },
-    restampResult: (key, token, now) =>
-      guarded(key, token, (m) => {
-        m.resultReservedAt = now;
-        return true;
-      }),
-    confirmResult: (key, token, _ref, now) =>
-      guarded(key, token, (m) => {
-        m.resultPostedAt = now;
-        return true;
-      }),
-    clearResult: (key, token) =>
-      guarded(key, token, (m) => {
-        m.resultKind = null;
-        m.resultReservedAt = null;
-        return true;
-      }),
-    setPlatformRetryAt: (key, token, at) =>
-      guarded(key, token, (m) => {
-        m.retryAt = at;
-        return true;
-      }),
+    clearFinal: unexpected,
+    reserveApproval: unexpected,
+    confirmApproval: unexpected,
+    clearApproval: unexpected,
+    reservePendingMark: async () => 'reserved',
+    expectResult: unexpected,
+    claimResultMessage: unexpected,
+    reserveResult: unexpected,
+    restampResult: unexpected,
+    confirmResult: unexpected,
+    clearResult: unexpected,
+    setPlatformRetryAt: unexpected,
     hasOtherWorkingHolder: async () => false,
-    complete: (key, token, outcome, now) =>
-      guarded(key, token, (m) => {
-        if (m.completedAt !== null) return false;
-        m.completedAt = now;
-        m.outcome = outcome;
-        m.claimToken = null;
-        m.claimedAt = null;
-        return true;
-      }),
+    complete: async (key, _token, outcome, now) => {
+      completed.push(outcome);
+      stored(key).repliedAt = now;
+      return 'ok';
+    },
   },
 };
 
-const REMOTE_ID = '11111111-1111-4111-8111-111111111111';
-const OWNER_AUTHOR: ChannelPostAuthor = {
-  userId: 42,
-  agent: { kind: 'orchestrator' },
+const log = (message: string, meta?: unknown): void => {
+  logs.push([message, meta]);
 };
+const workers = createChannelWorkers(adapter, {
+  stores,
+  resolve: async (row) =>
+    row.senderId === SENDER ? target : { ok: false, reason: 'not_linked' },
+  credential: async () => 'bot-token',
+  isIngressEnabled: () => enabled(),
+  openSession: async () => {
+    sessions += 1;
+    return {
+      ok: true,
+      release: () => undefined,
+      session: {
+        send: async (sent) => {
+          const { commandId } = sent;
+          if (sendRejection !== null)
+            return {
+              commandId,
+              revision: 0,
+              outcome: 'rejected',
+              reason: sendRejection,
+            };
+          sends.push(sent);
+          return {
+            commandId,
+            revision: 1,
+            outcome: 'applied',
+            delivery: 'accepted',
+            worktreeId: 'entry-1',
+          };
+        },
+        turnStatus: async () => ({ state: 'completed', worktreeId: 'entry-1' }),
+        readReply: async () => answer,
+        readFollowing: async () => null,
+        scoreRelevance: async () => null,
+      },
+    };
+  },
+  publishDispatch: (job) => {
+    dispatchJobs.push(job);
+    return publish();
+  },
+  publishReply: async (job) => {
+    replyJobs.push(job);
+    return PUBLISHED;
+  },
+  markConnectionUsed: async () => undefined,
+  dispatchActionToolNames: new Set(['DispatchAction']),
+  logger: { info: log, warn: log, error: log },
+  now: () => new Date(clock),
+  sleep: async (ms) => {
+    clock += ms;
+  },
+  newToken: () => '00000000-0000-4000-8000-000000000001',
+});
 
-function linked(online = true): ChannelLinkTarget {
+interface Fields {
+  readonly eventKey?: string;
+  readonly messageId?: string;
+  readonly channel?: 'test' | 'slack';
+  readonly sender?: string;
+  readonly senderRealm?: string;
+  readonly kind?: ChannelMessageKind;
+  readonly text?: string;
+  readonly fileCount?: number;
+}
+
+function inbound(fields: Fields = {}): InboundMessage {
+  const messageId = fields.messageId ?? 'msg-1';
   return {
+    eventKey: fields.eventKey ?? 'update-1',
+    address: {
+      ...ADDRESS,
+      channel: fields.channel ?? 'test',
+      threadId: messageId,
+      senderId: fields.sender ?? SENDER,
+    },
+    messageId,
+    kind: fields.kind ?? 'direct_message',
+    text: fields.text ?? `@bot ${TEXT}`,
+    fileCount: fields.fileCount ?? 0,
+    sentAt: new Date(clock),
+    ...(fields.senderRealm === undefined
+      ? {}
+      : { senderRealm: fields.senderRealm }),
+  };
+}
+
+const webhook = (
+  body: string,
+  signature = sign(body),
+): ReturnType<typeof workers.receiveWebhook> =>
+  workers.receiveWebhook(new Headers({ 'x-test-signature': signature }), body);
+const deliver = async (fields: Fields = {}): Promise<string> =>
+  (await webhook(JSON.stringify(fields))).outcome;
+const context = (): { deliveryAttempt: number; signal: AbortSignal } => ({
+  deliveryAttempt: 1,
+  signal: new AbortController().signal,
+});
+async function dispatchAll(): Promise<void> {
+  expect(dispatchJobs.length).toBeGreaterThan(0);
+  for (const job of dispatchJobs.splice(0))
+    expect(await workers.handleDispatch(job, context())).toBe('ack');
+}
+const outcomes = (): unknown[] => events.map(({ outcome }) => outcome);
+
+beforeEach(() => {
+  process.env.SECRET_ENCRYPTION_KEY_V1 = Buffer.alloc(32, 7).toString('base64');
+  process.env.SECRET_ENCRYPTION_ACTIVE_VERSION = '1';
+  clock = START;
+  followUps = NO_FOLLOW_UPS;
+  events = [];
+  posts = [];
+  notices = new Map();
+  sends = [];
+  answer = [];
+  sessions = 0;
+  dispatchJobs = [];
+  replyJobs = [];
+  completed = [];
+  logs = [];
+  sendRejection = null;
+  target = {
     ok: true,
     userId: 42,
     linkId: 9,
     connection: { id: 3, externalId: 'conn-ext' },
     desktop: {
-      remoteId: REMOTE_ID,
+      remoteId: '11111111-1111-4111-8111-111111111111',
       relayDeviceId: 'relay-1',
       name: 'Work laptop',
-      online,
+      online: true,
     },
   };
-}
-
-let resolveAnswer: () => ChannelLinkTarget = () => linked();
-let resolved: MemRow[] = [];
-let opens = 0;
-let sends: ChannelOrchestratorMessage[] = [];
-let turns = new Map<string, ChannelTurnStatus>();
-let replies = new Map<string, RemoteControlChatMessage[]>();
-let following = new Map<string, RemoteControlChatMessage[]>();
-let dispatchJobs: ChannelDispatchJobBody[] = [];
-let sendRejection: string | null = null;
-let enabledAnswer: () => Promise<boolean> = async () => true;
-let publishAnswer: () => Promise<PublishResult> = async () => ({
-  status: 'published',
-  eventId: 'p',
-  messageId: 'p',
-});
-let replyJobs: ChannelReplyJobBody[] = [];
-const logs: { level: string; message: string; meta?: unknown }[] = [];
-
-function message(
-  role: 'user' | 'assistant',
-  text: string,
-  overrides: Partial<RemoteControlChatMessage> = {},
-): RemoteControlChatMessage {
-  return {
-    messageId: `m-${Math.random()}`,
-    chatId: 'tab',
-    role,
-    status: 'complete',
-    text,
-    createdAtMs: START,
-    ...overrides,
-  };
-}
-
-const workers = (): ChannelWorkers =>
-  createChannelWorkers(testAdapter, {
-    stores,
-    resolve: async (row) => {
-      resolved.push(row);
-      return resolveAnswer();
-    },
-    credential: async () => 'bot-token',
-    isIngressEnabled: () => enabledAnswer(),
-    openSession: async (input) => {
-      opens += 1;
-      if (!input.online) return { ok: false, code: 'host_offline' };
-      return {
-        ok: true,
-        release: () => undefined,
-        session: {
-          send: async (sent) => {
-            if (sendRejection !== null)
-              return {
-                commandId: sent.commandId,
-                revision: 0,
-                outcome: 'rejected',
-                reason: sendRejection,
-              };
-            sends.push(sent);
-            return {
-              commandId: sent.commandId,
-              revision: 1,
-              outcome:
-                sends.filter((s) => s.userMessageId === sent.userMessageId)
-                  .length > 1
-                  ? 'already_applied'
-                  : 'applied',
-              delivery: 'accepted',
-              worktreeId: 'entry-1',
-            };
-          },
-          turnStatus: async (target) =>
-            turns.get(target.userMessageId) ?? { state: 'not_found' },
-          readReply: async (target) =>
-            replies.get(target.userMessageId) ?? null,
-          readFollowing: async (target) =>
-            following.get(target.userMessageId) ?? null,
-          scoreRelevance: async () => null,
-        },
-      };
-    },
-    publishDispatch: (job) => {
-      dispatchJobs.push(job);
-      return publishAnswer();
-    },
-    publishReply: async (job) => {
-      replyJobs.push(job);
-      return { status: 'published', eventId: 'p', messageId: 'p' };
-    },
-    markConnectionUsed: async () => undefined,
-    dispatchActionToolNames: new Set([DISPATCH_TOOL]),
-    logger: {
-      info: (msg, meta) => logs.push({ level: 'info', message: msg, meta }),
-      warn: (msg, meta) => logs.push({ level: 'warn', message: msg, meta }),
-      error: (msg, meta) => logs.push({ level: 'error', message: msg, meta }),
-    },
-    now: () => new Date(clock),
-    sleep: async (ms) => {
-      clock += ms;
-    },
-    newToken: () => {
-      tokenSeq += 1;
-      return `00000000-0000-4000-8000-${String(tokenSeq).padStart(12, '0')}`;
-    },
-  });
-
-function webhook(
-  fields: Record<string, string>,
-  signature?: string,
-): Promise<{ status: number; body: string; outcome: string }> {
-  const body = JSON.stringify(fields);
-  const headers = new Headers({ 'x-test-signature': signature ?? sign(body) });
-  return workers().receiveWebhook(headers, body);
-}
-
-const messageFields = (
-  overrides: Record<string, string> = {},
-): Record<string, string> => ({
-  type: 'message',
-  eventKey: 'update-1',
-  messageId: 'msg-1',
-  sender: SENDER,
-  text: `@bot ${TEXT}`,
-  ...overrides,
-});
-
-const context = (): { deliveryAttempt: number; signal: AbortSignal } => ({
-  deliveryAttempt: 1,
-  signal: new AbortController().signal,
-});
-
-const replyContext = (): {
-  deliveryAttempt: number;
-  signal: AbortSignal;
-} => ({ deliveryAttempt: 1, signal: new AbortController().signal });
-
-async function dispatchAll(): Promise<('ack' | 'nack')[]> {
-  const jobs = dispatchJobs;
-  dispatchJobs = [];
-  const out: ('ack' | 'nack')[] = [];
-  for (const job of jobs)
-    out.push(await workers().handleDispatch(job, context()));
-  return out;
-}
-
-const address = {
-  channel: 'test' as const,
-  realm: REALM,
-  conversationId: CHAT,
-  threadId: 'msg-1',
-  senderId: SENDER,
-};
-const KEY: ChannelEventKey = {
-  channel: 'test',
-  realm: REALM,
-  eventKey: 'update-1',
-};
-const USER_MESSAGE_ID = channelUserMessageId(address, 'msg-1');
-
-beforeAll(() => {
-  process.env.SECRET_ENCRYPTION_KEY_V1 = Buffer.alloc(32, 7).toString('base64');
-  process.env.SECRET_ENCRYPTION_ACTIVE_VERSION = '1';
-});
-
-beforeEach(() => {
-  clock = START;
-  followUpWindow = NO_FOLLOW_UPS;
-  settles = [];
-  events = [];
-  mappings = [];
-  notices = new Map();
-  tokenSeq = 0;
-  calls = [];
-  resolveAnswer = () => linked();
-  resolved = [];
-  opens = 0;
-  sends = [];
-  turns = new Map();
-  replies = new Map();
-  following = new Map();
-  dispatchJobs = [];
-  sendRejection = null;
-  replyJobs = [];
-  enabledAnswer = async () => true;
-  publishAnswer = async () => ({
-    status: 'published',
-    eventId: 'p',
-    messageId: 'p',
-  });
-  logs.length = 0;
+  enabled = async () => true;
+  publish = async () => PUBLISHED;
 });
 
 afterEach(() => {
-  const recorded = inspect(logs, { depth: 8 });
-  expect(recorded).not.toContain(TEXT);
-  expect(recorded).not.toContain(SENDER);
+  const exposed = inspect([logs, dispatchJobs, replyJobs], { depth: 8 });
+  expect(exposed).not.toContain(TEXT);
+  expect(exposed).not.toContain(SENDER);
 });
 
-describe('carrying a message end to end', () => {
-  it('records once, sends once to the linked computer and posts the answer once', async () => {
-    expect((await webhook(messageFields())).outcome).toBe('published');
-    expect(events).toHaveLength(1);
-    expect(events[0]?.record.textEnc).not.toBeNull();
-    expect(events[0]?.record.textEnc).not.toContain(TEXT);
-    expect(dispatchJobs).toEqual([
-      {
-        schemaVersion: 1,
-        channel: 'test',
-        realm: REALM,
-        eventKey: 'update-1',
-        eventType: 'direct_message',
-      },
-    ]);
-    expect(JSON.stringify(dispatchJobs)).not.toContain(TEXT);
+it('an untagged reply is answered for 24 hours after the last post, and not later or once stopped', async () => {
+  const day = 86_400_000;
+  const answered: string[] = [];
+  for (const [reply, open, age] of [
+    ['prompt', true, day],
+    ['late', true, day + 1],
+    ['stopped', false, 60_000],
+  ] as const) {
+    followUps = { open, anchor: new Date(clock - age) };
+    const before = sends.length;
+    await deliver({ kind: 'follow_up', eventKey: reply, messageId: reply });
+    await dispatchAll();
+    if (sends.length > before) answered.push(reply);
+  }
+  expect(answered).toEqual(['prompt']);
+});
 
-    expect(await dispatchAll()).toEqual(['ack']);
-    expect(resolved.map((row) => row.senderId)).toEqual([SENDER]);
+it.each(['webhook', 'trusted worker'])(
+  'a message from a %s reaches the linked computer once and its answer is posted once, however often each step is redelivered',
+  async (source) => {
+    const receive = (): Promise<string> =>
+      source === 'webhook' ? deliver() : workers.receiveTrustedEvent(inbound());
+    expect(await receive()).toBe('published');
+    expect(await receive()).toBe('duplicate');
+    expect(events).toHaveLength(1);
+    expect(events[0]?.publishedAt).toEqual(new Date(START));
+    expect(events[0]?.record.textEnc).toEqual(expect.any(String));
+    expect(inspect(events, { depth: 8 })).not.toContain(TEXT);
+
+    expect(dispatchJobs).toEqual([
+      { schemaVersion: 1, ...KEY, eventType: 'direct_message' },
+    ]);
+    const [job] = dispatchJobs;
+    if (job === undefined) throw new Error('no dispatch job');
+    dispatchJobs.push(job);
+    await dispatchAll();
+    const userMessageId = channelUserMessageId(ADDRESS, 'msg-1');
     expect(sends).toEqual([
       {
         commandId: channelCommandId(KEY),
-        chatId: channelTabChatId(address),
-        userMessageId: USER_MESSAGE_ID,
+        chatId: channelTabChatId(ADDRESS),
+        userMessageId,
         text: TEXT,
       },
     ]);
-    expect(events[0]?.outcome).toBe('dispatched');
-    expect(calls.map((call) => call.call)).toEqual(['setWorking']);
-    expect(replyJobs).toEqual([
-      { schemaVersion: 1, channel: 'test', realm: REALM, eventKey: 'update-1' },
-    ]);
 
-    turns.set(USER_MESSAGE_ID, { state: 'completed', worktreeId: 'entry-1' });
-    replies.set(USER_MESSAGE_ID, [
-      message('assistant', 'thinking out loud'),
-      message('assistant', 'Two pull requests are open.'),
-    ]);
-    const job = replyJobs[0];
-    if (job === undefined) throw new Error('no reply job');
-    expect(await workers().handleReply(job, replyContext())).toBe('ack');
-    const posts = calls.filter((call) => call.call === 'reply.postKeyed');
-    expect(posts).toEqual([
-      {
-        call: 'reply.postKeyed',
-        target: {
-          conversationId: CHAT,
-          threadId: 'msg-1',
-          messageId: 'msg-1',
-          senderId: SENDER,
-        },
-        text: 'Two pull requests are open.',
-        key: channelPostKey(KEY, 'final'),
-        author: OWNER_AUTHOR,
-      },
-    ]);
-    expect(calls.map((call) => call.call)).toEqual([
-      'setWorking',
-      'reply.postKeyed',
-      'clearPending',
-      'endWorking',
-    ]);
-    expect(mappingOf(KEY)?.outcome).toBe('replied');
-    expect(settles).toEqual([]);
-  });
-
-  it('a redelivered webhook, dispatch job or reply job sends and posts nothing more', async () => {
-    await webhook(messageFields());
-    expect((await webhook(messageFields())).outcome).toBe('duplicate');
-    expect(events).toHaveLength(1);
-    const [job] = dispatchJobs;
-    if (job === undefined) throw new Error('no job');
-    expect(dispatchJobs).toHaveLength(1);
-    await dispatchAll();
-    expect(await workers().handleDispatch(job, context())).toBe('ack');
-    expect(sends).toHaveLength(1);
-    expect(mappings).toHaveLength(1);
-
-    turns.set(USER_MESSAGE_ID, { state: 'completed', worktreeId: 'entry-1' });
-    replies.set(USER_MESSAGE_ID, [message('assistant', 'Done.')]);
+    answer = ['thinking out loud', 'Two are open.'].map((text, index) => ({
+      messageId: `m-${index}`,
+      chatId: 'tab',
+      role: 'assistant',
+      status: 'complete',
+      text,
+      createdAtMs: START,
+    }));
+    expect(replyJobs).toEqual([{ schemaVersion: 1, ...KEY }]);
     const [replyJob] = replyJobs;
     if (replyJob === undefined) throw new Error('no reply job');
-    await workers().handleReply(replyJob, replyContext());
-    expect(await workers().handleReply(replyJob, replyContext())).toBe('ack');
-    expect(
-      calls.filter((call) => call.call === 'reply.postKeyed'),
-    ).toHaveLength(1);
-  });
+    for (let i = 0; i < 2; i += 1)
+      expect(await workers.handleReply(replyJob, context())).toBe('ack');
+    expect(posts).toEqual([
+      ['reply', 'Two are open.', channelPostKey(KEY, 'final'), OWNER, TARGET],
+    ]);
+    expect(completed).toEqual(['replied']);
+  },
+);
 
-  it('answers untagged replies for 24 hours after the last post, and none later or once stopped', async () => {
-    const day = 24 * 60 * 60_000;
-    const answered: string[] = [];
-    for (const [name, open, age] of [
-      ['inside', true, day],
-      ['outside', true, day + 1],
-      ['stopped', false, 60_000],
-    ] as const) {
-      followUpWindow = { open, anchor: new Date(clock - age) };
-      const before = sends.length;
-      await webhook(
-        messageFields({ kind: 'follow_up', eventKey: name, messageId: name }),
-      );
-      expect(await dispatchAll()).toEqual(['ack']);
-      if (sends.length > before) answered.push(name);
-    }
-    expect(answered).toEqual(['inside']);
-  });
-
-  it('a crash after the send resends the same IDs and records once', async () => {
-    await webhook(messageFields());
-    const [job] = dispatchJobs;
-    if (job === undefined) throw new Error('no job');
-    const event = events[0];
-    if (event === undefined) throw new Error('no event');
-    event.sendStartedAt = new Date(clock);
-    sends.push({
-      commandId: channelCommandId(KEY),
-      chatId: channelTabChatId(address),
-      userMessageId: USER_MESSAGE_ID,
-      text: TEXT,
-    });
-    expect(await workers().handleDispatch(job, context())).toBe('ack');
-    expect(new Set(sends.map((sent) => sent.userMessageId))).toEqual(
-      new Set([USER_MESSAGE_ID]),
-    );
-    expect(mappings).toHaveLength(1);
-    expect(event.outcome).toBe('dispatched');
-  });
+it('a turn that chose to stay silent is answered with a status, never the silence token', async () => {
+  await deliver();
+  await dispatchAll();
+  answer = [
+    {
+      messageId: 'm-1',
+      chatId: 'tab',
+      role: 'assistant',
+      status: 'complete',
+      text: BOT_SILENCE_TOKEN,
+      createdAtMs: START,
+    },
+  ];
+  const [replyJob] = replyJobs;
+  if (replyJob === undefined) throw new Error('no reply job');
+  expect(await workers.handleReply(replyJob, context())).toBe('ack');
+  expect(posts).toHaveLength(1);
+  expect(inspect(posts)).not.toContain(BOT_SILENCE_TOKEN);
+  expect(completed).toEqual(['turn_stopped']);
 });
 
-describe('the ingress boundary', () => {
-  it('an unverified request touches nothing', async () => {
-    const response = await webhook(messageFields(), 'forged');
-    expect(response.status).toBe(401);
-    expect(events).toHaveLength(0);
-    expect(dispatchJobs).toHaveLength(0);
-  });
-
-  it('echoes a challenge without recording anything', async () => {
-    const response = await webhook({ type: 'challenge', challenge: 'c-1' });
-    expect(response).toEqual({
+describe('what a channel accepts', () => {
+  it('refuses a forged request, echoes a challenge and stores nothing for either', async () => {
+    expect(await webhook(JSON.stringify({}), 'forged')).toMatchObject({
+      status: 401,
+      body: '',
+    });
+    expect(await webhook(JSON.stringify({ challenge: 'c-1' }))).toMatchObject({
       status: 200,
       body: 'c-1',
-      outcome: 'challenge',
     });
-    expect(events).toHaveLength(0);
+    expect(events).toEqual([]);
   });
 
-  it("drops a message an adapter parsed under another channel's key", async () => {
-    const response = await webhook(messageFields({ channel: 'slack' }));
-    expect(response).toEqual({
+  it('drops an unusable message for good, even while enablement cannot be read', async () => {
+    enabled = () => Promise.reject(new Error('flag store down'));
+    expect(await webhook('{not json')).toMatchObject({
       status: 200,
-      body: '',
-      outcome: 'ignored:wrong_channel',
-    });
-    expect(events).toHaveLength(0);
-  });
-
-  it('answers a body the adapter cannot parse with 200 and touches nothing', async () => {
-    const body = '{not json';
-    const response = await workers().receiveWebhook(
-      new Headers({ 'x-test-signature': sign(body) }),
-      body,
-    );
-    expect(response.status).toBe(200);
-    expect(response.outcome).toBe('ignored:malformed');
-    expect(events).toHaveLength(0);
-  });
-
-  it('answers a failed enablement read with a retryable 500', async () => {
-    enabledAnswer = async () => {
-      throw new Error('flag store down');
-    };
-    const response = await webhook(messageFields());
-    expect(response).toEqual({ status: 500, body: '', outcome: 'error' });
-    expect(events).toHaveLength(0);
-    expect(logs).toContainEqual({
-      level: 'error',
-      message: 'test_ingress.failed',
-      meta: { ...KEY, errorName: 'Error' },
-    });
-  });
-
-  it('leaves a message pending when the publisher throws synchronously', async () => {
-    publishAnswer = () => {
-      throw new Error('publisher misconfigured');
-    };
-    const response = await webhook(messageFields());
-    expect(response.outcome).toBe('publish_deferred');
-    expect(events).toHaveLength(1);
-    expect(events[0]?.publishedAt).toBeNull();
-  });
-
-  it('drops a message whose sender realm is not a channel identifier', async () => {
-    const response = await webhook(
-      messageFields({ senderRealm: 'x'.repeat(129) }),
-    );
-    expect(response.outcome).toBe('ignored:malformed');
-    expect(events).toHaveLength(0);
-  });
-
-  it("keeps the sender's own realm for the resolver", async () => {
-    await webhook(messageFields({ senderRealm: 'other-team' }));
-    expect(events[0]?.record.senderRealm).toBe('other-team');
-    expect(events[0]?.record.enterpriseId).toBeNull();
-  });
-
-  it('drops a message whose ids carry separators or spaces', async () => {
-    const response = await webhook(messageFields({ sender: 'a b' }));
-    expect(response.outcome).toBe('ignored:malformed');
-    expect(events).toHaveLength(0);
-  });
-});
-
-describe('trusted worker ingress', () => {
-  it('records a pre-verified event once and carries it like a webhook message', async () => {
-    const event = {
-      eventKey: 'gateway-1',
-      address: { ...address, threadId: 'msg-9' },
-      messageId: 'msg-9',
-      kind: 'direct_message' as const,
-      text: TEXT,
-      fileCount: 0,
-      sentAt: new Date(clock),
-    };
-    expect(await workers().receiveTrustedEvent(event)).toBe('published');
-    expect(await workers().receiveTrustedEvent(event)).toBe('duplicate');
-    expect(events).toHaveLength(1);
-    expect(events[0]?.record.textEnc).not.toContain(TEXT);
-    expect(await dispatchAll()).toEqual(['ack']);
-    expect(sends.map((sent) => sent.text)).toEqual([TEXT]);
-  });
-
-  it('acks an ambient message unsent where the stores cannot hold one (CAN-9801)', async () => {
-    const event = {
-      eventKey: 'gateway-ambient-1',
-      address: { ...address, threadId: 'msg-1' },
-      messageId: 'msg-10',
-      kind: 'ambient' as const,
-      text: TEXT,
-      fileCount: 0,
-      sentAt: new Date(clock),
-    };
-    await workers().receiveTrustedEvent(event);
-    await dispatchAll();
-    expect(settles).toEqual([]);
-    expect(opens).toBe(0);
-    expect(sends).toHaveLength(0);
-    expect(calls).toHaveLength(0);
-    expect(replyJobs).toHaveLength(0);
-  });
-
-  it('answers a failed enablement read with a typed error the worker retries', async () => {
-    enabledAnswer = async () => {
-      throw new Error('flag store down');
-    };
-    const event = {
-      eventKey: 'gateway-3',
-      address: { ...address, threadId: 'msg-9' },
-      messageId: 'msg-9',
-      kind: 'direct_message' as const,
-      text: TEXT,
-      fileCount: 0,
-      sentAt: new Date(clock),
-    };
-    expect(await workers().receiveTrustedEvent(event)).toBe('error');
-    expect(events).toHaveLength(0);
-    expect(logs).toContainEqual({
-      level: 'error',
-      message: 'test_ingress.failed',
-      meta: { ...KEY, eventKey: 'gateway-3', errorName: 'Error' },
-    });
-  });
-
-  it('drops an event with a bad file count, an invalid time or over-long text', async () => {
-    const event = {
-      eventKey: 'gateway-4',
-      address: { ...address, threadId: 'msg-9' },
-      messageId: 'msg-9',
-      kind: 'direct_message' as const,
-      text: TEXT,
-      fileCount: 0,
-      sentAt: new Date(clock),
-    };
-    for (const bad of [
-      { ...event, fileCount: -1 },
-      { ...event, fileCount: 1.5 },
-      { ...event, sentAt: new Date(Number.NaN) },
-      { ...event, text: 'x'.repeat(70_000) },
-    ]) {
-      expect(await workers().receiveTrustedEvent(bad)).toBe('malformed');
-    }
-    expect(events).toHaveLength(0);
-    expect(dispatchJobs).toHaveLength(0);
-  });
-
-  it("refuses another channel's event and a malformed one", async () => {
-    const event = {
-      eventKey: 'gateway-2',
-      address: { ...address, channel: 'slack' as const },
-      messageId: 'msg-9',
-      kind: 'direct_message' as const,
-      text: TEXT,
-      fileCount: 0,
-      sentAt: new Date(clock),
-    };
-    expect(await workers().receiveTrustedEvent(event)).toBe('wrong_channel');
-    expect(
-      await workers().receiveTrustedEvent({
-        ...event,
-        address: { ...address, senderId: 'two words' },
-      }),
-    ).toBe('malformed');
-    expect(events).toHaveLength(0);
-    expect(dispatchJobs).toHaveLength(0);
-  });
-});
-
-describe('refusals', () => {
-  it('an unlinked sender hears one setup notice a day and nothing reaches a computer', async () => {
-    resolveAnswer = () => ({ ok: false, reason: 'not_linked' });
-    await webhook(messageFields({ kind: 'mention' }));
-    await webhook(
-      messageFields({
-        kind: 'mention',
-        eventKey: 'update-2',
-        messageId: 'msg-2',
-      }),
-    );
-    expect(await dispatchAll()).toEqual(['ack', 'ack']);
-    expect(opens).toBe(0);
-    expect(sends).toHaveLength(0);
-    expect(
-      calls.filter((call) => call.call === 'postPrivate').map((c) => c.text),
-    ).toEqual(['notice:connect']);
-    expect(events.map((event) => event.outcome)).toEqual([
-      'refused:not_linked',
-      'refused:not_linked:suppressed',
-    ]);
-    expect(replyJobs).toHaveLength(0);
-  });
-
-  it('in a one-on-one conversation the notice answers every message', async () => {
-    resolveAnswer = () => ({ ok: false, reason: 'not_linked' });
-    await webhook(messageFields());
-    await webhook(messageFields({ eventKey: 'update-2', messageId: 'msg-2' }));
-    await dispatchAll();
-    expect(opens).toBe(0);
-    expect(
-      calls.filter((call) => call.call === 'postPrivate').map((c) => c.text),
-    ).toEqual(['notice:connect', 'notice:connect']);
-  });
-
-  it('a sleeping computer gets the offline status and no session', async () => {
-    resolveAnswer = () => linked(false);
-    await webhook(messageFields());
-    await dispatchAll();
-    expect(opens).toBe(0);
-    expect(calls.map((call) => [call.call, call.text])).toEqual([
-      ['postPrivate', 'Work laptop is offline'],
-    ]);
-    expect(events[0]?.outcome).toBe('offline');
-  });
-
-  it("a bare message gets the greeting, speaking for the owner's agent", async () => {
-    await webhook(messageFields({ text: '@bot' }));
-    expect(await dispatchAll()).toEqual(['ack']);
-    expect(sends).toHaveLength(0);
-    expect(calls.map((call) => [call.call, call.text, call.author])).toEqual([
-      ['postKeyed', 'hello', OWNER_AUTHOR],
-    ]);
-    expect(events[0]?.outcome).toBe('greeting');
-  });
-});
-
-describe('a turn that ended with the silence token (CAN-11194)', () => {
-  it('answers the person with a status, never the token', async () => {
-    await webhook(messageFields());
-    await dispatchAll();
-    const [job] = replyJobs;
-    if (job === undefined) throw new Error('no reply job');
-    turns.set(USER_MESSAGE_ID, { state: 'completed', worktreeId: 'entry-1' });
-    replies.set(USER_MESSAGE_ID, [message('assistant', BOT_SILENCE_TOKEN)]);
-    expect(await workers().handleReply(job, replyContext())).toBe('ack');
-    const posted = calls
-      .filter((call) => call.call === 'reply.postKeyed')
-      .map((call) => call.text);
-    expect(posted).toHaveLength(1);
-    expect(posted[0]).not.toContain(BOT_SILENCE_TOKEN);
-    expect(mappingOf(KEY)?.outcome).toBe('turn_stopped');
-  });
-});
-
-describe('a handed-off task', () => {
-  it('posts the acknowledgment, then exactly one result from the watcher turn', async () => {
-    await webhook(messageFields());
-    await dispatchAll();
-    const [job] = replyJobs;
-    if (job === undefined) throw new Error('no reply job');
-    turns.set(USER_MESSAGE_ID, { state: 'completed', worktreeId: 'entry-1' });
-    replies.set(USER_MESSAGE_ID, [
-      message('assistant', 'On it.', {
-        parts: [
-          {
-            kind: 'tool_use',
-            data: {
-              toolUseId: 't1',
-              toolName: DISPATCH_TOOL,
-              input: JSON.stringify({
-                action: {
-                  type: 'projects.create_task',
-                  title: 'Review the PRs',
-                  watchers: [{}],
-                },
-              }),
-              result: {
-                output: JSON.stringify({
-                  ok: true,
-                  result: {
-                    taskCreated: true,
-                    input: {
-                      watcherReceipts: [
-                        { watcherId: 'w', disposition: 'created' },
-                      ],
-                    },
-                  },
-                }),
-                isError: false,
-              },
-            },
-          },
-        ],
-      }),
-    ]);
-    expect(await workers().handleReply(job, replyContext())).toBe('nack');
-    expect(
-      calls
-        .filter((call) => call.call === 'reply.postKeyed')
-        .map((c) => c.text),
-    ).toEqual(['On it.\n\ntask:Review the PRs']);
-
-    following.set(USER_MESSAGE_ID, [
-      message('user', 'result prompt', {
-        messageId: 'fired-1',
-        watcherFired: { kind: 'Chat finished' },
-      }),
-    ]);
-    turns.set('fired-1', { state: 'completed', worktreeId: 'entry-1' });
-    replies.set('fired-1', [message('assistant', 'Both PRs look good.')]);
-    clock += 60_000;
-    expect(await workers().handleReply(job, replyContext())).toBe('ack');
-    expect(await workers().handleReply(job, replyContext())).toBe('ack');
-    expect(
-      calls
-        .filter((call) => call.call === 'reply.postKeyed')
-        .map((c) => [c.text, c.key, c.author]),
-    ).toEqual([
-      [
-        'On it.\n\ntask:Review the PRs',
-        channelPostKey(KEY, 'final'),
-        OWNER_AUTHOR,
-      ],
-      ['Both PRs look good.', channelPostKey(KEY, 'result'), OWNER_AUTHOR],
-    ]);
-    expect(mappingOf(KEY)?.outcome).toBe('result');
-  });
-});
-
-describe("a computer's refusal of a channel's message", () => {
-  const channels = ['slack', 'telegram', 'discord', 'webhook'] as const;
-
-  it("reads every channel's gate refusal as its gate, not an unknown reason (CAN-9004)", () => {
-    for (const channel of channels) {
-      expect(
-        classifyChannelSendRefusal(
-          channel,
-          HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS[channel],
-        ),
-      ).toBe('gate_off');
-      expect(
-        classifyChannelSendRefusal(
-          channel,
-          HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS[channel],
-        ),
-      ).toBe('gate_unavailable');
-      expect(classifyChannelSendRefusal(channel, 'something else')).toBe(
-        'other',
-      );
-      expect(classifyChannelSendRefusal(channel, undefined)).toBe('other');
-    }
-  });
-
-  it("never treats another channel's gate refusal as this session's gate (CAN-9039)", async () => {
-    const reasons = [
-      HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS.slack,
-      HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS.telegram,
-    ];
-    for (const [index, reason] of reasons.entries()) {
-      sendRejection = reason;
-      await webhook(
-        messageFields({
-          eventKey: `refused-${index}`,
-          messageId: `msg-r${index}`,
-        }),
-      );
-      await dispatchAll();
-    }
-    expect(events).toHaveLength(2);
-    for (const event of events)
-      expect(event.outcome).not.toMatch(/^refused:desktop_gate/);
-  });
-
-  it("never reads another channel's gate refusal as this channel's (CAN-9039)", () => {
-    for (const channel of channels) {
-      for (const other of channels) {
-        if (other === channel) continue;
-        expect(
-          classifyChannelSendRefusal(
-            channel,
-            HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS[other],
-          ),
-        ).toBe('other');
-        expect(
-          classifyChannelSendRefusal(
-            channel,
-            HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS[other],
-          ),
-        ).toBe('other');
-      }
-    }
-    expect(
-      classifyChannelSendRefusal(
-        'test',
-        HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS.slack,
-      ),
-    ).toBe('other');
-  });
-});
-
-describe('ingress hardening (CAN-9039)', () => {
-  const event = {
-    eventKey: 'gateway-9',
-    address: { ...address, threadId: 'msg-9' },
-    messageId: 'msg-9',
-    kind: 'direct_message' as const,
-    text: TEXT,
-    fileCount: 0,
-    sentAt: new Date(clock),
-  };
-
-  it("caps the file count at its column's 32-bit limit", async () => {
-    expect(
-      await workers().receiveTrustedEvent({
-        ...event,
-        fileCount: CHANNEL_EVENT_FILE_COUNT_MAX + 1,
-      }),
-    ).toBe('malformed');
-    expect(events).toHaveLength(0);
-    expect(
-      await workers().receiveTrustedEvent({
-        ...event,
-        fileCount: CHANNEL_EVENT_FILE_COUNT_MAX,
-      }),
-    ).toBe('published');
-    expect(events[0]?.record.fileCount).toBe(2_147_483_647);
-  });
-
-  it('drops a malformed event before reading enablement, so it is never retried', async () => {
-    let reads = 0;
-    enabledAnswer = async () => {
-      reads += 1;
-      throw new Error('flag store down');
-    };
-    expect(
-      await workers().receiveTrustedEvent({ ...event, fileCount: -1 }),
-    ).toBe('malformed');
-    expect(await webhook(messageFields({ sender: 'two words' }))).toEqual({
-      status: 200,
-      body: '',
       outcome: 'ignored:malformed',
     });
-    expect(reads).toBe(0);
-    expect(logs.filter((line) => line.level === 'error')).toEqual([]);
-  });
-
-  it("logs a failed insert's error name and code, as Slack does", async () => {
-    enabledAnswer = async () => {
-      throw Object.assign(new Error('db unreachable at 10.0.0.5'), {
-        code: 'P1001',
-      });
-    };
-    expect(await workers().receiveTrustedEvent(event)).toBe('error');
-    expect(logs).toContainEqual({
-      level: 'error',
-      message: 'test_ingress.failed',
-      meta: {
-        ...KEY,
-        eventKey: 'gateway-9',
-        errorName: 'Error',
-        errorCode: 'P1001',
-      },
-    });
-    expect(inspect(logs)).not.toContain('10.0.0.5');
-  });
-
-  it('reads an event whose fields cannot be read as malformed, never an escape', async () => {
+    const event = inbound();
     const unreadable = {
       ...event,
       get text(): string {
         throw new Error('adapter bug');
       },
     };
-    await expect(workers().receiveTrustedEvent(unreadable)).resolves.toBe(
-      'malformed',
-    );
-    expect(events).toHaveLength(0);
+    const bad: InboundMessage[] = [
+      inbound({ sender: 'two words' }),
+      inbound({ senderRealm: 'x'.repeat(129) }),
+      inbound({ fileCount: -1 }),
+      inbound({ fileCount: 1.5 }),
+      inbound({ fileCount: 2_147_483_648 }),
+      inbound({ text: 'x'.repeat(65_537) }),
+      { ...event, sentAt: new Date(Number.NaN) },
+      unreadable,
+    ];
+    for (const message of bad)
+      expect(await workers.receiveTrustedEvent(message)).toBe('malformed');
+    expect(await deliver({ sender: 'two words' })).toBe('ignored:malformed');
+    expect(await deliver({ channel: 'slack' })).toBe('ignored:wrong_channel');
+    expect(
+      await workers.receiveTrustedEvent(inbound({ channel: 'slack' })),
+    ).toBe('wrong_channel');
+    expect(events).toEqual([]);
   });
 
-  it('still names a failure that is not an Error', async () => {
-    enabledAnswer = () => Promise.reject('flag store down');
-    expect(await workers().receiveTrustedEvent(event)).toBe('error');
-    expect(logs).toContainEqual({
-      level: 'error',
-      message: 'test_ingress.failed',
-      meta: { ...KEY, eventKey: 'gateway-9', errorName: 'unknown' },
+  it('stores the largest message it allows, with the realm its sender came from', async () => {
+    await deliver({
+      fileCount: 2_147_483_647,
+      text: 'x'.repeat(65_536),
+      senderRealm: 'other-team',
+    });
+    expect(events[0]?.record).toMatchObject({
+      fileCount: 2_147_483_647,
+      senderRealm: 'other-team',
+      conversationId: 'chat-42',
+      senderId: SENDER,
     });
   });
 
-  it('answers with its outcome even when the failure hook throws', async () => {
-    const deps = {
-      store: {
-        insert: (): Promise<'inserted'> => Promise.reject(new Error('no db')),
-        markPublished: (): Promise<void> => Promise.resolve(),
-      },
-      publishDispatch: (): Promise<PublishResult> =>
-        Promise.resolve({ status: 'published', eventId: 'p', messageId: 'p' }),
-      isEnabled: (): Promise<boolean> => Promise.resolve(true),
-      now: (): Date => new Date(clock),
-      onStampFailed: (): void => undefined,
-      onIngressFailed: (): void => {
-        throw new Error('log sink down');
-      },
+  it('ignores a message while the channel is off and asks for a retry when it cannot tell', async () => {
+    enabled = async () => false;
+    expect(await deliver()).toBe('ignored:disabled');
+    expect(await workers.receiveTrustedEvent(inbound())).toBe('disabled');
+    enabled = (): Promise<boolean> =>
+      Promise.reject(
+        Object.assign(new Error('db unreachable at 10.0.0.5'), {
+          code: 'P1001',
+        }),
+      );
+    expect(await webhook(JSON.stringify({}))).toMatchObject({ status: 500 });
+    enabled = (): Promise<boolean> => Promise.reject('flag store down');
+    expect(await workers.receiveTrustedEvent(inbound())).toBe('error');
+    expect(events).toEqual([]);
+    expect(logs).toEqual([
+      [
+        'test_ingress.failed',
+        { ...KEY, errorName: 'Error', errorCode: 'P1001' },
+      ],
+      ['test_ingress.failed', { ...KEY, errorName: 'unknown' }],
+    ]);
+    expect(inspect(logs, { depth: 8 })).not.toContain('10.0.0.5');
+  });
+
+  it('keeps a message pending when its job cannot be queued', async () => {
+    publish = () => {
+      throw new Error('publisher misconfigured');
     };
-    await expect(receiveTrustedChannelEvent(event, deps)).resolves.toBe(
-      'error',
-    );
-    const body = JSON.stringify(messageFields());
-    await expect(
-      receiveChannelWebhook(
-        'test',
-        {
-          verify: () => ({ ok: true }),
-          parse: () => ({ kind: 'message', message: event }),
-        },
-        new Headers(),
-        body,
-        deps,
-      ),
-    ).resolves.toEqual({ status: 500, body: '', outcome: 'error' });
+    expect(await deliver()).toBe('publish_deferred');
+    expect(events[0]?.publishedAt).toBeNull();
   });
 });
 
-describe('topic posts: the matching rule and the relevance competition (CAN-9803)', () => {
-  function virtualTime(): {
-    now: () => number;
-    sleep: (ms: number, signal: AbortSignal) => Promise<void>;
-    advance: (ms: number) => Promise<void>;
-  } {
-    let now = 0;
-    const timers: { at: number; resolve: () => void }[] = [];
-    const flush = async (): Promise<void> => {
-      for (let i = 0; i < 10; i += 1) await Promise.resolve();
-    };
-    return {
-      now: () => now,
-      sleep: (ms, signal) =>
-        new Promise<void>((resolve) => {
-          const timer = { at: now + ms, resolve };
-          timers.push(timer);
-          signal.addEventListener('abort', () => resolve(), { once: true });
-        }),
-      advance: async (ms) => {
-        now += ms;
-        for (const timer of timers.filter((entry) => entry.at <= now))
-          timer.resolve();
-        await flush();
-      },
-    };
-  }
+describe('a message that does not run', () => {
+  it.each([
+    ['not_linked', 'connect'],
+    ['connection_revoked', 'reconnect'],
+    ['connection_expired', 'reconnect'],
+    ['connection_invalid', 'reconnect'],
+    ['desktop_unpaired', 'reconnect'],
+    ['not_enabled', 'not_available'],
+    ['client_disabled', 'not_available'],
+    ['account_inactive', null],
+  ] as const)(
+    'a sender refused as %s is told privately to %s',
+    async (reason, notice) => {
+      target = { ok: false, reason };
+      await deliver();
+      await dispatchAll();
+      expect(posts).toEqual(
+        notice === null ? [] : [['private', `notice:${notice}`]],
+      );
+      expect([sessions, replyJobs]).toEqual([0, []]);
+    },
+  );
 
-  const answers = (
-    scores: Record<string, number | null>,
-    asked: string[],
-  ): ((person: string) => Promise<RelevanceAsk | null>) => {
-    return async (person) => {
-      if (!(person in scores)) return null;
-      return async () => {
-        asked.push(person);
-        return scores[person] ?? null;
-      };
+  it('repeats the setup notice for every direct message but once a day for mentions', async () => {
+    target = { ok: false, reason: 'not_linked' };
+    const send = async (kind: ChannelMessageKind, id: number) => {
+      await deliver({ kind, eventKey: `e-${id}`, messageId: `m-${id}` });
+      await dispatchAll();
+      return posts.length;
     };
-  };
-
-  it('weighs an id 1.0, a name 0.6 and a phrase 0.3, and ranks candidates of at least 1.0 by their sum', () => {
-    const post = preparePost(
-      'Why is PR 12544 failing in canopy? See the deploy pipeline, so do I',
-    );
-    const ranked = rankInterestCandidates(
-      post,
-      [
-        {
-          person: 'phrases',
-          terms: prepareInterestTerms([
-            { text: 'deploy pipeline', kind: 'phrase' },
-            { text: 'failing', kind: 'phrase' },
-            { text: 'do', kind: 'phrase' },
-          ]),
-        },
-        {
-          person: 'name-and-phrase',
-          terms: prepareInterestTerms([
-            { text: 'canopy', kind: 'name' },
-            { text: 'deploy pipeline', kind: 'phrase' },
-          ]),
-        },
-        {
-          person: 'pull-request',
-          terms: prepareInterestTerms([
-            { text: '#12544', kind: 'id' },
-            { text: 'canopy', kind: 'name' },
-          ]),
-        },
-        {
-          person: 'unrelated',
-          terms: prepareInterestTerms([{ text: 'billing', kind: 'name' }]),
-        },
-      ],
-      10,
-    );
-    expect(ranked).toEqual([{ person: 'pull-request', sum: 1.6 }]);
+    expect(await send('direct_message', 1)).toBe(1);
+    expect(await send('direct_message', 2)).toBe(2);
+    notices.clear();
+    expect(await send('mention', 3)).toBe(3);
+    expect(await send('mention', 4)).toBe(3);
+    clock += 86_400_000;
+    expect(await send('mention', 5)).toBe(4);
   });
 
-  it('counts an id only when it looks like one: a pull request number or an issue identifier', () => {
-    const post = preparePost(
-      'the deploy for CAN-9803 and #12544 broke the build',
-    );
-    const ranked = rankInterestCandidates(
-      post,
-      [
-        {
-          person: 'inflated',
-          terms: prepareInterestTerms([
-            { text: 'the build', kind: 'id' },
-            { text: 'deploy', kind: 'id' },
-          ]),
-        },
-        {
-          person: 'issue',
-          terms: prepareInterestTerms([{ text: 'CAN-9803', kind: 'id' }]),
-        },
-        {
-          person: 'pull',
-          terms: prepareInterestTerms([{ text: '#12544', kind: 'id' }]),
-        },
-      ],
-      10,
-    );
-    expect(ranked.map((candidate) => candidate.person)).toEqual([
-      'issue',
-      'pull',
+  it('says a sleeping computer is offline, greets an empty message and leaves ambient chatter alone', async () => {
+    await deliver({ text: '@bot' });
+    await deliver({ kind: 'ambient', eventKey: 'e-2', messageId: 'm-2' });
+    await dispatchAll();
+    expect(posts).toEqual([
+      ['public', 'hello', channelPostKey(KEY, 'greeting'), OWNER, TARGET],
     ]);
+    if (target.ok)
+      target = { ...target, desktop: { ...target.desktop, online: false } };
+    await deliver({ eventKey: 'e-3', messageId: 'm-3' });
+    await dispatchAll();
+    expect(posts.slice(1)).toEqual([['private', 'Work laptop is offline']]);
+    expect(sessions).toBe(0);
   });
 
-  it('asks at most three reachable computers in rank order, skipping offline ones, and the highest score wins', async () => {
-    const time = virtualTime();
-    const asked: string[] = [];
-    const reached: string[] = [];
-    const scores = answers(
-      { second: 70, third: 90, fourth: 80, fifth: 95 },
-      asked,
-    );
-    const outcome = runRelevanceCompetition(
-      ['first', 'second', 'third', 'fourth', 'fifth'].map((person, rank) => ({
-        person,
-        sum: 3 - rank * 0.5,
-      })),
-      {
-        reach: async (person) => {
-          reached.push(person);
-          return scores(person);
+  it("reads a computer's refusal as a channel's own gate only for that channel", async () => {
+    const channels = ['slack', 'telegram', 'discord', 'webhook'] as const;
+    for (const channel of [...channels, 'test' as const]) {
+      for (const gate of channels) {
+        const read = (reasons: Record<typeof gate, string>): string =>
+          classifyChannelSendRefusal(channel, reasons[gate]);
+        const own = channel === gate;
+        expect(read(HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS)).toBe(
+          own ? 'gate_off' : 'other',
+        );
+        expect(read(HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS)).toBe(
+          own ? 'gate_unavailable' : 'other',
+        );
+      }
+      expect(classifyChannelSendRefusal(channel, undefined)).toBe('other');
+      for (const released of [
+        'This chat is running a turn. Send your message again when it finishes.',
+        'This chat runs background work, which has to end first.',
+        'This Bot is still working. Send your message when it finishes.',
+        'An agent send to a chat whose turn is running is not queued by this core yet.',
+      ])
+        expect(classifyChannelSendRefusal(channel, released)).toBe('bot_busy');
+    }
+    sendRejection = HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS.slack;
+    await deliver();
+    await dispatchAll();
+    expect(outcomes()).toEqual(['send_rejected']);
+  });
+});
+
+describe('who is asked about a post nobody was mentioned in', () => {
+  it('ranks people whose interests add up: an id is enough, a name needs more, loose words never are', () => {
+    const interests: Record<
+      string,
+      Partial<Record<'id' | 'name' | 'phrase', string[]>>
+    > = {
+      phrases: { phrase: ['deploy pipeline', 'failing', 'do', 'so do'] },
+      'a name': { name: ['canopy'] },
+      'a name and a phrase': { name: ['canopy'], phrase: ['deploy pipeline'] },
+      'words posing as ids': { id: ['deploy pipeline', 'see'] },
+      'the same name twice': { name: ['canopy', 'Canopy'] },
+      'two names': { name: ['canopy', 'pipeline'] },
+      'an issue': { id: ['CAN-9803'] },
+      'a longer issue number': { id: ['CAN-980'] },
+      'a pull request': { id: ['#12544'], name: ['canopy'] },
+      'another pull request': { id: ['#125'] },
+    };
+    const people = Object.entries(interests).map(([person, terms]) => ({
+      person,
+      terms: prepareInterestTerms(
+        (['id', 'name', 'phrase'] as const).flatMap((kind) =>
+          (terms[kind] ?? []).map((text) => ({
+            text,
+            kind,
+          })),
+        ),
+      ),
+    }));
+    const ranked = (text: string, limit = 10): string[] =>
+      rankInterestCandidates(preparePost(text), people, limit).map(
+        ({ person }) => person,
+      );
+    const text =
+      'Why is PR 12544 failing in canopy? See the deploy pipeline for CAN-9803, so do I';
+    expect(ranked(text)).toEqual(['a pull request', 'two names', 'an issue']);
+    expect(rankInterestCandidates(preparePost(text), people, 1)).toEqual([
+      { person: 'a pull request', sum: 1.6 },
+    ]);
+    for (const form of ['#12544', 'pull 12544'])
+      expect(ranked(`look at ${form}`)).toEqual(['a pull request']);
+  });
+
+  type Computer =
+    | number
+    | null
+    | 'offline'
+    | 'refuses'
+    | 'late'
+    | 'stuck'
+    | 'slow 80';
+  const never = new Promise<never>(() => undefined);
+
+  it.each<[string, [Computer, number][], number | null, number, number]>([
+    [
+      'the best of the first three reachable',
+      [
+        ['offline', 5],
+        [70, 4],
+        [90, 3],
+        [80, 2],
+        [95, 1],
+      ],
+      2,
+      3,
+      0,
+    ],
+    [
+      'the closer match on a tied score',
+      [
+        [80, 1],
+        [80, 1.6],
+      ],
+      1,
+      2,
+      0,
+    ],
+    [
+      'the first answer on a full tie',
+      [
+        ['slow 80', 1],
+        [80, 1],
+      ],
+      1,
+      2,
+      0,
+    ],
+    [
+      'nobody below a score of 60',
+      [
+        [59, 1],
+        [null, 1],
+        [101, 1],
+      ],
+      null,
+      3,
+      0,
+    ],
+    ['a score of exactly 60', [[60, 1]], 0, 1, 0],
+    [
+      'whoever answers within 15 seconds',
+      [
+        ['late', 3],
+        ['refuses', 2],
+        [65, 1],
+      ],
+      2,
+      3,
+      15_000,
+    ],
+    [
+      'someone reachable past a computer that never resolves',
+      [
+        ['stuck', 4],
+        [75, 3],
+        [70, 2],
+        [99, 1],
+      ],
+      1,
+      2,
+      15_000,
+    ],
+    [
+      'without waiting for a computer below the first three',
+      [
+        [70, 4],
+        [71, 3],
+        [72, 2],
+        ['stuck', 1],
+      ],
+      2,
+      3,
+      0,
+    ],
+  ])(
+    'gives the reply to %s',
+    async (_name, computers, winner, contacted, waited) => {
+      let now = 0;
+      const outcome = await runRelevanceCompetition(
+        computers.map(([, sum], person) => ({ person, sum })),
+        {
+          reach: async (person) => {
+            const computer = computers[person]?.[0] ?? null;
+            if (computer === 'stuck') return never;
+            if (computer === 'offline') return null;
+            return async () => {
+              if (computer === 'slow 80') {
+                await Promise.resolve();
+                return 80;
+              }
+              if (computer === 'late') return never;
+              if (computer === 'refuses') throw new Error('unavailable');
+              return computer;
+            };
+          },
+          now: () => now,
+          sleep: async (ms) => {
+            await new Promise((resolve) => setImmediate(resolve));
+            now += ms;
+          },
         },
-        now: time.now,
-        sleep: time.sleep,
-      },
-    );
-    await time.advance(0);
-    const settled = await outcome;
-    expect(asked.sort()).toEqual(['fourth', 'second', 'third']);
-    expect(settled).toMatchObject({
-      winner: { person: 'third' },
-      contacted: 3,
-      answered: 3,
-    });
-  });
-
-  it('asks in rank order as each resolve settles: a slow resolve holds its place but never holds back the others', async () => {
-    const time = virtualTime();
-    const asked: string[] = [];
-    let resolveFirst: (ask: RelevanceAsk | null) => void = () => undefined;
-    const scores = answers({ second: 70, third: 80, fourth: 99 }, asked);
-    const outcome = runRelevanceCompetition(
-      ['first', 'second', 'third', 'fourth'].map((person, rank) => ({
-        person,
-        sum: 2 - rank * 0.25,
-      })),
-      {
-        reach: (person) =>
-          person === 'first'
-            ? new Promise<RelevanceAsk | null>((resolve) => {
-                resolveFirst = resolve;
-              })
-            : scores(person),
-        now: time.now,
-        sleep: time.sleep,
-        windowMs: 15_000,
-      },
-    );
-    await time.advance(0);
-    expect(asked.sort()).toEqual(['second', 'third']);
-    resolveFirst(null);
-    await time.advance(0);
-    expect(asked.sort()).toEqual(['fourth', 'second', 'third']);
-    expect(await outcome).toMatchObject({
-      winner: { person: 'fourth' },
-      contacted: 3,
-      answered: 3,
-    });
-  });
-
-  it('a resolve that outlasts the window cancels nothing the others answered', async () => {
-    const time = virtualTime();
-    const outcome = runRelevanceCompetition(
-      [
-        { person: 'stuck', sum: 3 },
-        { person: 'quick', sum: 1 },
-      ],
-      {
-        reach: (person) =>
-          person === 'stuck'
-            ? new Promise<RelevanceAsk | null>(() => undefined)
-            : Promise.resolve(async () => 75),
-        now: time.now,
-        sleep: time.sleep,
-        windowMs: 15_000,
-      },
-    );
-    await time.advance(0);
-    await time.advance(15_000);
-    expect(await outcome).toMatchObject({
-      winner: { person: 'quick' },
-      contacted: 1,
-      answered: 1,
-    });
-  });
-
-  it('settles as soon as the asked computers answer: a resolve below the first three holds nothing', async () => {
-    const time = virtualTime();
-    const outcome = runRelevanceCompetition(
-      ['a', 'b', 'c', 'stuck'].map((person, rank) => ({
-        person,
-        sum: 2 - rank * 0.25,
-      })),
-      {
-        reach: (person) =>
-          person === 'stuck'
-            ? new Promise<RelevanceAsk | null>(() => undefined)
-            : Promise.resolve(async () => 70),
-        now: time.now,
-        sleep: time.sleep,
-        windowMs: 15_000,
-      },
-    );
-    await time.advance(0);
-    expect(await outcome).toMatchObject({
-      winner: { person: 'a' },
-      contacted: 3,
-      answered: 3,
-      latencyMs: 0,
-    });
-  });
-
-  it('breaks a tie in scores by the higher match sum, then by the first answer', () => {
-    expect(
-      pickRelevanceWinner([
-        { rank: 0, sum: 1, score: 80, arrival: 0 },
-        { rank: 1, sum: 1.6, score: 80, arrival: 1 },
-      ]),
-    ).toMatchObject({ rank: 1 });
-    expect(
-      pickRelevanceWinner([
-        { rank: 0, sum: 1, score: 80, arrival: 1 },
-        { rank: 1, sum: 1, score: 80, arrival: 0 },
-      ]),
-    ).toMatchObject({ rank: 1 });
-  });
-
-  it('gives the reply to nobody when no score reaches 60, or nobody can score', async () => {
-    const time = virtualTime();
-    const below = runRelevanceCompetition(
-      [
-        { person: 'a', sum: 1 },
-        { person: 'b', sum: 1 },
-      ],
-      {
-        reach: answers({ a: 59, b: null }, []),
-        now: time.now,
-        sleep: time.sleep,
-      },
-    );
-    await time.advance(0);
-    expect(await below).toMatchObject({
-      winner: null,
-      contacted: 2,
-      answered: 1,
-    });
-  });
-
-  it('ignores an answer after the window, and a computer that refuses the call', async () => {
-    const time = virtualTime();
-    let late: (score: number) => void = () => undefined;
-    const outcome = runRelevanceCompetition(
-      [
-        { person: 'slow', sum: 2 },
-        { person: 'refuses', sum: 1.5 },
-        { person: 'quick', sum: 1 },
-      ],
-      {
-        reach: async (person) => {
-          if (person === 'slow')
-            return () =>
-              new Promise<number>((resolve) => {
-                late = resolve;
-              });
-          if (person === 'refuses')
-            return () => Promise.reject(new Error('channel unavailable'));
-          return async () => 65;
-        },
-        now: time.now,
-        sleep: time.sleep,
-        windowMs: 15_000,
-      },
-    );
-    await time.advance(0);
-    await time.advance(15_000);
-    late(100);
-    expect(await outcome).toMatchObject({
-      winner: { person: 'quick' },
-      contacted: 3,
-      answered: 1,
-      latencyMs: 15_000,
-    });
-  });
+      );
+      expect(outcome).toMatchObject({ contacted, latencyMs: waited });
+      expect(outcome.winner?.person ?? null).toBe(winner);
+    },
+  );
 });

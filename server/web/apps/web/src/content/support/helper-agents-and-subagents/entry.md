@@ -42,7 +42,7 @@ Codex starts subagents only when you allow it. Open **Settings**, select **Provi
 
 Orchestrator chats on Codex can use subagents by default, even while the switch shows off. Turning the switch on and then off turns them off for Orchestrator too.
 
-The app doesn't read Codex agent role files, such as the ones in a `.codex/agents` folder. Codex loads them itself, under its own rules for user and project settings, so whether a role in your project applies is up to Codex. Roles matter only in chats where Codex subagents are on and helper agents are off.
+The app doesn't read Codex agent role files, such as the ones in a `.codex/agents` folder. Codex loads them itself, under its own rules for user and project settings, so whether a role in your project applies is up to Codex. Codex uses a project's own roles only when you trust that project in Codex. Roles matter only in chats where Codex subagents are on and helper agents are off.
 
 ## Helper agents
 

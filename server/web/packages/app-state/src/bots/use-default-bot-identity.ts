@@ -9,6 +9,7 @@ import type {
 } from '@canopy/app-core';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import {
+  BOT_DESCRIPTION_MAX_LENGTH,
   BOT_NAME_MAX_LENGTH,
   type BotRecord,
 } from '@canopy/protocol/canopy-core/core';
@@ -21,6 +22,7 @@ import {
 import {
   botPinsAfter,
   editBotPins,
+  singleLineDescription,
   type BotPinEdit,
 } from './bot-settings-form';
 
@@ -32,6 +34,8 @@ export interface DefaultBotIdentityControls {
   readonly name: string;
   readonly nameError: DefaultBotNameError;
   readonly canResetName: boolean;
+  readonly description: string;
+  readonly descriptionTooLong: boolean;
   readonly pins: readonly string[];
   readonly dirty: boolean;
   readonly saving: boolean;
@@ -39,11 +43,13 @@ export interface DefaultBotIdentityControls {
   readonly setGlyph: (glyph: BotGlyph) => void;
   readonly setName: (name: string) => void;
   readonly resetName: () => void;
+  readonly setDescription: (description: string) => void;
   readonly setPins: (
     picked: readonly string[],
     offered: readonly string[],
   ) => void;
   readonly save: () => Promise<boolean>;
+  readonly discardChanges: () => void;
 }
 
 const DEFAULT_GLYPH: BotGlyph = { kind: 'default' };
@@ -95,6 +101,7 @@ export function useDefaultBotIdentity(
     editBot !== undefined;
   const [picked, setPicked] = useState<BotGlyph | null>(null);
   const [typed, setTyped] = useState<string | null>(null);
+  const [described, setDescribed] = useState<string | null>(null);
   const [pinEdit, setPinEdit] = useState<BotPinEdit>(NO_PIN_EDIT);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
@@ -117,10 +124,16 @@ export function useDefaultBotIdentity(
     picked !== null &&
     JSON.stringify(picked) !== JSON.stringify(bot.glyph);
   const nameDirty = editable && typed !== null && nextName !== savedName;
+  const savedDescription = bot?.description ?? '';
+  const nextDescription =
+    described === null ? savedDescription : singleLineDescription(described);
+  const descriptionDirty = editable && nextDescription !== savedDescription;
+  const descriptionTooLong =
+    descriptionDirty && nextDescription.length > BOT_DESCRIPTION_MAX_LENGTH;
   const savedPins = bot?.pins.map((pin) => pin.projectId) ?? [];
   const pins = bot === null ? savedPins : botPinsAfter(bot, pinEdit);
   const pinsDirty = editable && !sameIds(pins, savedPins);
-  const dirty = glyphDirty || nameDirty || pinsDirty;
+  const dirty = glyphDirty || nameDirty || descriptionDirty || pinsDirty;
   const nameError: DefaultBotNameError = !nameDirty
     ? null
     : nextName.length > BOT_NAME_MAX_LENGTH
@@ -133,13 +146,22 @@ export function useDefaultBotIdentity(
   const save = useCallback(async (): Promise<boolean> => {
     if (busy.current) return false;
     if (!dirty || bot === null) return true;
-    if (!editable || editBot === undefined || nameError !== null) return false;
+    if (
+      !editable ||
+      editBot === undefined ||
+      nameError !== null ||
+      descriptionTooLong
+    )
+      return false;
     const request = {
       botId: bot.botId,
       expectedRevision: bot.revision,
       idempotencyKey: newKey(),
       ...(glyphDirty && picked !== null ? { glyph: picked } : {}),
       ...(nameDirty ? { name: nextName } : {}),
+      ...(descriptionDirty
+        ? { description: nextDescription === '' ? null : nextDescription }
+        : {}),
       ...(pinsDirty ? { pins: [...pins] } : {}),
     };
     busy.current = true;
@@ -159,10 +181,13 @@ export function useDefaultBotIdentity(
     setSaved(result.bot);
     setPicked(null);
     setTyped(null);
+    setDescribed(null);
     setPinEdit(NO_PIN_EDIT);
     return true;
   }, [
     bot,
+    descriptionDirty,
+    descriptionTooLong,
     dirty,
     editBot,
     editable,
@@ -170,6 +195,7 @@ export function useDefaultBotIdentity(
     nameDirty,
     nameError,
     newKey,
+    nextDescription,
     nextName,
     picked,
     pins,
@@ -183,6 +209,8 @@ export function useDefaultBotIdentity(
     name: typed ?? savedName,
     nameError,
     canResetName: savedName !== ORCHESTRATOR_LABEL,
+    description: described ?? savedDescription,
+    descriptionTooLong,
     pins,
     dirty,
     saving,
@@ -202,11 +230,24 @@ export function useDefaultBotIdentity(
       setTyped(ORCHESTRATOR_LABEL);
       setFailure(null);
     },
+    setDescription: (description): void => {
+      if (!editing()) return;
+      setDescribed(description);
+      setFailure(null);
+    },
     setPins: (picked, offered): void => {
       if (!editing() || bot === null) return;
       setPinEdit((current) => editBotPins(bot, current, picked, offered));
       setFailure(null);
     },
     save,
+    discardChanges: (): void => {
+      if (busy.current) return;
+      setPicked(null);
+      setTyped(null);
+      setDescribed(null);
+      setPinEdit(NO_PIN_EDIT);
+      setFailure(null);
+    },
   };
 }

@@ -70,7 +70,7 @@ export function LiveShareMessage({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const time = formatClockTimestamp(createdAt, now);
-  const fullTime = completionStampTooltip(createdAt, undefined, now);
+  const fullTime = completionStampTooltip(createdAt, now);
   const firstLine = (
     <div
       className={continued ? 'sr-only' : 'flex min-w-0 items-baseline gap-2'}

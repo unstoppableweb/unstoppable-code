@@ -14,7 +14,7 @@ import {
 import { CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS } from './local-repositories';
 import { IssueTrackerConnectionSchema } from '../integration/issue-tracker-provider-id';
 import { InvocableInventorySelectionsSchema } from '../catalog/invocable-inventory';
-import { CloudProjectBindingSchema } from '../../../memory-sync/projects';
+import { CloudProjectBindingSchema } from '../../../project-identity';
 import { MODEL_LIBRARY_ACCESS_VALUES } from '../../../models/model-library-access';
 import {
   CanopyErrorPayloadSchema,

@@ -719,7 +719,11 @@ const pipelineControl = z.strictObject({
   holdPaused: z.literal(true).optional(),
 });
 
-const pipelineRetryControl = pipelineControl.extend({
+const pipelineMatrixRetryControl = pipelineControl.extend({
+  keepsStarter: z.literal(true).optional(),
+});
+
+const pipelineRetryControl = pipelineMatrixRetryControl.extend({
   remoteCommand: z.literal(true).optional(),
 });
 
@@ -743,6 +747,11 @@ export const CANOPY_PIPELINE_CONTROL_MEMBER_OPERATIONS = Object.freeze({
   repoPath: ['worker.pipeline.execution.resume'],
   inputs: ['worker.pipeline.execution.resume'],
   inputAnswers: ['worker.pipeline.execution.resume'],
+  keepsStarter: [
+    'worker.pipeline.execution.resume',
+    'worker.pipeline.execution.retry',
+    'worker.pipeline.matrixJob.retry',
+  ],
 } as const satisfies Partial<
   Record<
     keyof WorkerPipelineControlExecution,
@@ -760,10 +769,26 @@ export const WORKER_PIPELINE_CONTROL_LAUNCH_REVISIONS = {
   number
 >;
 
-export const WORKER_PIPELINE_CONTROL_SCHEMA_REVISIONS = {
+export const WORKER_PIPELINE_CONTROL_CLAIM_REVISIONS = {
   'worker.pipeline.execution.resume': 4,
   'worker.pipeline.execution.retry': 4,
   'worker.pipeline.matrixJob.retry': 3,
+  'worker.pipeline.matrixVariant.cancel': 3,
+} as const satisfies Record<
+  (typeof CANOPY_PIPELINE_CONTROL_OPERATIONS)[number],
+  number
+>;
+
+export const WORKER_PIPELINE_CONTROL_STARTER_REVISIONS = {
+  'worker.pipeline.execution.resume': 5,
+  'worker.pipeline.execution.retry': 5,
+  'worker.pipeline.matrixJob.retry': 4,
+} as const satisfies Partial<
+  Record<(typeof CANOPY_PIPELINE_CONTROL_OPERATIONS)[number], number>
+>;
+
+export const WORKER_PIPELINE_CONTROL_SCHEMA_REVISIONS = {
+  ...WORKER_PIPELINE_CONTROL_STARTER_REVISIONS,
   'worker.pipeline.matrixVariant.cancel': 3,
 } as const satisfies Record<
   (typeof CANOPY_PIPELINE_CONTROL_OPERATIONS)[number],
@@ -777,6 +802,33 @@ const standardHostExecution = z.strictObject({
   pipelineHostStep: WorkerPipelineHostStepValuesSchema.optional(),
   pipelineControl: pipelineControl.optional(),
 });
+
+export const WORKER_SCRIPT_OUTPUT_SECRET_LIMITS = Object.freeze({
+  entries: 4_096,
+  bytes: 1024 * 1024,
+});
+
+export const WorkerScriptOutputSecretsSchema = z.discriminatedUnion('state', [
+  z.strictObject({
+    state: z.literal('known'),
+    values: z
+      .array(z.strictObject({ name: z.string().min(1), value: z.string() }))
+      .max(WORKER_SCRIPT_OUTPUT_SECRET_LIMITS.entries)
+      .refine(
+        (values) =>
+          values.reduce(
+            (total, { name, value }) =>
+              total + utf8ByteLength(name) + utf8ByteLength(value),
+            0,
+          ) <= WORKER_SCRIPT_OUTPUT_SECRET_LIMITS.bytes,
+        'The secrets to hide exceed their limit.',
+      ),
+  }),
+  z.strictObject({ state: z.literal('unreadable') }),
+]);
+export type WorkerScriptOutputSecrets = z.output<
+  typeof WorkerScriptOutputSecretsSchema
+>;
 
 const gitInput = z
   .string()
@@ -810,6 +862,9 @@ const gitCreationExecution = standardHostExecution.extend({
 const gitCleanupExecution = standardHostExecution.extend({
   gitCleanup: gitCleanup.optional(),
 });
+const scriptExecution = standardHostExecution.extend({
+  scriptSecrets: WorkerScriptOutputSecretsSchema.optional(),
+});
 const pipelineOwnerExecution = standardHostExecution.extend({
   pipelineOwnerValues: WorkerPipelineOwnerValuesSchema.optional(),
 });
@@ -825,6 +880,9 @@ const pipelineHostExecution = standardHostExecution
       withinLimits(childEnvironment, CANOPY_HOST_EXECUTION_LIMITS),
     'The child environment exceeds its limits.',
   );
+const pipelineMatrixRetryExecution = pipelineHostExecution.safeExtend({
+  pipelineControl: pipelineMatrixRetryControl.optional(),
+});
 const pipelineRetryExecution = pipelineHostExecution.safeExtend({
   pipelineControl: pipelineRetryControl.optional(),
 });
@@ -837,14 +895,17 @@ export const CanopyHostExecutionSchema = pipelineHostExecution.safeExtend({
   gitCleanup: gitCleanup.optional(),
   pipelineControl: pipelineResumeControl.optional(),
   pipelineOwnerValues: WorkerPipelineOwnerValuesSchema.optional(),
+  scriptSecrets: WorkerScriptOutputSecretsSchema.optional(),
 });
 
 export type CanopyHostExecutionOperationSchema =
   | typeof standardHostExecution
+  | typeof scriptExecution
   | typeof pipelineHostExecution
   | typeof gitCreationExecution
   | typeof gitCleanupExecution
   | typeof pipelineOwnerExecution
+  | typeof pipelineMatrixRetryExecution
   | typeof pipelineRetryExecution
   | typeof pipelineResumeExecution;
 
@@ -861,11 +922,14 @@ export function canopyHostExecutionSchemaForOperation(
     name === 'worker.git.worktree.prune'
   )
     return gitCleanupExecution;
+  if (name === 'worker.script.execute') return scriptExecution;
   if (name === CANOPY_PIPELINE_OWNER_VALUES_OPERATION)
     return pipelineOwnerExecution;
   if (name === 'worker.pipeline.execution.resume')
     return pipelineResumeExecution;
   if (name === 'worker.pipeline.execution.retry') return pipelineRetryExecution;
+  if (name === 'worker.pipeline.matrixJob.retry')
+    return pipelineMatrixRetryExecution;
   return name === CANOPY_PIPELINE_LAUNCH_OPERATION ||
     CANOPY_PIPELINE_CONTROL_OPERATIONS.some((control) => control === name)
     ? pipelineHostExecution
@@ -906,6 +970,10 @@ export const CANOPY_HOST_EXECUTION_MEMBER_OPERATIONS = Object.freeze({
   pipelineControl: Object.freeze({
     operations: CANOPY_PIPELINE_CONTROL_OPERATIONS,
     refusal: 'This operation does not accept workflow control secrets.',
+  }),
+  scriptSecrets: Object.freeze({
+    operations: ['worker.script.execute'],
+    refusal: 'This operation does not accept secrets to hide.',
   }),
 } as const);
 

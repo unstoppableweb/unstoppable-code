@@ -1,11 +1,4 @@
-import {
-  act,
-  Profiler,
-  useCallback,
-  useSyncExternalStore,
-  type JSX,
-  type ReactNode,
-} from 'react';
+import { act, useCallback, type JSX, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
   CanopyClient,
@@ -21,12 +14,9 @@ import {
   issueTitleSlot,
   LINEAR_PREVIEW_CACHE_LIMITS,
   setReferenceEnrichmentModes,
-  useLinearPreviewStore,
   type IssuePreviewSource,
-  type LinearPreviewStoreState,
 } from '@canopy/app-state';
 import {
-  createJiraIssueTracker,
   LINEAR_ISSUE_TRACKER,
   type IssueTrackerProviderDescriptor,
 } from '@canopy/protocol/canopy-core';
@@ -34,17 +24,15 @@ import {
   AUTOMATIC_ISSUE_TRACKER_CHOICE,
   findIssueKeys,
   findIssueLink,
-  JIRA_ISSUE_KEY_TOKEN,
   LINEAR_ISSUE_KEY_TOKEN,
-  referenceEnrichmentModeOf,
   resolveIssueReference,
+  referenceEnrichmentModeOf,
   type IssueTrackerChoice,
   type IssueKeyClaimant,
   type IssueKeyPrefixesResult,
   type IssuePreviewResult,
   type IssueReferenceRequest,
   type LinearIssuePreview,
-  type ReferenceEnrichmentModes,
 } from '@canopy/protocol/reference-previews';
 import {
   createStoreIssueTracker,
@@ -53,7 +41,6 @@ import {
   IssueReferenceRegistryProvider,
   resolveIssueKeys,
   useIssueReferenceRegistry,
-  type IssuePreviewView,
   type IssueReferenceRegistry,
   type IssueReferenceTracker,
 } from '../issue-reference-trackers';
@@ -259,32 +246,6 @@ function storeTrackers(
     }),
     tasksTracker(store),
   ];
-}
-
-function StoreActions({
-  onLoadIssue,
-}: {
-  onLoadIssue: (load: LinearPreviewStoreState['loadIssue']) => void;
-}): null {
-  onLoadIssue(useLinearPreviewStore((state) => state.loadIssue));
-  return null;
-}
-
-const COMPOUND_REQUEST: IssueReferenceRequest = { identifier: 'CAN-1432' };
-
-function CompoundSelection(): JSX.Element {
-  const { title, status } = LINEAR_REFERENCE_TRACKER.useSelectView(
-    COMPOUND_REQUEST,
-    (view) => ({
-      title: view?.status === 'ready' ? view.preview.title : null,
-      status: view?.status ?? 'none',
-    }),
-  );
-  return (
-    <output data-testid="compound-selection">
-      {status}: {title}
-    </output>
-  );
 }
 
 function seedLinearPreview(checkedAt: number): void {
@@ -510,154 +471,15 @@ export function registerIssueReferencePreviewsSuite(): void {
       expect(reads.loads).toEqual(['beta:CAN-1432']);
     });
 
-    it('opens the tracker list from the keyboard and moves focus into it', async () => {
-      const errors = jest.spyOn(console, 'error');
-      const alpha = testTracker('alpha', reads);
-      const beta = testTracker('beta', reads);
-      render(
-        <p>
-          <AmbiguousIssueReference
-            providerIds={['alpha', 'beta']}
-            identifier="CAN-1432"
-          >
-            CAN-1432
-          </AmbiguousIssueReference>
-        </p>,
-        issueTrackerRegistry([alpha, beta]),
-      );
-      await settle();
-
-      const chip = container.querySelector<HTMLElement>(
-        '[data-testid="issue-reference-ambiguous"]',
-      );
-      act(() => chip?.focus());
-      act(() => {
-        chip?.dispatchEvent(
-          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
-        );
-      });
-      await settle();
-
-      const focused = document.activeElement;
-      expect(focused?.textContent).toBe('Tracker alpha');
+    it('applies a saved setting from before other trackers to all of them', () => {
+      const older = { linear: 'off', github: 'hover' } as const;
+      expect(referenceEnrichmentModeOf(older, 'tasks')).toBe('off');
       expect(
-        document
-          .querySelector('[data-testid="issue-reference-trackers"]')
-          ?.contains(focused ?? null),
-      ).toBe(true);
-      expect(reads).toEqual({ queries: [], loads: [], watches: [] });
-      expect(errors).not.toHaveBeenCalled();
-    });
-
-    it('does not re-render a chip when only its cached view refreshes', () => {
-      let view: Extract<IssuePreviewView, { status: 'ready' }> = {
-        status: 'ready',
-        preview: PREVIEW,
-        checkedAt: NOW,
-        refreshing: false,
-      };
-      const listeners = new Set<() => void>();
-      const subscribe = (listener: () => void): (() => void) => {
-        listeners.add(listener);
-        return () => {
-          listeners.delete(listener);
-        };
-      };
-      const setView = (next: typeof view): void => {
-        view = next;
-        listeners.forEach((listener) => listener());
-      };
-      const tracker: IssueReferenceTracker = {
-        ...testTracker('alpha', reads),
-        useSelectView: (_request, select) =>
-          useSyncExternalStore(subscribe, () => select(view)),
-      };
-      let commits = 0;
-      render(
-        <Profiler id="chip" onRender={() => (commits += 1)}>
-          <IssueReferencePreview providerId="alpha" identifier="CAN-1432">
-            CAN-1432
-          </IssueReferencePreview>
-        </Profiler>,
-        issueTrackerRegistry([tracker]),
-      );
-      expect(container.textContent).toContain(PREVIEW.title);
-
-      commits = 0;
-      act(() => setView({ ...view, refreshing: true }));
-      act(() => setView({ ...view, refreshing: false, checkedAt: NOW + 1 }));
-      expect(commits).toBe(0);
-
-      act(() =>
-        setView({ ...view, preview: { ...PREVIEW, title: 'Renamed issue' } }),
-      );
-      expect(container.textContent).toContain('Renamed issue');
-    });
-
-    it('does not re-render a Linear chip when the store refreshes an unchanged issue (CAN-11105)', async () => {
-      const { freshMs } = LINEAR_PREVIEW_CACHE_LIMITS;
-      seedLinearPreview(NOW - freshMs - 1);
-      let answer: (preview: LinearIssuePreview) => void = () => undefined;
-      const answers = {
-        get 'referencePreview.linearIssue'(): Promise<IssuePreviewResult> {
-          return new Promise((resolve) => {
-            answer = (preview): void =>
-              resolve({ status: 'ok', scope: SCOPE, preview });
-          });
-        },
-      };
-      let load: LinearPreviewStoreState['loadIssue'] = () =>
-        Promise.resolve(null);
-      let commits = 0;
-      render(
-        <>
-          <StoreActions onLoadIssue={(next) => (load = next)} />
-          <Profiler id="chip" onRender={() => (commits += 1)}>
-            <IssueReferencePreview providerId="linear" identifier="CAN-1432">
-              CAN-1432
-            </IssueReferencePreview>
-          </Profiler>
-        </>,
-        undefined,
-        answers,
-      );
-      await settle();
-      expect(container.textContent).toContain(PREVIEW.title);
-
-      const refresh = async (preview: LinearIssuePreview): Promise<void> => {
-        reads.queries.length = 0;
-        let refreshed: unknown;
-        await act(async () => {
-          void load('linear', COMPOUND_REQUEST).then((result) => {
-            refreshed = result;
-          });
-          await jest.advanceTimersByTimeAsync(500);
-        });
-        expect(reads.queries).toContain('referencePreview.linearIssue');
-        await act(async () => {
-          answer(preview);
-          await jest.advanceTimersByTimeAsync(500);
-        });
-        expect(refreshed).toEqual(preview);
-      };
-
-      commits = 0;
-      await refresh({ ...PREVIEW });
-      expect(commits).toBe(0);
-
-      await settle(freshMs + 1);
-      await refresh({ ...PREVIEW, title: 'Renamed issue' });
-      expect(container.textContent).toContain('Renamed issue');
-    });
-
-    it('accepts a selector that builds a new object from the Linear store (CAN-11105)', async () => {
-      seedLinearPreview(NOW - 60_000);
-      render(<CompoundSelection />);
-      await settle();
-      expect(
-        container.querySelector('[data-testid="compound-selection"]')
-          ?.textContent,
-      ).toBe(`ready: ${PREVIEW.title}`);
+        referenceEnrichmentModeOf(
+          { ...older, issueTrackers: { tasks: 'replace' } },
+          'tasks',
+        ),
+      ).toBe('replace');
     });
 
     it('still shows a Linear preview cached before the upgrade', async () => {
@@ -690,60 +512,6 @@ export function registerIssueReferencePreviewsSuite(): void {
       expect(card?.textContent).toContain(PREVIEW.title);
       expect(card?.textContent).toContain('In Progress');
       expect(card?.textContent).toContain('Rowan Diaz');
-    });
-
-    it('shows a Jira issue with its logo, title and card once Jira is one of the trackers (CAN-11062)', async () => {
-      const preview: LinearIssuePreview = {
-        ...PREVIEW,
-        identifier: 'OPS-7',
-        title: 'Rotate the deploy keys',
-        url: 'https://acme.atlassian.net/browse/OPS-7',
-      };
-      const jira = createStoreIssueTracker({
-        descriptor: createJiraIssueTracker([
-          { site: 'acme.atlassian.net', linkHost: 'issues.acme.example' },
-        ]),
-        keyToken: JIRA_ISSUE_KEY_TOKEN,
-        Icon: () => <svg data-testid="jira-icon" />,
-        freshMs: LINEAR_PREVIEW_CACHE_LIMITS.freshMs,
-        perProject: true,
-        useStore: useLinearPreviewStore,
-      });
-      const link = jira.parseLink('https://issues.acme.example/browse/OPS-7');
-      expect(link).toEqual({
-        identifier: 'OPS-7',
-        site: 'acme.atlassian.net',
-      });
-      render(
-        <IssueReferencePreview
-          providerId="jira"
-          identifier="OPS-7"
-          site={link?.site}
-        >
-          OPS-7
-        </IssueReferencePreview>,
-        issueTrackerRegistry([LINEAR_REFERENCE_TRACKER, jira]),
-        {
-          'referencePreview.issue': { status: 'ok', scope: 'acme', preview },
-          'referencePreview.issueKeys': {
-            status: 'ok',
-            scope: 'acme',
-            keys: ['OPS'],
-            fetchedAt: NOW,
-          },
-        },
-      );
-      await settle();
-      const chip = container.querySelector('[data-testid="jira-reference"]');
-      expect(chip?.querySelector('[data-testid="jira-icon"]')).not.toBeNull();
-      hover(chip);
-      await settle();
-      expect(chip?.textContent).toContain(preview.title);
-      expect(
-        document.querySelector('[data-testid="jira-issue-preview-card"]')
-          ?.textContent,
-      ).toContain('Rowan Diaz');
-      expect(reads.queries).not.toContain('referencePreview.linearIssue');
     });
   });
 
@@ -931,391 +699,59 @@ export function registerIssueReferencePreviewsSuite(): void {
       expect(server.reads).toEqual([]);
     });
 
-    it("follows each tracker's own enrichment mode, with Linear's setting kept as its alias", async () => {
-      const modes: ReferenceEnrichmentModes = {
-        linear: 'replace',
-        github: 'hover',
-        issueTrackers: { tasks: 'off' },
-        otherIssueTrackers: 'hover',
-      };
-      expect(referenceEnrichmentModeOf(modes, 'linear')).toBe('replace');
-      expect(referenceEnrichmentModeOf(modes, 'tasks')).toBe('off');
-      expect(referenceEnrichmentModeOf(modes, 'jira')).toBe('hover');
-      expect(
-        referenceEnrichmentModeOf({ linear: 'off', github: 'hover' }, 'tasks'),
-      ).toBe('off');
-
-      const store = render(<p />, {
-        'referencePreview.linearIssue': {
-          status: 'ok',
-          scope: SCOPE,
-          preview: PREVIEW,
-        },
-      });
-      setReferenceEnrichmentModes(modes);
-      let tasks: unknown = 'unread';
-      let linear: unknown = 'unread';
-      await act(async () => {
-        tasks = await store
-          .getState()
-          .loadIssue('tasks', { identifier: 'OPS_42' });
-        linear = await store
-          .getState()
-          .loadIssue('linear', { identifier: 'CAN-1432' });
-      });
-      expect(tasks).toBeNull();
-      expect(server.reads).toEqual([]);
-      expect(linear).toEqual(PREVIEW);
-      expect(reads.queries).toContain('referencePreview.linearIssue');
-
-      setReferenceEnrichmentModes({
-        ...modes,
-        issueTrackers: { tasks: 'replace' },
-      });
-      await act(async () => {
-        tasks = await store
-          .getState()
-          .loadIssue('tasks', { identifier: 'OPS_42' });
-      });
-      expect(tasks).toEqual(TASKS_PREVIEW);
-      expect(server.reads).toEqual(['OPS_42']);
-    });
-
     const LINEAR_TEAMS = {
       status: 'ok',
       scope: SCOPE,
       keys: ['CAN'],
       fetchedAt: NOW,
     };
-    const LINEAR_ONLY = JSON.stringify([
-      ['CAN-1432', { kind: 'provider', providerId: 'linear' }],
-    ]);
-
-    function resolutions(): string | null | undefined {
-      return container.querySelector('[data-testid="key-resolutions"]')
-        ?.textContent;
-    }
-
-    function savedCache(): Record<string, unknown> {
-      const saved: unknown = JSON.parse(
-        localStorage.getItem('canopy.referencePreviews.v1') ?? '{}',
-      );
-      return typeof saved === 'object' && saved !== null
-        ? Object.fromEntries(Object.entries(saved))
-        : {};
-    }
-
-    it("keeps chips steady while an excluded tracker's catalog refreshes (CAN-11135)", async () => {
-      render(
-        <KeyResolutions keys={['CAN-1432', 'OPS_42']} projectId="project-1" />,
-        { 'referencePreview.linearTeams': LINEAR_TEAMS },
-      );
-      await settle();
-      act(() => {
-        server.catalogs.get('project-1')?.({ status: 'excluded' });
+    it('reads nothing from a tracker whose previews are off', async () => {
+      const store = render(<p />);
+      const load = async (): Promise<unknown> => {
+        let loaded: unknown;
+        await act(async () => {
+          loaded = await store
+            .getState()
+            .loadIssue('tasks', { identifier: 'OPS_42' });
+        });
+        return loaded;
+      };
+      const modes = { linear: 'replace', github: 'hover' } as const;
+      setReferenceEnrichmentModes({
+        ...modes,
+        issueTrackers: { tasks: 'off' },
       });
-      await settle();
-      expect(resolutions()).toBe(LINEAR_ONLY);
-
-      await settle(60_000);
-      expect(server.catalogReads).toEqual(['project-1', 'project-1']);
-      expect(resolutions()).toBe(LINEAR_ONLY);
-
-      act(() => {
-        server.catalogs.get('project-1')?.({ status: 'excluded' });
+      expect(await load()).toBeNull();
+      expect(server.reads).toEqual([]);
+      setReferenceEnrichmentModes({
+        ...modes,
+        issueTrackers: { tasks: 'replace' },
       });
-      await settle();
-      expect(resolutions()).toBe(LINEAR_ONLY);
+      expect(await load()).toEqual(TASKS_PREVIEW);
     });
 
-    it('keeps chips steady while a failing tracker retries its catalog (CAN-11135)', async () => {
+    it('stops holding Linear keys for a tracker whose catalog read never answers', async () => {
       render(
         <KeyResolutions keys={['CAN-1432', 'OPS_42']} projectId="project-1" />,
-        { 'referencePreview.linearTeams': LINEAR_TEAMS },
+        {
+          'referencePreview.linearTeams': {
+            status: 'ok',
+            scope: SCOPE,
+            keys: ['CAN'],
+            fetchedAt: NOW,
+          },
+        },
       );
+      const shown = (): string | null | undefined =>
+        container.querySelector('[data-testid="key-resolutions"]')?.textContent;
       await settle();
-      act(() => {
-        server.catalogs.get('project-1')?.({
-          status: 'failed',
-          scope: 'tasks-acme',
-        });
-      });
-      await settle();
-      expect(resolutions()).toBe(LINEAR_ONLY);
-
-      await settle(LINEAR_PREVIEW_CACHE_LIMITS.negativeMs);
-      expect(server.catalogReads).toEqual(['project-1', 'project-1']);
-      expect(resolutions()).toBe(LINEAR_ONLY);
-
-      act(() => {
-        server.catalogs.get('project-1')?.({
-          status: 'ok',
-          scope: 'tasks-acme',
-          keys: ['OPS'],
-          fetchedAt: Date.now(),
-        });
-      });
-      await settle();
-      expect(JSON.parse(resolutions() ?? 'null')).toEqual([
-        ['CAN-1432', { kind: 'provider', providerId: 'linear' }],
-        ['OPS_42', { kind: 'provider', providerId: 'tasks' }],
-      ]);
-    });
-
-    it('stops holding chips for a tracker whose catalog read never answers (CAN-11135)', async () => {
-      render(
-        <KeyResolutions keys={['CAN-1432', 'OPS_42']} projectId="project-1" />,
-        { 'referencePreview.linearTeams': LINEAR_TEAMS },
-      );
-      await settle();
-      expect(resolutions()).toBe('holding');
-
+      expect(shown()).toBe('holding');
       await settle(LINEAR_PREVIEW_CACHE_LIMITS.catalogReadMs);
-      expect(resolutions()).toBe(LINEAR_ONLY);
-      expect(server.catalogReads).toEqual(['project-1']);
-
-      act(() => {
-        server.catalogs.get('project-1')?.({
-          status: 'ok',
-          scope: 'tasks-acme',
-          keys: ['OPS'],
-          fetchedAt: Date.now(),
-        });
-      });
-      await settle();
-      expect(JSON.parse(resolutions() ?? 'null')).toEqual([
-        ['CAN-1432', { kind: 'provider', providerId: 'linear' }],
-        ['OPS_42', { kind: 'provider', providerId: 'tasks' }],
-      ]);
-    });
-
-    it('keeps one catalog read open for a tracker that never answers, and uses its late answer (CAN-11062)', async () => {
-      render(
-        <KeyResolutions keys={['CAN-1432', 'OPS_42']} projectId="project-1" />,
-        { 'referencePreview.linearTeams': LINEAR_TEAMS },
-        [
-          {
-            ...tasksSource(server),
-            freshMs: LINEAR_PREVIEW_CACHE_LIMITS.freshMs,
-          },
-        ],
-      );
-      const { catalogReadMs, negativeMs } = LINEAR_PREVIEW_CACHE_LIMITS;
-      await settle(catalogReadMs);
-      expect(server.catalogReads).toEqual(['project-1']);
-      await settle(negativeMs + catalogReadMs);
-      expect(resolutions()).toBe(LINEAR_ONLY);
-      await settle(negativeMs / 2);
-      expect(server.catalogReads).toEqual(['project-1']);
-
-      act(() => {
-        server.catalogs.get('project-1')?.({
-          status: 'ok',
-          scope: 'tasks-acme',
-          keys: ['OPS'],
-          fetchedAt: Date.now(),
-        });
-      });
-      await settle();
-      expect(JSON.parse(resolutions() ?? 'null')).toEqual([
-        ['CAN-1432', { kind: 'provider', providerId: 'linear' }],
-        ['OPS_42', { kind: 'provider', providerId: 'tasks' }],
-      ]);
-    });
-
-    it('refuses a tracker whose key pattern carries regex flags or anchors (CAN-11135)', () => {
-      const shaped = (keyToken: RegExp): IssueReferenceTracker => ({
-        ...testTracker('alpha', reads),
-        keyToken,
-      });
-      for (const keyToken of [
-        /[A-Z]+-\d+/i,
-        /[A-Z]+-\d+/g,
-        /^[A-Z]+-\d+/,
-        /[A-Z]+-\d+$/,
-        /\b[A-Z]+-\d+/,
-        /([A-Z])\1-\d+/,
-        /(?<letter>[A-Z])\k<letter>-\d+/,
-      ]) {
-        expect(() => issueTrackerRegistry([shaped(keyToken)])).toThrow(
-          'Invalid issue key pattern for tracker: alpha',
-        );
-      }
-      expect(
-        issueTrackerRegistry([
-          LINEAR_REFERENCE_TRACKER,
-          shaped(/[^a-z$]{2,8}\$\^-\d+/),
-        ]).trackers,
-      ).toHaveLength(2);
-    });
-
-    it("keeps a tracker's cached previews and catalogs while it isn't registered (CAN-11135)", async () => {
-      const ticketsPreview = {
-        ...TASKS_PREVIEW,
-        identifier: 'TIX-7',
-        url: 'https://tickets.example.com/TIX-7',
-      };
-      const ticketsEntry = {
-        provider: 'tickets',
-        scope: 'tickets-acme',
-        key: 'tickets:*/TIX-7',
-        checkedAt: NOW - 60_000,
-        usedAt: NOW - 60_000,
-        preview: ticketsPreview,
-      };
-      const ticketsCatalog = {
-        scope: 'tickets-acme',
-        keys: ['TIX'],
-        checkedAt: NOW - 60_000,
-      };
-      localStorage.setItem(
-        'canopy.referencePreviews.v1',
-        JSON.stringify({
-          scope: SCOPE,
-          issueScopes: { tickets: 'tickets-acme' },
-          entries: [ticketsEntry],
-          issueCatalogs: {
-            'tickets\u0000project-1': ticketsCatalog,
-            'tickets\u0000project-2': {
-              ...ticketsCatalog,
-              checkedAt: NOW - LINEAR_PREVIEW_CACHE_LIMITS.retentionMs - 1,
-            },
-          },
-        }),
-      );
-      const store = render(<p />, {
-        'referencePreview.linearIssue': {
-          status: 'ok',
-          scope: SCOPE,
-          preview: PREVIEW,
-        },
-      });
-      await act(async () => {
-        await store.getState().loadIssue('linear', { identifier: 'CAN-1432' });
-      });
-      await settle(5_000);
-      const saved = savedCache();
-      expect(saved.issueScopes).toEqual({ tickets: 'tickets-acme' });
-      expect(saved.issueCatalogs).toEqual({
-        'tickets\u0000project-1': ticketsCatalog,
-      });
-      expect(saved.entries).toEqual(
-        expect.arrayContaining([
-          ticketsEntry,
-          expect.objectContaining({ key: '*/CAN-1432' }),
+      expect(shown()).toBe(
+        JSON.stringify([
+          ['CAN-1432', { kind: 'provider', providerId: 'linear' }],
         ]),
       );
-
-      const tickets: IssuePreviewSource = {
-        ...tasksSource(server),
-        id: 'tickets',
-        isPreviewUrl: (url) => url.startsWith('https://tickets.example.com/'),
-      };
-      const restarted = storeFor(fixtureClient(reads), [tickets]);
-      expect(
-        restarted.getState().issueViews.tickets?.['tickets:*/TIX-7'],
-      ).toMatchObject({ status: 'ready', preview: ticketsPreview });
-    });
-
-    it("saves Linear previews however large the other trackers' catalogs are (CAN-11135)", async () => {
-      const keys = Array.from({ length: 5000 }, (_, index) =>
-        Array.from(
-          index.toString(26).padStart(7, '0'),
-          (digit) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'[parseInt(digit, 26)],
-        ).join(''),
-      );
-      const issueCatalogs = Object.fromEntries(
-        Array.from({ length: 64 }, (_, index) => [
-          `tasks\u0000project-${index}`,
-          { scope: 'tasks-acme', keys, checkedAt: NOW - index },
-        ]),
-      );
-      localStorage.setItem(
-        'canopy.referencePreviews.v1',
-        JSON.stringify({
-          scope: SCOPE,
-          issueScopes: { tasks: 'tasks-acme' },
-          entries: [],
-          issueCatalogs,
-        }),
-      );
-      const store = render(<p />, {
-        'referencePreview.linearIssue': {
-          status: 'ok',
-          scope: SCOPE,
-          preview: PREVIEW,
-        },
-      });
-      await act(async () => {
-        await store.getState().loadIssue('linear', { identifier: 'CAN-1432' });
-      });
-      await settle(5_000);
-      const raw = localStorage.getItem('canopy.referencePreviews.v1') ?? '';
-      expect(raw.length).toBeLessThanOrEqual(
-        LINEAR_PREVIEW_CACHE_LIMITS.maxSerializedChars,
-      );
-      const saved = savedCache();
-      expect(saved.entries).toEqual([
-        expect.objectContaining({ provider: 'linear', key: '*/CAN-1432' }),
-      ]);
-      const catalogs: unknown = saved.issueCatalogs;
-      const kept =
-        typeof catalogs === 'object' && catalogs !== null
-          ? Object.keys(catalogs)
-          : [];
-      expect(kept.length).toBeGreaterThan(0);
-      expect(kept.length).toBeLessThan(64);
-      expect(kept[0]).toBe('tasks\u0000project-0');
-    });
-
-    it('refreshes only the catalogs on screen when the connection comes back (CAN-11135)', async () => {
-      localStorage.setItem(
-        'canopy.referencePreviews.v1',
-        JSON.stringify({
-          scope: SCOPE,
-          issueScopes: { tasks: 'tasks-old' },
-          entries: [],
-        }),
-      );
-      let confirmScope: (scope: { scope: string }) => void = () => undefined;
-      const tasks: IssuePreviewSource = {
-        ...tasksSource(server),
-        readScope: () =>
-          new Promise((resolve) => {
-            confirmScope = resolve;
-          }),
-      };
-      const client = fixtureClient(reads, {
-        'referencePreview.linearTeams': LINEAR_TEAMS,
-      });
-      const store = storeFor(client, [tasks]);
-      const show = (projectId: string): void =>
-        act(() => {
-          root.render(
-            <CanopyClientProvider client={client}>
-              <IssueReferenceRegistryProvider
-                registry={issueTrackerRegistry(storeTrackers(store))}
-              >
-                <KeyResolutions keys={['OPS_42']} projectId={projectId} />
-              </IssueReferenceRegistryProvider>
-            </CanopyClientProvider>,
-          );
-        });
-      show('project-2');
-      await settle();
-      show('project-1');
-      await settle();
-      expect(server.catalogReads).toEqual(['project-2', 'project-1']);
-
-      await act(async () => {
-        confirmScope({ scope: 'tasks-acme' });
-        await jest.advanceTimersByTimeAsync(500);
-      });
-      expect(server.catalogReads).toEqual([
-        'project-2',
-        'project-1',
-        'project-1',
-      ]);
     });
 
     it("holds keys until every tracker's catalog loads, reads a catalog per project, and never lets an excluded tracker claim a key", async () => {

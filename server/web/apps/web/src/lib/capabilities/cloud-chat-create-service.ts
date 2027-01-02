@@ -48,12 +48,7 @@ export type CloudChatCreateInput = Omit<
   | 'pluginSelectionOverrides'
   | 'appliedDefaultsRevision'
   | 'appliedOrganizationDefaultsRevision'
-  | 'resolveAutoModelDefinitionId'
-> & {
-  readonly resolveAutoModelDefinitionId?: (workspace: {
-    readonly ownerOrganization: CloudWorkspaceCapabilityDefaults['ownerOrganization'];
-  }) => Promise<string>;
-};
+>;
 
 export interface CreateChatWithWorkspaceDefaultsOptions {
   readonly requestSelections: RemoteControlChatTabPluginSelections | undefined;
@@ -108,18 +103,9 @@ export async function createChatWithWorkspaceDefaults(
     );
     if ('kind' in plan) return plan;
     let created: CreateChatResult;
-    const { resolveAutoModelDefinitionId, ...chatInput } = options.chat;
     try {
       created = await createChat(userId, workspaceId, {
-        ...chatInput,
-        ...(resolveAutoModelDefinitionId === undefined
-          ? {}
-          : {
-              resolveAutoModelDefinitionId: () =>
-                resolveAutoModelDefinitionId({
-                  ownerOrganization: workspaceDefaults.ownerOrganization,
-                }),
-            }),
+        ...options.chat,
         prepareCapabilityBundle: plan.prepareBundle,
         pluginSelectionOverrides: plan.pluginSelectionOverrides,
         appliedDefaultsRevision: plan.appliedDefaultsRevision,

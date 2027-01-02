@@ -12,12 +12,10 @@ import {
   getChatSummary,
   renameChat,
   setChatModel,
-  setChatModelSelectionMode,
 } from '@/lib/cloud/cloud-service';
 import { getCloudWorktreeSummary } from '@/lib/cloud/cloud-worktrees';
 import { readJsonObjectBody } from '@/lib/cloud/request-body';
 import { ModelPolicyDeniedError } from '@/lib/model-policy/model-policy-service';
-import { isModelRoutingEnabledForBrowserUser } from '@/lib/feature-flags/model-routing';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -70,25 +68,13 @@ export const PATCH = cloudRoute(
       parsed.body,
       'modelDefinitionId',
     );
-    const hasSelectionMode = Object.prototype.hasOwnProperty.call(
-      parsed.body,
-      'modelSelectionMode',
-    );
-    if (Number(hasTitle) + Number(hasModel) + Number(hasSelectionMode) !== 1) {
+    if (hasTitle === hasModel) {
       return jsonError(400, 'invalid chat patch');
     }
 
     try {
       let chat: Awaited<ReturnType<typeof renameChat>>;
-      if (hasSelectionMode) {
-        if (parsed.body.modelSelectionMode !== 'AUTO') {
-          return jsonError(400, 'invalid modelSelectionMode');
-        }
-        if (!(await isModelRoutingEnabledForBrowserUser(auth.user))) {
-          return jsonError(409, 'Model routing is unavailable');
-        }
-        chat = await setChatModelSelectionMode(auth.user.id, chatId, 'auto');
-      } else if (hasModel) {
+      if (hasModel) {
         const rawModel = parsed.body.modelDefinitionId;
         if (
           rawModel !== null &&

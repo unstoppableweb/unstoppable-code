@@ -242,7 +242,6 @@ const acceptedTurnSchema = z
     acceptedStateVersion: decimalString,
     replayed: z.boolean(),
     modelDefinitionId: z.string().nullable().optional(),
-    modelSelectionMode: z.enum(['auto', 'manual']).optional(),
     thinkingEffort: z
       .custom<CoreThinkingLevel>(isCoreThinkingLevel)
       .nullable()
@@ -256,13 +255,6 @@ const acceptedTurnSchema = z
       .custom<CoreThinkingLevel>(isCoreThinkingLevel)
       .optional()
       .catch(undefined),
-    modelRoutingNotice: z.string().optional(),
-    autoRouting: z
-      .object({
-        autoRoutedModel: nonEmptyString,
-        autoRoutedModelLabel: z.string().optional(),
-      })
-      .optional(),
     capabilityBundles: capabilityBundlesSchema.optional(),
     capabilityBundleStateVersion: z.number().finite().optional(),
     capabilitySelections: capabilitySelectionsSchema.optional(),

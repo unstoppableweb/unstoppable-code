@@ -134,6 +134,7 @@
     "./lib/github-workflow-display": "./src/lib/github-workflow-display.ts",
     "./components/bots": "./src/components/bots/index.ts",
     "./components/bots/bot-icons": "./src/components/bots/bot-icons.ts",
+    "./components/bots/bot-portraits": "./src/components/bots/bot-portraits.ts",
     "./components/BotGlyph": "./src/components/bots/BotGlyph.tsx",
     "./lib/bot-colors": "./src/lib/bot-colors.ts",
     "./lib/bot-silent-runs": "./src/lib/bot-silent-runs.ts",

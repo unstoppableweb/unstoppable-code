@@ -184,6 +184,7 @@ export function customizeCopySource(
     case 'local-mcp':
     case 'mcp-server':
       return 'mcp_catalog';
+    case 'claude-code-mcp':
     case 'provider-connector':
       return 'connector';
     case 'public-share':

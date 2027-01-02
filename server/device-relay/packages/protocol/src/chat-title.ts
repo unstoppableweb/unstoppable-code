@@ -45,3 +45,12 @@ export interface ChatTabLabelFields {
 export function chatTabLabel(tab: ChatTabLabelFields): string {
   return normalizeLabel(tab.customTitle) ?? tab.description ?? tab.title;
 }
+
+export function chatTitleWords(raw: string): string {
+  return raw
+    .replace(/[^\p{L}\p{M}\p{N}\s.+#/'’-]/gu, ' ')
+    .replace(/(^|\s)[.+#/'’-]+/gu, '$1')
+    .replace(/[./'’-]+(?=\s|$)/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}

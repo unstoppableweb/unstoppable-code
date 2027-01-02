@@ -251,7 +251,23 @@ function splitProxyCall(
   ];
 }
 
-describe('cloud run billing (CAN-6881)', () => {
+function usd(rows: readonly CloudRunLedgerEntry[]): number {
+  return rows
+    .reduce(
+      (sum, row) => sum.plus(new Prisma.Decimal(row.amountCredits).negated()),
+      new Prisma.Decimal(0),
+    )
+    .mul(String(AI_CREDIT_USD_PER_CREDIT))
+    .toNumber();
+}
+
+function conformsToTheWire(view: unknown): boolean {
+  return CORE_COST_CLOUD_RUN_QUERY_DEFINITIONS[
+    'core.cost.cloudRun.get'
+  ].result.safeParse(view).success;
+}
+
+describe('cloud run billing', () => {
   beforeEach(() => {
     debits.length = 0;
     settlements.clear();
@@ -310,19 +326,8 @@ describe('cloud run billing (CAN-6881)', () => {
       ),
     ];
     const view = cloudRunCostView(execution(), entries);
-    expect(
-      CORE_COST_CLOUD_RUN_QUERY_DEFINITIONS[
-        'core.cost.cloudRun.get'
-      ].result.safeParse(view).success,
-    ).toBe(true);
+    expect(conformsToTheWire(view)).toBe(true);
 
-    const charged = (rows: readonly CloudRunLedgerEntry[]): Prisma.Decimal =>
-      rows.reduce(
-        (sum, row) => sum.plus(new Prisma.Decimal(row.amountCredits).negated()),
-        new Prisma.Decimal(0),
-      );
-    const usd = (rows: readonly CloudRunLedgerEntry[]): number =>
-      charged(rows).mul(String(AI_CREDIT_USD_PER_CREDIT)).toNumber();
     expect(view.run.totals.usd).toBeCloseTo(usd(entries), 12);
     expect(view.run.totals.byBilling.ai_credits).toBe(view.run.totals.usd);
     expect(view.run.totals.bySource.pipeline).toBe(view.run.totals.usd);
@@ -413,20 +418,7 @@ describe('cloud run billing (CAN-6881)', () => {
       { executionId: VARIANT, pipelineName: 'Nightly' },
       { executionId: NESTED, pipelineName: 'Review' },
     ]);
-    expect(
-      CORE_COST_CLOUD_RUN_QUERY_DEFINITIONS[
-        'core.cost.cloudRun.get'
-      ].result.safeParse(view).success,
-    ).toBe(true);
-    const usd = (rows: readonly CloudRunLedgerEntry[]): number =>
-      rows
-        .reduce(
-          (sum, row) =>
-            sum.plus(new Prisma.Decimal(row.amountCredits).negated()),
-          new Prisma.Decimal(0),
-        )
-        .mul(String(AI_CREDIT_USD_PER_CREDIT))
-        .toNumber();
+    expect(conformsToTheWire(view)).toBe(true);
     expect(view.run.totals.usd).toBeCloseTo(usd(entries), 12);
     expect(view.childRuns).toEqual([
       expect.objectContaining({
@@ -503,11 +495,10 @@ describe('core.cost.cloudRun.get (CAN-6881)', () => {
     throw new Error('Not refused.');
   }
 
-  it('serves the cost of a run the caller may read, under the cost read grant', async () => {
+  it("serves a root run's whole tree and a child run's own entries, only under the cost read grant", async () => {
     expect(isWebCoreOperation('core.cost.cloudRun.get')).toBe(true);
-    const grants = webCoreGrants('user:u-1');
     const offered = (unavailable: ReadonlySet<string>): string[] =>
-      webCoreManifestOperations(grants, unavailable, false)
+      webCoreManifestOperations(webCoreGrants('user:u-1'), unavailable, false)
         .filter((operation) => operation.available)
         .map((operation) => operation.name);
     expect(offered(new Set())).toContain('core.cost.cloudRun.get');
@@ -515,19 +506,43 @@ describe('core.cost.cloudRun.get (CAN-6881)', () => {
       'core.cost.cloudRun.get',
     );
     expect(webCoreGrants('guest:g-1').has('core.cost.read')).toBe(false);
-    const ledgerFor: string[] = [];
+
+    const CHILD = '7c1f4b2a-0000-4000-8000-0000000000c1';
+    const reads: string[] = [];
+    const childrenOf: string[] = [];
+    const tracking = deps({
+      ledger: async (operationId, scope) => {
+        reads.push(`${operationId} ${scope}`);
+        return [proxyCall(0.05, 1)];
+      },
+      children: async (operationId) => {
+        childrenOf.push(operationId);
+        return [{ executionId: CHILD, pipelineName: 'Nightly' }];
+      },
+    });
     const view = await getWebCoreCloudRunCost(
       ME,
       { executionId: RUN },
-      deps({
-        ledger: async (operationId) => {
-          ledgerFor.push(operationId);
-          return [proxyCall(0.05, 1)];
-        },
-      }),
+      tracking,
     );
-    expect(ledgerFor).toEqual([RUN]);
     expect(view.run.totals.usd).toBeGreaterThan(0);
+    await getWebCoreCloudRunCost(
+      ME,
+      { executionId: CHILD },
+      {
+        ...tracking,
+        run: async () => ({
+          ...execution(),
+          execution: {
+            ...execution().execution,
+            executionId: CHILD,
+            parentExecutionId: RUN,
+          },
+        }),
+      },
+    );
+    expect(reads).toEqual([`${RUN} tree`, `${CHILD} run`]);
+    expect(childrenOf).toEqual([RUN]);
   });
 
   it('names each child run as its newest report names it', async () => {
@@ -558,40 +573,6 @@ describe('core.cost.cloudRun.get (CAN-6881)', () => {
       },
     ]);
     expect(children[1]?.pipelineName).not.toBe('Review');
-  });
-
-  it("reads a root run's whole tree, and a child run's own entries only", async () => {
-    const CHILD = '7c1f4b2a-0000-4000-8000-0000000000c1';
-    const reads: string[] = [];
-    const childrenOf: string[] = [];
-    const tracking = deps({
-      ledger: async (operationId, scope) => {
-        reads.push(`${operationId} ${scope}`);
-        return [proxyCall(0.05, 1)];
-      },
-      children: async (operationId) => {
-        childrenOf.push(operationId);
-        return [{ executionId: CHILD, pipelineName: 'Nightly' }];
-      },
-    });
-    await getWebCoreCloudRunCost(ME, { executionId: RUN }, tracking);
-    await getWebCoreCloudRunCost(
-      ME,
-      { executionId: CHILD },
-      {
-        ...tracking,
-        run: async () => ({
-          ...execution(),
-          execution: {
-            ...execution().execution,
-            executionId: CHILD,
-            parentExecutionId: RUN,
-          },
-        }),
-      },
-    );
-    expect(reads).toEqual([`${RUN} tree`, `${CHILD} run`]);
-    expect(childrenOf).toEqual([RUN]);
   });
 
   it("refuses while cloud runs are off, a run the caller can't read and a ledger it can't read, each with its own kind", async () => {
@@ -646,18 +627,15 @@ describe('the model calls a child run and its root each own', () => {
         : { pipelineRun: { operationId, jobId: 'j', stepId: 's', attempt: 0 } },
   });
   it('keeps a call with the run its step was, and an untagged one with the root', () => {
-    expect(cloudRunUsageOf(call(ROOT), ROOT, ROOT)).toBe(true);
-    expect(cloudRunUsageOf(call(CHILD), ROOT, ROOT)).toBe(false);
-    expect(cloudRunUsageOf(call(), ROOT, ROOT)).toBe(true);
-    expect(cloudRunUsageOf(call(CHILD), CHILD, ROOT)).toBe(true);
-    expect(cloudRunUsageOf(call(ROOT), CHILD, ROOT)).toBe(false);
-    expect(cloudRunUsageOf(call(), CHILD, ROOT)).toBe(false);
-    expect(
-      cloudRunUsageOf(
-        { reason: 'cloud_sandbox_usage', metadata: {} },
-        CHILD,
-        ROOT,
-      ),
-    ).toBe(true);
+    const sandbox = { reason: 'cloud_sandbox_usage', metadata: {} };
+    expect([
+      cloudRunUsageOf(call(ROOT), ROOT, ROOT),
+      cloudRunUsageOf(call(CHILD), ROOT, ROOT),
+      cloudRunUsageOf(call(), ROOT, ROOT),
+      cloudRunUsageOf(call(CHILD), CHILD, ROOT),
+      cloudRunUsageOf(call(ROOT), CHILD, ROOT),
+      cloudRunUsageOf(call(), CHILD, ROOT),
+      cloudRunUsageOf(sandbox, CHILD, ROOT),
+    ]).toEqual([true, false, true, true, false, false, true]);
   });
 });

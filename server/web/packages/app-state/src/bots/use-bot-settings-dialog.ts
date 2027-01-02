@@ -53,7 +53,6 @@ export interface BotSettingsDialogControls {
     offered: readonly string[],
   ) => void;
   readonly save: () => Promise<boolean>;
-  readonly discardChanges: () => void;
   readonly deletePhase: BotDeletePhase;
   readonly deleteFailure: BotDeleteFailure | null;
   readonly requestDelete: () => void;
@@ -213,12 +212,6 @@ export function useBotSettingsDialog(
       }));
     },
     save,
-    discardChanges: (): void => {
-      if (busy.current) return;
-      setEdited(null);
-      setShowValidation(false);
-      setFailure(null);
-    },
     deletePhase,
     deleteFailure,
     requestDelete: (): void => {

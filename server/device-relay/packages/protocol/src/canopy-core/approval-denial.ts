@@ -6,6 +6,7 @@ export const APPROVAL_CANCELLED_MESSAGE =
   'Approval request cancelled; denied by default.';
 export const APPROVAL_CHECK_FAILED_MESSAGE =
   'Approval check failed; denied by default.';
+export const OUTPUT_NOT_SHOWN_MESSAGE = 'Output not shown here.';
 export const SAFETY_DENIED_MESSAGE_PREFIX = 'Blocked by a safety rule (';
 
 export type SavedRuleDenialScope =

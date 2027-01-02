@@ -1858,7 +1858,7 @@
       "name": "IconShimmer",
       "fill": 0,
       "class": "identity",
-      "note": "Canopy-authored: the earlier Central shimmer (three diagonal waves) redrawn as a 2px Lucide-style stroke. AutoModelIcon; Lucide has no equivalent."
+      "note": "Canopy-authored: the earlier Central shimmer (three diagonal waves) redrawn as a 2px Lucide-style stroke. Lucide has no equivalent."
     },
     "shortcut": {
       "source": "lucide",

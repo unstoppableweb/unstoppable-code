@@ -339,6 +339,8 @@ interface MintedReference {
   readonly displayPath: string;
   readonly absolutePath: string;
   readonly repoName: string;
+  readonly repoId: string;
+  readonly relativePath: string;
   readonly kind?: string;
 }
 
@@ -360,6 +362,8 @@ function createReferenceRegistry(): {
         displayPath: relativePath || root.repoName,
         absolutePath,
         repoName: root.repoName,
+        repoId: root.repoId,
+        relativePath,
         ...(kind === undefined ? {} : { kind }),
       });
       idByPath.set(absolutePath, id);
@@ -419,6 +423,12 @@ function createAttachmentRegistry(): {
   };
 }
 
+export type WorkflowText = (
+  text: string,
+  fileReferences: readonly RemoteControlChatFileReference[],
+  cwd: string,
+) => string;
+
 export function createShellCommandHandlers(deps: ShellCommandDeps): {
   readonly queries: ShellQueryHandlers;
   readonly commands: ShellCommandHandlers;
@@ -427,6 +437,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     args: CommandMap['chat.attachments.upload']['args'],
   ) => Promise<CommandMap['chat.attachments.upload']['result']>;
   readonly recovery: ChatRecoveryHandlers;
+  readonly workflowText: WorkflowText;
 } {
   const { channels, randomId } = deps;
   const references = createReferenceRegistry();
@@ -592,6 +603,32 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     return resolved;
   };
 
+  const workflowText: WorkflowText = (text, fileReferences, cwd) => {
+    const inside = joinRootPath(cwd, '.');
+    let written = '';
+    let from = 0;
+    for (const { referenceId, displayPath, textStart = -1 } of fileReferences) {
+      const file = references.resolve(referenceId);
+      if (file === undefined) {
+        throw new UnsupportedOperationError(
+          'pipeline.run',
+          FILE_REFERENCE_UNKNOWN,
+        );
+      }
+      const start =
+        textStart >= from && text.startsWith(displayPath, textStart)
+          ? textStart
+          : text.indexOf(displayPath, from);
+      if (start < 0) continue;
+      const path = file.absolutePath.startsWith(inside)
+        ? file.absolutePath.slice(inside.length)
+        : file.absolutePath;
+      written += `${text.slice(from, start)}${path}`;
+      from = start + displayPath.length;
+    }
+    return `${written}${text.slice(from)}`;
+  };
+
   const orchestrator = createOrchestratorHandlers({
     channels,
     surface: deps.appAdvisorSurface,
@@ -706,18 +743,13 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     'editor.fileMentions': async ({ payload }) => {
       const commandId = randomId();
       if (payload.rebind !== undefined) {
-        const rebound = payload.rebind.fileReferences;
         if (
-          !rebound.every(
+          !payload.rebind.fileReferences.every(
             (ref) => references.resolve(ref.referenceId) !== undefined,
           )
         ) {
           return unsupported('editor.fileMentions', FILE_REFERENCE_UNKNOWN);
         }
-        return acceptedReceipt(commandId, {
-          files: [],
-          fileReferences: rebound,
-        });
       }
       const { roots } = await channels.invoke(
         C.fileTreeRoots,
@@ -727,6 +759,21 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
           worktreeId: payload.worktreeId,
         },
       );
+      if (payload.rebind !== undefined) {
+        return acceptedReceipt(commandId, {
+          files: [],
+          fileReferences: payload.rebind.fileReferences.map((ref) => {
+            const source = references.resolve(ref.referenceId);
+            const root = roots.find(({ repoId }) => repoId === source?.repoId);
+            if (source === undefined || root === undefined) return ref;
+            const { relativePath, kind } = source;
+            return {
+              ...ref,
+              referenceId: references.mint(root, relativePath, kind),
+            };
+          }),
+        });
+      }
       const option = (
         root: WireFileTreeRoot,
         relativePath: string,
@@ -940,9 +987,6 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         intent: payload,
         fileReferences,
         fields: {
-          ...(payload.modelSelectionMode === 'auto'
-            ? { modelSelectionMode: 'auto' }
-            : {}),
           ...(payload.selectedRepoId === undefined
             ? {}
             : { selectedRepoId: payload.selectedRepoId }),
@@ -1091,13 +1135,6 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         projectId: payload.projectId,
         worktreeId: payload.worktreeId,
       };
-      if (payload.selectionMode === 'auto') {
-        return chatChange(target, {
-          type: 'chat.patch_tab_settings',
-          tabId: payload.chatId,
-          patch: { modelSelectionMode: 'auto' },
-        });
-      }
       const providerType = await modelProvider(payload.model, target.projectId);
       if (providerType === null) {
         return refusedReceipt(randomId(), UNKNOWN_MODEL);
@@ -1608,5 +1645,6 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     },
     uploadAttachment,
     recovery,
+    workflowText,
   };
 }

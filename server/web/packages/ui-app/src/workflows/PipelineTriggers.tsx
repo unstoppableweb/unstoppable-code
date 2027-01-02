@@ -20,6 +20,7 @@ import {
   WORKFLOW_TRIGGER_LABELS,
   type WorkflowTriggerKind,
 } from './workflow-library-model';
+import { useBotsOn } from './use-bots-on';
 import type { WorkflowHistoryRowActor } from './workflow-history-model';
 
 export type PipelineStartKind = Extract<
@@ -34,13 +35,21 @@ export const PIPELINE_START_KINDS: readonly PipelineStartKind[] = [
   'task-ready',
 ];
 
-const PIPELINE_START_DESCRIPTIONS: Readonly<Record<PipelineStartKind, string>> =
-  {
-    manual: `Run button, ${ORCHESTRATOR_LABEL} or ${REMOTE_CONTROL_LABEL}`,
-    'plan-approved': 'From an approved plan',
-    'task-ready': 'From a new task in workflow mode',
-    workflow: 'On its schedules',
-  };
+function pipelineStartDescription(
+  kind: PipelineStartKind,
+  botsOn: boolean,
+): string {
+  switch (kind) {
+    case 'manual':
+      return `Run button, ${botsOn ? 'a Bot' : ORCHESTRATOR_LABEL} or ${REMOTE_CONTROL_LABEL}`;
+    case 'plan-approved':
+      return 'From an approved plan';
+    case 'task-ready':
+      return 'From a new task in workflow mode';
+    case 'workflow':
+      return 'On its schedules';
+  }
+}
 
 export interface PipelineTriggerHookRow {
   readonly key: string;
@@ -363,6 +372,7 @@ export function PipelineTriggers({
   workflowApproval,
   webhooks,
 }: PipelineTriggersProps): JSX.Element {
+  const botsOn = useBotsOn();
   const manual = starts.includes('manual');
   const scheduleCount =
     schedules?.rows.filter((row) => row.skipsTriggers !== true).length ?? 0;
@@ -412,7 +422,7 @@ export function PipelineTriggers({
                     {WORKFLOW_TRIGGER_LABELS[kind]}
                   </span>
                   <span className="min-w-0 flex-1 truncate fg-secondary">
-                    {PIPELINE_START_DESCRIPTIONS[kind]}
+                    {pipelineStartDescription(kind, botsOn)}
                     {kind === scheduleTrigger && on && scheduleCount > 0
                       ? ` · Used by ${String(scheduleCount)} ${scheduleCount === 1 ? 'schedule' : 'schedules'}`
                       : null}

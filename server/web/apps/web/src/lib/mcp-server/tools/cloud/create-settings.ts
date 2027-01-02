@@ -51,9 +51,8 @@ const preparedSchema = z.strictObject({
 export const managedCreateSettingsStateSchema = z.strictObject({
   selections: selectionsSchema.optional(),
   observed: z
-    .strictObject({
+    .object({
       modelDefinitionId: z.string().nullable(),
-      modelSelectionMode: z.enum(['MANUAL', 'AUTO']),
       pluginSelectionObservation: z
         .strictObject({ token: z.string() })
         .nullable(),
@@ -116,7 +115,7 @@ export async function preflightCreateSettings(
   target: ResolvedCloudTaskData,
 ) {
   let provider: string | null | undefined;
-  if (input.settings?.model !== undefined || input.settings?.auto === true) {
+  if (input.settings?.model !== undefined) {
     try {
       const owner = verifiedWorkOwnerForWorkspace(
         target.workspace.ownerOrganization,
@@ -124,35 +123,20 @@ export async function preflightCreateSettings(
       const catalog = await loadCloudModelCatalogForUser(context.user.id, {
         owner,
         workOwner: owner,
-        ...(input.settings.model === undefined
-          ? {}
-          : { modelDefinitionId: input.settings.model }),
+        modelDefinitionId: input.settings.model,
       });
-      if (input.settings.auto === true) {
-        const chatId = await liveChatExternalId(context, target);
-        if (chatId === null)
-          return { ok: false as const, error: unsupported() };
-        const facts = await resolveManagedChatModelFacts(context.user.id, {
-          chatExternalId: chatId,
-        });
-        if (!facts.modelLibraryUnlocked || !facts.autoRoutingAvailable) {
-          return { ok: false as const, error: unsupported() };
-        }
-      }
-      if (input.settings.model !== undefined) {
-        const model = catalog.models.find(
-          (item) => item.id === input.settings?.model,
-        );
-        provider = model?.provider;
-        const refusal = managedChatModelProviderError(input.settings, provider);
-        if (refusal !== null) return { ok: false as const, error: refusal };
-        if (
-          model === undefined ||
-          (catalog.modelLibrary !== 'unlocked' &&
-            model.libraryEligibility !== 'available')
-        ) {
-          return { ok: false as const, error: unsupported() };
-        }
+      const model = catalog.models.find(
+        (item) => item.id === input.settings?.model,
+      );
+      provider = model?.provider;
+      const refusal = managedChatModelProviderError(input.settings, provider);
+      if (refusal !== null) return { ok: false as const, error: refusal };
+      if (
+        model === undefined ||
+        (catalog.modelLibrary !== 'unlocked' &&
+          model.libraryEligibility !== 'available')
+      ) {
+        return { ok: false as const, error: unsupported() };
       }
     } catch {
       return { ok: false as const, error: unsupported() };
@@ -189,7 +173,6 @@ export async function applyCreateSettings(
 ) {
   if (
     input.settings?.model === undefined &&
-    input.settings?.auto !== true &&
     input.settings?.plugins === undefined
   )
     return null;
@@ -207,7 +190,6 @@ export async function applyCreateSettings(
       ...state,
       observed: {
         modelDefinitionId: observed.modelDefinitionId,
-        modelSelectionMode: observed.modelSelectionMode,
         pluginSelectionObservation: observed.pluginSelectionObservation,
       },
     };
@@ -219,7 +201,7 @@ export async function applyCreateSettings(
   for (const field of ['model', 'plugins'] as const) {
     if (
       (field === 'model'
-        ? input.settings?.model === undefined && input.settings?.auto !== true
+        ? input.settings?.model === undefined
         : input.settings?.plugins === undefined) ||
       state.fields[field] !== undefined
     )
@@ -231,12 +213,8 @@ export async function applyCreateSettings(
       try {
         facts = await resolveManagedChatModelFacts(context.user.id, {
           chatExternalId: chatId,
-          ...(input.settings?.auto === true
-            ? {}
-            : {
-                modelDefinitionId:
-                  input.settings?.model ?? observed.modelDefinitionId,
-              }),
+          modelDefinitionId:
+            input.settings?.model ?? observed.modelDefinitionId,
         });
       } catch {
         facts = null;
@@ -278,14 +256,8 @@ export async function applyCreateSettings(
           const result = await setManagedChatModelSelection(tx, {
             user: context.user.id,
             chatExternalId: chatId,
-            target:
-              input.settings?.auto === true
-                ? { kind: 'auto' }
-                : {
-                    kind: 'manual',
-                    modelDefinitionId: input.settings?.model ?? null,
-                  },
-            expected: observed,
+            modelDefinitionId: input.settings?.model ?? null,
+            expectedModelDefinitionId: observed.modelDefinitionId,
             resolved: facts,
           });
           return result.status === 'applied' ? 'applied' : 'failed';

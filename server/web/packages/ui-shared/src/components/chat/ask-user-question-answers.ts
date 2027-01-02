@@ -5,6 +5,7 @@ const ASK_USER_ANSWER_PREFIX = 'Q: ';
 const ASK_USER_ANSWER_VALUE_PREFIX = '\nA: ';
 const ASK_USER_ANSWER_ADDITIONAL_PREFIX = '\nAdditional: ';
 const FALLBACK_SUFFIX = '\n\n[Sent as message fallback]';
+const NOT_SHOWN = 'Output not shown here.';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -43,6 +44,12 @@ export function parseAskUserQuestionAnswers(
   if (!questions) {
     return null;
   }
+  if (output === NOT_SHOWN)
+    return questions.map(({ question }) => ({
+      question,
+      answer: '',
+      isHidden: true,
+    }));
   const normalizedOutput = output.endsWith(FALLBACK_SUFFIX)
     ? output.slice(0, -FALLBACK_SUFFIX.length)
     : output;

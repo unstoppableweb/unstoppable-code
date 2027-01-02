@@ -169,7 +169,6 @@ export const HOSTED_CHAT_COMMAND_FIELDS: ReadonlyMap<
 ]);
 
 export const HOSTED_TAB_PATCH_FIELDS: ReadonlySet<string> = new Set([
-  'modelSelectionMode',
   'modelConfig',
   'planMode',
   'pluginSelections',
@@ -399,11 +398,6 @@ function hostedTabPatchAllowed(patch: unknown): boolean {
     !isPlainRecord(patch) ||
     Object.keys(patch).length === 0 ||
     !onlyFields(patch, HOSTED_TAB_PATCH_FIELDS)
-  )
-    return false;
-  if (
-    patch.modelSelectionMode !== undefined &&
-    patch.modelSelectionMode !== 'auto'
   )
     return false;
   if (patch.modelConfig !== undefined) {
@@ -857,6 +851,11 @@ const RESERVED_CONVERSATIONS_TARGETS: ReadonlySet<string> = new Set(
   MESSAGING_CHANNEL_IDS.map((id) => MESSAGING_CHANNELS[id].conversationsTarget),
 );
 
+function hostedSlackThreadAllowed(value: unknown, ambient: boolean): boolean {
+  const thread = parseHostedSlackThread(value);
+  return thread !== null && !(ambient && thread.source !== undefined);
+}
+
 function messagingOrchestratorCallAllowed(
   client: HostedMessagingFirstPartyClient,
   turnStatusChannels: ReadonlySet<string>,
@@ -900,14 +899,16 @@ function messagingOrchestratorCallAllowed(
         hasShape(
           command,
           ['type', 'chatId', 'userMessageId', 'text'],
-          client === 'slack' ? ['turn'] : [],
+          client === 'slack' ? ['turn', 'thread'] : [],
         ) &&
         command.type === 'chat.send_message' &&
         isId(command.chatId) &&
         isId(command.userMessageId) &&
         isBoundedText(command.text, 1) &&
         (command.turn === undefined ||
-          command.turn === HOSTED_SLACK_AMBIENT_TURN)
+          command.turn === HOSTED_SLACK_AMBIENT_TURN) &&
+        (command.thread === undefined ||
+          hostedSlackThreadAllowed(command.thread, command.turn !== undefined))
       );
     }
     case HOSTED_TRANSCRIPT_PAGE_CHANNEL:
@@ -1121,7 +1122,63 @@ export const SLACK_THREAD_JUST_CLOSED_REFUSAL =
 export const SLACK_THREAD_TOO_LONG_REFUSAL =
   "This Slack thread's chat is too long to check for a repeated message.";
 
+export const HOSTED_CHAT_BUSY_REFUSAL =
+  'This chat is running a turn. Send your message again when it finishes.';
+
+export const HOSTED_BACKGROUND_WORK_REFUSAL =
+  'This chat runs background work, which has to end first.';
+
+export const HOSTED_BOT_STILL_WORKING_REFUSAL =
+  'This Bot is still working. Send your message when it finishes.';
+
+export const HOSTED_AGENT_SEND_UNQUEUED_REFUSAL =
+  'An agent send to a chat whose turn is running is not queued by this core yet.';
+
 export const HOSTED_SLACK_AMBIENT_TURN = 'ambient';
+
+export const HOSTED_SLACK_THREAD_MESSAGE_MAX = 12_000;
+
+export interface HostedSlackThreadSource {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+  readonly message?: string;
+}
+
+export interface HostedSlackThread {
+  readonly botId: string;
+  readonly source?: HostedSlackThreadSource;
+}
+
+export function parseHostedSlackThread(
+  value: unknown,
+): HostedSlackThread | null {
+  if (!hasShape(value, ['botId'], ['source'])) return null;
+  const { botId, source } = value;
+  if (typeof botId !== 'string' || !isId(botId)) return null;
+  if (source === undefined) return { botId };
+  if (!hasShape(source, ['projectId', 'worktreeId', 'chatId'], ['message']))
+    return null;
+  const { projectId, worktreeId, chatId, message } = source;
+  if (
+    typeof projectId !== 'string' ||
+    !isId(projectId) ||
+    typeof worktreeId !== 'string' ||
+    !isId(worktreeId) ||
+    typeof chatId !== 'string' ||
+    !isId(chatId)
+  )
+    return null;
+  if (message === undefined)
+    return { botId, source: { projectId, worktreeId, chatId } };
+  if (
+    typeof message !== 'string' ||
+    message.length === 0 ||
+    message.length > HOSTED_SLACK_THREAD_MESSAGE_MAX
+  )
+    return null;
+  return { botId, source: { projectId, worktreeId, chatId, message } };
+}
 
 export const SLACK_AMBIENT_MESSAGE_ID_PREFIX = 'ambient-';
 

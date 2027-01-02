@@ -1,5 +1,6 @@
 import 'server-only';
 import type {
+  HelloResult,
   HostedFirstPartyClient,
   RemoteIpcTransport,
 } from '@canopy/protocol/remote-control';
@@ -22,8 +23,11 @@ export const HOSTED_POOL_QUEUE_LIMIT = 8;
 export const HOSTED_POOL_QUEUE_WAIT_MS = 15_000;
 export const HOSTED_POOL_EXPIRY_MARGIN_MS = 15_000;
 
+export type HostedHostFeatures = NonNullable<HelloResult['features']>;
+
 export interface HostedDirectSession {
   transport: RemoteIpcTransport;
+  hostFeatures?: HostedHostFeatures;
   expiresAt: number;
   close(): void;
   onClosed(listener: () => void): () => void;
@@ -49,6 +53,7 @@ export type HostedSessionCheckout =
   | {
       ok: true;
       transport: RemoteIpcTransport;
+      hostFeatures?: HostedHostFeatures;
       release(): void;
       onClosed(listener: () => void): () => void;
     }
@@ -176,6 +181,9 @@ export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
     return {
       ok: true,
       transport: entry.session.transport,
+      ...(entry.session.hostFeatures === undefined
+        ? {}
+        : { hostFeatures: entry.session.hostFeatures }),
       onClosed: (listener) => {
         if (entry.closed) {
           listener();

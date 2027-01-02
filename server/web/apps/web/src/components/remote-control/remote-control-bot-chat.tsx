@@ -82,8 +82,6 @@ export function RemoteControlBotChat({
     client,
     bot,
     useId(),
-    projected.appAdvisorChats,
-    commandsDisabled,
     onOpenSettings,
     onOpenBotsList,
   );

@@ -1,5 +1,6 @@
 import type { BotColor } from '@canopy/protocol/bot-glyph';
 import type { SidebarItemGroupColor } from '@canopy/protocol/sidebar';
+import { parseCssColor } from './color-names';
 
 export interface BotColorTheme {
   readonly surface: string;
@@ -14,6 +15,7 @@ export interface BotColors {
   readonly bubble: string;
   readonly bubbleInk: string;
   readonly swatch: string;
+  readonly swatchHue: number | null;
   readonly swatchInk: string;
   readonly adjusted: boolean;
   readonly valid: boolean;
@@ -52,6 +54,12 @@ function mix(a: Rgb, b: Rgb, amount: number): Rgb {
   ];
 }
 
+function avatarSwatch(hue: number | null): string {
+  if (hue === null) return 'oklch(62% 0 0)';
+  const lightness = 64 + 2 * Math.cos((hue * Math.PI) / 180);
+  return `oklch(${lightness}% 0.18 ${hue})`;
+}
+
 function luminance(color: Rgb): number {
   const linear = (value: number): number => {
     const c = value / 255;
@@ -70,17 +78,25 @@ function contrast(a: Rgb, b: Rgb): number {
   return (Math.max(left, right) + 0.05) / (Math.min(left, right) + 0.05);
 }
 
+function customSwatch(source: Rgb): string {
+  let adjusted = source;
+  for (let step = 1; contrast(WHITE, adjusted) < 3; step += 1) {
+    adjusted = mix(source, BLACK, step / 100);
+  }
+  return hex(adjusted);
+}
+
 export function deriveBotColors(
   color: BotColor,
   theme: BotColorTheme,
 ): BotColors {
   const normalized =
     color.kind === 'custom' ? normalizeBotHex(color.hex) : null;
-  const source = rgb(
+  const sourceHex =
     color.kind === 'custom'
       ? (normalized ?? theme.neutral)
-      : theme.palette[color.key],
-  );
+      : theme.palette[color.key];
+  const source = rgb(sourceHex);
   const surface = rgb(theme.surface);
   const tile = mix(surface, source, 0.16);
   const bubble = mix(surface, source, 0.08);
@@ -98,15 +114,16 @@ export function deriveBotColors(
     ink = mix(source, target, step / 100);
     if (backgrounds.every((bg) => contrast(ink, bg) >= 4.5)) break;
   }
-  const swatchInk =
-    contrast(BLACK, ink) >= contrast(WHITE, ink) ? BLACK : WHITE;
+  const tone = parseCssColor(sourceHex);
+  const swatchHue = tone && tone.c >= 0.04 ? tone.h : null;
   return {
     ink: hex(ink),
     tile: hex(tile),
     bubble: hex(bubble),
     bubbleInk: hex(ink),
-    swatch: hex(ink),
-    swatchInk: hex(swatchInk),
+    swatch: normalized ? customSwatch(source) : avatarSwatch(swatchHue),
+    swatchHue,
+    swatchInk: hex(WHITE),
     adjusted: hex(ink) !== hex(source),
     valid: color.kind !== 'custom' || normalized !== null,
   };

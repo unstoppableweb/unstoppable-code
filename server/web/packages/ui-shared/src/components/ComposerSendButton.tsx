@@ -146,7 +146,10 @@ function ComposerStopButton(props: ComposerStopButtonProps): JSX.Element {
     <Tooltip label={label}>
       <ControlButton
         type="button"
-        onClick={props.onStop}
+        onClick={(event) => {
+          const endsDoubleClick = event.detail > 1;
+          if (!endsDoubleClick) props.onStop();
+        }}
         data-testid={props.dataTestId}
         disabled={pending || waiting || (props.disabled ?? false)}
         aria-busy={pending || stopping}

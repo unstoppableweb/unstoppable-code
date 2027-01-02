@@ -182,9 +182,9 @@ export const START_CHAT_REFUSALS = {
   terminalNeedsClaude:
     'The step sets an interface mode, which only Claude models take. Remove the interface mode in More inputs first.',
   orchestratorModel:
-    'A manual run can’t change the model of an existing Orchestrator chat. Use the default model, or post in a new chat.',
+    'A manual run can’t change the model of this existing chat. Use the default model, or post in a new chat.',
   steerBot:
-    'The Orchestrator’s chats can’t be steered. Change the mode in More inputs first.',
+    'The chats there can’t be steered. Change the mode in More inputs first.',
   settingsConflict: (setting: string): string =>
     setting === 'model'
       ? 'This chat runs in its terminal, which keeps its own model. Use the default model, or pick another chat.'

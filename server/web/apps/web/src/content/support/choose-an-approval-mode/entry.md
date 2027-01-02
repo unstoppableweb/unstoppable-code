@@ -2,7 +2,7 @@
 title: 'Choose an approval mode'
 description: 'Pick how often an agent asks before it acts: Ask, Accept edits, or Full access. Set your default in Permissions, change one chat, and add rules.'
 date: 2026-10-05
-updated: 2026-12-23
+updated: 2027-01-01
 author: aaron-quirk
 category: privacy-and-security
 keywords:
@@ -25,7 +25,7 @@ An approval mode decides how often an agent stops to ask before it acts. Pick th
 ## The three modes
 
 - **Ask** asks you before tool calls unless a saved rule already answers. Choose it when you want to review each step.
-- **Accept edits** lets the agent read and edit files in the chat's folder without asking, and asks you about other calls unless a saved rule already answers.
+- **Accept edits** lets the agent read and edit files in the chat's folder without asking, and asks you about other calls unless a saved rule already answers. Agent settings files follow [their own rules](#agent-settings-in-accept-edits), which depend on your version.
 - **Full access** skips approval requests and safety rules. Choose it only when you're comfortable with the agent acting on its own.
 
 In **Ask** and **Accept edits**, safety rules block some risky commands, such as a force-push to `main` or `master`, a destructive delete, or a command whose effect the app can't check. You can't approve a blocked call, so no request appears. The chat shows a note such as "Command blocked by a safety rule." and the agent is told to choose a safe alternative.
@@ -37,6 +37,13 @@ In **Full access**, Claude and Codex chats skip the app's checks for the agent's
 - An agent's request to force an MCP server's removal from this computer.
 
 Codex runs commands that only read files inside its own sandbox, so in **Ask**, a Codex chat doesn't ask about every command.
+
+### Agent settings in Accept edits
+
+A project's agent settings, such as skills, commands, and hooks, are the files in a `.claude` or `.codex` folder and any `.mcp.json` file. To see which version you have, open **Settings** and select **About**.
+
+- In version 1.36.x, which includes 1.36.2, a chat in **Accept edits** treats these files like any other file in its folder. The app doesn't ask before the agent changes them. To review those changes, choose **Ask**.
+- In versions after 1.36.x, **Accept edits** asks before the agent changes them. If settings at the top of the project are links to other files in the project, it asks before changing those files too. It doesn't check links from settings in subfolders, such as `packages/app/.claude`. Notes and worktrees that Claude keeps in `.claude` don't need your approval. A workflow step in this mode can't ask, so it leaves these settings as they are.
 
 ## Change the mode for one chat
 

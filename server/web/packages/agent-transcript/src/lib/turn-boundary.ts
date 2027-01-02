@@ -25,6 +25,10 @@ export function unsentPromptErrorId(userMessageId: string): string {
   return `${userMessageId}-send-error`;
 }
 
+export function codexSettingsQuestionId(userMessageId: string): string {
+  return `${userMessageId}:codex-settings`;
+}
+
 export function unacceptedTurnTimerId(userMessageId: string): string {
   return `${userMessageId}-turn-timer`;
 }

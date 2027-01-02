@@ -29,10 +29,8 @@ import {
 } from '@canopy/ui-shared/components';
 import { TranscriptCard } from '@canopy/ui-shared/components/chat';
 import {
-  BotAvatarGenerate,
   BotGlyph,
   BotGlyphPicker,
-  BotImageUpload,
   type BotAvatarGenerator,
   type BotColorTheme,
 } from '@canopy/ui-shared/components/bots';
@@ -85,10 +83,6 @@ function AvatarPicker({
   const anchorRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const id = useId();
-  const use = (next: BotGlyphValue): void => {
-    onChange(next);
-    setOpen(false);
-  };
   return (
     <span
       className="relative inline-flex shrink-0"
@@ -97,7 +91,7 @@ function AvatarPicker({
       {glyph.kind === 'default' ? (
         <BotDraftGlyph size="xl" />
       ) : (
-        <BotGlyph value={glyph} size="xl" emojiTile={false} />
+        <BotGlyph value={glyph} size="xl" />
       )}
       <Tooltip label={NEW_BOT_SETUP_COPY.chooseAvatar} suppressed={open}>
         <Button
@@ -129,20 +123,10 @@ function AvatarPicker({
         <div data-canopy-escape-boundary="true">
           <BotGlyphPicker
             value={glyph}
-            onChange={onChange}
-            initialTab="bot"
-            extraPanels={{
-              ...(generateAvatar === undefined
-                ? {}
-                : {
-                    generate: (
-                      <BotAvatarGenerate
-                        generate={generateAvatar}
-                        onUse={use}
-                      />
-                    ),
-                  }),
-              upload: <BotImageUpload onUse={use} />,
+            generateAvatar={generateAvatar}
+            onChange={(next): void => {
+              onChange(next);
+              if (next.kind === 'image') setOpen(false);
             }}
           />
         </div>
@@ -168,9 +152,7 @@ export function BotSetupCard(props: BotSetupCardProps): JSX.Element {
           <AvatarPicker
             glyph={props.glyph}
             onChange={props.onGlyphChange}
-            {...(props.generateAvatar === undefined
-              ? {}
-              : { generateAvatar: props.generateAvatar })}
+            generateAvatar={props.generateAvatar}
           />
           <span
             className={`min-w-0 truncate font-medium ${named ? `fg-primary ${REPLAY_MASK_CLASS}` : 'fg-tertiary'}`}

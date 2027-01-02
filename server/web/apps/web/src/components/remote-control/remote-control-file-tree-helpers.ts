@@ -1,8 +1,22 @@
+import {
+  classifyCloudFileRootId,
+  type CloudFileRootClassification,
+} from '@canopy/protocol/cloud-session';
+import { isCloudLocalId } from '@/lib/canopy-client/cloud-local-id';
 import type { RemoteControlPanelProps } from './remote-control-panel-stub';
 import type {
   RemoteControlFileRootEntity,
   RemoteControlSessionShellState,
 } from './remote-control-types';
+
+export function cloudFileRootOf(
+  projectId: string,
+  rootId: string | undefined,
+): CloudFileRootClassification | null {
+  return rootId !== undefined && isCloudLocalId(projectId)
+    ? classifyCloudFileRootId(rootId)
+    : null;
+}
 
 export function fileTreeCacheKey(
   fileRootLocalId: string,

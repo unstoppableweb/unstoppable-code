@@ -15,7 +15,7 @@ import {
   deriveWorkflowTargetBots,
   useSharedBotsSnapshot,
 } from '@canopy/app-state/bots';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { ORCHESTRATOR_LABEL, orchestratorDisplayName } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   Badge,
@@ -72,6 +72,7 @@ import {
   type IconSize,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { useOrchestratorName } from '../orchestrator/OrchestratorName';
 import {
   resolveSelectionClick,
   shiftMouseDownSuppressesTextSelection,
@@ -161,21 +162,25 @@ function TriggerGlyph({
 
 function useBotName(botId: string | undefined): string | undefined {
   const identity = useBotIdentity(botId);
-  if (botId === undefined) return undefined;
-  return (
-    identity?.name ??
-    (botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : undefined)
+  return botId === APP_ADVISOR_BOT_ID
+    ? orchestratorDisplayName(identity?.name)
+    : identity?.name;
+}
+
+function BotNameText({ name }: { readonly name: string }): JSX.Element {
+  return name === ORCHESTRATOR_LABEL ? (
+    <>{name}</>
+  ) : (
+    <span className={REPLAY_MASK_CLASS}>{name}</span>
   );
 }
 
 function AskBotSummary({ botId }: { readonly botId: string }): JSX.Element {
   const name = useBotName(botId);
   if (name === undefined) return <>Ask a Bot</>;
-  return botId === APP_ADVISOR_BOT_ID ? (
-    <>Ask {name}</>
-  ) : (
+  return (
     <>
-      Ask <span className={REPLAY_MASK_CLASS}>{name}</span>
+      Ask <BotNameText name={name} />
     </>
   );
 }
@@ -188,15 +193,16 @@ export interface WorkflowStepChainProps {
 
 function AskBotStep({ botId }: { readonly botId: string }): JSX.Element {
   const identity = useBotIdentity(botId);
+  const name = useBotName(botId);
   return (
     <span
       className={`flex ${REPLAY_MASK_CLASS}`}
-      title={identity ? `Ask ${identity.name}` : 'Ask a Bot'}
+      title={`Ask ${name ?? 'a Bot'}`}
       data-step="advisor"
       data-step-bot={identity ? botId : undefined}
     >
       {identity ? (
-        <BotGlyph value={identity.glyph} size="xs" />
+        <BotGlyph value={identity.glyph} botId={identity.botId} size="xs" />
       ) : (
         <AppAdvisorIcon size="sm" aria-hidden="true" />
       )}
@@ -230,9 +236,12 @@ export function WorkflowStepChain({
         />
       ) : null}
       {shown.map((step, index) => {
-        if (step === 'advisor' && askBotId !== undefined)
+        if (step === 'advisor')
           return (
-            <AskBotStep key={`${step}-${String(index)}`} botId={askBotId} />
+            <AskBotStep
+              key={`${step}-${String(index)}`}
+              botId={askBotId ?? APP_ADVISOR_BOT_ID}
+            />
           );
         const Icon = STEP_GLYPHS[step];
         return (
@@ -460,7 +469,7 @@ function LibraryGroupGlyph({
     );
   if (group.kind !== 'bot') return null;
   return identity ? (
-    <BotGlyph value={identity.glyph} size="xs" />
+    <BotGlyph value={identity.glyph} botId={identity.botId} size="xs" />
   ) : (
     <AppAdvisorIcon
       size="sm"
@@ -478,7 +487,7 @@ export function WorkflowLibraryGroupTitle({
   const label = useLibraryGroupLabel(group);
   const masked =
     group.kind === 'project' ||
-    (group.kind === 'bot' && group.botId !== APP_ADVISOR_BOT_ID);
+    (group.kind === 'bot' && label !== ORCHESTRATOR_LABEL);
   return (
     <span className="flex min-w-0 items-center gap-2">
       <LibraryGroupGlyph group={group} />
@@ -552,18 +561,16 @@ function WorkflowMakerText({
   readonly line: 'made' | 'changed' | 'added';
 }): JSX.Element {
   const listedName = useBotName(maker.kind === 'bot' ? maker.botId : undefined);
-  const botName = maker.kind === 'bot' ? (maker.name ?? listedName) : undefined;
+  const botName =
+    maker.kind !== 'bot'
+      ? undefined
+      : maker.botId === APP_ADVISOR_BOT_ID
+        ? listedName
+        : (maker.name ?? listedName);
   let who: ReactNode;
   if (maker.kind === 'you') who = 'you';
   else if (maker.kind === 'bot')
-    who =
-      botName === undefined ? (
-        'a Bot'
-      ) : maker.botId === APP_ADVISOR_BOT_ID ? (
-        botName
-      ) : (
-        <span className={REPLAY_MASK_CLASS}>{botName}</span>
-      );
+    who = botName === undefined ? 'a Bot' : <BotNameText name={botName} />;
   else if (maker.projectName === undefined) who = 'an agent';
   else
     who = (
@@ -1148,6 +1155,7 @@ export function WorkflowsLibraryToolbar({
   selection,
 }: WorkflowsLibraryToolbarProps): JSX.Element {
   const bots = deriveWorkflowTargetBots(useSharedBotsSnapshot());
+  const orchestratorName = useOrchestratorName();
   const pageFilters = [
     pageFilter<WorkflowTriggerKind>({
       key: 'trigger',
@@ -1228,7 +1236,7 @@ export function WorkflowsLibraryToolbar({
             options: [
               {
                 value: APP_ADVISOR_BOT_ID,
-                label: ORCHESTRATOR_LABEL,
+                label: orchestratorName,
                 count: counts.bots[APP_ADVISOR_BOT_ID] ?? 0,
               },
               ...bots.map((bot) => ({

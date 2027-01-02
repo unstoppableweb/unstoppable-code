@@ -11,7 +11,7 @@
   "dependencies": {
     "@canopy/backend-logging": "workspace:*",
     "@canopy/protocol": "workspace:*",
-    "ws": "^8.20.0"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@swc/jest": "0.2.39",

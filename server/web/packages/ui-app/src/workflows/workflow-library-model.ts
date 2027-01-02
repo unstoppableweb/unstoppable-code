@@ -1,4 +1,3 @@
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type { PipelineTriggerType } from '@canopy/protocol/pipelines';
 import type { CanopyCapabilities } from '@canopy/app-core';
@@ -46,18 +45,18 @@ export type WorkflowStepGlyph =
   | 'pipeline'
   | 'step';
 
-export const WORKFLOW_STEP_LABELS: Readonly<Record<WorkflowStepGlyph, string>> =
-  {
-    gate: 'Only if',
-    advisor: `Ask ${ORCHESTRATOR_LABEL}`,
-    chat: 'Start chat',
-    message: 'Send message',
-    agent: 'Ask an agent',
-    script: 'Run script',
-    input: 'Ask for input',
-    pipeline: 'Run a workflow',
-    step: 'Step',
-  };
+export const WORKFLOW_STEP_LABELS: Readonly<
+  Record<Exclude<WorkflowStepGlyph, 'advisor'>, string>
+> = {
+  gate: 'Only if',
+  chat: 'Start chat',
+  message: 'Send message',
+  agent: 'Ask an agent',
+  script: 'Run script',
+  input: 'Ask for input',
+  pipeline: 'Run a workflow',
+  step: 'Step',
+};
 
 export type WorkflowLibrarySource = 'mine' | 'project' | 'built-in' | 'shared';
 

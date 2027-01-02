@@ -18,6 +18,7 @@ import {
   parseHostedSlackRelevanceReply,
   parseHostedSlackTurnStatus,
   type HostedInvocationProfile,
+  type HostedSlackThread,
   type HostedSlackTurnStatus,
 } from '@canopy/protocol/remote-control/channels';
 import {
@@ -99,6 +100,7 @@ export interface ChannelOrchestratorMessage {
   readonly userMessageId: string;
   readonly text: string;
   readonly turn?: typeof HOSTED_SLACK_AMBIENT_TURN;
+  readonly thread?: HostedSlackThread;
 }
 
 export interface ChannelOrchestratorSendReply extends HostedChatCommandReply {
@@ -125,6 +127,7 @@ export type ChannelOrchestratorWaitResult =
     };
 
 export interface ChannelOrchestratorSession {
+  readonly takesAgentThreads?: boolean;
   send(
     message: ChannelOrchestratorMessage,
   ): Promise<ChannelOrchestratorSendReply>;
@@ -217,6 +220,7 @@ export function watcherResultCandidates(
 export function createChannelOrchestratorSession(
   transport: RemoteIpcTransport,
   route: ChannelOrchestratorRoute,
+  takesAgentThreads = false,
 ): ChannelOrchestratorSession {
   const guarded = guardChannelTransport(transport, route.profile);
   const client: CanopyClient = createIpcCanopyClient(guarded, {
@@ -250,6 +254,7 @@ export function createChannelOrchestratorSession(
     return null;
   };
   return {
+    takesAgentThreads,
     send: async (message) =>
       sendReply(
         await guarded.invoke(HOSTED_CHAT_COMMAND_CHANNEL, {
@@ -263,6 +268,7 @@ export function createChannelOrchestratorSession(
             userMessageId: message.userMessageId,
             text: message.text,
             ...(message.turn === undefined ? {} : { turn: message.turn }),
+            ...(message.thread === undefined ? {} : { thread: message.thread }),
           },
         }),
       ),
@@ -418,7 +424,11 @@ export async function openChannelOrchestratorSession(
   if (!checkout.ok) return { ok: false, code: checkout.code };
   return {
     ok: true,
-    session: createChannelOrchestratorSession(checkout.transport, route),
+    session: createChannelOrchestratorSession(
+      checkout.transport,
+      route,
+      checkout.hostFeatures?.slackAgentThreads === true,
+    ),
     release: checkout.release,
   };
 }

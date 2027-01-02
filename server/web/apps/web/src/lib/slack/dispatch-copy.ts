@@ -116,6 +116,10 @@ export function desktopRefusedStatusText(
   return `Your computer couldn't start this request. Open ${escapeSlackText(context.product)} on it and check that the Bot can run, then ${againPhrase(surface)}.`;
 }
 
+export function busyStatusText(): string {
+  return "I'm still working on an earlier request, so messages you send here won't reach me until I'm done. Send them again then.";
+}
+
 export function gaveUpStatusText(surface: SlackCopySurface): string {
   return surface === 'dm'
     ? "Couldn't reach your computer just now. Message me again in a few minutes."

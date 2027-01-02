@@ -110,7 +110,6 @@ export interface HostedQuestionAnswer {
 }
 
 export interface HostedTabSettingsPatch {
-  readonly modelSelectionMode?: 'auto';
   readonly modelConfig?: {
     readonly thinkingLevel?: string;
     readonly fastMode?: boolean;
@@ -204,9 +203,6 @@ function pluginSelectionsArg(
 
 function patchArg(patch: HostedTabSettingsPatch): Record<string, unknown> {
   return {
-    ...(patch.modelSelectionMode === undefined
-      ? {}
-      : { modelSelectionMode: patch.modelSelectionMode }),
     ...(patch.modelConfig === undefined
       ? {}
       : {

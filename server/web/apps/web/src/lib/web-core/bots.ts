@@ -134,6 +134,12 @@ export const WEB_CORE_BOT_OPERATIONS = {
     async () => unavailable(),
     permanentlyUnavailable,
   ),
+  'core.bots.checkIns.get': defineWebCoreOperation(
+    'core.bots.checkIns.get',
+    BOT_QUERY_DEFINITIONS['core.bots.checkIns.get'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
   'core.bots.triggers.get': defineWebCoreOperation(
     'core.bots.triggers.get',
     BOT_QUERY_DEFINITIONS['core.bots.triggers.get'],

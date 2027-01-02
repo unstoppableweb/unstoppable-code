@@ -109,7 +109,6 @@ import {
   requestWorktreeRetry,
   closeChatOverWebCore,
   renameChatOverWebCore,
-  setChatAutoModelOverWebCore,
   withdrawFirstMessageOverWebCore,
   savePluginSelectionsOverWebCore,
   createChat,
@@ -291,7 +290,6 @@ import {
   patchShellStateWithChatCapabilities,
   patchShellStateWithChatFastMode,
   patchShellStateWithChatModel,
-  patchShellStateWithChatModelSelectionMode,
   patchShellStateWithChatTitle,
   patchShellStateWithChatUsage,
   patchShellStateWithCompactedContext,
@@ -1018,11 +1016,6 @@ interface CloudCapabilityState {
   readonly capabilityPruned?: unknown;
 }
 
-export interface CloudModelRoutingNotice {
-  readonly chatId: string;
-  readonly message: string;
-}
-
 type CloudCapabilitiesResponse = CloudCapabilityState;
 
 export interface CloudCommandRequest {
@@ -1127,8 +1120,6 @@ export interface CloudWorkspaces {
   readonly error: string | null;
   readonly sendError: string | null;
   readonly clearSendError: () => void;
-  readonly modelRoutingNotice: CloudModelRoutingNotice | null;
-  readonly clearModelRoutingNotice: () => void;
   readonly capabilityPruneNotice: CloudCapabilityPruneNotice | null;
   readonly clearCapabilityPruneNotice: () => void;
   readonly creditRecovery: CloudCreditRecoveryNotice | null;
@@ -2385,8 +2376,7 @@ function readWorktreeCreationAnswer(
       creation.blockedBy === 'model-policy-blocked' ||
       creation.blockedBy === 'model-policy-denied' ||
       creation.blockedBy === 'model-key-missing' ||
-      creation.blockedBy === 'model-unavailable' ||
-      creation.blockedBy === 'auto-routing-unavailable') && {
+      creation.blockedBy === 'model-unavailable') && {
       blockedBy: creation.blockedBy,
     }),
     chat: creation.chat ?? null,
@@ -2713,9 +2703,6 @@ export function readChatSummary(value: unknown): CloudChatSummary | null {
       typeof value.modelDefinitionId === 'string'
         ? value.modelDefinitionId
         : null,
-    ...(value.modelSelectionMode === 'auto'
-      ? { modelSelectionMode: 'auto' as const }
-      : {}),
     thinkingLevel:
       typeof value.thinkingLevel === 'string' ? value.thinkingLevel : null,
     ...(typeof value.fastMode === 'boolean'
@@ -3655,8 +3642,6 @@ export function useCloudWorkspaces({
     sendErrorOwnerRef.current = null;
     setSendError((current) => (current === said.message ? null : current));
   }, []);
-  const [modelRoutingNotice, setModelRoutingNotice] =
-    useState<CloudModelRoutingNotice | null>(null);
   const [capabilityPruneNotice, setCapabilityPruneNotice] =
     useState<CloudCapabilityPruneNotice | null>(null);
   const noteCapabilityPruned = useCallback(
@@ -8001,44 +7986,17 @@ export function useCloudWorkspaces({
           ),
         );
       }
-      setModelRoutingNotice((current) =>
-        result.modelRoutingNotice === undefined
-          ? current?.chatId === chatId
-            ? null
-            : current
-          : { chatId, message: result.modelRoutingNotice },
+      const acceptedModelDefinitionId = result.modelDefinitionId;
+      if (typeof acceptedModelDefinitionId !== 'string') return;
+      modelByChatRef.current.set(chatId, acceptedModelDefinitionId);
+      patchShellState((state) =>
+        patchShellStateWithSentModel(
+          state,
+          chatId,
+          acceptedModelDefinitionId,
+          modelCatalogRef.current,
+        ),
       );
-      const acceptedModelDefinitionId =
-        typeof result.modelDefinitionId === 'string'
-          ? result.modelDefinitionId
-          : undefined;
-      if (acceptedModelDefinitionId !== undefined) {
-        modelByChatRef.current.set(chatId, acceptedModelDefinitionId);
-      }
-      if (
-        acceptedModelDefinitionId === undefined &&
-        result.modelSelectionMode === undefined
-      ) {
-        return;
-      }
-      patchShellState((state) => {
-        const withModel =
-          acceptedModelDefinitionId === undefined
-            ? state
-            : patchShellStateWithSentModel(
-                state,
-                chatId,
-                acceptedModelDefinitionId,
-                modelCatalogRef.current,
-              );
-        return result.modelSelectionMode === undefined
-          ? withModel
-          : patchShellStateWithChatModelSelectionMode(
-              withModel,
-              chatId,
-              result.modelSelectionMode,
-            );
-      });
     },
     [
       accountKey,
@@ -9082,8 +9040,6 @@ export function useCloudWorkspaces({
             'model-key-missing': CLOUD_WORKTREE_CREATION_KEY_MISSING_MESSAGE,
             'model-unavailable':
               'This model is unavailable. Pick another model.',
-            'auto-routing-unavailable':
-              'Automatic model selection is unavailable. Pick a model to continue.',
           }[answer.blockedBy];
           fail(message);
           reportRefusal(
@@ -10540,7 +10496,6 @@ export function useCloudWorkspaces({
             : undefined;
         const selectedModel =
           typeof payload.model === 'string' ? payload.model : undefined;
-        const autoSelected = payload.modelSelectionMode === 'auto';
         const modelDefinitionId =
           selectedModel ?? implicitModelForWorkspace(workspaceExternalId);
         const fastModeSupported =
@@ -10605,7 +10560,6 @@ export function useCloudWorkspaces({
             workspaceExternalId,
             firstMessageText,
             selectedModel ?? null,
-            autoSelected,
             thinkingLevel ?? null,
             payloadFastMode(payload) ?? null,
             payload.pluginSelections ?? null,
@@ -10641,10 +10595,7 @@ export function useCloudWorkspaces({
               ...(sidebarItemGroupId === undefined
                 ? {}
                 : { sidebarItemGroupId }),
-              ...(autoSelected || modelDefinitionId === undefined
-                ? {}
-                : { modelDefinitionId }),
-              ...(autoSelected ? { modelSelectionMode: 'AUTO' } : {}),
+              ...(modelDefinitionId === undefined ? {} : { modelDefinitionId }),
               ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
               ...(payload.pluginSelections === undefined
                 ? {}
@@ -10907,7 +10858,6 @@ export function useCloudWorkspaces({
         });
         try {
           let created: Awaited<ReturnType<typeof createChat>>;
-          const createModelId = autoSelected ? undefined : modelDefinitionId;
           try {
             const connection = webCoreUnlessRefused(webCoreRef.current);
             created = await retryWhileProvisioning(
@@ -10922,12 +10872,9 @@ export function useCloudWorkspaces({
                     ...(typeof payload.sidebarItemGroupId === 'string'
                       ? { sidebarItemGroupId: payload.sidebarItemGroupId }
                       : {}),
-                    ...(createModelId === undefined
+                    ...(modelDefinitionId === undefined
                       ? {}
-                      : { modelDefinitionId: createModelId }),
-                    ...(autoSelected
-                      ? { modelSelectionMode: 'AUTO' as const }
-                      : {}),
+                      : { modelDefinitionId }),
                     ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
                     ...(payload.pluginSelections === undefined
                       ? {}
@@ -10956,15 +10903,13 @@ export function useCloudWorkspaces({
               return commandError(commandId, INSUFFICIENT_CREDITS_MESSAGE);
             }
             const recovery =
-              selectedModel === undefined && !autoSelected
+              selectedModel === undefined
                 ? null
                 : modelLibraryRecoveryOf(error);
             if (recovery !== null) {
               onModelLibraryRefusalRef.current?.({
                 recovery,
-                ...(selectedModel === undefined
-                  ? {}
-                  : { modelId: selectedModel }),
+                modelId: selectedModel,
               });
             }
             throw error;
@@ -11238,53 +11183,6 @@ export function useCloudWorkspaces({
         }
         recordCompletedCommand(commandId);
         return { commandId, queuedWhileReconnecting: false };
-      }
-
-      if (
-        request.type === 'portal.chat.set_model' &&
-        payload.selectionMode === 'auto'
-      ) {
-        if (!chatId) return commandError(commandId, 'invalid chat');
-        if (payload.model !== undefined) {
-          return commandError(commandId, 'invalid model');
-        }
-        return chainChatOperation(chatId, async () => {
-          await awaitRebuild();
-          const refused = (error: unknown): never => {
-            const recovery = modelLibraryRecoveryOf(error);
-            if (recovery !== null) {
-              onModelLibraryRefusalRef.current?.({ recovery, chatId });
-            }
-            throw error;
-          };
-          const connection = webCoreRef.current;
-          const target = webCoreChatTarget(shellStateRef.current, chatId);
-          let mode: 'auto' | 'manual' = 'auto';
-          if (connection !== null && target !== null) {
-            await setChatAutoModelOverWebCore(connection, target).catch(
-              refused,
-            );
-          } else {
-            const result = await fetchJson<{ chat: unknown }>(
-              `/cloud/chats/${encodeURIComponent(cloudExternalIdOf(chatId))}`,
-              {
-                method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ modelSelectionMode: 'AUTO' }),
-              },
-            ).catch(refused);
-            const updated = readChatSummary(result.chat);
-            if (updated === null) {
-              throw new Error('cloud chat model response is invalid');
-            }
-            mode = updated.modelSelectionMode === 'auto' ? 'auto' : 'manual';
-          }
-          patchShellState((state) =>
-            patchShellStateWithChatModelSelectionMode(state, chatId, mode),
-          );
-          recordCompletedCommand(commandId);
-          return { commandId, queuedWhileReconnecting: false };
-        });
       }
 
       if (request.type === 'portal.chat.set_model') {
@@ -12119,9 +12017,6 @@ export function useCloudWorkspaces({
   const clearSendError = useCallback((): void => {
     setSendError(null);
   }, []);
-  const clearModelRoutingNotice = useCallback((): void => {
-    setModelRoutingNotice(null);
-  }, []);
   const clearCapabilityPruneNotice = useCallback((): void => {
     setCapabilityPruneNotice(null);
   }, []);
@@ -12509,8 +12404,6 @@ export function useCloudWorkspaces({
     error: enabled ? bootstrapError : null,
     sendError,
     clearSendError,
-    modelRoutingNotice,
-    clearModelRoutingNotice,
     capabilityPruneNotice: enabled ? capabilityPruneNotice : null,
     clearCapabilityPruneNotice,
     creditRecovery: enabled ? creditRecovery : null,

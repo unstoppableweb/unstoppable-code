@@ -283,12 +283,7 @@ function BotDragPreview({
         entryId={`${bot.botId}-drag-overlay`}
         stickySelection={false}
         leadingGlyph={
-          <BotGlyph
-            value={bot.glyph}
-            sidebarBotId={bot.botId}
-            size="md"
-            emojiTile={false}
-          />
+          <BotGlyph value={bot.glyph} botId={bot.botId} standIn size="md" />
         }
         selected={false}
         hoverActions="compact"

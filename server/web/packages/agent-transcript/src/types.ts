@@ -521,6 +521,7 @@ export interface PersistedChatMessage {
   autoResume?: AutoResumeMetadata;
   agentSent?: AgentSentInfo;
   remoteInput?: true;
+  writtenByPerson?: true;
   scopedCaller?: true;
   voiceHandoff?: true;
   continuesAutomated?: true;

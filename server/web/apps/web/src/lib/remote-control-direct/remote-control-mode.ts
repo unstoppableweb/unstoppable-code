@@ -161,6 +161,7 @@ export interface DirectSidebarNoticeInput {
   readonly linkStatus: RemoteControlConnectionStatus;
   readonly shellShown: boolean;
   readonly rowsFailed: boolean;
+  readonly chatsPending?: boolean;
 }
 
 function nameOf(name: string): string {
@@ -210,7 +211,9 @@ export function resolveDirectSidebarNotice(
           ? { kind: 'files_unavailable', computerName }
           : filesOnly.projects.length === 0
             ? { kind: 'files_only_empty', computerName }
-            : { kind: 'files_only', computerName };
+            : input.chatsPending === true
+              ? { kind: 'connecting', computerName, reconnecting: false }
+              : { kind: 'files_only', computerName };
       if (input.shellShown) return null;
       if (input.linkStatus === 'active' && input.rowsFailed)
         return { kind: 'rows_unavailable', computerName };

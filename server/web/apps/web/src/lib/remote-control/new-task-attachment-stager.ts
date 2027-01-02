@@ -25,14 +25,9 @@ export class NewTaskAttachmentStager {
   async stage(args: {
     chatId: string;
     files: readonly File[];
-    remote: boolean;
     webCore?: WebCoreConnection | null;
   }): Promise<NewTaskAttachmentDelivery> {
-    const { chatId, files, remote } = args;
-    if (remote)
-      throw new RetryableNewTaskDeliveryError(
-        'Remote control is disconnected. Reconnect before attaching files.',
-      );
+    const { chatId, files } = args;
     const previous = this.deliveries.get(chatId);
     if (
       previous &&

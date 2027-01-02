@@ -6,6 +6,8 @@ import {
   type SpaceRole,
 } from '../../primitives/Stack';
 import {
+  createContext,
+  useContext,
   useEffect,
   useId,
   useRef,
@@ -18,6 +20,8 @@ import { QuietSecondaryButtons } from '../../primitives/Button';
 import { Heading } from '../../primitives/Heading';
 import { NoticeShapeProvider } from '../../primitives/Notice';
 import { ErrorBannerShapeProvider } from '../../primitives/StatusBlocks';
+import { Skeleton } from '../../primitives/Skeleton';
+import { DelayedLoadingPlaceholder } from '../DelayedLoadingPlaceholder';
 import { SETTINGS_GROUP_CLASS } from './SettingsCard';
 import { SettingsRowDescriptionContext } from '../../primitives/SettingsRowDescription';
 
@@ -88,11 +92,13 @@ export function SettingsRowsSection({
   );
 }
 
+const CompactRowsContext = createContext(false);
+
 export interface SettingsRowsGroupProps {
   readonly dataTestId?: string;
   readonly ariaLabel?: string;
   readonly disabled?: boolean;
-  readonly surface?: 'box' | 'plain' | 'list';
+  readonly surface?: 'box' | 'plain' | 'list' | 'compact';
   readonly flush?: boolean;
   readonly replayPrivacy?: { readonly blockClassName: string };
   readonly fill?: boolean;
@@ -170,6 +176,7 @@ function useRowEnterMotion(
 
 const PLAIN_GROUP_CLASS = 'flex flex-col divide-y *:py-3';
 const LIST_GROUP_CLASS = 'flex flex-col divide-y';
+const COMPACT_GROUP_CLASS = 'flex flex-col divide-y *:py-4';
 const FLUSH_GROUP_CLASS = '*:first:pt-0 *:last:pb-0';
 
 const FILL_BOX_CLASS = `settings-fill-box flex flex-col divide-y px-4 settings-row-dividers *:-mx-4 *:px-4 *:py-3 ${FILL_CLASS} before:rounded-lg before:bg-secondary before:ring-[length:var(--border-hairline)] before:ring-line-base`;
@@ -188,17 +195,19 @@ export function SettingsRowsGroup({
   const groupRef = useRef<HTMLDivElement | null>(null);
   useRowEnterMotion(groupRef, rowEnterMotion);
   const surfaceClass =
-    surface === 'list'
-      ? fill
-        ? `${LIST_GROUP_CLASS} ${FILL_CLASS}`
-        : LIST_GROUP_CLASS
-      : surface === 'plain'
+    surface === 'compact'
+      ? COMPACT_GROUP_CLASS
+      : surface === 'list'
         ? fill
-          ? `${PLAIN_GROUP_CLASS} ${FILL_CLASS}`
-          : PLAIN_GROUP_CLASS
-        : fill
-          ? FILL_BOX_CLASS
-          : SETTINGS_GROUP_CLASS;
+          ? `${LIST_GROUP_CLASS} ${FILL_CLASS}`
+          : LIST_GROUP_CLASS
+        : surface === 'plain'
+          ? fill
+            ? `${PLAIN_GROUP_CLASS} ${FILL_CLASS}`
+            : PLAIN_GROUP_CLASS
+          : fill
+            ? FILL_BOX_CLASS
+            : SETTINGS_GROUP_CLASS;
   const replayClass = replayPrivacy ? `${replayPrivacy.blockClassName} ` : '';
   const disabledClass = disabled ? ' pointer-events-none opacity-50' : '';
   const flushClass =
@@ -214,12 +223,16 @@ export function SettingsRowsGroup({
       data-surface={surface}
       className={`${replayClass}${surfaceClass}${flushClass}${disabledClass}`}
     >
-      <NoticeShapeProvider shape="default" actionSize="compact">
-        {children}
-      </NoticeShapeProvider>
+      <CompactRowsContext.Provider value={surface === 'compact'}>
+        <NoticeShapeProvider shape="default" actionSize="compact">
+          {children}
+        </NoticeShapeProvider>
+      </CompactRowsContext.Provider>
     </div>
   );
 }
+
+const COMPACT_LABEL_CLASS = 'block text-xs fg-primary';
 
 const ROW_TEXT_OWN_CLICK_SELECTOR =
   'a, button, input, select, textarea, label[for], [role="button"], [role="link"], code, pre, .font-mono';
@@ -266,6 +279,7 @@ export interface SettingsRowsRowProps {
   readonly label: ReactNode;
   readonly description?: ReactNode;
   readonly control?: ReactNode;
+  readonly controlLoading?: boolean;
   readonly htmlFor?: string;
   readonly labelId?: string;
   readonly dataTestId?: string;
@@ -286,6 +300,7 @@ function RowLine({
   label,
   description,
   control,
+  controlLoading = false,
   htmlFor,
   labelId,
   dataTestId,
@@ -297,6 +312,7 @@ function RowLine({
   rowLabel,
   subRow = false,
 }: RowLineProps): JSX.Element {
+  const compact = useContext(CompactRowsContext);
   const { controlRef, onRowClick } = useRowToggleClick();
   const rowLabelMarker = rowLabel ? '' : undefined;
   const generatedDescriptionId = useId();
@@ -307,7 +323,7 @@ function RowLine({
       data-testid={dataTestId}
     >
       <div
-        className={`flex ${control ? 'min-h-10' : 'only:min-h-10'} justify-between gap-x-6 gap-y-2 max-sm:flex-wrap ${align === 'center' ? 'items-center' : 'items-start'}`}
+        className={`flex ${compact ? 'min-h-7' : control ? 'min-h-10' : 'only:min-h-10'} justify-between gap-x-6 gap-y-2 max-sm:flex-wrap ${align === 'center' ? 'items-center' : 'items-start'}`}
         data-settings-row-line=""
         onClick={onRowClick}
       >
@@ -322,7 +338,7 @@ function RowLine({
             <label
               id={labelId}
               htmlFor={htmlFor}
-              className={labelClassName}
+              className={compact ? COMPACT_LABEL_CLASS : labelClassName}
               data-settings-row-label={rowLabelMarker}
             >
               {label}
@@ -330,7 +346,7 @@ function RowLine({
           ) : (
             <div
               id={labelId}
-              className={labelClassName}
+              className={compact ? COMPACT_LABEL_CLASS : labelClassName}
               data-settings-row-label={rowLabelMarker}
             >
               {label}
@@ -355,7 +371,17 @@ function RowLine({
             }
           >
             <SettingsRowDescriptionContext.Provider value={descriptionId}>
-              <QuietSecondaryButtons value>{control}</QuietSecondaryButtons>
+              <QuietSecondaryButtons value>
+                {controlLoading ? (
+                  <DelayedLoadingPlaceholder>
+                    <Skeleton loading>
+                      <div className="flex items-center gap-2">{control}</div>
+                    </Skeleton>
+                  </DelayedLoadingPlaceholder>
+                ) : (
+                  control
+                )}
+              </QuietSecondaryButtons>
             </SettingsRowDescriptionContext.Provider>
           </div>
         ) : null}

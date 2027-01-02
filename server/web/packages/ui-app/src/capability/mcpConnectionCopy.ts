@@ -8,6 +8,28 @@ export type McpConnectionCopyState =
   | 'device-connected'
   | 'device-not-connected';
 
+export const CLAUDE_CODE_MCP_SOURCE = 'From Claude Code';
+
+export type ClaudeCodeMcpSignInFailure =
+  | 'failed'
+  | 'expired'
+  | 'busy'
+  | 'settings_changed'
+  | 'settings_unavailable';
+
+export const CLAUDE_CODE_MCP_SIGN_IN_FAILURES: Record<
+  ClaudeCodeMcpSignInFailure,
+  string
+> = {
+  failed: "Claude Code couldn't log in to this server. Try again.",
+  expired: 'The login took too long, so it was stopped. Try again.',
+  settings_changed:
+    "Review the changed agent settings in this project's chat first. If you trust the changes, choose Allow, then try logging in again.",
+  settings_unavailable:
+    "We couldn't check this project's agent settings, so the login didn't start. Try again.",
+  busy: 'A login to this server is already open. Finish it in your browser.',
+};
+
 const UNNAMED_SERVER = 'This server';
 
 function serviceName(name: string): string {
@@ -85,6 +107,9 @@ export function mcpDesktopInstallNote(
 
 export const MCP_SHARED_ACROSS_HARNESSES =
   'Shared across your supported harnesses.';
+
+export const MCP_CONNECTS_ON_THIS_COMPUTER =
+  'Works in chats on this computer. Cloud chats can’t use it yet.';
 
 export function mcpFoldedPluginSkillsNote(pluginName: string): string {
   return `Add also installs the ${pluginName} skills.`;

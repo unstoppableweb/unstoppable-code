@@ -4,6 +4,7 @@ import { reportWebAppError } from '@/lib/web-app-error';
 import { remoteControlRepositoryCloneErrorMessage } from '@canopy/protocol/remote-control/shell';
 import { RemoteControlClientProvider } from '@/components/remote-control/remote-control-client-provider';
 import { FilesOnlyAccessBridge } from './files-only-access-bridge';
+import { PairedProjectAccessBridge } from './paired-project-access-bridge';
 import {
   DEFAULT_CHAT_DETAIL,
   type ChatDetail,
@@ -159,7 +160,6 @@ import {
   useCloudWorkspaces,
   type CloudForkTarget,
   type CloudModelLibraryRefusal,
-  type CloudModelRoutingNotice,
 } from './use-cloud-workspaces';
 import { ModelLibraryHostProvider } from './model-library-host';
 import {
@@ -263,6 +263,7 @@ import { WebSidebarContextSwitcher } from '@/components/remote-control/sidebar/W
 import type { ComputerProjectSource } from '@/components/team/browser-upgrade-port';
 import { useAttachedRemoteClient } from './use-attached-remote-client';
 import { filesOnlyCloneReason } from '@/lib/remote-control/files-only-computer';
+import { PairedChatsContext } from './paired-chat-thread';
 import {
   Button,
   ComposerNoticeOverlayBoundary,
@@ -461,52 +462,6 @@ export interface ChatPageProps {
 }
 
 const NO_OFFLINE_AUTHORITIES: readonly never[] = [];
-
-function Banner({
-  testId,
-  tone,
-  children,
-  onDismiss,
-}: {
-  testId: string;
-  tone: 'warning' | 'error';
-  children: ReactNode;
-  onDismiss?: () => void;
-}): JSX.Element {
-  return (
-    <Notice
-      errorSource="chat-model-routing"
-      intent={tone === 'error' ? 'destructive' : 'attention'}
-      role="status"
-      data-testid={testId}
-      className="w-full"
-      onDismiss={onDismiss}
-    >
-      {children}
-    </Notice>
-  );
-}
-
-export function ChatModelRoutingNotice({
-  notice,
-  chatId,
-  onDismiss,
-}: {
-  readonly notice: CloudModelRoutingNotice | null;
-  readonly chatId: string;
-  readonly onDismiss: () => void;
-}): JSX.Element | null {
-  if (notice?.chatId !== chatId) return null;
-  return (
-    <Banner
-      testId="chat-model-routing-notice"
-      tone="warning"
-      onDismiss={onDismiss}
-    >
-      {notice.message}
-    </Banner>
-  );
-}
 
 export function ChatCapabilityPruneNotice({
   notice,
@@ -2802,6 +2757,7 @@ export function ChatPage({
         linkStatus,
         shellShown: remoteShellPresent,
         rowsFailed: remote.rowsFailed,
+        chatsPending: remote.pairedChatsPending === true,
       }),
     [
       remoteControlMode,
@@ -2811,6 +2767,7 @@ export function ChatPage({
       linkStatus,
       remoteShellPresent,
       remote.rowsFailed,
+      remote.pairedChatsPending,
     ],
   );
   const connecting = sidebarNotice?.kind === 'connecting';
@@ -2865,6 +2822,7 @@ export function ChatPage({
     ],
   );
   const organizationSelected = workspaceContext.kind === 'organization';
+  const sharesChats = remote.pairedChats?.sharesChats === true;
   const sidebarFooterCallout = useMemo(
     () =>
       directNotice !== null ? (
@@ -2872,9 +2830,10 @@ export function ChatPage({
           notice={directNotice}
           actions={directNoticeActions}
           organizationSelected={organizationSelected}
+          sharesChats={sharesChats}
         />
       ) : undefined,
-    [directNotice, directNoticeActions, organizationSelected],
+    [directNotice, directNoticeActions, organizationSelected, sharesChats],
   );
   const chatEmptyState = useMemo(
     () =>
@@ -2931,6 +2890,15 @@ export function ChatPage({
                     attached={directLive}
                     roots={remote.filesOnlyRoots}
                   />
+                  <PairedProjectAccessBridge
+                    state={direct.state}
+                    deviceId={direct.selection?.deviceId}
+                    projects={
+                      directLive && remote.filesOnlyRoots === undefined
+                        ? remote.shellState?.workspaces
+                        : undefined
+                    }
+                  />
                   <RemoteRepairBridge
                     client={workspacesClient}
                     registerChatStore={remote.registerChatStore}
@@ -2959,497 +2927,510 @@ export function ChatPage({
                               <WebCoreCloudChatsContext.Provider
                                 value={webCoreCloudChats}
                               >
-                                {cloud.bindings}
-                                <RemoteControlShell
-                                  pinnedToasts={pinnedToasts}
-                                  toastStore={pageToastStore}
-                                  remoteControlClient={workspacesClient}
-                                  sessionId={CHAT_SHELL_SESSION_ID}
-                                  syncedInventoryRelayDeviceId={
-                                    direct.selection?.deviceId ?? null
-                                  }
-                                  draftOwnerKey={JSON.stringify([
-                                    account?.accountKey ?? 'guest',
-                                    account?.authGeneration ?? 'guest',
-                                  ])}
-                                  recoveryScopeKey={recoveryScopeKey}
-                                  remoteAuthorityId={remote.authorityId}
-                                  {...(viewerUserId === undefined
-                                    ? {}
-                                    : { viewerUserId })}
-                                  botTriggersEnabled={botTriggersEnabled}
-                                  providerUsageHost={remote.providerUsage}
-                                  newTaskHeading={newTaskHeading}
-                                  suggestedPrompts={suggestedPrompts}
-                                  resolveSuggestedPromptsForWorkspace={
-                                    resolveSuggestedPromptsForWorkspace
-                                  }
-                                  suggestedPromptsRevision={
-                                    suggestedPromptsRevision
-                                  }
-                                  workspaceLanding={workspaceLanding}
-                                  visibleStatus={visibleStatus}
-                                  remoteControlStatus={remote.visibleStatus}
-                                  remoteControlCommandsDisabled={
-                                    remote.commandsDisabled
-                                  }
-                                  commandsDisabled={commandsDisabled}
-                                  state={shellState}
-                                  sidebarReleaseSeed={cloud.shellState}
-                                  {...(sidebarShellState === undefined
-                                    ? {}
-                                    : { sidebarState: sidebarShellState })}
-                                  sidebarAdditionalRows={
-                                    cloud.webCoreOffline ? (
-                                      <SidebarOfflineRow
-                                        label={CLOUD_PROJECTS_OFFLINE_LABEL}
-                                        data-testid="sidebar-cloud-projects-offline"
-                                      />
-                                    ) : undefined
-                                  }
-                                  sidebarProjectsUnavailable={
-                                    cloud.webCoreOffline
-                                  }
-                                  onTargetChange={
-                                    handleRemoteControlTargetChange
-                                  }
-                                  subscribeChatAttention={
-                                    cloud.subscribeChatAttention
-                                  }
-                                  {...(restoredTarget === undefined
-                                    ? {}
-                                    : { restoredTarget })}
-                                  sidebarActivitySources={
-                                    sidebarActivitySources
-                                  }
-                                  hydrating={cloudPending || remotePending}
-                                  sessionCapabilities={
-                                    remote.sessionCapabilities
-                                  }
-                                  scriptActions={remoteControlScriptActions}
-                                  onSendCommand={sendCommand}
-                                  cloudTrashEnabled={cloudTrashEnabled}
-                                  cloudArchivedHasItems={
-                                    cloud.hasRetainedItems ||
-                                    cloud.retainedEvidenceUnavailable
-                                  }
-                                  archivedContent={
-                                    cloudTrashEnabled &&
-                                    searchParams?.get('view') === 'archived' ? (
-                                      <CloudArchivedPage
-                                        onBack={closeCloudArchived}
-                                        retainedCount={
-                                          searchParams.get('workspace')
-                                            ? cloud.retentionByWorkspace[
-                                                cloudWorkspaceLocalId(
-                                                  searchParams.get(
-                                                    'workspace',
-                                                  ) ?? '',
-                                                )
-                                              ]?.retainedChatCount
-                                            : undefined
-                                        }
-                                        onTerminalHistoryDelete={
-                                          cloud.purgeTerminalHistory
-                                        }
-                                        webCore={
-                                          webCoreClientEnabled
-                                            ? webCore
-                                            : undefined
-                                        }
-                                      />
-                                    ) : undefined
-                                  }
-                                  archivedScope={searchParams?.get('workspace')}
-                                  onCloseArchived={closeCloudArchived}
-                                  sidebarArchivedSection={
-                                    cloudTrashEnabled
-                                      ? (localId, { hiddenWorktreeCount }) =>
-                                          localId.startsWith('cloud:ws:') ? (
-                                            <CloudArchivedNavLink
-                                              workspaceLocalId={localId}
-                                              count={
-                                                cloud.retentionByWorkspace[
-                                                  localId
-                                                ]?.retainedChatCount ?? 0
+                                <PairedChatsContext.Provider
+                                  value={remote.pairedChats ?? null}
+                                >
+                                  {cloud.bindings}
+                                  <RemoteControlShell
+                                    pinnedToasts={pinnedToasts}
+                                    toastStore={pageToastStore}
+                                    remoteControlClient={workspacesClient}
+                                    sessionId={CHAT_SHELL_SESSION_ID}
+                                    syncedInventoryRelayDeviceId={
+                                      direct.selection?.deviceId ?? null
+                                    }
+                                    draftOwnerKey={JSON.stringify([
+                                      account?.accountKey ?? 'guest',
+                                      account?.authGeneration ?? 'guest',
+                                    ])}
+                                    recoveryScopeKey={recoveryScopeKey}
+                                    remoteAuthorityId={remote.authorityId}
+                                    {...(viewerUserId === undefined
+                                      ? {}
+                                      : { viewerUserId })}
+                                    botTriggersEnabled={botTriggersEnabled}
+                                    providerUsageHost={remote.providerUsage}
+                                    newTaskHeading={newTaskHeading}
+                                    suggestedPrompts={suggestedPrompts}
+                                    resolveSuggestedPromptsForWorkspace={
+                                      resolveSuggestedPromptsForWorkspace
+                                    }
+                                    suggestedPromptsRevision={
+                                      suggestedPromptsRevision
+                                    }
+                                    workspaceLanding={workspaceLanding}
+                                    visibleStatus={visibleStatus}
+                                    remoteControlStatus={remote.visibleStatus}
+                                    remoteControlCommandsDisabled={
+                                      remote.commandsDisabled
+                                    }
+                                    commandsDisabled={commandsDisabled}
+                                    state={shellState}
+                                    sidebarReleaseSeed={cloud.shellState}
+                                    {...(sidebarShellState === undefined
+                                      ? {}
+                                      : { sidebarState: sidebarShellState })}
+                                    sidebarAdditionalRows={
+                                      cloud.webCoreOffline ? (
+                                        <SidebarOfflineRow
+                                          label={CLOUD_PROJECTS_OFFLINE_LABEL}
+                                          data-testid="sidebar-cloud-projects-offline"
+                                        />
+                                      ) : undefined
+                                    }
+                                    sidebarProjectsUnavailable={
+                                      cloud.webCoreOffline
+                                    }
+                                    onTargetChange={
+                                      handleRemoteControlTargetChange
+                                    }
+                                    subscribeChatAttention={
+                                      cloud.subscribeChatAttention
+                                    }
+                                    {...(restoredTarget === undefined
+                                      ? {}
+                                      : { restoredTarget })}
+                                    sidebarActivitySources={
+                                      sidebarActivitySources
+                                    }
+                                    hydrating={cloudPending || remotePending}
+                                    sessionCapabilities={
+                                      remote.sessionCapabilities
+                                    }
+                                    scriptActions={remoteControlScriptActions}
+                                    onSendCommand={sendCommand}
+                                    cloudTrashEnabled={cloudTrashEnabled}
+                                    cloudArchivedHasItems={
+                                      cloud.hasRetainedItems ||
+                                      cloud.retainedEvidenceUnavailable
+                                    }
+                                    archivedContent={
+                                      cloudTrashEnabled &&
+                                      searchParams?.get('view') ===
+                                        'archived' ? (
+                                        <CloudArchivedPage
+                                          onBack={closeCloudArchived}
+                                          retainedCount={
+                                            searchParams.get('workspace')
+                                              ? cloud.retentionByWorkspace[
+                                                  cloudWorkspaceLocalId(
+                                                    searchParams.get(
+                                                      'workspace',
+                                                    ) ?? '',
+                                                  )
+                                                ]?.retainedChatCount
+                                              : undefined
+                                          }
+                                          onTerminalHistoryDelete={
+                                            cloud.purgeTerminalHistory
+                                          }
+                                          webCore={
+                                            webCoreClientEnabled
+                                              ? webCore
+                                              : undefined
+                                          }
+                                        />
+                                      ) : undefined
+                                    }
+                                    archivedScope={searchParams?.get(
+                                      'workspace',
+                                    )}
+                                    onCloseArchived={closeCloudArchived}
+                                    sidebarArchivedSection={
+                                      cloudTrashEnabled
+                                        ? (localId, { hiddenWorktreeCount }) =>
+                                            localId.startsWith('cloud:ws:') ? (
+                                              <CloudArchivedNavLink
+                                                workspaceLocalId={localId}
+                                                count={
+                                                  cloud.retentionByWorkspace[
+                                                    localId
+                                                  ]?.retainedChatCount ?? 0
+                                                }
+                                                hiddenCount={
+                                                  hiddenWorktreeCount
+                                                }
+                                              />
+                                            ) : null
+                                        : undefined
+                                    }
+                                    sidebarHiddenWorktreesPlacement={
+                                      cloudTrashEnabled
+                                        ? (localId) =>
+                                            localId.startsWith('cloud:ws:')
+                                              ? 'more'
+                                              : 'inline'
+                                        : undefined
+                                    }
+                                    sidebarWorktreeRetentionDaysFor={(
+                                      localId,
+                                    ) =>
+                                      localId.startsWith('cloud:')
+                                        ? cloud.retentionByWorkspace[localId]
+                                            ?.deletionRetentionDays
+                                        : remote.shellState?.workspaces.find(
+                                            (workspace) =>
+                                              workspace.localId === localId,
+                                          )?.archiveRetentionDays
+                                    }
+                                    sidebarShowDebugInfo={
+                                      cloudAgentsEnabled
+                                        ? (
+                                            workspaceId,
+                                            worktreeId,
+                                            chatId,
+                                          ): void => {
+                                            setDebugInfo(
+                                              cloud.captureDebugInfo(
+                                                workspaceId,
+                                                worktreeId,
+                                                chatId,
+                                                debugClientInfo,
+                                              ),
+                                            );
+                                          }
+                                        : undefined
+                                    }
+                                    sidebarCreateWorkspaceOverride={
+                                      openAddWorkspace
+                                    }
+                                    sidebarConnectDevice={
+                                      canOfferPairing ? openPairing : undefined
+                                    }
+                                    sidebarWorkspaceSettingsOverride={
+                                      cloudAgentsEnabled
+                                        ? openWorkspaceSettings
+                                        : undefined
+                                    }
+                                    sidebarCloudAddRepository={
+                                      sidebarCloudAddRepository
+                                    }
+                                    worktreeLanding={worktreeLanding}
+                                    sidebarTransformWorktreeMenuItems={
+                                      transformCloudChatMenuItems
+                                    }
+                                    sidebarRenderWorktreeStatus={
+                                      renderCloudChatStatus
+                                    }
+                                    sidebarSharedWorkspaceIds={
+                                      sharedWorkspaceIds
+                                    }
+                                    sidebarHiddenWorktreeIds={
+                                      hiddenSharedWorktreeIds
+                                    }
+                                    sidebarFooterCallout={sidebarFooterCallout}
+                                    sidebarFooter={sidebarAccountFooter}
+                                    sidebarContextRow={sidebarContextRow}
+                                    sidebarOwnsChrome
+                                    sidebarFrameAvailable
+                                    chatEmptyState={chatEmptyState}
+                                    composerFirstEmptyState={
+                                      cloudAgentsEnabled &&
+                                      !cloud.hasRetainedItems
+                                    }
+                                    handoffSendPending={newTaskHandoffSend}
+                                    defaultToNewTask={cloudAgentsEnabled}
+                                    chatRoute={chatRoute}
+                                    openIntent={
+                                      routeChatId === undefined
+                                        ? openIntent
+                                        : null
+                                    }
+                                    workspaceProvisioning={
+                                      workspaceProvisioning
+                                    }
+                                    onNewTaskWorkspaceChange={
+                                      setNewTaskWorkspaceLocalId
+                                    }
+                                    newTaskComposerNotice={
+                                      newTaskComposerNotice ||
+                                      tryItSignIn.handoffGate ? (
+                                        <>
+                                          {newTaskComposerNotice}
+                                          {tryItSignIn.handoffGate ? (
+                                            <CloudTryItSignInNotice
+                                              gate={tryItSignIn.handoffGate}
+                                              onRetryContinuation={() =>
+                                                tryItSignIn.retryHandoff()
                                               }
-                                              hiddenCount={hiddenWorktreeCount}
                                             />
-                                          ) : null
-                                      : undefined
-                                  }
-                                  sidebarHiddenWorktreesPlacement={
-                                    cloudTrashEnabled
-                                      ? (localId) =>
-                                          localId.startsWith('cloud:ws:')
-                                            ? 'more'
-                                            : 'inline'
-                                      : undefined
-                                  }
-                                  sidebarWorktreeRetentionDaysFor={(localId) =>
-                                    localId.startsWith('cloud:')
-                                      ? cloud.retentionByWorkspace[localId]
-                                          ?.deletionRetentionDays
-                                      : remote.shellState?.workspaces.find(
-                                          (workspace) =>
-                                            workspace.localId === localId,
-                                        )?.archiveRetentionDays
-                                  }
-                                  sidebarShowDebugInfo={
-                                    cloudAgentsEnabled
-                                      ? (
-                                          workspaceId,
-                                          worktreeId,
+                                          ) : null}
+                                        </>
+                                      ) : undefined
+                                    }
+                                    newTaskSuggestionsReplacement={
+                                      newTaskSuggestionsReplacement
+                                    }
+                                    newTaskComposerReplacement={
+                                      billingSetupGate
+                                    }
+                                    newTaskComposerNoticeHandledSubmitError={
+                                      cloudAgentsEnabled
+                                        ? (newTaskWorktreeRefusal ??
+                                          INSUFFICIENT_CREDITS_MESSAGE)
+                                        : undefined
+                                    }
+                                    chatComposerNotice={({
+                                      chatId,
+                                    }): ReactNode => {
+                                      const historyNotice =
+                                        conversationHistoryNotice({
+                                          loadError:
+                                            cloud.conversationLoadErrorByChat[
+                                              chatId
+                                            ],
+                                          olderError:
+                                            cloud.olderPageErrorByChat[chatId],
+                                          authoritative:
+                                            cloud
+                                              .snapshotMessagesAuthoritativeByChat[
+                                              chatId
+                                            ],
+                                        });
+                                      const historyFailed =
+                                        historyNotice !== null &&
+                                        !cloud.transcriptPendingChatIds.includes(
                                           chatId,
-                                        ): void => {
-                                          setDebugInfo(
-                                            cloud.captureDebugInfo(
-                                              workspaceId,
-                                              worktreeId,
-                                              chatId,
-                                              debugClientInfo,
-                                            ),
-                                          );
-                                        }
-                                      : undefined
-                                  }
-                                  sidebarCreateWorkspaceOverride={
-                                    openAddWorkspace
-                                  }
-                                  sidebarConnectDevice={
-                                    canOfferPairing ? openPairing : undefined
-                                  }
-                                  sidebarWorkspaceSettingsOverride={
-                                    cloudAgentsEnabled
-                                      ? openWorkspaceSettings
-                                      : undefined
-                                  }
-                                  sidebarCloudAddRepository={
-                                    sidebarCloudAddRepository
-                                  }
-                                  worktreeLanding={worktreeLanding}
-                                  sidebarTransformWorktreeMenuItems={
-                                    transformCloudChatMenuItems
-                                  }
-                                  sidebarRenderWorktreeStatus={
-                                    renderCloudChatStatus
-                                  }
-                                  sidebarSharedWorkspaceIds={sharedWorkspaceIds}
-                                  sidebarHiddenWorktreeIds={
-                                    hiddenSharedWorktreeIds
-                                  }
-                                  sidebarFooterCallout={sidebarFooterCallout}
-                                  sidebarFooter={sidebarAccountFooter}
-                                  sidebarContextRow={sidebarContextRow}
-                                  sidebarOwnsChrome
-                                  sidebarFrameAvailable
-                                  chatEmptyState={chatEmptyState}
-                                  composerFirstEmptyState={
-                                    cloudAgentsEnabled &&
-                                    !cloud.hasRetainedItems
-                                  }
-                                  handoffSendPending={newTaskHandoffSend}
-                                  defaultToNewTask={cloudAgentsEnabled}
-                                  chatRoute={chatRoute}
-                                  openIntent={
-                                    routeChatId === undefined
-                                      ? openIntent
-                                      : null
-                                  }
-                                  workspaceProvisioning={workspaceProvisioning}
-                                  onNewTaskWorkspaceChange={
-                                    setNewTaskWorkspaceLocalId
-                                  }
-                                  newTaskComposerNotice={
-                                    newTaskComposerNotice ||
-                                    tryItSignIn.handoffGate ? (
-                                      <>
-                                        {newTaskComposerNotice}
-                                        {tryItSignIn.handoffGate ? (
-                                          <CloudTryItSignInNotice
-                                            gate={tryItSignIn.handoffGate}
-                                            onRetryContinuation={() =>
-                                              tryItSignIn.retryHandoff()
-                                            }
-                                          />
-                                        ) : null}
-                                      </>
-                                    ) : undefined
-                                  }
-                                  newTaskSuggestionsReplacement={
-                                    newTaskSuggestionsReplacement
-                                  }
-                                  newTaskComposerReplacement={billingSetupGate}
-                                  newTaskComposerNoticeHandledSubmitError={
-                                    cloudAgentsEnabled
-                                      ? (newTaskWorktreeRefusal ??
-                                        INSUFFICIENT_CREDITS_MESSAGE)
-                                      : undefined
-                                  }
-                                  chatComposerNotice={({
-                                    chatId,
-                                  }): ReactNode => {
-                                    const historyNotice =
-                                      conversationHistoryNotice({
-                                        loadError:
-                                          cloud.conversationLoadErrorByChat[
-                                            chatId
-                                          ],
-                                        olderError:
-                                          cloud.olderPageErrorByChat[chatId],
-                                        authoritative:
-                                          cloud
-                                            .snapshotMessagesAuthoritativeByChat[
-                                            chatId
-                                          ],
-                                      });
-                                    const historyFailed =
-                                      historyNotice !== null &&
-                                      !cloud.transcriptPendingChatIds.includes(
-                                        chatId,
-                                      ) &&
-                                      historyErrorDismissedFor !== chatId;
-                                    const recipientShare =
-                                      cloud.sharedChatsById[chatId];
-                                    const ownerShare =
-                                      cloud.ownerSharedChatsById[chatId];
-                                    const tryItGate =
-                                      tryItSignIn.gateFor(chatId);
-                                    return (
-                                      <>
-                                        {renderWorktreeNotices(chatId)}
-                                        <ComposerNoticeRank kind="wake-parked">
-                                          <CloudWakeParkedNotice
-                                            chatId={chatId}
-                                          />
-                                        </ComposerNoticeRank>
-                                        {cloud.v1ChatIds.some(
-                                          (id) =>
-                                            id === chatId ||
-                                            cloudExternalIdOf(id) === chatId,
-                                        ) ? null : (
-                                          <ComposerNoticeOverlayBoundary>
-                                            <CloudInteractionsDock
+                                        ) &&
+                                        historyErrorDismissedFor !== chatId;
+                                      const recipientShare =
+                                        cloud.sharedChatsById[chatId];
+                                      const ownerShare =
+                                        cloud.ownerSharedChatsById[chatId];
+                                      const tryItGate =
+                                        tryItSignIn.gateFor(chatId);
+                                      return (
+                                        <>
+                                          {renderWorktreeNotices(chatId)}
+                                          <ComposerNoticeRank kind="wake-parked">
+                                            <CloudWakeParkedNotice
                                               chatId={chatId}
-                                              onStopTurn={(): Promise<unknown> =>
-                                                cloudSendCommand({
-                                                  type: 'portal.chat.cancel',
-                                                  payload: { chatId },
-                                                })
+                                            />
+                                          </ComposerNoticeRank>
+                                          {cloud.v1ChatIds.some(
+                                            (id) =>
+                                              id === chatId ||
+                                              cloudExternalIdOf(id) === chatId,
+                                          ) ? null : (
+                                            <ComposerNoticeOverlayBoundary>
+                                              <CloudInteractionsDock
+                                                chatId={chatId}
+                                                onStopTurn={(): Promise<unknown> =>
+                                                  cloudSendCommand({
+                                                    type: 'portal.chat.cancel',
+                                                    payload: { chatId },
+                                                  })
+                                                }
+                                              />
+                                            </ComposerNoticeOverlayBoundary>
+                                          )}
+                                          {recipientShare ? (
+                                            <Notice
+                                              icon={null}
+                                              composerRank="chat-shared-context"
+                                              data-testid={`cloud-chat-shared-context-${chatId}`}
+                                            >
+                                              Shared by{' '}
+                                              {recipientShare.owner.name}
+                                            </Notice>
+                                          ) : ownerShare?.hasRecipients ? (
+                                            <Notice
+                                              icon={null}
+                                              composerRank="chat-shared-context"
+                                            >
+                                              <Button
+                                                type="button"
+                                                variant="link"
+                                                data-testid={`cloud-chat-shared-context-${chatId}`}
+                                                onClick={(): void =>
+                                                  setShareChatId(chatId)
+                                                }
+                                              >
+                                                Shared with{' '}
+                                                {ownerShare.recipientCountExact
+                                                  ? ownerShare.recipientCount
+                                                  : `at least ${ownerShare.recipientCount}`}{' '}
+                                                {ownerShare.recipientCount === 1
+                                                  ? 'teammate'
+                                                  : 'teammates'}
+                                              </Button>
+                                            </Notice>
+                                          ) : null}
+                                          {cloud.creditRecovery?.surface ===
+                                            'chat' &&
+                                          (cloud.creditRecovery.chatId ===
+                                            chatId ||
+                                            projectedShellState?.worktrees.some(
+                                              (row) =>
+                                                row.localId ===
+                                                  worktreeLocalIdOfProvisionalChatId(
+                                                    chatId,
+                                                  ) &&
+                                                `cloud:${row.cloudFirstMessage?.chatId}` ===
+                                                  cloud.creditRecovery?.chatId,
+                                            )) ? (
+                                            <ComposerNoticeRank kind="credit-recovery">
+                                              <CloudCreditRecoveryNotice
+                                                recovery={cloud.creditRecovery}
+                                                onDismiss={
+                                                  cloud.dismissCreditRecovery
+                                                }
+                                                onFundingChanged={
+                                                  cloud.recheckCreditRecovery
+                                                }
+                                                {...chatRecoveryOwnSources(
+                                                  cloud.creditRecovery.chatId,
+                                                )}
+                                              />
+                                            </ComposerNoticeRank>
+                                          ) : null}
+                                          {tryItGate ? (
+                                            <ComposerNoticeRank kind="try-it-sign-in">
+                                              <CloudTryItSignInNotice
+                                                gate={tryItGate}
+                                                onRetryContinuation={(): void =>
+                                                  tryItSignIn.retryContinuation(
+                                                    chatId,
+                                                  )
+                                                }
+                                                {...(tryItGate.setup
+                                                  ? {
+                                                      setup: tryItSetupPort(
+                                                        chatId,
+                                                        tryItGate.setup
+                                                          .requestId,
+                                                      ),
+                                                    }
+                                                  : {})}
+                                              />
+                                            </ComposerNoticeRank>
+                                          ) : null}
+                                          <ComposerNoticeRank kind="capabilities-pruned">
+                                            <ChatCapabilityPruneNotice
+                                              notice={
+                                                cloud.capabilityPruneNotice
+                                              }
+                                              chatId={chatId}
+                                              onDismiss={
+                                                cloud.clearCapabilityPruneNotice
                                               }
                                             />
-                                          </ComposerNoticeOverlayBoundary>
-                                        )}
-                                        {recipientShare ? (
-                                          <Notice
-                                            icon={null}
-                                            composerRank="chat-shared-context"
-                                            data-testid={`cloud-chat-shared-context-${chatId}`}
-                                          >
-                                            Shared by{' '}
-                                            {recipientShare.owner.name}
-                                          </Notice>
-                                        ) : ownerShare?.hasRecipients ? (
-                                          <Notice
-                                            icon={null}
-                                            composerRank="chat-shared-context"
-                                          >
-                                            <Button
-                                              type="button"
-                                              variant="link"
-                                              data-testid={`cloud-chat-shared-context-${chatId}`}
-                                              onClick={(): void =>
-                                                setShareChatId(chatId)
+                                          </ComposerNoticeRank>
+                                          {historyFailed &&
+                                          historyNotice !== null ? (
+                                            <Notice
+                                              errorSource="cloud-chat-history-error"
+                                              intent="destructive"
+                                              composerRank="history-load-error"
+                                              title="Couldn't load chat history"
+                                              data-testid="cloud-chat-history-error"
+                                              onDismiss={(): void => {
+                                                setHistoryErrorDismissedFor(
+                                                  chatId,
+                                                );
+                                                cloud.dismissOlderPageError(
+                                                  chatId,
+                                                );
+                                              }}
+                                              dismissTestId="cloud-chat-history-dismiss"
+                                              actions={
+                                                historyNotice.retry ===
+                                                null ? undefined : (
+                                                  <NoticeButton
+                                                    data-testid="cloud-chat-history-retry"
+                                                    onClick={
+                                                      historyNotice.retry ===
+                                                      'reload'
+                                                        ? cloud.reload
+                                                        : historyNotice.retry ===
+                                                            'older'
+                                                          ? (): void =>
+                                                              cloud.retryOlderPage(
+                                                                chatId,
+                                                              )
+                                                          : (): void =>
+                                                              cloud.retryConversation(
+                                                                chatId,
+                                                              )
+                                                    }
+                                                  >
+                                                    Try again
+                                                  </NoticeButton>
+                                                )
                                               }
                                             >
-                                              Shared with{' '}
-                                              {ownerShare.recipientCountExact
-                                                ? ownerShare.recipientCount
-                                                : `at least ${ownerShare.recipientCount}`}{' '}
-                                              {ownerShare.recipientCount === 1
-                                                ? 'teammate'
-                                                : 'teammates'}
-                                            </Button>
-                                          </Notice>
-                                        ) : null}
-                                        {cloud.creditRecovery?.surface ===
-                                          'chat' &&
-                                        (cloud.creditRecovery.chatId ===
-                                          chatId ||
-                                          projectedShellState?.worktrees.some(
-                                            (row) =>
-                                              row.localId ===
-                                                worktreeLocalIdOfProvisionalChatId(
-                                                  chatId,
-                                                ) &&
-                                              `cloud:${row.cloudFirstMessage?.chatId}` ===
-                                                cloud.creditRecovery?.chatId,
-                                          )) ? (
-                                          <ComposerNoticeRank kind="credit-recovery">
-                                            <CloudCreditRecoveryNotice
-                                              recovery={cloud.creditRecovery}
-                                              onDismiss={
-                                                cloud.dismissCreditRecovery
-                                              }
-                                              onFundingChanged={
-                                                cloud.recheckCreditRecovery
-                                              }
-                                              {...chatRecoveryOwnSources(
-                                                cloud.creditRecovery.chatId,
-                                              )}
-                                            />
-                                          </ComposerNoticeRank>
-                                        ) : null}
-                                        {tryItGate ? (
-                                          <ComposerNoticeRank kind="try-it-sign-in">
-                                            <CloudTryItSignInNotice
-                                              gate={tryItGate}
-                                              onRetryContinuation={(): void =>
-                                                tryItSignIn.retryContinuation(
-                                                  chatId,
-                                                )
-                                              }
-                                              {...(tryItGate.setup
-                                                ? {
-                                                    setup: tryItSetupPort(
-                                                      chatId,
-                                                      tryItGate.setup.requestId,
-                                                    ),
-                                                  }
-                                                : {})}
-                                            />
-                                          </ComposerNoticeRank>
-                                        ) : null}
-                                        <ComposerNoticeRank kind="model-routing">
-                                          <ChatModelRoutingNotice
-                                            notice={cloud.modelRoutingNotice}
-                                            chatId={chatId}
-                                            onDismiss={
-                                              cloud.clearModelRoutingNotice
-                                            }
-                                          />
-                                        </ComposerNoticeRank>
-                                        <ComposerNoticeRank kind="capabilities-pruned">
-                                          <ChatCapabilityPruneNotice
-                                            notice={cloud.capabilityPruneNotice}
-                                            chatId={chatId}
-                                            onDismiss={
-                                              cloud.clearCapabilityPruneNotice
-                                            }
-                                          />
-                                        </ComposerNoticeRank>
-                                        {historyFailed &&
-                                        historyNotice !== null ? (
-                                          <Notice
-                                            errorSource="cloud-chat-history-error"
-                                            intent="destructive"
-                                            composerRank="history-load-error"
-                                            title="Couldn't load chat history"
-                                            data-testid="cloud-chat-history-error"
-                                            onDismiss={(): void => {
-                                              setHistoryErrorDismissedFor(
-                                                chatId,
-                                              );
-                                              cloud.dismissOlderPageError(
-                                                chatId,
-                                              );
-                                            }}
-                                            dismissTestId="cloud-chat-history-dismiss"
-                                            actions={
-                                              historyNotice.retry ===
-                                              null ? undefined : (
-                                                <NoticeButton
-                                                  data-testid="cloud-chat-history-retry"
-                                                  onClick={
-                                                    historyNotice.retry ===
-                                                    'reload'
-                                                      ? cloud.reload
-                                                      : historyNotice.retry ===
-                                                          'older'
-                                                        ? (): void =>
-                                                            cloud.retryOlderPage(
-                                                              chatId,
-                                                            )
-                                                        : (): void =>
-                                                            cloud.retryConversation(
-                                                              chatId,
-                                                            )
-                                                  }
-                                                >
-                                                  Try again
-                                                </NoticeButton>
-                                              )
-                                            }
-                                          >
-                                            {historyNotice.message}
-                                          </Notice>
-                                        ) : null}
-                                      </>
-                                    );
-                                  }}
-                                  onRetargetCreditRecovery={
-                                    cloud.retargetCreditRecovery
-                                  }
-                                  chatTurnAction={({
-                                    chatId,
-                                    disabled,
-                                    selectTarget,
-                                  }): ReactNode =>
-                                    offersCloudFork(cloud, chatId) ? (
-                                      <CloudForkChatAction
-                                        chatId={chatId}
-                                        disabled={
-                                          disabled ||
-                                          cloud.forkPendingChatIds.some(
-                                            (pendingChatId) =>
-                                              cloudExternalIdOf(
-                                                pendingChatId,
-                                              ) === cloudExternalIdOf(chatId),
-                                          )
-                                        }
-                                        forkChat={cloud.forkTerminalChat}
-                                        selectTarget={selectTarget}
-                                      />
-                                    ) : null
-                                  }
-                                  chatTranscriptEpochById={
-                                    cloud.transcriptEpochByChat
-                                  }
-                                  chatSnapshotMessagesAuthoritativeById={
-                                    cloud.snapshotMessagesAuthoritativeByChat
-                                  }
-                                  isWorkspaceCommandDisabled={
-                                    isWorkspaceCommandDisabled
-                                  }
-                                  isChatCommandDisabled={isChatCommandDisabled}
-                                  isChatTranscriptPending={
-                                    isChatTranscriptPending
-                                  }
-                                  sharedChatIds={Object.keys(
-                                    cloud.sharedChatsById,
-                                  ).flatMap((chatId) => [
-                                    chatId,
-                                    cloudExternalIdOf(chatId),
-                                  ])}
-                                  viewOnlySharedChatIds={Object.entries(
-                                    cloud.sharedChatsById,
-                                  ).flatMap(([chatId, shared]) =>
-                                    shared.actor?.capabilities.includes(
-                                      'PROMPT',
-                                    ) !== true
-                                      ? [chatId, cloudExternalIdOf(chatId)]
-                                      : [],
-                                  )}
-                                  olderFormatChatIds={cloud.v1ChatIds.flatMap(
-                                    (chatId) => [
+                                              {historyNotice.message}
+                                            </Notice>
+                                          ) : null}
+                                        </>
+                                      );
+                                    }}
+                                    onRetargetCreditRecovery={
+                                      cloud.retargetCreditRecovery
+                                    }
+                                    chatTurnAction={({
+                                      chatId,
+                                      disabled,
+                                      selectTarget,
+                                    }): ReactNode =>
+                                      offersCloudFork(cloud, chatId) ? (
+                                        <CloudForkChatAction
+                                          chatId={chatId}
+                                          disabled={
+                                            disabled ||
+                                            cloud.forkPendingChatIds.some(
+                                              (pendingChatId) =>
+                                                cloudExternalIdOf(
+                                                  pendingChatId,
+                                                ) === cloudExternalIdOf(chatId),
+                                            )
+                                          }
+                                          forkChat={cloud.forkTerminalChat}
+                                          selectTarget={selectTarget}
+                                        />
+                                      ) : null
+                                    }
+                                    chatTranscriptEpochById={
+                                      cloud.transcriptEpochByChat
+                                    }
+                                    chatSnapshotMessagesAuthoritativeById={
+                                      cloud.snapshotMessagesAuthoritativeByChat
+                                    }
+                                    isWorkspaceCommandDisabled={
+                                      isWorkspaceCommandDisabled
+                                    }
+                                    isChatCommandDisabled={
+                                      isChatCommandDisabled
+                                    }
+                                    isChatTranscriptPending={
+                                      isChatTranscriptPending
+                                    }
+                                    sharedChatIds={Object.keys(
+                                      cloud.sharedChatsById,
+                                    ).flatMap((chatId) => [
                                       chatId,
                                       cloudExternalIdOf(chatId),
-                                    ],
-                                  )}
-                                  accessLostSharedChatContainers={
-                                    cloud.lostSharedChatContainers
-                                  }
-                                />
+                                    ])}
+                                    viewOnlySharedChatIds={Object.entries(
+                                      cloud.sharedChatsById,
+                                    ).flatMap(([chatId, shared]) =>
+                                      shared.actor?.capabilities.includes(
+                                        'PROMPT',
+                                      ) !== true
+                                        ? [chatId, cloudExternalIdOf(chatId)]
+                                        : [],
+                                    )}
+                                    olderFormatChatIds={cloud.v1ChatIds.flatMap(
+                                      (chatId) => [
+                                        chatId,
+                                        cloudExternalIdOf(chatId),
+                                      ],
+                                    )}
+                                    accessLostSharedChatContainers={
+                                      cloud.lostSharedChatContainers
+                                    }
+                                  />
+                                </PairedChatsContext.Provider>
                               </WebCoreCloudChatsContext.Provider>
                             </DirectComposerProvider>
                           </CloudComposerWalletContext.Provider>

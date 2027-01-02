@@ -1,5 +1,6 @@
 'use client';
 
+import { OrchestratorName } from '../../../orchestrator/OrchestratorName';
 import {
   type JSX,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -297,7 +298,11 @@ export function CustomizeSidebarModal({
                           {def.icon}
                         </span>
                         <span className="min-w-0 flex-1 truncate">
-                          {def.label}
+                          {id === 'app-advisor' ? (
+                            <OrchestratorName />
+                          ) : (
+                            def.label
+                          )}
                         </span>
                         <DragHandle
                           testId={`customize-sidebar-row-${id}-handle`}

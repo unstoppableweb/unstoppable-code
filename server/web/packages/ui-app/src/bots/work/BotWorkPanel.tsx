@@ -1,13 +1,19 @@
 'use client';
 
-import { useState, type JSX, type ReactNode } from 'react';
+import { useId, useState, type JSX, type ReactNode } from 'react';
 import type { BotWorkCheckIns } from '@canopy/app-core';
-import type { BotWorkItem } from '@canopy/protocol/canopy-core';
+import type {
+  BotWorkDecisionWaits,
+  BotWorkItem,
+  BotWorkStatus,
+} from '@canopy/protocol/canopy-core';
 import {
   ActivityActionRow,
+  ActivityCardGroup,
   ActivityCardItem,
   ActivityCardShowMore,
   ActivityCardText,
+  EmptyStateRow,
   Surface,
   OverlayScrollArea,
   Button,
@@ -29,7 +35,13 @@ import {
   type ActivityCardRow,
 } from '../../code/activity/ActivityCardView';
 import { BOT_WORK_COPY as copy } from './bot-work-copy';
-import { botWorkStatusView, filterBotWork } from './bot-work-model';
+import {
+  botWorkListedFirst,
+  botWorkStatusView,
+  botWorkWaitsForDecision,
+  filterBotWork,
+} from './bot-work-model';
+import { BotWorkDecisionLine } from './BotWorkDecisionLink';
 
 export type BotWorkPanelState =
   | { readonly status: 'loading' }
@@ -38,7 +50,13 @@ export type BotWorkPanelState =
       readonly status: 'ready';
       readonly items: readonly BotWorkItem[];
       readonly checkIns: BotWorkCheckIns;
+      readonly decisionWaits?: BotWorkDecisionWaits;
     };
+
+export interface BotWorkDecisionEntry {
+  readonly decisionWaits?: BotWorkDecisionWaits;
+  readonly onOpenDecision?: (itemId: string) => void;
+}
 
 export function BotActivityHeader({
   name,
@@ -98,46 +116,128 @@ export function BotActivityHeader({
   );
 }
 
-function WorkRows({
-  open,
-  closed,
+function WorkRow({
+  item,
+  decisionWaits,
+  onOpenDecision,
   onSelect,
   testIdPrefix,
-}: {
-  readonly open: readonly BotWorkItem[];
-  readonly closed: readonly BotWorkItem[];
+}: BotWorkDecisionEntry & {
+  readonly item: BotWorkItem;
   readonly onSelect: (id: string) => void;
   readonly testIdPrefix: string;
 }): JSX.Element {
-  const [expanded, setExpanded] = useState(false);
-  const completed = closed.every((item) => item.status === 'done');
-  const closedLabel = completed ? copy.completed : copy.closed;
-  const row = (item: BotWorkItem): JSX.Element => {
-    const status = botWorkStatusView(item.status);
-    return (
+  const titleId = useId();
+  const status = botWorkStatusView(item.status);
+  const waiting = botWorkWaitsForDecision(item, decisionWaits);
+  return (
+    <div
+      role={waiting ? 'group' : undefined}
+      aria-labelledby={waiting ? titleId : undefined}
+    >
       <ActivityActionRow
-        key={item.itemId}
         testId={testIdPrefix + '-row-' + item.itemId}
         icon={
           <StatusGlyph state={status.glyph} label={status.word} size={14} />
         }
-        label={<span className={REPLAY_BLOCK_CLASS}>{item.title}</span>}
+        label={
+          <span id={titleId} className={REPLAY_BLOCK_CLASS}>
+            {item.title}
+          </span>
+        }
         onClick={() => onSelect(item.itemId)}
       />
+      {waiting && (
+        <BotWorkDecisionLine
+          indent="sm"
+          onOpen={
+            onOpenDecision === undefined
+              ? undefined
+              : (): void => onOpenDecision(item.itemId)
+          }
+          testId={testIdPrefix + '-decision-' + item.itemId}
+        />
+      )}
+    </div>
+  );
+}
+
+type WorkGroup = BotWorkStatus | 'attention';
+
+const WORK_GROUPS: readonly WorkGroup[] = [
+  'attention',
+  'needs_you',
+  'active',
+  'paused',
+  'failed',
+  'stopped',
+  'done',
+];
+
+const COMPLETED_PREVIEW = 3;
+
+function WorkRows({
+  items,
+  ...row
+}: BotWorkDecisionEntry & {
+  readonly items: readonly BotWorkItem[];
+  readonly onSelect: (id: string) => void;
+  readonly testIdPrefix: string;
+}): JSX.Element {
+  const [expanded, setExpanded] = useState(false);
+  if (!items.length)
+    return (
+      <div className="px-2">
+        <EmptyStateRow
+          title={copy.emptyTitle}
+          testId={row.testIdPrefix + '-empty'}
+        />
+      </div>
     );
-  };
+  const groups = new Map<WorkGroup, BotWorkItem[]>();
+  for (const item of filterBotWork(items, 'all')) {
+    const key = botWorkListedFirst(item, row.decisionWaits)
+      ? 'attention'
+      : item.status;
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
   return (
     <>
-      {open.map(row)}
-      {closed.length > 0 && (
-        <ActivityCardShowMore
-          testId={testIdPrefix + '-completed'}
-          onClick={() => setExpanded(!expanded)}
-        >
-          {expanded ? closedLabel.hide : closedLabel.show} {closed.length}
-        </ActivityCardShowMore>
-      )}
-      {expanded && closed.map(row)}
+      {WORK_GROUPS.flatMap((status) => {
+        const group = groups.get(status);
+        if (!group) return [];
+        const label =
+          status === 'attention'
+            ? copy.attention
+            : status === 'active'
+              ? copy.filters.open
+              : status === 'done'
+                ? copy.filters.done
+                : botWorkStatusView(status).word;
+        const completed = status === 'done';
+        const showMore = completed && group.length > COMPLETED_PREVIEW;
+        const visible =
+          showMore && !expanded ? group.slice(0, COMPLETED_PREVIEW) : group;
+        return [
+          <ActivityCardGroup key={status} trailing={group.length}>
+            {label}
+          </ActivityCardGroup>,
+          ...visible.map((item) => (
+            <WorkRow key={item.itemId} item={item} {...row} />
+          )),
+          showMore && (
+            <ActivityCardShowMore
+              key="show-completed"
+              testId={row.testIdPrefix + '-completed'}
+              onClick={() => setExpanded(!expanded)}
+            >
+              {expanded ? 'Show less' : 'Show all completed'}
+            </ActivityCardShowMore>
+          ),
+        ];
+      })}
     </>
   );
 }
@@ -147,18 +247,9 @@ export function botWorkSection(
   onSelect: (id: string) => void,
   onRetry: () => void,
   testIdPrefix: string,
+  decisions: BotWorkDecisionEntry = {},
 ): ActivityCardRow | undefined {
-  if (
-    state.status === 'loading' ||
-    (state.status === 'ready' && !state.items.length)
-  )
-    return undefined;
-  const items = state.status === 'ready' ? state.items : [];
-  const open = filterBotWork(items, 'open').sort(
-    (a, b) =>
-      Number(b.status === 'needs_you') - Number(a.status === 'needs_you'),
-  );
-  const closed = filterBotWork(items, 'done');
+  if (state.status === 'loading') return undefined;
   return {
     key: 'bot-work',
     label: copy.title,
@@ -166,21 +257,20 @@ export function botWorkSection(
     group: 'work',
     block: 'work',
     icon: null,
-    value: open.length ? String(open.length) + ' open' : null,
     renderBody: () =>
       state.status === 'failed' ? (
         <>
-          <ActivityCardText>Couldn't load this Bot's work.</ActivityCardText>
+          <ActivityCardText>{copy.loadFailed}</ActivityCardText>
           <ActivityCardShowMore onClick={onRetry}>
             Try again
           </ActivityCardShowMore>
         </>
       ) : (
         <WorkRows
-          open={open}
-          closed={closed}
+          items={state.items}
           onSelect={onSelect}
           testIdPrefix={testIdPrefix}
+          {...decisions}
         />
       ),
   };

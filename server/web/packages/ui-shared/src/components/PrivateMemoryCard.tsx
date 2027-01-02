@@ -1,12 +1,13 @@
 import { useId, type JSX } from 'react';
-import { ProjectMemoryIcon } from '../icons/AppIcons';
-import { ProjectOptionToggle } from './ProjectOptionToggle';
+import { InfoIcon } from '../icons/InfoIcon';
+import { Button } from '../primitives/Button';
 import { Disclosure } from '../primitives/Disclosure';
 import { SettingsRowsRow } from './settings/SettingsRows';
 import { Stack } from '../primitives/Stack';
 import { Surface } from '../primitives/Surface';
-import { ToggleSwitch } from '../primitives/ToggleSwitch';
+import { ToggleSwitch, ToggleSwitchField } from '../primitives/ToggleSwitch';
 import { ErrorBanner } from '../primitives/StatusBlocks';
+import { Tooltip } from '../primitives/Tooltip';
 
 const PRIVATE_MEMORY_LABEL = 'Private memory';
 
@@ -108,7 +109,6 @@ export function PrivateMemoryAdvancedOption({
 }
 
 export interface PrivateMemoryInlineToggleProps {
-  readonly layout?: 'inline' | 'row';
   readonly checked: boolean;
   readonly onChange: (next: boolean) => void;
   readonly disabled?: boolean;
@@ -116,22 +116,48 @@ export interface PrivateMemoryInlineToggleProps {
 }
 
 export function PrivateMemoryInlineToggle({
-  layout = 'inline',
   checked,
   onChange,
   disabled = false,
   dataTestId = 'private-memory',
 }: PrivateMemoryInlineToggleProps): JSX.Element {
   return (
-    <ProjectOptionToggle
-      icon={layout === 'row' ? ProjectMemoryIcon : undefined}
-      label={PRIVATE_MEMORY_LABEL}
-      explanation={PRIVATE_MEMORY_EXPLANATION}
-      checked={checked}
-      disabled={disabled}
-      onChange={onChange}
-      dataTestId={dataTestId}
-      toggleTestId={`${dataTestId}-toggle`}
-    />
+    <div
+      data-testid={dataTestId}
+      className="flex min-w-0 items-center gap-1 pointer-coarse:gap-3"
+    >
+      <ToggleSwitchField
+        checked={checked}
+        disabled={disabled}
+        size="sm"
+        label={PRIVATE_MEMORY_LABEL}
+        caption={
+          <span className="pl-0.5 select-none">{PRIVATE_MEMORY_LABEL}</span>
+        }
+        onChange={onChange}
+        dataTestId={`${dataTestId}-toggle`}
+      />
+      <Tooltip
+        label={
+          <span className="block max-w-56 text-balance">
+            {PRIVATE_MEMORY_EXPLANATION}
+          </span>
+        }
+        tone="inverse"
+        showOnTouch
+        showOnPress
+      >
+        <Button
+          type="button"
+          variant="ghost"
+          size="2xs"
+          iconOnly
+          data-testid={`${dataTestId}-info`}
+          aria-label={`About ${PRIVATE_MEMORY_LABEL}`}
+        >
+          <InfoIcon />
+        </Button>
+      </Tooltip>
+    </div>
   );
 }

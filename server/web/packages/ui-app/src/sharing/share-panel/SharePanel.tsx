@@ -145,6 +145,7 @@ export interface SharePanelProps {
   readonly notes?: ReactNode;
   readonly notice?: ReactNode;
   readonly onAccessPick?: () => void;
+  readonly resendsShownAccess?: boolean;
   readonly onChangeAccess?: (
     next: ShareAccessChoice,
   ) => Promise<{ readonly link: string | null; readonly access?: ShareAccess }>;
@@ -765,6 +766,7 @@ export function SharePanel({
   notice,
   onChangeAccess,
   onAccessPick,
+  resendsShownAccess = false,
   stagedAccess = false,
   stopSharing,
   menuItems = [],
@@ -976,7 +978,7 @@ export function SharePanel({
       );
       return;
     }
-    if (sameShareAccess(next, access)) return;
+    if (!resendsShownAccess && sameShareAccess(next, access)) return;
     onAccessPick?.();
     if (next.kind === 'public') {
       setPublicError(null);

@@ -4,7 +4,6 @@ import type {
 } from '../remote-control/shell';
 import type { HarnessCopilotRepair } from '../remote-control/harness-setup';
 import type { AgentExecutionHarness } from '../models';
-import type { ModelRoutingAttributionV1 } from '../model-routing';
 
 export type AgentAuditProvider =
   | 'claude'
@@ -387,7 +386,6 @@ export interface AgentAuditEntry {
   requestedModel?: string;
   totalCostUsd?: number;
   observedCost?: AgentObservedCost;
-  modelRouting?: ModelRoutingAttributionV1;
   serviceTier?: string;
   billableToolCounts?: {
     openAiWebSearchCalls?: number;

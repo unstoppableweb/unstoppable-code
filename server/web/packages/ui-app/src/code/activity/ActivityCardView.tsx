@@ -96,6 +96,7 @@ export interface ActivityCardRow {
   readonly icon: ReactNode;
   readonly value?: ReactNode;
   readonly headerAction?: ReactNode;
+  readonly expandRequest?: number | undefined;
   readonly renderBody: () => ReactNode;
   readonly onActivate?: () => void;
   readonly bodyIsAction?: boolean;
@@ -397,6 +398,20 @@ function CardSection({
   });
   const viewport = useRef<HTMLDivElement>(null);
   const scrollTop = useRef(0);
+  const lastExpandRequest = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (
+      row.expandRequest === undefined ||
+      lastExpandRequest.current === row.expandRequest
+    )
+      return;
+    if (!expanded) {
+      onActivate();
+      return;
+    }
+    lastExpandRequest.current = row.expandRequest;
+    node.current?.scrollIntoView({ block: 'nearest' });
+  }, [row.expandRequest, expanded, onActivate, node]);
   useLayoutEffect(() => {
     if (!expanded) scrollTop.current = 0;
     else if (viewport.current) viewport.current.scrollTop = scrollTop.current;

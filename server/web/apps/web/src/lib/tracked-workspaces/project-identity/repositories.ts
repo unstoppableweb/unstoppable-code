@@ -6,7 +6,7 @@ import {
   normalizeRepoRemote,
   type CloudProjectRepository,
   type RepoFingerprint,
-} from '@canopy/protocol/memory-sync';
+} from '@canopy/protocol/project-identity';
 import { Prisma } from '../../../../generated/client';
 import { TrackedWorkspaceServiceError } from '../errors';
 

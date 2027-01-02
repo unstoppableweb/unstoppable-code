@@ -9,7 +9,7 @@ import {
   FEEDBACK_JUDGE_EVAL_SLICE,
   FEEDBACK_NEGATIVE_EVAL_SLICE,
 } from './eval-slices';
-import { GatewayLlmJson } from './llm';
+import { GatewayLlmJson } from '@/lib/ai-gateway/llm';
 
 const logger = loggerFor('memory-nearmiss-eval');
 

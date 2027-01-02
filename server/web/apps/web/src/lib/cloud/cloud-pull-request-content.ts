@@ -8,7 +8,7 @@ import {
   type PrContent,
 } from '@canopy/protocol/pull-requests';
 import { loggerFor } from '@/lib/logger';
-import { GatewayLlmJson } from '@/lib/memory/llm';
+import { GatewayLlmJson } from '@/lib/ai-gateway/llm';
 
 const CONTENT_MODEL = 'anthropic/claude-haiku-4.5';
 const CONTENT_MAX_TOKENS = 1_500;

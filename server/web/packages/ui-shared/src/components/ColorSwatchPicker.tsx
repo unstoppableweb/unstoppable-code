@@ -30,17 +30,18 @@ export interface ColorSwatchPickerProps {
 
 const SWATCH_SIZE_CLASS_NAMES = {
   default: 'h-6 w-6 pointer-coarse:before:-inset-2.5',
-  avatar: 'size-6 pointer-coarse:before:-inset-2.5',
+  avatar:
+    'size-7.5 bg-clip-content p-1.5 before:-inset-x-0.75 pointer-coarse:before:-inset-x-1.75 pointer-coarse:nth-[-n+6]:before:-top-3.5 pointer-coarse:nth-[n+7]:before:-bottom-3.5',
   compact: 'h-5 w-5 pointer-coarse:before:-inset-3',
   'icon-grid':
     'size-7 bg-clip-content p-1.5 pointer-coarse:before:-inset-2 after:absolute after:inset-0 after:rounded-field-button-md after:transition-colors enabled:hover:after:bg-subtle',
 } as const;
 
-const ROW_GAP_CLASS_NAMES = {
-  default: 'gap-2 pointer-coarse:gap-5',
-  avatar: 'justify-center gap-4 pointer-coarse:gap-5',
-  compact: 'gap-2 pointer-coarse:gap-6',
-  'icon-grid': 'gap-2 pointer-coarse:gap-4',
+const SWATCH_LAYOUT_CLASS_NAMES = {
+  default: 'flex flex-wrap gap-2 pointer-coarse:gap-5',
+  avatar: 'grid grid-cols-6 justify-items-center',
+  compact: 'flex flex-wrap gap-2 pointer-coarse:gap-6',
+  'icon-grid': 'flex flex-wrap gap-2 pointer-coarse:gap-4',
 } as const;
 
 const CHECK_SIZE = 14;
@@ -160,7 +161,7 @@ export function ColorSwatchPicker({
       role="radiogroup"
       aria-label={label}
       aria-disabled={disabled || undefined}
-      className={`flex flex-wrap ${ROW_GAP_CLASS_NAMES[size]}`}
+      className={SWATCH_LAYOUT_CLASS_NAMES[size]}
       data-testid={testId}
     >
       {options.map((option, index) => {
@@ -189,6 +190,11 @@ export function ColorSwatchPicker({
                 aria-hidden="true"
                 className="z-1 size-4 shrink-0 rounded-full bg-current ring-2 ring-current inset-ring-2 inset-ring-white"
                 style={{ color: option.color }}
+              />
+            ) : selected && size === 'avatar' ? (
+              <span
+                aria-hidden={true}
+                className="absolute inset-1 rounded-full ring-2 ring-fg-selected"
               />
             ) : selected ? (
               <CheckIcon size={CHECK_SIZE} aria-hidden={true} />

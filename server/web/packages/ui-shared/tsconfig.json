@@ -27,6 +27,7 @@
     "src/**/*.tsx",
     "src/icons/icon-manifest.json",
     "src/styles/theme-recipes.json",
+    "src/components/bots/bitmap-avatars.json",
     "src/components/bots/emoji-data.json"
   ],
   "references": [

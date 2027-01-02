@@ -12,7 +12,8 @@ import type {
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
 import type { RemoteControlTranscriptReadsAvailability } from '@/components/remote-control/remote-control-transcript-reads-context';
 import type { RemoteControlCommandRequest } from '@/lib/canopy-client/remote-shell-commands';
-import type { FilesOnlyRoots } from './use-direct-files-only-files';
+import type { PairedChatSource } from './paired-chat-thread';
+import type { FilesOnlyRoots } from './use-direct-files';
 import type { DirectProviderUsageControls } from './use-direct-provider-usage';
 
 export type { RemoteControlCommandRequest } from '@/lib/canopy-client/remote-shell-commands';
@@ -34,6 +35,8 @@ export interface RemoteControlSession {
   readonly rowsFailed: boolean;
   readonly retryRows: () => void;
   readonly filesOnlyRoots?: FilesOnlyRoots | undefined;
+  readonly pairedChats?: PairedChatSource | null;
+  readonly pairedChatsPending?: boolean;
   readonly transcriptReads: RemoteControlTranscriptReadsAvailability;
   readonly client: CanopyClient | null;
   readonly pairable: boolean;

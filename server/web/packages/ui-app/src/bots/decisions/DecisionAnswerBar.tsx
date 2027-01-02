@@ -8,6 +8,7 @@ import {
   Inline,
   Menu,
   MenuItem,
+  OverlayScrollArea,
   Stack,
   Surface,
   TextArea,
@@ -27,9 +28,11 @@ export interface DecisionAnswerBarProps {
   readonly onRemoveComment: (index: number) => void;
   readonly onApprove: () => void;
   readonly onApproveChanges: () => void;
+  readonly shortcutReady: boolean;
   readonly onHold: () => void;
   readonly onSnooze: (choice: SnoozeChoice) => void;
   readonly canHold: boolean;
+  readonly compact?: boolean;
 }
 
 function commentLabel(comment: BotDecisionComment): string {
@@ -45,6 +48,33 @@ function isOutsideAnswerScope(target: EventTarget | null): boolean {
   );
 }
 
+export function DecisionComments({
+  comments,
+  onRemoveComment,
+}: Pick<
+  DecisionAnswerBarProps,
+  'comments' | 'onRemoveComment'
+>): JSX.Element | null {
+  if (comments.length === 0) return null;
+  return (
+    <Inline gap="inline" wrap data-testid="decisions-answer-comments">
+      <span className="text-xs fg-tertiary">
+        {DECISIONS_COPY.commentsHeading(comments.length)}
+      </span>
+      {comments.map((comment, index) => (
+        <Chip
+          key={`${comment.artifactPath}:${String(index)}`}
+          onRemove={(): void => onRemoveComment(index)}
+          removeLabel={DECISIONS_COPY.removeComment}
+          removeTestId={`decisions-answer-comment-remove-${String(index)}`}
+        >
+          <span className={REPLAY_BLOCK_CLASS}>{commentLabel(comment)}</span>
+        </Chip>
+      ))}
+    </Inline>
+  );
+}
+
 export function DecisionAnswerBar({
   botName,
   changed,
@@ -54,9 +84,11 @@ export function DecisionAnswerBar({
   onRemoveComment,
   onApprove,
   onApproveChanges,
+  shortcutReady,
   onHold,
   onSnooze,
   canHold,
+  compact = false,
 }: DecisionAnswerBarProps): JSX.Element {
   const snoozeRef = useRef<HTMLButtonElement>(null);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
@@ -64,17 +96,31 @@ export function DecisionAnswerBar({
   const approveRef = useRef(changed ? onApproveChanges : onApprove);
   approveRef.current = changed ? onApproveChanges : onApprove;
   useEffect(() => {
+    if (!shortcutReady) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.defaultPrevented || event.key !== 'Enter') return;
       if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey)
         return;
       if (isOutsideAnswerScope(event.target)) return;
       event.preventDefault();
+      if (event.repeat) return;
       approveRef.current();
     };
     document.addEventListener('keydown', onKeyDown);
     return (): void => document.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [shortcutReady]);
+  const noteField = (
+    <TextArea
+      autoGrow
+      rows={1}
+      maxLength={NOTE_CHARS_MAX}
+      value={note}
+      onChange={(event): void => onNoteChange(event.target.value)}
+      placeholder={DECISIONS_COPY.notePlaceholder(botName)}
+      aria-label={DECISIONS_COPY.note}
+      data-testid="decisions-answer-note"
+    />
+  );
   return (
     <Surface
       variant="section"
@@ -84,36 +130,24 @@ export function DecisionAnswerBar({
       data-testid="decisions-answer-bar"
     >
       <Stack gap="inline">
-        {comments.length === 0 ? null : (
-          <Inline gap="inline" wrap data-testid="decisions-answer-comments">
-            <span className="text-xs fg-tertiary">
-              {DECISIONS_COPY.commentsHeading(comments.length)}
-            </span>
-            {comments.map((comment, index) => (
-              <Chip
-                key={`${comment.artifactPath}:${String(index)}`}
-                onRemove={(): void => onRemoveComment(index)}
-                removeLabel={DECISIONS_COPY.removeComment}
-                removeTestId={`decisions-answer-comment-remove-${String(index)}`}
-              >
-                <span className={REPLAY_BLOCK_CLASS}>
-                  {commentLabel(comment)}
-                </span>
-              </Chip>
-            ))}
-          </Inline>
+        {compact ? null : (
+          <DecisionComments
+            comments={comments}
+            onRemoveComment={onRemoveComment}
+          />
         )}
         <div className={REPLAY_BLOCK_CLASS}>
-          <TextArea
-            autoGrow
-            rows={1}
-            maxLength={NOTE_CHARS_MAX}
-            value={note}
-            onChange={(event): void => onNoteChange(event.target.value)}
-            placeholder={DECISIONS_COPY.notePlaceholder(botName)}
-            aria-label={DECISIONS_COPY.note}
-            data-testid="decisions-answer-note"
-          />
+          {compact ? (
+            <OverlayScrollArea
+              className="-m-1"
+              viewportClassName="max-h-[clamp(3.5rem,calc(var(--chat-panel-height,100vh)*0.12),6rem)]"
+              contentClassName="p-1"
+            >
+              {noteField}
+            </OverlayScrollArea>
+          ) : (
+            noteField
+          )}
         </div>
         <Inline gap="inline" justify="between" align="center" wrap>
           <Button
@@ -168,7 +202,7 @@ export function DecisionAnswerBar({
               variant={changed ? 'primary' : 'secondary'}
               size="sm"
               disabled={!changed}
-              {...(changed ? { shortcut: '⌘↵' } : {})}
+              {...(changed && shortcutReady ? { shortcut: '⌘↵' } : {})}
               onClick={onApproveChanges}
               data-testid="decisions-answer-approve-changes"
             >
@@ -177,7 +211,7 @@ export function DecisionAnswerBar({
             <Button
               variant={changed ? 'secondary' : 'primary'}
               size="sm"
-              {...(changed ? {} : { shortcut: '⌘↵' })}
+              {...(!changed && shortcutReady ? { shortcut: '⌘↵' } : {})}
               onClick={onApprove}
               data-testid="decisions-answer-approve"
             >

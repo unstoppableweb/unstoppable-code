@@ -17,7 +17,6 @@ import {
   commitManagedChatCapabilities,
   prepareManagedChatCapabilities,
   readManagedChatFields,
-  resolveManagedChatModelFacts,
   setManagedChatModelSelection,
 } from '@/lib/cloud/managed-setters';
 import { prisma } from '@/lib/prisma';
@@ -100,7 +99,7 @@ type TurnSettings = {
   readonly fastMode?: boolean;
 };
 
-const modelFactsSchema = z.strictObject({
+const modelFactsSchema = z.object({
   userId: z.number(),
   chatExternalId: z.string(),
   workspaceId: z.number(),
@@ -109,7 +108,6 @@ const modelFactsSchema = z.strictObject({
   modelAvailable: z.boolean(),
   modelLibraryRequiresPurchase: z.boolean(),
   modelLibraryUnlocked: z.boolean(),
-  autoRoutingAvailable: z.boolean(),
   guestAllowedCoreModel: z.boolean(),
   thinkingLevels: z.array(z.string()).optional(),
   fastModeSupported: z.boolean().optional(),
@@ -137,16 +135,12 @@ const turnSettingsSchema = z.strictObject({
     .optional(),
   fastMode: z.boolean().optional(),
 });
-const sendSettingsPlanSchema = z.strictObject({
+const sendSettingsPlanSchema = z.object({
   turn: turnSettingsSchema,
-  modelSelectionMode: z.enum(['MANUAL', 'AUTO']).optional(),
   modelDefinitionId: z.string().optional(),
   modelFacts: modelFactsSchema.optional(),
   modelObservation: z
-    .strictObject({
-      modelDefinitionId: z.string().nullable(),
-      modelSelectionMode: z.enum(['MANUAL', 'AUTO']),
-    })
+    .object({ modelDefinitionId: z.string().nullable() })
     .optional(),
   pluginObservation: z
     .strictObject({ token: z.string() })
@@ -155,7 +149,6 @@ const sendSettingsPlanSchema = z.strictObject({
   preparedPlugins: managedPreparedSchema.optional(),
   outcomes: z.strictObject({
     model: z.enum(['applied', 'failed']).optional(),
-    auto: z.enum(['applied', 'failed']).optional(),
     plugins: z.enum(['applied', 'failed']).optional(),
   }),
 });
@@ -322,17 +315,13 @@ async function preflightSendSettings(
   if (!settings.ok) return settings;
 
   let modelObservation:
-    | {
-        readonly modelDefinitionId: string | null;
-        readonly modelSelectionMode: 'MANUAL' | 'AUTO';
-      }
+    | { readonly modelDefinitionId: string | null }
     | undefined;
   let pluginObservation: { readonly token: string } | null | undefined;
   let modelFacts: ManagedChatModelFacts | undefined;
   let preparedPlugins: PreparedManagedChatCapabilities | undefined;
   let modelProvider: string | null | undefined;
-  const modelRequested =
-    input.settings?.model !== undefined || input.settings?.auto === true;
+  const modelRequested = input.settings?.model !== undefined;
   const pluginsRequested = input.settings?.plugins !== undefined;
   if (modelRequested || pluginsRequested) {
     try {
@@ -347,10 +336,7 @@ async function preflightSendSettings(
         };
       }
       if (modelRequested) {
-        modelObservation = {
-          modelDefinitionId: observed.modelDefinitionId,
-          modelSelectionMode: observed.modelSelectionMode,
-        };
+        modelObservation = { modelDefinitionId: observed.modelDefinitionId };
       }
       if (pluginsRequested) {
         pluginObservation = observed.pluginSelectionObservation;
@@ -423,29 +409,6 @@ async function preflightSendSettings(
         ),
       };
     }
-  } else if (input.settings?.auto === true) {
-    try {
-      modelFacts = await resolveManagedChatModelFacts(context.user.id, {
-        chatExternalId: target.chat.chatId,
-      });
-    } catch {
-      return {
-        ok: false,
-        error: toolError(
-          'capability_missing',
-          'Automatic model selection is not available for this chat.',
-        ),
-      };
-    }
-    if (!modelFacts.modelLibraryUnlocked || !modelFacts.autoRoutingAvailable) {
-      return {
-        ok: false,
-        error: toolError(
-          'capability_missing',
-          'Automatic model selection is not available for this chat.',
-        ),
-      };
-    }
   }
 
   if (input.settings?.plugins !== undefined) {
@@ -490,11 +453,6 @@ async function preflightSendSettings(
     sendSettings: {
       turn: settings.settings,
       outcomes: {},
-      ...(input.settings?.auto === true
-        ? { modelSelectionMode: 'AUTO' }
-        : input.settings?.model === undefined
-          ? {}
-          : { modelSelectionMode: 'MANUAL' }),
       ...(requestedModel === undefined
         ? {}
         : { modelDefinitionId: requestedModel }),
@@ -513,7 +471,7 @@ async function preflightSendSettings(
 
 function withSendSettingOutcome(
   progress: SendProgress,
-  field: 'model' | 'auto' | 'plugins',
+  field: 'model' | 'plugins',
   outcome: ReceiptedFieldOutcome,
 ): SendProgress {
   const sendSettings = progress.sendSettings;
@@ -525,9 +483,7 @@ function withSendSettingOutcome(
       outcomes:
         field === 'model'
           ? { ...sendSettings.outcomes, model: outcome }
-          : field === 'auto'
-            ? { ...sendSettings.outcomes, auto: outcome }
-            : { ...sendSettings.outcomes, plugins: outcome },
+          : { ...sendSettings.outcomes, plugins: outcome },
     },
   };
 }
@@ -1116,7 +1072,6 @@ async function run(
               : {
                   modelObservation: {
                     modelDefinitionId: observed.modelDefinitionId,
-                    modelSelectionMode: observed.modelSelectionMode,
                   },
                 }),
             ...(savedSettings.pluginObservation === undefined
@@ -1223,52 +1178,41 @@ async function run(
       }).catch(() => undefined);
     const sendSettingsPlan = operationProgress?.sendSettings;
     const requestedModelId = input.settings?.model;
-    const modelStepField = input.settings?.auto === true ? 'auto' : 'model';
-    if (requestedModelId !== undefined || input.settings?.auto === true) {
+    if (requestedModelId !== undefined) {
       const modelFacts = sendSettingsPlan?.modelFacts;
       const modelObservation = sendSettingsPlan?.modelObservation;
-      const modelSelectionMode = sendSettingsPlan?.modelSelectionMode;
       if (
         operationProgress === undefined ||
         modelFacts === undefined ||
-        modelObservation === undefined ||
-        modelSelectionMode === undefined
+        modelObservation === undefined
       ) {
         await releaseForSettings();
         return { ok: false, error: outcomeUnknown() };
       }
       const currentProgress = operationProgress;
-      if (sendSettingsPlan?.outcomes[modelStepField] === undefined) {
+      if (sendSettingsPlan?.outcomes.model === undefined) {
         operationProgress = await runReceiptedFieldStep(context, {
           toolName: TOOL_NAME,
           operationKey: input.idempotencyKey,
           claimToken: stepClaimToken,
           progress: currentProgress,
-          field: modelStepField,
+          field: 'model',
           commit: async (tx) => {
             const result = await setManagedChatModelSelection(tx, {
               user: context.user.id,
               chatExternalId: input.chatId,
-              target:
-                modelSelectionMode === 'AUTO'
-                  ? { kind: 'auto' }
-                  : {
-                      kind: 'manual',
-                      modelDefinitionId: requestedModelId ?? null,
-                    },
-              expected: modelObservation,
+              modelDefinitionId: requestedModelId,
+              expectedModelDefinitionId: modelObservation.modelDefinitionId,
               resolved: modelFacts,
             });
             return result.status === 'applied' ? 'applied' : 'failed';
           },
           withOutcome: (progress, _field, outcome) =>
-            withSendSettingOutcome(progress, modelStepField, outcome),
+            withSendSettingOutcome(progress, 'model', outcome),
         });
         effectOccurred = true;
       }
-      if (
-        operationProgress.sendSettings?.outcomes[modelStepField] !== 'applied'
-      ) {
+      if (operationProgress.sendSettings?.outcomes.model !== 'applied') {
         await releaseForSettings();
         return {
           ok: false,
@@ -1338,7 +1282,6 @@ async function run(
 
     if (
       input.settings?.model !== undefined ||
-      input.settings?.auto === true ||
       input.settings?.plugins !== undefined
     ) {
       const refreshed = await resolveTarget(input, context, resumedClaim);

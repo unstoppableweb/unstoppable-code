@@ -74,7 +74,11 @@ export function BotMonitorRow({
       rowKey={botMonitorRowKey(target)}
       testId={testId}
       glyph={
-        <BotGlyph value={identity?.glyph ?? { kind: 'default' }} size="xs" />
+        <BotGlyph
+          value={identity?.glyph ?? { kind: 'default' }}
+          {...(identity === null ? {} : { botId: identity.botId })}
+          size="xs"
+        />
       }
       name={
         <span className={REPLAY_MASK_CLASS}>

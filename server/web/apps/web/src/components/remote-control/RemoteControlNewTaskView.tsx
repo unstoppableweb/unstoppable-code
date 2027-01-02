@@ -85,10 +85,6 @@ import {
   useWorkspaceCapabilities,
 } from '@canopy/app-state';
 import { isRemoteChannelUnavailable } from '@/lib/canopy-client/remote-channel-unavailable';
-import {
-  buildEditorValueFromMessage,
-  serializeEditorValue,
-} from '@canopy/ui-rich/editor';
 import type { SerializedFileReference } from '@canopy/ui-rich/types';
 import {
   takeGuestDraft,
@@ -111,6 +107,7 @@ import {
   type SendFundingGateSend,
 } from '@/components/remote-control/use-send-funding-gate';
 import { useCloudComposerWallet } from '@/components/chat/use-cloud-composer-ai-credits-balance';
+import { useSelectedDirectComputerClient } from '@/components/chat/direct-remote-control-provider';
 import { CHAT_SHELL_SESSION_ID } from '@/components/chat/chat-session-key';
 import { WebCoreCloudChatsContext } from '@/components/chat/web-core-cloud-chat-thread';
 import { DEFAULT_WORKSPACE_NAME } from '@/components/chat/default-workspace-name';
@@ -124,6 +121,10 @@ import {
 } from '@canopy/ui-app/workflows';
 import { supportsWorktreeExecution } from './remote-control-pipeline-scopes';
 import { isSharedRemoteControlPipeline } from './pipeline-commands';
+import {
+  withReturnedSends,
+  type ChangeChatDraft,
+} from '@/lib/remote-control/returned-sends';
 import { ChatInput } from './chat/chat-input';
 import {
   carrierModelCatalog,
@@ -215,6 +216,8 @@ const PROVISIONING_MESSAGE = 'Setting up your project';
 const PROVISIONING_FULL_MESSAGE =
   'Setting up your project. Your message will send as soon as it is ready.';
 export { FUNDING_PENDING_MESSAGE } from '@/components/remote-control/use-send-funding-gate';
+export const NEW_TASK_ATTACHMENTS_UNAVAILABLE =
+  'Remove the files to start the task, then attach them in its chat.';
 
 import {
   createCloudSubmissionTiming,
@@ -256,6 +259,28 @@ function QueuedTaskDraftFlusher({
   return null;
 }
 
+interface SendTarget {
+  readonly accountKey: string | undefined;
+  readonly workspaceLocalId: string;
+  readonly computer: string | null;
+}
+
+let tiedSend: (SendTarget & { readonly savedId?: string }) | null = null;
+
+function compareSendTarget(
+  tied: SendTarget | null,
+  now: SendTarget,
+): 'same' | 'other' | 'unknown' {
+  const known = [
+    [tied?.accountKey, now.accountKey],
+    [tied?.workspaceLocalId, now.workspaceLocalId],
+    [tied?.computer, now.computer],
+  ].filter(([then]) => then);
+  if (known.some(([then, current]) => current && current !== then))
+    return 'other';
+  return known.every(([, current]) => current) ? 'same' : 'unknown';
+}
+
 type OutstandingSend = 'handoff' | 'in-view' | 'funding' | null;
 
 interface FundedSubmitInput {
@@ -280,7 +305,6 @@ export interface RemoteControlNewTaskDraft {
   thinkingLevel?: RemoteControlChatThinkingLevel;
   fastMode?: boolean;
   model?: string;
-  modelSelectionMode?: 'auto';
   providerType?: RemoteControlChatAgentProviderType;
   executionHarness?: AgentExecutionHarness;
   pluginSelections?: RemoteControlChatTabPluginSelections;
@@ -655,6 +679,14 @@ export function RemoteControlNewTaskView({
   const [pickedWorkspaceLocalId, setPickedWorkspaceLocalId] = useState<
     string | null
   >(null);
+  const direct = useSelectedDirectComputerClient();
+  const [pickedDeviceId, setPickedDeviceId] = useState<string | null>(null);
+  const pickedComputer = direct.state?.computers.find(
+    ({ deviceId }) => deviceId === pickedDeviceId,
+  );
+  const stillPaired = pickedComputer
+    ? pickedComputer.paired === 'paired'
+    : direct.state?.connection !== 'connected';
   const [baseTarget, setBaseTarget] =
     useState<BaseBranchTarget>(DEFAULT_BASE_TARGET);
   const baseWorktreeId =
@@ -706,7 +738,9 @@ export function RemoteControlNewTaskView({
     setPromptSeed((current): number => current + 1);
   }
 
+  const shownDraftHolderRef = useRef(draftHolder);
   useLayoutEffect(() => {
+    shownDraftHolderRef.current = draftHolder;
     automaticRestoreAllowedRef.current =
       draftHolder === undefined || draftHolder.revision() === 0;
     composerDraftRef.current = cloneComposerDraft(
@@ -726,9 +760,6 @@ export function RemoteControlNewTaskView({
   const [selectedModel, setSelectedModel] = useState<string | undefined>();
   const [selectedHarness, setSelectedHarness] =
     useState<AgentExecutionHarness>();
-  const [modelSelectionMode, setModelSelectionMode] = useState<
-    'auto' | 'manual'
-  >('manual');
   const sendOnModelRef = useRef<string | null>(null);
   useEffect(() => {
     sendOnModelRef.current = null;
@@ -739,7 +770,6 @@ export function RemoteControlNewTaskView({
         sendOnModelRef.current = request.send === true ? request.modelId : null;
         setSelectedModel(request.modelId);
         setSelectedHarness(request.harness);
-        setModelSelectionMode('manual');
       }),
     [],
   );
@@ -766,14 +796,24 @@ export function RemoteControlNewTaskView({
     walletIdentity: cloudWallet?.identityKey ?? null,
     providerApiKeys: canopyClient?.capabilities.providerApiKeys === true,
   });
-  const workspaceLocalIdRef = useRef(workspaceLocalId);
+  const [tied, setTied] = useState<SendTarget | null>(null);
+  const target: SendTarget = {
+    accountKey: guestGate.accountKey,
+    workspaceLocalId,
+    computer: isCloudLocalId(workspaceLocalId) ? null : computerScopeKey,
+  };
+  const targetNow = compareSendTarget(tied, target);
+  const fundingProjectId = workspaceLocalId || (tied?.workspaceLocalId ?? '');
+  const targetNowRef = useRef(targetNow);
+  const workspaceLocalIdRef = useRef(fundingProjectId);
   const submitRef = useRef<
     ((input: FundedSubmitInput) => Promise<void>) | null
   >(null);
   const tryItFundingGateRef = useRef(fundingGate.gate);
   const cloudWalletRef = useRef(cloudWallet);
   useEffect(() => {
-    workspaceLocalIdRef.current = workspaceLocalId;
+    targetNowRef.current = targetNow;
+    workspaceLocalIdRef.current = fundingProjectId;
     tryItFundingGateRef.current = fundingGate.gate;
     cloudWalletRef.current = cloudWallet;
   });
@@ -796,6 +836,7 @@ export function RemoteControlNewTaskView({
           (workspaceLocalIdRef.current || undefined) === targetLocalId &&
           composerDraftContentEquals(composerDraftRef.current, held),
         dispatch: () => {
+          if (targetNowRef.current === 'unknown') return;
           void submitRef.current?.({
             text: held.text,
             fileReferences: [...held.fileReferences],
@@ -812,7 +853,7 @@ export function RemoteControlNewTaskView({
   const pendingFunding = usePendingSendFunding({
     pending: fundingPending,
     accountKey: guestGate.accountKey,
-    workspaceLocalId: workspaceLocalId || undefined,
+    workspaceLocalId: fundingProjectId || undefined,
     claim: () => claimPendingGuestSend(CHAT_SHELL_SESSION_ID),
     onFunded: ({ claimed }) => {
       const queued = fundingDraftRef.current;
@@ -943,6 +984,7 @@ export function RemoteControlNewTaskView({
     }
     if (waitsOnFunding) {
       savedSendRef.current = { id: draft.savedId };
+      if (tiedSend?.savedId === draft.savedId) setTied(tiedSend);
       fundingDraftRef.current = {
         draftRevision: draftHolder?.revision(),
         text: draft.text,
@@ -1069,8 +1111,6 @@ export function RemoteControlNewTaskView({
     if (draft.pluginSelections !== undefined)
       setPluginSelections(draft.pluginSelections);
     if (draft.modelId !== undefined) setSelectedModel(draft.modelId);
-    if (draft.modelSelectionMode !== undefined)
-      setModelSelectionMode(draft.modelSelectionMode);
     /* eslint-enable react-hooks/set-state-in-effect */
   }, [publishComposerDraft]);
   const [pipelineDraft, setPipelineDraft] = useState<{
@@ -1105,12 +1145,7 @@ export function RemoteControlNewTaskView({
     sendOnModelRef.current = null;
     setSelectedModel(model);
     setSelectedHarness(harness);
-    setModelSelectionMode('manual');
     setFastModeOverride(undefined);
-  };
-  const selectAutoModel = (): void => {
-    sendOnModelRef.current = null;
-    setModelSelectionMode('auto');
   };
   const [controlHydration, setControlHydration] = useState<{
     key: string;
@@ -1179,7 +1214,6 @@ export function RemoteControlNewTaskView({
       }
       setSelectedModel(undefined);
       setSelectedHarness(undefined);
-      setModelSelectionMode('manual');
       setPluginSelections(undefined);
       setPipelineDraft(null);
       setSelectedPipelineId('');
@@ -1213,7 +1247,6 @@ export function RemoteControlNewTaskView({
     sendOutstanding !== null ||
     attachmentsStaged ||
     selectedModel !== undefined ||
-    modelSelectionMode === 'auto' ||
     pluginSelections !== undefined ||
     thinkingLevelOverride !== undefined ||
     fastModeOverride !== undefined ||
@@ -1323,9 +1356,18 @@ export function RemoteControlNewTaskView({
   const hostCommandsDisabled = isCommandsDisabled(presentLocalId);
   const commandsDisabled = hostCommandsDisabled || projectBlocked;
   const onlyFilesOnly = workspaces.length === 0 && !waitsForProjects;
+  const pickMayReturn =
+    projectMissing &&
+    pickedWorkspaceLocalId === workspaceLocalId &&
+    pickedDeviceId !== null &&
+    pickedDeviceId === direct.selection?.deviceId &&
+    stillPaired &&
+    state.overviewReadAt === undefined &&
+    filesOnlyIds.size === 0;
   const leavesUnlisted =
     unlistedWorkspace !== undefined &&
     !keepsProject &&
+    !pickMayReturn &&
     (onOtherComputer || workspaceLocalId !== initialWorkspaceLocalId);
   if (leavesUnlisted) {
     setLastListed(null);
@@ -1797,9 +1839,15 @@ export function RemoteControlNewTaskView({
   const catalogPending =
     cloudDefaultsWorkspaceLocalId !== undefined &&
     firstScreenShell?.catalogLanded(cloudDefaultsWorkspaceLocalId) === false;
+  const controlsError =
+    controlHydrationError?.key === hydrationKey
+      ? controlHydrationError.message
+      : null;
   const controlsHydrating =
-    (hydrationPending && !hydrationRefreshesRootsOnly) ||
-    (catalogPending && modelSelectionMode === 'manual');
+    (hydrationPending &&
+      !hydrationRefreshesRootsOnly &&
+      controlsError === null) ||
+    catalogPending;
   const rootsRefreshing = hydrationPending && hydrationRefreshesRootsOnly;
   const latestFileRoots = useRef(state.fileRoots);
   useLayoutEffect(() => {
@@ -1814,10 +1862,6 @@ export function RemoteControlNewTaskView({
       requestedKey.current = null;
     };
   }, []);
-  const controlsError =
-    controlHydrationError?.key === hydrationKey
-      ? controlHydrationError.message
-      : null;
   const footerStatusVisible = Boolean(
     sendOutstanding || submitting || controlsHydrating || fundingGate.checking,
   );
@@ -1825,6 +1869,7 @@ export function RemoteControlNewTaskView({
     selectedWorkspace === undefined
       ? workspaceProvisioning !== undefined || snapshotPending
       : isCloudLocalId(selectedWorkspace.localId);
+  const attachmentsUnavailable = attachmentsStaged && !targetIsCloud;
   const composerSessionId = targetIsCloud ? sessionId : undefined;
   const globalStandaloneChats = state.standaloneChats;
   const globalChatSummaries = state.chatSummaries;
@@ -1865,13 +1910,48 @@ export function RemoteControlNewTaskView({
     [draftHolder, setComposerDraft],
   );
   const handedBackRef = useRef<QueuedTaskDraft | null>(null);
+  const changeDraftRef = useRef<ChangeChatDraft>(null);
+  const returnQueuedDraft = useCallback(
+    (queued: QueuedTaskDraft): void => {
+      if (queued.autoSend) {
+        handBackDraft(queued, queued.draftRevision);
+        return;
+      }
+      const above = (newer: ComposerDraftSnapshot): ComposerDraftSnapshot =>
+        withReturnedSends(queued, newer.text.trim() ? [newer] : []);
+      if (draftHolder && shownDraftHolderRef.current !== draftHolder)
+        draftHolder.update(above(draftHolder.read()));
+      else if (!changeDraftRef.current?.(above)) {
+        const box = composerDraftRef.current;
+        const joined = above(box);
+        if (box.text !== '')
+          flushSync(() => setComposerDraft(EMPTY_COMPOSER_DRAFT));
+        setComposerDraft(joined);
+      }
+      setSendOutstanding(null);
+    },
+    [draftHolder, handBackDraft, setComposerDraft],
+  );
   const showsAddProjectScreen =
     selectedWorkspace === undefined &&
     workspaceProvisioning === undefined &&
     !snapshotPending;
+  if (
+    fundingPending &&
+    listedWorkspace &&
+    !preferCloudWorkspace &&
+    targetNow === 'same' &&
+    tied?.computer !== target.computer
+  )
+    setTied(target);
+  useEffect(() => {
+    if (tied?.accountKey && !guestGate.isGuest)
+      tiedSend = { ...tied, savedId: savedSendRef.current?.id };
+  }, [guestGate.isGuest, tied]);
   useEffect(() => {
     if (
       (!controlsError &&
+        !(targetNow === 'other' && queuedDraft?.autoSend) &&
         (!projectBlocked || preferCloudWorkspace) &&
         !provisionDeclined &&
         !provisionFailed &&
@@ -1890,38 +1970,26 @@ export function RemoteControlNewTaskView({
           savedSendRef.current?.id
       )
         claimPendingGuestSend(CHAT_SHELL_SESSION_ID);
-      if (queuedDraft.autoSend) {
-        handBackDraft(queuedDraft, queuedDraft.draftRevision);
-        return;
-      }
-      const box = composerDraftRef.current;
-      flushSync(() => setComposerDraft(EMPTY_COMPOSER_DRAFT));
-      handBackDraft(
-        box.text.trim()
-          ? serializeEditorValue(
-              [queuedDraft, EMPTY_COMPOSER_DRAFT, box].flatMap((draft) =>
-                buildEditorValueFromMessage(draft.text, draft.fileReferences),
-              ),
-            )
-          : queuedDraft,
-        draftHolder?.revision(),
-      );
+      returnQueuedDraft(queuedDraft);
     });
   }, [
     controlsError,
-    draftHolder,
-    handBackDraft,
     preferCloudWorkspace,
     projectBlocked,
     provisionDeclined,
     provisionFailed,
     queuedDraft,
-    setComposerDraft,
+    returnQueuedDraft,
     showsAddProjectScreen,
+    targetNow,
   ]);
   const releaseFundingHold = fundingGate.release;
   useEffect(() => {
-    if ((!projectBlocked && !projectGone) || preferCloudWorkspace) return;
+    if (
+      (!projectBlocked && !projectGone && targetNow !== 'other') ||
+      preferCloudWorkspace
+    )
+      return;
     releaseFundingHold();
     if (savedSendRef.current !== null)
       cancelSavedGuestSend(CHAT_SHELL_SESSION_ID, savedSendRef.current.id);
@@ -1937,6 +2005,7 @@ export function RemoteControlNewTaskView({
     projectBlocked,
     projectGone,
     releaseFundingHold,
+    targetNow,
   ]);
   const controlsBase: NewTaskControlsBase = {
     projectDefaultModel,
@@ -1991,7 +2060,6 @@ export function RemoteControlNewTaskView({
     planMode,
     thinkingLevel,
     effectiveModel,
-    modelRoutingSupported,
     cloudFastModeSupported,
     providerType,
     submittedThinkingLevel,
@@ -2012,7 +2080,6 @@ export function RemoteControlNewTaskView({
       fileReferences: composerFileReferences,
       ...(pluginSelections === undefined ? {} : { pluginSelections }),
       ...(selectedModel === undefined ? {} : { modelId: selectedModel }),
-      modelSelectionMode,
       ...(selectedWorkspace === undefined
         ? {}
         : { workspaceLocalId: selectedWorkspace.localId }),
@@ -2267,9 +2334,6 @@ export function RemoteControlNewTaskView({
                 ? { fastMode }
                 : {}),
               ...(effectiveModel ? { model: effectiveModel } : {}),
-              ...(modelSelectionMode === 'auto'
-                ? { modelSelectionMode: 'auto' as const }
-                : {}),
               ...(providerType ? { providerType } : {}),
               ...(executionHarness ? { executionHarness } : {}),
               ...(submittedPluginSelections
@@ -2592,6 +2656,7 @@ export function RemoteControlNewTaskView({
               initialText={composerText}
               initialFileReferences={composerFileReferences}
               onDraftChange={setComposerDraft}
+              changeDraftRef={changeDraftRef}
               onPendingAttachmentsChange={setAttachmentsStaged}
               model={effectiveModel}
               capturedHarness={executionHarness}
@@ -2599,11 +2664,6 @@ export function RemoteControlNewTaskView({
               availableModels={availableModels}
               providerAvailability={providerAvailability}
               onSelectModel={selectManualModel}
-              modelSelectionMode={
-                modelSelectionMode === 'auto' ? 'auto' : undefined
-              }
-              modelRoutingSupported={targetIsCloud}
-              onSelectAuto={selectAutoModel}
               chatControlsVisible
               canUsePlanMode={false}
               planMode={false}
@@ -2769,6 +2829,7 @@ export function RemoteControlNewTaskView({
       onChange={(nextWorkspaceLocalId) => {
         switchWorkspace(nextWorkspaceLocalId);
         setPickedWorkspaceLocalId(nextWorkspaceLocalId);
+        setPickedDeviceId(direct.selection?.deviceId ?? null);
         const keepError =
           filesOnlySelected && retryWorkspaceLocalId !== '' && !retryBlocked;
         resetTargetDraft(DEFAULT_BASE_TARGET, true, keepError);
@@ -2816,7 +2877,8 @@ export function RemoteControlNewTaskView({
                 !submitting &&
                 !controlsHydrating &&
                 !controlsError &&
-                !preferCloudWorkspace
+                !preferCloudWorkspace &&
+                (targetNow === 'same' || !queuedDraft?.autoSend)
               }
               draft={queuedDraft}
               onFlush={(draft): void => {
@@ -2829,6 +2891,7 @@ export function RemoteControlNewTaskView({
                   clearGuestDraft(CHAT_SHELL_SESSION_ID);
                 }
                 const send = (): void => {
+                  const earlierTry = retrySubmission.current;
                   void commit(
                     draft,
                     undefined,
@@ -2836,8 +2899,10 @@ export function RemoteControlNewTaskView({
                     false,
                     draft.draftRevision,
                   ).then((outcome) => {
-                    if (outcome === 'refused')
-                      handBackDraft(draft, draft.draftRevision);
+                    if (outcome !== 'refused') return;
+                    if (retrySubmission.current === earlierTry)
+                      returnQueuedDraft(draft);
+                    else handBackDraft(draft, draft.draftRevision);
                   });
                 };
                 const gateTarget = selectedWorkspace?.localId;
@@ -2872,7 +2937,7 @@ export function RemoteControlNewTaskView({
                       return;
                     }
                     handedBack = true;
-                    handBackDraft(draft, draft.draftRevision);
+                    returnQueuedDraft(draft);
                   });
               }}
             />
@@ -3123,7 +3188,8 @@ export function RemoteControlNewTaskView({
                 controlsHydrating ||
                 !!controlsError ||
                 sendOutstanding !== null ||
-                fundingGate.checking
+                fundingGate.checking ||
+                attachmentsUnavailable
               }
               autoFocus
               turnInFlight={false}
@@ -3140,8 +3206,12 @@ export function RemoteControlNewTaskView({
               initialText={composerText}
               initialFileReferences={composerFileReferences}
               onDraftChange={setComposerDraft}
+              changeDraftRef={changeDraftRef}
               onPendingAttachmentsChange={setAttachmentsStaged}
               workspaceLocalId={selectedWorkspace.localId}
+              computer={
+                isCloudLocalId(selectedWorkspace.localId) ? null : draftComputer
+              }
               worktreeLocalId={
                 isCowork ? COWORK_HOME_WORKTREE_ID : editorCatalogWorktreeId
               }
@@ -3168,11 +3238,6 @@ export function RemoteControlNewTaskView({
                   : undefined
               }
               onSelectModel={selectManualModel}
-              modelSelectionMode={
-                modelSelectionMode === 'auto' ? 'auto' : undefined
-              }
-              modelRoutingSupported={modelRoutingSupported}
-              onSelectAuto={selectAutoModel}
               inheritWorkspacePluginSelections={pluginSelections === undefined}
               onChangePluginSelections={
                 isCowork ? undefined : changePluginSelections
@@ -3260,6 +3325,14 @@ export function RemoteControlNewTaskView({
         }
         status={
           <>
+            {attachmentsUnavailable && (
+              <Notice
+                intent="neutral"
+                data-testid="remote-control-new-task-attachments-unavailable"
+              >
+                {NEW_TASK_ATTACHMENTS_UNAVAILABLE}
+              </Notice>
+            )}
             {controlsError && !submitting && (
               <WebErrorBanner
                 errorSource="remote-control-new-task-controls-error"

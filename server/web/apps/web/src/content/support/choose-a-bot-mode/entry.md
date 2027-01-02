@@ -2,7 +2,7 @@
 title: 'Choose a Bot mode'
 description: 'Pick how much a Bot does on its own, from Read-only to Autopilot, answer its Waiting for you requests, and see how its mode limits the work it starts.'
 date: 2026-12-23
-updated: 2026-12-24
+updated: 2027-01-01
 author: drew-steadman
 category: privacy-and-security
 keywords:
@@ -15,7 +15,7 @@ heroImage: /support/privacy-and-security/choose-a-bot-mode/hero.png
 draft: false
 ---
 
-A Bot's mode sets what it may do without asking you. Pick a lower mode while you get to know a Bot, and a higher one for work you trust it with. This article covers version 1.36.1 of the desktop app.
+A Bot's mode sets what it may do without asking you. Pick a lower mode while you get to know a Bot, and a higher one for work you trust it with. This article covers version 1.36.x of the desktop app.
 
 ## Before you start
 

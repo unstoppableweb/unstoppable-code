@@ -2,7 +2,7 @@
 title: 'Create and share model presets'
 description: 'Save a model with your own instructions and plugins as a model preset, pick it in any model picker or workflow, and share it with your team.'
 date: 2026-11-03
-updated: 2026-12-22
+updated: 2027-01-01
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -44,6 +44,8 @@ You find model presets in **Customize**, with your other skills, plugins, and MC
 - **As a helper agent:** when helper agents are on, the chat's agent can start a helper that uses one of your presets. See [Helper agents and subagents](/support/agents-and-models/helper-agents-and-subagents).
 
 If a preset's default model isn't available right now, its page says so, and you can't pick it in a chat. Connect the provider or choose another default model for it.
+
+From version 1.36.2, a chat keeps its preset when Claude Code can't answer with the preset's model and switches to another one. See [Claude model changed](/support/troubleshooting/fix-common-error-messages#claude-model-changed).
 
 ## Find, edit, or delete a model preset
 

@@ -25,10 +25,8 @@ import {
   type RemoteControlChatMessage,
   type RemoteControlChatPart,
   type RemoteControlQueuedMessage,
-  type RemoteControlTurnTimerAutoRoutedModel,
 } from '@canopy/protocol/remote-control/shell';
 import {
-  messageRevision,
   type ChatHydrationOptions,
   type ChatStoreState,
 } from '../chat/create-chat-store';
@@ -162,11 +160,8 @@ export interface CloudChatThread {
   ): Promise<void>;
   dismissQuestion(requestId: string): Promise<void>;
   stop(): Promise<void>;
-  noteAutoRouting(
-    promptMessageId: string,
-    routing: RemoteControlTurnTimerAutoRoutedModel,
-  ): void;
   setLive(on: boolean): void;
+  setFollowing(on: boolean): void;
   close(reason?: 'reset'): void;
 }
 
@@ -182,6 +177,7 @@ export interface BindCloudChatThreadOptions {
   readonly liveReopenDelayMs?: number;
   readonly liveHoldMs?: number;
   readonly hostOwnsRuntime?: boolean;
+  readonly failureText?: (error: unknown) => string;
 }
 
 const REOPEN_MAX_MS = 30_000;
@@ -538,25 +534,10 @@ export function bindCloudChatThread(
   const startedTurnIds: string[] = [];
   let olderBefore: number | null = null;
   let loadedOlder = false;
+  let followed = true;
   let transcriptGeneration = 0;
   const revisions = new Map<string, number>();
   const agentCards = new Map<string, string>();
-  const autoRouting = new Map<string, RemoteControlTurnTimerAutoRoutedModel>();
-  const withAutoRouting = (
-    message: RemoteControlChatMessage,
-  ): RemoteControlChatMessage => {
-    const routed = autoRouting.get(message.messageId);
-    return routed === undefined
-      ? message
-      : {
-          ...message,
-          parts: message.parts?.map((part) =>
-            part.kind === 'turn_timer' && isRecord(part.data)
-              ? { ...part, data: { ...part.data, ...routed } }
-              : part,
-          ),
-        };
-  };
   const sentPrompts = new Map<string, { text: string; at: number }>();
   let queuedMessageIds: readonly string[] = [];
   let questions: readonly RemoteControlAskUserQuestionState[] = [];
@@ -845,7 +826,7 @@ export function bindCloudChatThread(
       project,
     });
     const projected = rows.map((row, presentationOrder) => {
-      const message = withAutoRouting(row);
+      const message = row;
       noteAgentCards(message, rowOf(message.messageId));
       const revision = revisions.get(rowOf(message.messageId));
       return revision === undefined
@@ -863,7 +844,7 @@ export function bindCloudChatThread(
       projected.length,
       new Set(projected.map((each) => each.messageId)),
     ).map((live) => {
-      const message = withAutoRouting(live);
+      const message = live;
       noteAgentCards(message);
       const revision = revisions.get(message.messageId);
       return revision === undefined
@@ -1389,7 +1370,8 @@ export function bindCloudChatThread(
       reportNotFound();
     noticeShown = options.hostOwnsRuntime === true;
     const message =
-      error instanceof Error ? error.message : 'Cloud chat unavailable.';
+      options.failureText?.(error) ??
+      (error instanceof Error ? error.message : 'Cloud chat unavailable.');
     const terminal =
       error instanceof CoreCoworkRequestError &&
       TERMINAL_KINDS.has(error.payload.kind);
@@ -1467,7 +1449,7 @@ export function bindCloudChatThread(
       reportAgent(agent);
       return true;
     }
-    if (batch.data.baseRevision !== appliedRevision) {
+    if (batch.data.baseRevision > appliedRevision) {
       reportAgent(agent);
       return false;
     }
@@ -1529,6 +1511,7 @@ export function bindCloudChatThread(
             olderBefore = null;
           }
           await readTranscript(current);
+          if (current !== epoch) return true;
           replace = true;
           break;
         case 'runtime.patched': {
@@ -1857,25 +1840,19 @@ export function bindCloudChatThread(
     return respond(requestId, { answers: keyed });
   }
 
-  function noteAutoRouting(
-    promptMessageId: string,
-    routing: RemoteControlTurnTimerAutoRoutedModel,
-  ): void {
-    if (closed) return;
-    const timerId = `${promptMessageId}:turn-timer`;
-    autoRouting.set(timerId, routing);
-    const shown = chatStore
-      .getState()
-      .threads[target.key]?.messages.find((each) => each.messageId === timerId);
-    revisions.set(
-      timerId,
-      Math.max(
-        (revisions.get(timerId) ?? 0) + 1,
-        Date.now(),
-        shown === undefined ? 0 : messageRevision(shown) + 1,
-      ),
-    );
-    if (wholeReads > 0 && !failed) publish(false);
+  function setFollowing(on: boolean): void {
+    if (closed || on === followed) return;
+    followed = on;
+    if (on) {
+      void open();
+      return;
+    }
+    epoch += 1;
+    if (reopenTimer !== null) clearTimeout(reopenTimer);
+    reopenTimer = null;
+    const previous = stream;
+    stream = null;
+    if (previous !== null) void previous.close();
   }
 
   function setLive(on: boolean): void {
@@ -1954,7 +1931,6 @@ export function bindCloudChatThread(
     target,
     send,
     stop,
-    noteAutoRouting,
     loadOlder,
     getQuestions: () => questions,
     subscribeQuestions: (listener) => {
@@ -2044,6 +2020,7 @@ export function bindCloudChatThread(
     answerQuestion,
     dismissQuestion: (requestId) => respond(requestId, { dismissed: true }),
     setLive,
+    setFollowing,
     close,
   };
 }

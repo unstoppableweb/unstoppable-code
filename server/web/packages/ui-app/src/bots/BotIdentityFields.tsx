@@ -8,9 +8,13 @@ import {
 } from '@canopy/protocol/canopy-core/core';
 import {
   BotGlyphControl,
+  FieldError,
   FormField,
   type BotAvatarGenerator,
+  SETTINGS_CONTROL_WIDTH_CLASS,
   SettingsMultiSelect,
+  SettingsRowsGroup,
+  SettingsRowsRow,
   TextArea,
   TextInput,
 } from '@canopy/ui-shared/components';
@@ -26,6 +30,9 @@ export interface BotIdentityProject {
   readonly name: string;
 }
 
+const PROFILE_CONTROL_CLASS = `${SETTINGS_CONTROL_WIDTH_CLASS.wide} max-w-full max-sm:w-screen`;
+const PROFILE_MESSAGE_CLASS = `${SETTINGS_CONTROL_WIDTH_CLASS.wide} max-w-full max-sm:w-auto sm:ml-auto`;
+
 type NameError = 'required' | 'too_long' | 'taken' | null;
 type DescriptionError = 'too_long' | 'one_line' | null;
 
@@ -34,6 +41,7 @@ export interface BotIdentityFieldsProps {
   readonly name: string;
   readonly description: string;
   readonly glyph: BotGlyph;
+  readonly botId?: string;
   readonly pins: readonly string[];
   readonly nameError: NameError;
   readonly descriptionError: DescriptionError;
@@ -80,6 +88,7 @@ export function BotIdentityFields({
   name,
   description,
   glyph,
+  botId,
   pins,
   nameError,
   descriptionError,
@@ -102,18 +111,81 @@ export function BotIdentityFields({
   const profile = layout === 'profile';
   const avatar = (
     <BotGlyphControl
-      size={profile ? 'lg' : 'md'}
       value={glyph}
+      botId={botId}
       onChange={onGlyphChange}
       disabled={disabled}
       generateAvatar={generateAvatar}
     />
   );
+  const nameInput = (
+    <TextInput
+      ref={nameRef}
+      id={`${id}-name`}
+      density="settings"
+      value={name}
+      placeholder={NEW_BOT_COPY.namePlaceholder}
+      maxLength={BOT_NAME_MAX_LENGTH}
+      disabled={disabled}
+      onChange={(event): void => onNameChange(event.target.value)}
+      aria-describedby={nameText === null ? undefined : `${id}-name-error`}
+      aria-invalid={nameText === null ? undefined : true}
+      data-testid={`${prefix}-name`}
+      autoComplete="off"
+      spellCheck={false}
+    />
+  );
+  const details = (renderDetails ?? identity)(
+    <BotIdentityDetails
+      profile={profile}
+      id={id}
+      prefix={prefix}
+      description={description}
+      descriptionText={descriptionText}
+      pins={pins}
+      projects={projects}
+      {...(pinsNote === undefined ? {} : { pinsNote })}
+      disabled={disabled}
+      onDescriptionChange={onDescriptionChange}
+      onPinsChange={onPinsChange}
+    />,
+  );
+  if (profile)
+    return (
+      <SettingsRowsGroup surface="compact">
+        <SettingsRowsRow
+          label={NEW_BOT_COPY.avatar}
+          control={
+            <div className={PROFILE_CONTROL_CLASS}>
+              <div className="-ml-0.5 flex">{avatar}</div>
+            </div>
+          }
+        />
+        <SettingsRowsRow
+          label={NEW_BOT_COPY.name}
+          htmlFor={`${id}-name`}
+          contentGap="tight"
+          control={<div className={PROFILE_CONTROL_CLASS}>{nameInput}</div>}
+        >
+          {nameText === null ? null : (
+            <div className={PROFILE_MESSAGE_CLASS}>
+              <FieldError
+                id={`${id}-name-error`}
+                data-testid={`${prefix}-name-error`}
+              >
+                {nameText}
+              </FieldError>
+            </div>
+          )}
+        </SettingsRowsRow>
+        {afterName}
+        {details}
+      </SettingsRowsGroup>
+    );
   return (
     <>
-      {profile && <div className="flex justify-center">{avatar}</div>}
       <div className="flex items-end gap-3">
-        {!profile && avatar}
+        {avatar}
         <div className="min-w-0 flex-1">
           <FormField
             label={NEW_BOT_COPY.name}
@@ -125,42 +197,12 @@ export function BotIdentityFields({
               )
             }
           >
-            <TextInput
-              ref={nameRef}
-              id={`${id}-name`}
-              density={profile ? 'default' : 'settings'}
-              value={name}
-              placeholder={NEW_BOT_COPY.namePlaceholder}
-              maxLength={BOT_NAME_MAX_LENGTH}
-              disabled={disabled}
-              onChange={(event): void => onNameChange(event.target.value)}
-              aria-describedby={
-                nameText === null ? undefined : `${id}-name-error`
-              }
-              aria-invalid={nameText === null ? undefined : true}
-              data-testid={`${prefix}-name`}
-              autoComplete="off"
-              spellCheck={false}
-            />
+            {nameInput}
           </FormField>
         </div>
       </div>
       {afterName}
-      {(renderDetails ?? identity)(
-        <BotIdentityDetails
-          profile={profile}
-          id={id}
-          prefix={prefix}
-          description={description}
-          descriptionText={descriptionText}
-          pins={pins}
-          projects={projects}
-          {...(pinsNote === undefined ? {} : { pinsNote })}
-          disabled={disabled}
-          onDescriptionChange={onDescriptionChange}
-          onPinsChange={onPinsChange}
-        />,
-      )}
+      {details}
     </>
   );
 }
@@ -194,50 +236,17 @@ function BotIdentityDetails({
   readonly onDescriptionChange: (description: string) => void;
   readonly onPinsChange: (pins: readonly string[]) => void;
 }): JSX.Element {
-  const descriptionProps = {
-    id: `${id}-description`,
-    value: description,
-    placeholder: NEW_BOT_COPY.descriptionPlaceholder,
-    maxLength: BOT_DESCRIPTION_MAX_LENGTH,
-    disabled,
-    'aria-describedby':
-      descriptionText === null ? undefined : `${id}-description-error`,
-    'aria-invalid': descriptionText === null ? undefined : true,
-    'data-testid': `${prefix}-description`,
-    autoComplete: 'off',
-  };
   return (
     <>
-      <FormField
-        label={
-          profile ? BOT_SETTINGS_COPY.description : NEW_BOT_COPY.description
-        }
-        id={`${id}-description`}
-        description={profile ? undefined : NEW_BOT_COPY.descriptionHelp}
-        errorId={`${id}-description-error`}
-        error={
-          descriptionText === null ? null : (
-            <span data-testid={`${prefix}-description-error`}>
-              {descriptionText}
-            </span>
-          )
-        }
-      >
-        {profile ? (
-          <TextArea
-            {...descriptionProps}
-            rows={4}
-            rowsAsMinimum
-            onChange={(event) => onDescriptionChange(event.target.value)}
-          />
-        ) : (
-          <TextInput
-            {...descriptionProps}
-            density="settings"
-            onChange={(event) => onDescriptionChange(event.target.value)}
-          />
-        )}
-      </FormField>
+      <BotDescriptionField
+        id={id}
+        profile={profile}
+        description={description}
+        error={descriptionText}
+        disabled={disabled}
+        onDescriptionChange={onDescriptionChange}
+        testIdPrefix={prefix}
+      />
       <BotPinsField
         profile={profile}
         pins={pins}
@@ -251,8 +260,96 @@ function BotIdentityDetails({
   );
 }
 
+export function BotDescriptionField({
+  id,
+  profile,
+  description,
+  error,
+  disabled,
+  onDescriptionChange,
+  testIdPrefix: prefix,
+}: {
+  readonly id: string;
+  readonly profile: boolean;
+  readonly description: string;
+  readonly error: string | null;
+  readonly disabled: boolean;
+  readonly onDescriptionChange: (description: string) => void;
+  readonly testIdPrefix: string;
+}): JSX.Element {
+  const descriptionProps = {
+    id: `${id}-description`,
+    value: description,
+    placeholder: NEW_BOT_COPY.descriptionPlaceholder,
+    maxLength: BOT_DESCRIPTION_MAX_LENGTH,
+    disabled,
+    'aria-describedby': error === null ? undefined : `${id}-description-error`,
+    'aria-invalid': error === null ? undefined : true,
+    'data-testid': `${prefix}-description`,
+    autoComplete: 'off',
+  };
+  if (profile)
+    return (
+      <SettingsRowsRow
+        label={BOT_SETTINGS_COPY.description}
+        htmlFor={`${id}-description`}
+        align="top"
+        contentGap="tight"
+        control={
+          <div className={PROFILE_CONTROL_CLASS}>
+            <TextArea
+              {...descriptionProps}
+              density="settings"
+              autoGrow
+              onKeyDown={(event): void => {
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing)
+                  event.preventDefault();
+              }}
+              onChange={(event): void =>
+                onDescriptionChange(
+                  event.target.value.replace(/\s*[\r\n]+\s*/g, ' '),
+                )
+              }
+            />
+          </div>
+        }
+      >
+        {error === null ? null : (
+          <div className={PROFILE_MESSAGE_CLASS}>
+            <FieldError
+              id={`${id}-description-error`}
+              data-testid={`${prefix}-description-error`}
+            >
+              {error}
+            </FieldError>
+          </div>
+        )}
+      </SettingsRowsRow>
+    );
+  return (
+    <FormField
+      label={NEW_BOT_COPY.description}
+      id={`${id}-description`}
+      description={NEW_BOT_COPY.descriptionHelp}
+      errorId={`${id}-description-error`}
+      error={
+        error === null ? null : (
+          <span data-testid={`${prefix}-description-error`}>{error}</span>
+        )
+      }
+    >
+      <TextInput
+        {...descriptionProps}
+        density="settings"
+        onChange={(event) => onDescriptionChange(event.target.value)}
+      />
+    </FormField>
+  );
+}
+
 interface BotPinsSelectProps {
   readonly appearance?: 'form' | 'field';
+  readonly fill?: boolean;
   readonly id?: string;
   readonly pins: readonly string[];
   readonly projects: readonly BotIdentityProject[];
@@ -263,6 +360,7 @@ interface BotPinsSelectProps {
 
 export function BotPinsSelect({
   appearance = 'field',
+  fill = false,
   id,
   pins,
   projects,
@@ -273,6 +371,7 @@ export function BotPinsSelect({
   return (
     <SettingsMultiSelect
       appearance={appearance}
+      fill={fill}
       id={id}
       aria-label={NEW_BOT_COPY.pins}
       options={projects.map((project, index) => ({
@@ -311,19 +410,31 @@ function BotPinsField({
         {note}
       </p>
     );
+  if (profile)
+    return (
+      <SettingsRowsRow
+        label={NEW_BOT_COPY.pins}
+        htmlFor={hasProjects ? `${id}-pins` : undefined}
+        control={
+          hasProjects ? (
+            <div className={PROFILE_CONTROL_CLASS}>
+              <BotPinsSelect {...props} fill id={`${id}-pins`} />
+            </div>
+          ) : null
+        }
+      >
+        {hint === null ? null : (
+          <div className={PROFILE_MESSAGE_CLASS}>{hint}</div>
+        )}
+      </SettingsRowsRow>
+    );
   return (
     <FormField
       label={NEW_BOT_COPY.pins}
       id={`${id}-pins`}
-      description={profile ? undefined : NEW_BOT_COPY.pinsHelp}
+      description={NEW_BOT_COPY.pinsHelp}
     >
-      {hasProjects ? (
-        <BotPinsSelect
-          {...props}
-          id={`${id}-pins`}
-          appearance={profile ? 'form' : 'field'}
-        />
-      ) : null}
+      {hasProjects ? <BotPinsSelect {...props} id={`${id}-pins`} /> : null}
       {hint}
     </FormField>
   );

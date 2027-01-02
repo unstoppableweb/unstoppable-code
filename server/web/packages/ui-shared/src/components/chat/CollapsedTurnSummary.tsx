@@ -45,7 +45,6 @@ export interface TurnSummary {
   claude?: number;
   watcher?: number;
   canopy?: number;
-  graph?: number;
   appAdvisor?: number;
   pipelineEditor?: number;
   computerUse?: number;
@@ -77,7 +76,6 @@ const SUMMARY_STEP_KINDS: Partial<Record<keyof TurnSummary, StepKind>> = {
   web: 'web',
   agent: 'agent',
   askUser: 'question',
-  graph: 'graph',
 };
 
 const SUMMARY_STEP_ORDER: readonly (keyof TurnSummary)[] = [
@@ -97,7 +95,6 @@ const SUMMARY_STEP_ORDER: readonly (keyof TurnSummary)[] = [
   'claude',
   'watcher',
   'canopy',
-  'graph',
   'appAdvisor',
   'pipelineEditor',
   'computerUse',

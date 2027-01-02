@@ -340,6 +340,7 @@ model User {
   mcpOAuthPendingFlows              McpOAuthPendingFlow[]
   agentConnections                  AgentConnection[]
   channelAccountLinks               ChannelAccountLink[]
+  channelAgentPosts                 ChannelAgentPost[]
   botTriggerOutboxEvents            BotTriggerOutboxEvent[]
   channelInterestProfiles           ChannelInterestProfile[]
   channelLinkAttempts               ChannelLinkAttempt[]
@@ -11383,6 +11384,50 @@ model ChannelThread {
   @@unique([channel, realm, conversationId, threadId])
   @@index([updatedAt])
   @@map("channel_threads")
+}
+
+enum ChannelAgentPostState {
+  SENDING
+  UNKNOWN
+  POSTED
+  FAILED
+}
+
+model ChannelAgentPost {
+  id                   BigInt                @id @default(autoincrement())
+  externalId           String                @unique @default(uuid()) @map("external_id") @db.Uuid
+  userId               Int                   @map("user_id")
+  user                 User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channelAccountLinkId Int                   @map("channel_account_link_id")
+  channel              String                @db.VarChar(16)
+  realm                String                @db.VarChar(128)
+  conversationId       String                @map("conversation_id") @db.VarChar(128)
+  threadId             String?               @map("thread_id") @db.VarChar(128)
+  messageId            String?               @map("message_id") @db.VarChar(128)
+  botId                String?               @map("bot_id") @db.VarChar(64)
+  sourceProjectId      String                @map("source_project_id") @db.VarChar(256)
+  sourceWorktreeId     String                @map("source_worktree_id") @db.VarChar(256)
+  sourceChatId         String                @map("source_chat_id") @db.VarChar(64)
+  keyHash              String                @map("key_hash") @db.VarChar(64)
+  adoptedKeyHash       String?               @map("adopted_key_hash") @db.VarChar(64)
+  displacedKeyHashes   String[]              @default([]) @map("displaced_key_hashes") @db.VarChar(64)
+  requestDigest        String                @map("request_digest") @db.VarChar(64)
+  state                ChannelAgentPostState @default(SENDING)
+  sendStartedAt        DateTime              @map("send_started_at") @db.Timestamptz(3)
+  postedAt             DateTime?             @map("posted_at") @db.Timestamptz(3)
+  textEnc              String?               @map("text_enc")
+  keyVersion           String?               @map("key_version") @db.VarChar(32)
+  followUpsStoppedAt   DateTime?             @map("follow_ups_stopped_at") @db.Timestamptz(3)
+  offlineNotedAt       DateTime?             @map("offline_noted_at") @db.Timestamptz(3)
+  createdAt            DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([userId, keyHash])
+  @@index([userId, adoptedKeyHash])
+  @@index([userId, createdAt])
+  @@index([channel, realm, conversationId, threadId])
+  @@index([createdAt])
+  @@map("channel_agent_posts")
 }
 
 model ChannelMemberList {

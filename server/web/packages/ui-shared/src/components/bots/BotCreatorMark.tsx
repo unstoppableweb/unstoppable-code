@@ -17,6 +17,7 @@ export interface BotCreatorMarkCopy {
 
 export interface BotCreatorMarkProps {
   readonly glyph: BotGlyphValue;
+  readonly botId?: string;
   readonly name: string;
   readonly copy: BotCreatorMarkCopy;
   readonly onOpen: () => void;
@@ -30,6 +31,7 @@ const testId = (base: string, suffix: string | undefined): string =>
 
 export function BotCreatorMark({
   glyph,
+  botId,
   name,
   copy,
   onOpen,
@@ -98,7 +100,11 @@ export function BotCreatorMark({
           {name}
         </span>
         <span className="inline-flex opacity-60 grayscale transition-opacity group-hover/sidebar-item:opacity-100 group-hover/sidebar-item:grayscale-0 group-focus-within/sidebar-item:opacity-100 group-focus-within/sidebar-item:grayscale-0">
-          <BotGlyph value={glyph} size="xs" />
+          <BotGlyph
+            value={glyph}
+            size="xs"
+            {...(botId === undefined ? {} : { botId })}
+          />
         </span>
       </Button>
     </HoverCard>

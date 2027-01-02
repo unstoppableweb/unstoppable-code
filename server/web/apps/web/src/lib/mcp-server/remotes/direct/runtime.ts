@@ -188,8 +188,10 @@ async function openDelegatedSession(
     handle.stop();
     throw olderComputerRefusal(error, firstPartyClient);
   }
+  const hostFeatures = connection.hostInfo?.features;
   return {
     transport: connection.transport,
+    ...(hostFeatures === undefined ? {} : { hostFeatures }),
     expiresAt,
     close: () => {
       connection.close();

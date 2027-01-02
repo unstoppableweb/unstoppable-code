@@ -1,5 +1,9 @@
+import { LLM_RETRIES } from '@/lib/ai-gateway/constants';
 import { MEMORY_CONSTANTS, type Embedder } from '@canopy/memory-engine';
-import { fetchGatewayWithRetry, type RetryDependencies } from './gateway';
+import {
+  fetchGatewayWithRetry,
+  type RetryDependencies,
+} from '@/lib/ai-gateway/gateway';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -57,7 +61,7 @@ export class GatewayEmbedder implements Embedder {
         {
           signal: options?.signal,
           timeoutMs: MEMORY_CONSTANTS.GATEWAY_EMBED_TIMEOUT_MS,
-          maxRetries: MEMORY_CONSTANTS.LLM_RETRIES,
+          maxRetries: LLM_RETRIES,
         },
       );
       const batch = parseEmbeddings(payload);

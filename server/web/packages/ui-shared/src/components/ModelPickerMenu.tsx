@@ -40,8 +40,6 @@ import { MODEL_PRESET_LABEL_PLURAL } from '../lib/model-preset-labels';
 import {
   AllModelsIcon,
   AllModelsFilledIcon,
-  ArrowUpRightIcon,
-  AutoModelIcon,
   CloseMediumIcon,
   DotIcon,
   MoreHorizontalIcon,
@@ -66,7 +64,6 @@ import {
   PickerOption,
   PickerOptionCheck,
   PickerOptionContent,
-  PickerOptionDescription,
   PickerOptionLabel,
   PickerOptionLeading,
   MenuSearchInput,
@@ -93,7 +90,6 @@ import { isOrgGatewayVendor } from '@canopy/protocol/model-gateway/vendor';
 const PICKER_CHROME_SLOT_PX = 36;
 const PICKER_CHROME_GAP_PX = 1;
 const PICKER_RAIL_GLYPH_SIZE = 18;
-const PICKER_ROW_GLYPH_SIZE = 14;
 const DEFAULT_WIDTH_ROW_LABEL_MAX_LENGTH = 15;
 
 const PICKER_CHROME_NAV_PAD_PX = 8;
@@ -146,33 +142,12 @@ function activeLock(
 
 export type ModelPickerSelectionDisposition = 'close' | 'dismiss';
 
-export const MODEL_PICKER_AUTO_LABEL = 'Auto';
-export const MODEL_PICKER_AUTO_DESCRIPTION = 'Picks the best model for you';
-export const MODEL_PICKER_AUTO_DETAIL =
-  'Model routing picks the best model for each message.';
-
-export const MODEL_PICKER_AUTO_REASONS = {
-  creditsLoading: 'Checking credits…',
-  noCredits: 'Runs on credits',
-  tooFewCandidates: 'Needs two or more models',
-  organizationBlocked: 'Turned off by your organization',
-  unsupportedHarness: 'Auto model selection is not available for this harness.',
-} as const;
-
-export interface ModelPickerAutoOption {
-  readonly selected: boolean;
-  readonly onSelect: () => void;
-  readonly unavailableReason?: string;
-  readonly unavailableAction?: () => void;
-  readonly hideWhenUnavailable?: boolean;
-}
-
 const PICKER_GROUP_SPACING_CLASS = '[[data-picker-gap="3"]+&]:pt-3';
 
 const CONNECT_SECTION_LABEL = 'Bring your subscription';
 
 const SEARCH_ENTRY_ROW_SELECTOR =
-  '[data-picker-auto-toggle]:enabled, [data-model-id]:not([hidden]):not([aria-disabled="true"]), [data-connect-harness]:not([hidden]):not([aria-disabled="true"])';
+  '[data-model-id]:not([hidden]):not([aria-disabled="true"]), [data-connect-harness]:not([hidden]):not([aria-disabled="true"])';
 
 const GATEWAY_PLACEHOLDER_WIDTHS = [
   28, 22, 34,
@@ -180,36 +155,12 @@ const GATEWAY_PLACEHOLDER_WIDTHS = [
 
 const EXTRA_CHARGE_TEXT_CLASS = 'fg-destructive';
 
-const AUTO_ROW_ID = 'auto';
-
 function ModelSettingsSeparator(): JSX.Element {
   return (
     <div role="separator" className="px-2 py-1">
       <div className="h-px bg-line-base" />
     </div>
   );
-}
-
-export function managedOpenCodeAutoUnavailableReason(
-  current: ModelCatalogOption | undefined,
-  candidates: readonly ModelCatalogOption[],
-): string | undefined {
-  const managed = (option: ModelCatalogOption): boolean =>
-    option.harnessChoices?.some(
-      (choice) =>
-        choice.harness === 'opencode' && choice.funding === 'ai-credits',
-    ) === true;
-  if (!current || !managed(current))
-    return MODEL_PICKER_AUTO_REASONS.unsupportedHarness;
-  return candidates.filter(
-    (option) =>
-      option.kind !== 'agent' &&
-      option.available &&
-      !!option.description?.trim() &&
-      managed(option),
-  ).length < 2
-    ? MODEL_PICKER_AUTO_REASONS.tooFewCandidates
-    : undefined;
 }
 
 export interface ModelPickerMenuControls {
@@ -292,8 +243,6 @@ export interface ModelPickerMenuProps {
   readonly menuAlignOffset?: number;
   readonly menuAlignRef?: RefObject<HTMLElement | null>;
   readonly menuAlignEdge?: 'left' | 'right';
-  readonly autoModeOption?: ModelCatalogOption;
-  readonly autoOption?: ModelPickerAutoOption;
   readonly legacyLabelIndent?: boolean;
   readonly highlightSelection?: boolean;
   readonly harnessTabs?: {
@@ -301,7 +250,6 @@ export interface ModelPickerMenuProps {
     readonly leadingFavorites?: boolean;
     readonly billing?: {
       readonly modelIds: ReadonlySet<string>;
-      readonly includeAuto?: boolean;
       readonly fallback?: boolean;
       readonly getPreference: (
         modelId: string,
@@ -747,8 +695,6 @@ export function ModelPickerMenu({
   uniformTestIds = false,
   menuMaxHeightPx,
   menuMinHeightPx,
-  autoModeOption: autoModeOptionProp,
-  autoOption,
   legacyLabelIndent = false,
   highlightSelection = false,
   triggerLabelClassName,
@@ -827,31 +773,6 @@ export function ModelPickerMenu({
       if (savedTab) setActiveHarnessTab(savedTab);
     } catch {}
   }, [open, harnessTabStorageKey, selectionTabStorageKey, currentModel]);
-  const autoSelected = autoOption?.selected === true;
-  const autoRowVisible =
-    autoOption !== undefined &&
-    (autoOption.unavailableReason === undefined ||
-      autoSelected ||
-      autoOption.hideWhenUnavailable !== true);
-  const autoUnavailable =
-    autoOption?.unavailableReason !== undefined && !autoSelected;
-  const autoActionable =
-    autoUnavailable && autoOption?.unavailableAction !== undefined;
-  const hasHarnessTabs = harnessTabs !== undefined;
-  const autoModeOption = useMemo<ModelCatalogOption | undefined>(
-    () =>
-      autoModeOptionProp ??
-      (autoOption && autoRowVisible && hasHarnessTabs
-        ? {
-            id: AUTO_ROW_ID,
-            label: MODEL_PICKER_AUTO_LABEL,
-            provider: 'claude',
-            kind: 'model',
-            available: true,
-          }
-        : undefined),
-    [autoModeOptionProp, autoOption, autoRowVisible, hasHarnessTabs],
-  );
   const [allHarnessChoices, setAllHarnessChoices] = useState<
     Record<string, string>
   >({});
@@ -909,6 +830,7 @@ export function ModelPickerMenu({
     setModelSearch('');
   }, [open]);
 
+  const hasHarnessTabs = harnessTabs !== undefined;
   const favoritesStorageKey = harnessTabs?.favoritesStorageKey;
   const defaultFavorites = harnessTabs?.defaultFavorites;
   useEffect((): void => {
@@ -1146,13 +1068,6 @@ export function ModelPickerMenu({
             .includes(connectQuery),
       )
     : [];
-  const harnessLeadsWithAuto =
-    !modelSearch &&
-    autoModeOption !== undefined &&
-    (activeHarnessTab === 'all' ||
-      (harnessTabs?.leadingFavorites === true &&
-        activeHarnessTab === 'favorites') ||
-      (harnessTabs?.allModelsTab !== true && activeHarnessTab !== 'favorites'));
   const connectHarnessLabel = activeRunnableHarness
     ? getModelCatalogProviderLabel(activeRunnableHarness.id)
     : '';
@@ -1221,10 +1136,6 @@ export function ModelPickerMenu({
         ]
       : native;
   };
-  const selectableRows = useMemo(
-    () => (autoModeOption ? [autoModeOption, ...rows] : rows),
-    [autoModeOption, rows],
-  );
   const favoriteModelAliases = harnessTabs?.favoriteModelAliases;
   const resolveFavoriteKey = useCallback(
     (key: string): string => {
@@ -1233,18 +1144,18 @@ export function ModelPickerMenu({
       const harness = key.slice(0, split);
       const modelId = key.slice(split + 2);
       const canonical = favoriteModelAliases?.get(modelId);
-      if (canonical && selectableRows.some((row) => row.id === canonical)) {
+      if (canonical && rows.some((row) => row.id === canonical)) {
         return `${harness}::${canonical}`;
       }
-      if (selectableRows.some((row) => row.id === modelId)) return key;
-      const routes = selectableRows.filter(
+      if (rows.some((row) => row.id === modelId)) return key;
+      const routes = rows.filter(
         (row) =>
           favoriteModelAliases?.get(row.id) === modelId &&
           (row.source ?? row.provider) === harness,
       );
       return routes.length === 1 ? `${harness}::${routes[0].id}` : key;
     },
-    [favoriteModelAliases, selectableRows],
+    [favoriteModelAliases, rows],
   );
   const resolvedFavoriteModelIds = useMemo(
     () => [...new Set(favoriteModelIds.map(resolveFavoriteKey))],
@@ -1257,9 +1168,7 @@ export function ModelPickerMenu({
         const split = key.indexOf('::');
         const harness = split >= 0 ? key.slice(0, split) : undefined;
         const modelId = harness ? key.slice(split + 2) : key;
-        const option = selectableRows.find(
-          (candidate) => candidate.id === modelId,
-        );
+        const option = rows.find((candidate) => candidate.id === modelId);
         if (!option) return [];
         const row: ModelCatalogOption =
           harness === 'claude' ||
@@ -1275,11 +1184,10 @@ export function ModelPickerMenu({
       },
     );
     return { favoriteModels: models, favoriteKeyByRow: keys };
-  }, [resolvedFavoriteModelIds, selectableRows]);
+  }, [resolvedFavoriteModelIds, rows]);
   const searchedModels = useMemo(
     () =>
-      selectableRows
-        .filter((option) => option.id !== autoModeOption?.id)
+      rows
         .map((option) => ({
           option,
           score: fuzzyModelScore(option, modelSearch),
@@ -1291,7 +1199,7 @@ export function ModelPickerMenu({
             left.option.label.localeCompare(right.option.label),
         )
         .map(({ option }) => option),
-    [modelSearch, selectableRows, autoModeOption?.id],
+    [modelSearch, rows],
   );
   const searchHarnessGroups = [
     ...(
@@ -1368,16 +1276,15 @@ export function ModelPickerMenu({
   };
   const selectedOption = useMemo(
     () =>
-      selectableRows.find((option) => option.id === currentModel) ??
+      rows.find((option) => option.id === currentModel) ??
       (!allowWorkspaceDefault && currentModel === undefined
-        ? selectableRows.find((option) => option.isDefault === true)
+        ? rows.find((option) => option.isDefault === true)
         : undefined),
-    [allowWorkspaceDefault, currentModel, selectableRows],
+    [allowWorkspaceDefault, currentModel, rows],
   );
   const legacyHoldsSelection = (
     options: readonly ModelCatalogOption[],
   ): boolean =>
-    !autoSelected &&
     options.some(
       (option) =>
         option.showMoreOnly === true && option.id === selectedOption?.id,
@@ -1390,16 +1297,15 @@ export function ModelPickerMenu({
     selectedOption?.funding === 'org-gateway'
       ? { presetId: selectedOption.gatewayPresetId }
       : undefined;
-  const triggerLabel = autoSelected
-    ? MODEL_PICKER_AUTO_LABEL
-    : (selectedOption?.label ??
-      currentModelLabel ??
-      placeholderLabel ??
-      (allowWorkspaceDefault
-        ? workspaceDefaultLabel
-        : hintProvider
-          ? getModelCatalogProviderLabel(hintProvider)
-          : 'Model'));
+  const triggerLabel =
+    selectedOption?.label ??
+    currentModelLabel ??
+    placeholderLabel ??
+    (allowWorkspaceDefault
+      ? workspaceDefaultLabel
+      : hintProvider
+        ? getModelCatalogProviderLabel(hintProvider)
+        : 'Model');
 
   const resolveOptionState = useCallback(
     (
@@ -1407,11 +1313,6 @@ export function ModelPickerMenu({
       selection?: ModelPickerSelectionContext,
       credits = false,
     ): ModelPickerOptionState => {
-      if (option.id === AUTO_ROW_ID) {
-        return autoUnavailable && !autoActionable
-          ? { disabled: true, unavailableReason: autoOption?.unavailableReason }
-          : { disabled: false };
-      }
       const harness = selection?.harness;
       if (
         (harness === 'cursor' ||
@@ -1447,9 +1348,6 @@ export function ModelPickerMenu({
       return { disabled: false };
     },
     [
-      autoActionable,
-      autoOption,
-      autoUnavailable,
       getOptionState,
       harnessTabs?.credits,
       optionBelongsToHarness,
@@ -1463,17 +1361,6 @@ export function ModelPickerMenu({
       credits = false,
       selection?: ModelPickerSelectionContext,
     ): ModelPickerSelectionDisposition | void => {
-      if (autoOption && option.id === AUTO_ROW_ID) {
-        if (autoActionable) {
-          autoOption.unavailableAction?.();
-          closeMenu();
-          return;
-        }
-        if (autoUnavailable) return;
-        autoOption.onSelect();
-        closeMenu();
-        return;
-      }
       const route = credits ? harnessTabs?.credits : undefined;
       const optionState = resolveOptionState(option, selection, credits);
       if (optionState.disabled) return;
@@ -1494,16 +1381,7 @@ export function ModelPickerMenu({
       closeMenu();
       return disposition;
     },
-    [
-      autoActionable,
-      autoOption,
-      autoUnavailable,
-      closeMenu,
-      dismissMenu,
-      onSelect,
-      resolveOptionState,
-      harnessTabs,
-    ],
+    [closeMenu, dismissMenu, onSelect, resolveOptionState, harnessTabs],
   );
 
   const updateFavorites = useCallback(
@@ -1592,8 +1470,7 @@ export function ModelPickerMenu({
   ]);
 
   const triggerLabelObscured = hideLabel || triggerLabelClipped;
-  const currentModelUnavailable =
-    !autoSelected && currentModelUnavailableReason !== undefined;
+  const currentModelUnavailable = currentModelUnavailableReason !== undefined;
   const triggerTooltip = currentModelUnavailable
     ? currentModelUnavailableReason
     : triggerTooltipProp;
@@ -1627,13 +1504,6 @@ export function ModelPickerMenu({
             : 'shrink-0 fg-warning-strong'
       }
       data-testid={`${testIdPrefix}-picker-unavailable-icon`}
-    />
-  ) : autoSelected ? (
-    <AutoModelIcon
-      size="sm"
-      className={triggerIconClassName}
-      data-testid={`${testIdPrefix}-picker-provider-icon`}
-      data-selection-mode="auto"
     />
   ) : selectedGateway?.presetId ? (
     <ModelProviderIcon
@@ -1720,60 +1590,6 @@ export function ModelPickerMenu({
       {triggerControl}
     </Tooltip>
   );
-
-  const autoRow =
-    autoOption && autoRowVisible ? (
-      <div role="group" className="pb-0.5">
-        <Tooltip
-          className="w-full"
-          allowShrink
-          label={
-            <span className="block w-64 whitespace-normal text-left">
-              {autoOption.unavailableReason ?? MODEL_PICKER_AUTO_DETAIL}
-            </span>
-          }
-        >
-          <PickerOption
-            role={autoActionable ? 'menuitem' : 'menuitemradio'}
-            {...(autoActionable ? {} : { 'aria-checked': autoSelected })}
-            selected={autoSelected}
-            disabled={autoUnavailable && !autoActionable}
-            data-testid={`${testIdPrefix}-option-auto`}
-            onMouseDown={(event): void => event.preventDefault()}
-            onClick={(): void => {
-              if (autoActionable) {
-                autoOption.unavailableAction?.();
-                closeMenu();
-                return;
-              }
-              if (autoUnavailable) return;
-              autoOption.onSelect();
-              closeMenu();
-            }}
-          >
-            <PickerOptionLeading tone={autoSelected ? 'accent' : 'tertiary'}>
-              <AutoModelIcon
-                size="sm"
-                data-testid={`${testIdPrefix}-option-auto-icon`}
-              />
-            </PickerOptionLeading>
-            <PickerOptionContent>
-              <PickerOptionLabel>{MODEL_PICKER_AUTO_LABEL}</PickerOptionLabel>
-              <PickerOptionDescription>
-                {autoOption.unavailableReason ?? MODEL_PICKER_AUTO_DESCRIPTION}
-              </PickerOptionDescription>
-            </PickerOptionContent>
-            {autoActionable ? (
-              <ArrowUpRightIcon
-                size="sm"
-                className="mt-0.5 shrink-0 fg-tertiary"
-                data-testid={`${testIdPrefix}-option-auto-action-icon`}
-              />
-            ) : null}
-          </PickerOption>
-        </Tooltip>
-      </div>
-    ) : null;
 
   const workspaceDefaultOption =
     allowWorkspaceDefault && onSelectWorkspaceDefault ? (
@@ -1987,28 +1803,17 @@ export function ModelPickerMenu({
   const availableHarnessesFor = (
     option: ModelCatalogOption,
   ): readonly ModelCatalogProvider[] =>
-    option.id !== autoModeOption?.id
-      ? (
-          harnessTabs?.runnableHarnesses ??
-          (
-            [
-              'claude',
-              'codex',
-              'cursor',
-              'copilot',
-              'opencode',
-              'ollama',
-            ] as const
-          )
-            .filter((id) => harnessPanelIds.includes(id))
-            .map((id) => ({ id, connected: true }))
-        )
-          .filter(
-            (harness) =>
-              harness.connected && optionBelongsToHarness(option, harness.id),
-          )
-          .map((harness) => harness.id)
-      : [];
+    (
+      harnessTabs?.runnableHarnesses ??
+      (['claude', 'codex', 'cursor', 'copilot', 'opencode', 'ollama'] as const)
+        .filter((id) => harnessPanelIds.includes(id))
+        .map((id) => ({ id, connected: true }))
+    )
+      .filter(
+        (harness) =>
+          harness.connected && optionBelongsToHarness(option, harness.id),
+      )
+      .map((harness) => harness.id);
 
   const renderHarnessOption = (
     option: ModelCatalogOption,
@@ -2025,7 +1830,6 @@ export function ModelPickerMenu({
       harnessTabs?.leadingFavorites === true &&
       !modelSearch &&
       !hidden &&
-      option.id !== autoModeOption?.id &&
       harnessPanelIds.includes(activeHarnessTab);
     const inFavorites =
       activeHarnessTab === 'favorites' && !modelSearch && !hidden;
@@ -2075,15 +1879,11 @@ export function ModelPickerMenu({
               harnessPanelIds.includes(billingHarness))
           ? billingHarness
           : undefined;
-    const billing = (
-      option.id === AUTO_ROW_ID
-        ? harnessTabs?.billing?.includeAuto === true
-        : option.id !== autoModeOption?.id &&
-          billingHarness !== 'opencode' &&
-          harnessTabs?.billing?.modelIds.has(option.id) === true
-    )
-      ? harnessTabs?.billing
-      : undefined;
+    const billing =
+      billingHarness !== 'opencode' &&
+      harnessTabs?.billing?.modelIds.has(option.id) === true
+        ? harnessTabs.billing
+        : undefined;
     const selectedChoice = option.harnessChoices?.find(
       (choice) => choice.harness === billingHarness,
     );
@@ -2136,15 +1936,9 @@ export function ModelPickerMenu({
             ? option
             : { ...presentation, id: option.id, label: option.label }
         }
-        selected={
-          option.id === AUTO_ROW_ID
-            ? autoSelected
-            : !autoSelected && option.id === selectedOption?.id
-        }
+        selected={option.id === selectedOption?.id}
         state={state}
-        leadingFavorite={
-          harnessTabs?.leadingFavorites && option.id !== autoModeOption?.id
-        }
+        leadingFavorite={harnessTabs?.leadingFavorites}
         hideBilling={hideBilling}
         usesAiCredits={
           !hideBilling &&
@@ -2216,35 +2010,10 @@ export function ModelPickerMenu({
         testIdPrefix={testIdPrefix}
         uniformTestIds={uniformTestIds}
         hidden={hidden}
-        isAutoMode={option.id === autoModeOption?.id}
-        autoState={
-          option.id === AUTO_ROW_ID && autoOption
-            ? {
-                reason: autoUnavailable
-                  ? autoOption.unavailableReason
-                  : undefined,
-                actionable: autoActionable,
-              }
-            : undefined
-        }
         suppressPointerHover={suppressRowHover}
-        leadingIcon={
-          option.id === autoModeOption?.id ? (
-            <AutoModelIcon
-              size={PICKER_ROW_GLYPH_SIZE}
-              exactSize
-              data-testid={`${testIdPrefix}-option-auto-icon`}
-            />
-          ) : (
-            leadingIcon
-          )
-        }
+        leadingIcon={leadingIcon}
         favorite={resolvedFavoriteModelIds.includes(favoriteKey)}
-        onToggleFavorite={
-          option.id === autoModeOption?.id
-            ? undefined
-            : (): void => toggleFavorite(favoriteKey)
-        }
+        onToggleFavorite={(): void => toggleFavorite(favoriteKey)}
         billingHarnessLabel={
           billingHarness === 'claude'
             ? 'Claude'
@@ -2285,68 +2054,7 @@ export function ModelPickerMenu({
     );
   };
 
-  const renderAutoModeBlock = (option: ModelCatalogOption): JSX.Element => (
-    <div className="pb-2">
-      <Stack gap="tight">
-        {renderHarnessOption(option)}
-        <div
-          className="-mx-1 border-b"
-          data-testid={`${testIdPrefix}-auto-divider`}
-        />
-      </Stack>
-    </div>
-  );
-
   const pickerChrome = harnessTabs?.chrome === 'picker';
-  const autoInList = harnessLeadsWithAuto && !pickerChrome;
-  const autoReason = autoUnavailable
-    ? autoOption?.unavailableReason
-    : undefined;
-  const autoLabel = autoReason
-    ? `${MODEL_PICKER_AUTO_LABEL}: ${autoReason}`
-    : MODEL_PICKER_AUTO_LABEL;
-  const autoPressed =
-    autoModeOption?.id === AUTO_ROW_ID
-      ? autoSelected
-      : !autoSelected && autoModeOption?.id === selectedOption?.id;
-  const autoToggle =
-    pickerChrome && autoModeOption && !modelSearch ? (
-      <Tooltip
-        label={
-          autoReason
-            ? autoLabel
-            : `${MODEL_PICKER_AUTO_LABEL}: ${MODEL_PICKER_AUTO_DESCRIPTION.toLowerCase()}`
-        }
-        delay="long"
-      >
-        <Button
-          variant="ghost"
-          size="compact"
-          iconShape="nested"
-          stateFill="accent"
-          data-picker-auto-toggle=""
-          role={autoActionable ? 'menuitem' : 'menuitemradio'}
-          aria-checked={autoActionable ? undefined : autoPressed}
-          aria-label={autoLabel}
-          disabled={autoUnavailable && !autoActionable}
-          onClick={(): void => {
-            if (autoPressed) return;
-            selectOption(autoModeOption);
-          }}
-          data-testid={`${testIdPrefix}-option-${autoModeOption.id}`}
-        >
-          <AutoModelIcon
-            size={PICKER_ROW_GLYPH_SIZE}
-            exactSize
-            data-testid={`${testIdPrefix}-option-auto-icon`}
-          />
-          <span aria-hidden="true">{MODEL_PICKER_AUTO_LABEL}</span>
-          {autoActionable ? (
-            <ArrowUpRightIcon size="sm" aria-hidden="true" />
-          ) : null}
-        </Button>
-      </Tooltip>
-    ) : null;
   const railIconSize = PICKER_RAIL_GLYPH_SIZE;
   const railTabsInOrder: {
     id: string;
@@ -2665,7 +2373,7 @@ export function ModelPickerMenu({
                   className={`${modelSearch ? '-mx-1' : '-mr-1'} flex shrink-0 flex-col border-b pb-1`}
                 >
                   <div
-                    className={`relative flex h-9 shrink-0 items-center ${autoToggle ? 'gap-1 pr-2' : modelSearch ? 'pr-8' : ''} pl-1`}
+                    className={`relative flex h-9 shrink-0 items-center ${modelSearch ? 'pr-8' : ''} pl-1`}
                   >
                     <MenuSearchInput
                       ref={searchRef}
@@ -2691,22 +2399,12 @@ export function ModelPickerMenu({
                           event.preventDefault();
                           clearModelSearch();
                         }}
-                        className={
-                          autoToggle
-                            ? undefined
-                            : 'absolute right-1.5 top-1/2 -translate-y-1/2'
-                        }
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2"
                       >
                         <CloseMediumIcon size="sm" />
                       </Button>
                     ) : null}
-                    {autoToggle}
                   </div>
-                  {autoToggle && autoReason ? (
-                    <p className="px-3 pb-1 text-xs fg-secondary">
-                      {autoReason}
-                    </p>
-                  ) : null}
                 </div>
               ) : (
                 <div className="shrink-0 px-3">
@@ -2855,21 +2553,14 @@ export function ModelPickerMenu({
               ) : activeHarnessTab === 'favorites' &&
                 !modelSearch &&
                 favoriteModels.length === 0 ? (
-                <>
-                  {autoInList && autoModeOption ? (
-                    <div className="-mr-1 shrink-0 px-1 pt-1">
-                      {renderAutoModeBlock(autoModeOption)}
-                    </div>
-                  ) : null}
-                  <div
-                    className="flex min-h-0 w-full flex-1 flex-col items-center justify-center px-1 pb-3"
-                    data-testid={`${testIdPrefix}-favorites-empty`}
-                  >
-                    <p className="text-s fg-tertiary">
-                      Star models for quick access
-                    </p>
-                  </div>
-                </>
+                <div
+                  className="flex min-h-0 w-full flex-1 flex-col items-center justify-center px-1 pb-3"
+                  data-testid={`${testIdPrefix}-favorites-empty`}
+                >
+                  <p className="text-s fg-tertiary">
+                    Star models for quick access
+                  </p>
+                </div>
               ) : modelSearch &&
                 searchHarnessGroups.length === 0 &&
                 searchConnectableHarnesses.length === 0 ? (
@@ -2915,8 +2606,7 @@ export function ModelPickerMenu({
                   {workspaceDefaultOption}
                   {workspaceDefaultOption === null &&
                   (modelSearch ||
-                    (!autoInList &&
-                      !showConnectPrompt &&
+                    (!showConnectPrompt &&
                       activeHarnessTab !== 'favorites')) ? (
                     <div
                       aria-hidden="true"
@@ -2924,9 +2614,6 @@ export function ModelPickerMenu({
                       data-testid={`${testIdPrefix}-leading-label-space`}
                     />
                   ) : null}
-                  {autoInList && autoModeOption
-                    ? renderAutoModeBlock(autoModeOption)
-                    : null}
                   {!modelSearch && harnessTabs.allModelsTab && allLayoutActive
                     ? allLayoutSections.map((section) => {
                         const label =
@@ -3168,11 +2855,6 @@ export function ModelPickerMenu({
           </div>
         ) : (
           <>
-            {autoRow ? (
-              <div className="relative pb-1.5 after:pointer-events-none after:absolute after:inset-x-0 after:bottom-1 after:h-[var(--border-hairline)] after:bg-line-base">
-                {autoRow}
-              </div>
-            ) : null}
             {workspaceDefaultOption}
             {sections.map((section, index) => (
               <div
@@ -3196,9 +2878,7 @@ export function ModelPickerMenu({
                           extraChargeMarker
                           key={option.id}
                           option={option}
-                          selected={
-                            !autoSelected && option.id === selectedOption?.id
-                          }
+                          selected={option.id === selectedOption?.id}
                           state={state}
                           onSelect={selectOption}
                           detailOpen={
@@ -3241,10 +2921,7 @@ export function ModelPickerMenu({
                               extraChargeMarker
                               key={option.id}
                               option={option}
-                              selected={
-                                !autoSelected &&
-                                option.id === selectedOption?.id
-                              }
+                              selected={option.id === selectedOption?.id}
                               state={state}
                               onSelect={selectOption}
                               detailOpen={
@@ -3330,8 +3007,6 @@ function ModelPickerOption({
   favorite,
   onToggleFavorite,
   hidden = false,
-  isAutoMode = false,
-  autoState,
   suppressPointerHover = false,
   pickerChrome = false,
   highlightSelection = false,
@@ -3390,11 +3065,6 @@ function ModelPickerOption({
   readonly onToggleFavorite?: () => void;
   readonly hidden?: boolean;
   readonly pickerChrome?: boolean;
-  readonly isAutoMode?: boolean;
-  readonly autoState?: {
-    readonly reason?: string;
-    readonly actionable: boolean;
-  };
   readonly suppressPointerHover?: boolean;
   readonly highlightSelection?: boolean;
 }): JSX.Element {
@@ -3414,8 +3084,7 @@ function ModelPickerOption({
   const [reasonRevealed, setReasonRevealed] = useState(false);
   const lock = activeLock(state)?.lock;
   const lockLabel = lock?.label.trim() || undefined;
-  const available =
-    state.available === true && !state.disabled && !lock && !isAutoMode;
+  const available = state.available === true && !state.disabled && !lock;
   const visibleDetail = hidden ? false : detailOpen;
   const handleDetailOpenChange = useCallback(
     (next: boolean): void => {
@@ -3425,11 +3094,7 @@ function ModelPickerOption({
     [visibleDetail, inFlyout, onDetailChange, option.id],
   );
   const showsCreditsTag =
-    usesAiCredits &&
-    !isAutoMode &&
-    !extraChargeMarker &&
-    !lockLabel &&
-    !available;
+    usesAiCredits && !extraChargeMarker && !lockLabel && !available;
   const [creditsHovered, setCreditsHovered] = useState(false);
   const [creditsFocused, setCreditsFocused] = useState(false);
   const creditsTooltipActive =
@@ -3490,11 +3155,9 @@ function ModelPickerOption({
     'aria-describedby': describedBy,
     selected,
     'data-testid': uniformTestIds
-      ? isAutoMode
-        ? `${testIdPrefix}-option-auto`
-        : `${testIdPrefix}-option`
+      ? `${testIdPrefix}-option`
       : `${testIdPrefix}-option-${option.id}`,
-    'data-model-id': option.id === AUTO_ROW_ID ? undefined : option.id,
+    'data-model-id': option.id,
     onFocus: (): void => onDetailChange(option.id, 'focus', true, inFlyout),
     onBlur: (): void => onDetailChange(option.id, 'focus', false, inFlyout),
     onMouseDown: (event: ReactMouseEvent<HTMLButtonElement>): void =>
@@ -3517,9 +3180,7 @@ function ModelPickerOption({
           style={
             highlightSelection && selected && pickerChrome
               ? {
-                  color: isAutoMode
-                    ? 'var(--fg-accent)'
-                    : selectedModelIconColor(option),
+                  color: selectedModelIconColor(option),
                 }
               : undefined
           }
@@ -3539,21 +3200,9 @@ function ModelPickerOption({
           }
           tone={!state.disabled && !pickerChrome ? 'quiet' : 'inherit'}
         >
-          {isAutoMode ? (
-            <span className="flex w-full min-w-0 items-baseline justify-between gap-2">
-              <span className="shrink-0">{option.label}</span>{' '}
-              <span
-                className="min-w-0 truncate text-right text-2xs fg-tertiary"
-                data-testid="model-picker-auto-subtitle"
-              >
-                {autoState?.reason ?? MODEL_PICKER_AUTO_DESCRIPTION}
-              </span>
-            </span>
-          ) : option.provider === 'cursor' && option.id === 'cursor-default' ? (
-            'Default'
-          ) : (
-            option.label
-          )}
+          {option.provider === 'cursor' && option.id === 'cursor-default'
+            ? 'Default'
+            : option.label}
         </PickerOptionLabel>
         {state.disabled ? (
           <span
@@ -3573,13 +3222,6 @@ function ModelPickerOption({
           </span>
         ) : null}
       </PickerOptionContent>
-      {autoState?.actionable ? (
-        <ArrowUpRightIcon
-          size="sm"
-          className="mt-0.5 shrink-0 fg-tertiary"
-          data-testid={`${testIdPrefix}-option-auto-action-icon`}
-        />
-      ) : null}
       {showsCreditsTag ? (
         <span
           className="-mx-2 -my-2 inline-flex shrink-0 items-center self-stretch px-2 py-2"
@@ -3630,12 +3272,9 @@ function ModelPickerOption({
         suppressed={billingMenuActive}
         suppressPointerHover={suppressPointerHover}
         content={
-          creditsTooltipActive || isAutoMode ? (
+          creditsTooltipActive ? (
             <span className="block w-40 text-xs font-normal">
-              {creditsTooltipActive
-                ? 'This model uses your AI Credits balance.'
-                : (autoState?.reason ??
-                  'Auto picks the best model for each message')}
+              This model uses your AI Credits balance.
             </span>
           ) : (
             <ModelRowDetail
@@ -3692,8 +3331,8 @@ function ModelPickerOption({
             <PickerOption
               ref={rowRef}
               {...rowProps}
-              role={autoState?.actionable ? 'menuitem' : 'menuitemradio'}
-              aria-checked={autoState?.actionable ? undefined : selected}
+              role="menuitemradio"
+              aria-checked={selected}
               onClick={(event): void => {
                 if (state.disabled) {
                   event.preventDefault();
@@ -3899,9 +3538,7 @@ function ModelPickerOption({
                   className="flex items-center justify-between"
                 >
                   {payment === 'subscription'
-                    ? isAutoMode
-                      ? 'Subscription'
-                      : `${billingHarnessLabel ?? getModelCatalogProviderLabel(option.provider)} subscription`
+                    ? `${billingHarnessLabel ?? getModelCatalogProviderLabel(option.provider)} subscription`
                     : 'AI Credits'}
                   {billingPreference.payment === payment ? (
                     <PickerOptionCheck selected />

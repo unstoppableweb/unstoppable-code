@@ -1,5 +1,5 @@
 import { loggerFor } from '@/lib/logger';
-import { GatewayLlmJson } from '@/lib/memory/llm';
+import { GatewayLlmJson } from '@/lib/ai-gateway/llm';
 
 const MESSAGE_MODEL = 'anthropic/claude-haiku-4.5';
 const MESSAGE_MAX_TOKENS = 200;

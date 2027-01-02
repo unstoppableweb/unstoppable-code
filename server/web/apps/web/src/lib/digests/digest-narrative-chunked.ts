@@ -1,5 +1,5 @@
 import type { DigestCadence } from '../../../generated/client';
-import { LlmCompletionError, type LlmUsage } from '@/lib/memory/llm';
+import { LlmCompletionError, type LlmUsage } from '@/lib/ai-gateway/llm';
 import {
   labelChunkTopics,
   mergeChunkTopics,

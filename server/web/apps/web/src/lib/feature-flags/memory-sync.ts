@@ -1,8 +1,4 @@
-import {
-  MEMORY_SYNC_CAPABILITY,
-  PROJECT_IDENTITY_CAPABILITY,
-} from '@canopy/protocol/memory-sync';
-import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { MEMORY_SYNC_CAPABILITY } from '@canopy/protocol/memory-sync';
 import { projectUserOrganizationContext } from '@/lib/account/user-organization-context';
 import { prisma } from '@/lib/prisma';
 import { VISIBLE_ORGANIZATION_WHERE } from '@/lib/teams/personal-organization';
@@ -14,16 +10,9 @@ import {
 import { serverOnlyVariation } from './server';
 import { SERVER_ONLY_FEATURE_FLAGS } from './server-only';
 
-const ROLLOUT_FLAG = SERVER_ONLY_FEATURE_FLAGS.memorySyncEnabled;
+export { isProjectIdentityEnabledForApiUser as isMemorySyncEnabledForApiUser } from './project-identity';
 
-export async function isMemorySyncEnabledForApiUser(
-  user: CurrentCanopyApiUser,
-): Promise<boolean> {
-  return serverOnlyVariation(
-    ROLLOUT_FLAG.key,
-    buildApiUserFeatureFlagContext(user),
-  );
-}
+const ROLLOUT_FLAG = SERVER_ONLY_FEATURE_FLAGS.memorySyncEnabled;
 
 export async function isMemorySyncEnabledForBrowserUser(
   user: BrowserFeatureFlagUser,
@@ -83,11 +72,7 @@ export function applyMemorySyncCapabilities(
   enabled: boolean,
 ): string[] {
   const others = capabilities.filter(
-    (capability) =>
-      capability !== MEMORY_SYNC_CAPABILITY &&
-      capability !== PROJECT_IDENTITY_CAPABILITY,
+    (capability) => capability !== MEMORY_SYNC_CAPABILITY,
   );
-  return enabled
-    ? [...others, MEMORY_SYNC_CAPABILITY, PROJECT_IDENTITY_CAPABILITY]
-    : others;
+  return enabled ? [...others, MEMORY_SYNC_CAPABILITY] : others;
 }

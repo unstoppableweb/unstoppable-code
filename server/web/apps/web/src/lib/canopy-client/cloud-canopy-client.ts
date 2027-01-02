@@ -82,7 +82,6 @@ import type {
   RemoteControlChatMessage,
   RemoteControlFileIndex,
   RemoteControlFileMutationResult,
-  RemoteControlTurnTimerAutoRoutedModel,
   RemoteControlWorktreeCreatePayload,
   RemoteControlWorktreeUpdatePayload,
 } from '@canopy/protocol/remote-control/shell';
@@ -398,11 +397,6 @@ export interface CloudCanopyClient extends CanopyClient {
     userMessageId: string,
     options?: CloudStartTurnOptions,
   ): void;
-  recordAutoRouting(
-    chatId: string,
-    canonicalUserMessageId: string,
-    autoRouting: RemoteControlTurnTimerAutoRoutedModel,
-  ): void;
   isTurnActive(chatId: string): boolean;
   dispose(): void;
 }
@@ -503,10 +497,7 @@ function chatlessSandboxFileRootId(worktreeLocalId: string): string {
   return rootId;
 }
 
-const MAX_PENDING_AUTO_ROUTING = 32;
-
 interface CloudStartTurnOptions {
-  readonly autoRouting?: RemoteControlTurnTimerAutoRoutedModel;
   readonly canonicalUserMessageId?: string;
   readonly startedAtMs?: number;
   readonly hostOwnsTimer?: boolean;
@@ -516,7 +507,6 @@ interface OpenTurn {
   readonly userMessageId: string;
   readonly startedAtMs: number;
   readonly canonicalUserMessageId?: string;
-  readonly autoRouting?: RemoteControlTurnTimerAutoRoutedModel;
   readonly hostOwnsTimer?: boolean;
 }
 
@@ -542,7 +532,6 @@ function turnTimerMessage(args: {
           resumedAt: null,
           accumulatedPausedDurationMs: 0,
           completedAt: args.completedAtMs,
-          ...args.turn.autoRouting,
         },
       },
     ],
@@ -653,10 +642,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       readonly status: CloudTurnTerminalStatus;
       readonly completedAtMs: number;
     }
-  >();
-  private readonly pendingAutoRouting = new Map<
-    string,
-    RemoteControlTurnTimerAutoRoutedModel
   >();
   private readonly fileRootBindings = new Map<string, CloudFileRootBinding>();
   private readonly sandboxAbsolutePathByWorktree = new Map<string, string>();
@@ -1474,7 +1459,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
           chatId,
           args.href,
         );
-        if (resolved === null) return null;
         if (roots === null)
           return { fileRootLocalId, relativePath: resolved.relativePath };
         const root = roots.find(
@@ -2521,10 +2505,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     options: CloudStartTurnOptions = {},
   ): void {
     ensureCloudTurnTiming(chatId, 'send');
-    const routingKey = options.canonicalUserMessageId ?? userMessageId;
-    const autoRouting =
-      options.autoRouting ?? this.pendingAutoRouting.get(routingKey);
-    this.pendingAutoRouting.delete(routingKey);
     const openTurn = this.openTurns.get(chatId);
     const turn: OpenTurn =
       openTurn?.userMessageId === userMessageId
@@ -2533,7 +2513,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
             ...(options.canonicalUserMessageId === undefined
               ? {}
               : { canonicalUserMessageId: options.canonicalUserMessageId }),
-            ...(autoRouting === undefined ? {} : { autoRouting }),
             ...(options.hostOwnsTimer === undefined
               ? {}
               : { hostOwnsTimer: options.hostOwnsTimer }),
@@ -2544,7 +2523,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
             ...(options.canonicalUserMessageId === undefined
               ? {}
               : { canonicalUserMessageId: options.canonicalUserMessageId }),
-            ...(autoRouting === undefined ? {} : { autoRouting }),
             ...(options.hostOwnsTimer === undefined
               ? {}
               : { hostOwnsTimer: options.hostOwnsTimer }),
@@ -2553,49 +2531,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     if (turn.hostOwnsTimer !== true) {
       this.emitTurnTimer(chatId, turn, 'streaming', null);
     }
-  }
-
-  recordAutoRouting(
-    chatId: string,
-    canonicalUserMessageId: string,
-    autoRouting: RemoteControlTurnTimerAutoRoutedModel,
-  ): void {
-    const turn = this.openTurns.get(chatId);
-    if (
-      turn !== undefined &&
-      (turn.canonicalUserMessageId ?? turn.userMessageId) ===
-        canonicalUserMessageId
-    ) {
-      const routed: OpenTurn = { ...turn, autoRouting };
-      this.openTurns.set(chatId, routed);
-      if (routed.hostOwnsTimer !== true) {
-        this.emitTurnTimer(chatId, routed, 'streaming', null);
-      }
-      return;
-    }
-    const settled = this.settledTurns.get(chatId);
-    if (
-      settled !== undefined &&
-      (settled.turn.canonicalUserMessageId ?? settled.turn.userMessageId) ===
-        canonicalUserMessageId
-    ) {
-      const routed: OpenTurn = { ...settled.turn, autoRouting };
-      this.settledTurns.set(chatId, { ...settled, turn: routed });
-      if (routed.hostOwnsTimer !== true) {
-        this.emitTurnTimer(
-          chatId,
-          routed,
-          settled.status,
-          settled.completedAtMs,
-        );
-      }
-      return;
-    }
-    if (this.pendingAutoRouting.size >= MAX_PENDING_AUTO_ROUTING) {
-      const oldest = this.pendingAutoRouting.keys().next();
-      if (oldest.done !== true) this.pendingAutoRouting.delete(oldest.value);
-    }
-    this.pendingAutoRouting.set(canonicalUserMessageId, autoRouting);
   }
 
   isTurnActive(chatId: string): boolean {
@@ -2648,7 +2583,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     this.selectedSandboxRoots.clear();
     this.repositoryRootLists.clear();
     this.openTurns.clear();
-    this.pendingAutoRouting.clear();
     this.settledTurns.clear();
     this.chatHandlers.clear();
   }

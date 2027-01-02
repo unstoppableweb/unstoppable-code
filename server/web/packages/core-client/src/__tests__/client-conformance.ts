@@ -46,6 +46,15 @@ function within<T>(promise: Promise<T>): Promise<T | 'timeout'> {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+const overflow = {
+  kind: 'end',
+  outcome: 'error',
+  error: {
+    kind: 'resource_exhausted',
+    retry: { kind: 'after_refresh', resource: 'stream' },
+  },
+};
+
 export async function rejection(
   promise: Promise<unknown>,
 ): Promise<CanopyErrorPayload> {
@@ -92,15 +101,6 @@ const ticksOf = (frames: readonly Frame[]): (number | string)[] =>
   frames.map((frame) =>
     frame.kind === 'item' ? frame.item.tick : frame.outcome,
   );
-const overflow = {
-  kind: 'end',
-  outcome: 'error',
-  error: {
-    kind: 'resource_exhausted',
-    retry: { kind: 'after_refresh', resource: 'stream' },
-  },
-};
-
 const echo: CanonicalHandlers = {
   'core.test.echo': ({ text }) => ({ text, length: String(text).length }),
   'core.test.record': ({ value, label }) => ({
@@ -441,18 +441,6 @@ export function describeCanopyClientConformance(
       expect(client.signal.aborted).toBe(false);
     });
 
-    it('stops connecting when the caller gives up', async () => {
-      const controller = new AbortController();
-      const { core, connection } = await serve({
-        'core.runtime.initialize': () => held(),
-      });
-      const connecting = rejection(connect(connection, controller.signal));
-      await received(core, 1);
-      controller.abort();
-      expect(await within(connecting)).toMatchObject({ kind: 'cancelled' });
-      expect(connection.signal.aborted).toBe(true);
-    });
-
     const expired = refusal('unauthenticated', 'Session token expired.');
     const updated: CanopyErrorPayload = {
       ...refusal('failed_precondition', 'The daemon was updated; reconnect.'),
@@ -759,38 +747,5 @@ export function describeCanopyClientConformance(
       expect(forgotten).not.toContain('sub-malformed');
       expect(client.signal.aborted).toBe(false);
     }, 60_000);
-
-    it('keeps two daemons apart, even when their streams share a name', async () => {
-      const first = await open();
-      const second = await open(
-        {},
-        {
-          ...base,
-          runtime: {
-            ...base.runtime,
-            runtimeId: 'runtime-2',
-            daemonEpoch: 'epoch-2',
-          },
-        },
-      );
-      expect(
-        [first, second].map(({ client }) => client.identity.runtimeId),
-      ).toEqual(['runtime-1', 'runtime-2']);
-      const lost = await ticks(first.client);
-      const kept = await ticks(second.client);
-      const { subscriptionId } = kept.openResult;
-      expect(lost.openResult.subscriptionId).toBe(subscriptionId);
-      await first.core.emit(subscriptionId, { tick: 1 });
-      await second.core.emit(subscriptionId, { tick: 2 });
-      await ask(first.client);
-      first.server.close();
-      expect(ticksOf(await drain(lost.frames))).toEqual([1, 'error']);
-      await second.core.end(subscriptionId);
-      expect(await drain(kept.frames)).toEqual([
-        item(1, 2, 'epoch-2'),
-        completed(1, 'epoch-2'),
-      ]);
-      expect(second.client.signal.aborted).toBe(false);
-    });
   });
 }

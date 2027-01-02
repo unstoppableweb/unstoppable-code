@@ -354,17 +354,6 @@ export type LastActiveContext =
       workEntryId?: string;
     };
 
-export type CodeGraphPreferenceMode =
-  | 'enabled'
-  | 'disabled'
-  | 'selected-workspaces';
-
-export interface CodeGraphPreferences {
-  mode: CodeGraphPreferenceMode;
-  selectedWorkspaceIds: string[];
-  generationTimeoutMinutes: number;
-}
-
 export type AppAdvisorProjectAgentAccessMode =
   | 'enabled'
   | 'selected-owners'
@@ -388,8 +377,6 @@ export interface BrowserSearchEngine {
   readonly name: string;
   readonly urlTemplate: string;
 }
-
-export type PipelineAdvisorAutomaticRuns = 'all' | 'failed';
 
 export interface PreferencesData extends TerminalDrawerPreferences {
   nativeProviderAccounts?: Partial<
@@ -488,8 +475,6 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   branchNamingThinkingLevel: StandardThinkingLevel;
   branchNamingInstructions: string;
   globalInstructions: GlobalInstructionsConfig;
-  pipelineAdvisorEnabled: boolean;
-  pipelineAdvisorAutomaticRuns: PipelineAdvisorAutomaticRuns;
   slackOrchestratorRequestsEnabled: boolean;
   messagingChannelRequestsEnabled: MessagingChannelListening;
   orgMemoryInjectionEnabled: boolean;
@@ -499,8 +484,6 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   localMemoryModel: ChatModel;
   localMemoryModelSetByUser?: boolean;
   localMemoryThinkingLevel: StandardThinkingLevel;
-  pipelineAdvisorModel: ChatModel;
-  pipelineAdvisorThinkingLevel: StandardThinkingLevel;
   disabledPipelineIds: string[];
   appAdvisorModel: ChatModel;
   appAdvisorThinkingLevel: StandardThinkingLevel;
@@ -701,7 +684,6 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   telemetrySharingTier?: 'free' | 'paid';
   telemetrySharingPromptSeen: boolean;
   gitExecutablePath: string;
-  codeGraph?: CodeGraphPreferences;
   appAdvisorProjectAgentAccess?: AppAdvisorProjectAgentAccess;
 }
 

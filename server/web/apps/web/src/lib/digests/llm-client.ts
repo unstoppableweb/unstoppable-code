@@ -1,8 +1,8 @@
-import { GatewayLlmJson } from '@/lib/memory/llm';
+import { GatewayLlmJson } from '@/lib/ai-gateway/llm';
 import type {
   GatewayRequestBudget,
   RetryDependencies,
-} from '@/lib/memory/gateway';
+} from '@/lib/ai-gateway/gateway';
 import {
   DEFAULT_DIGEST_LLM_MAX_REQUESTS_PER_MODEL,
   digestLlmRequestTimeoutMs,

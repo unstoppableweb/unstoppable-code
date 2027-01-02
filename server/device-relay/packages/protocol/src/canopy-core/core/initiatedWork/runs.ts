@@ -135,29 +135,6 @@ export const HookRunCauseSchema = z.discriminatedUnion('kind', [
 ]);
 export type HookRunCause = z.output<typeof HookRunCauseSchema>;
 
-export const INITIATED_WORK_CODE_GRAPH_SCHEDULER_SOURCE =
-  'code-graph.scheduler';
-
-export const InitiatedWorkCodeGraphBuildOriginContextSchema = z.strictObject({
-  trigger: z.enum(['worktree-created', 'refresh']),
-  refreshSource: z.string().min(1).max(128),
-});
-export type InitiatedWorkCodeGraphBuildOriginContext = z.output<
-  typeof InitiatedWorkCodeGraphBuildOriginContextSchema
->;
-
-export const INITIATED_WORK_CODE_GRAPH_BASE_MAINTENANCE_SOURCE =
-  'code-graph.base-maintenance';
-
-export const InitiatedWorkCodeGraphBaseMaintenanceOriginContextSchema =
-  z.strictObject({
-    trigger: z.literal('maintenance'),
-    repositoryCount: z.number().int().min(0).max(1_000),
-  });
-export type InitiatedWorkCodeGraphBaseMaintenanceOriginContext = z.output<
-  typeof InitiatedWorkCodeGraphBaseMaintenanceOriginContextSchema
->;
-
 export const INITIATED_WORK_PIPELINE_TRANSIENT_RETRY_SOURCE =
   'pipeline.transient-retry';
 

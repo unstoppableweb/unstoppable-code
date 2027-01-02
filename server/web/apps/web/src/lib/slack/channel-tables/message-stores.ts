@@ -1,6 +1,7 @@
 import 'server-only';
 import { z } from 'zod';
 import { Prisma } from '../../../../generated/client';
+import { BUSY_NOTICE_WINDOW_MS, toldBusyThisSpell } from '../busy-notice';
 import {
   deliveryOf,
   SLACK_SETUP_NOTICE_WINDOW_MS,
@@ -25,9 +26,17 @@ import {
   isSlackFollowUpEligible,
   slackReactionTsBound,
   slackThreadReplyRouteOf,
+  type SlackConversationKey,
   type SlackFollowUpStore,
   type SlackThreadKey,
 } from '../follow-up-store';
+import {
+  AGENT_POST_OWNER,
+  AGENT_POSTS,
+  agentPostsIn,
+  agentThreadFilter,
+  agentThreadOpen,
+} from './agent-posts';
 import {
   channelConversationFilter,
   channelThreadFilter,
@@ -59,6 +68,95 @@ function where(key: SlackEventKey) {
 }
 
 const IdRowsSchema = z.array(z.object({ id: z.bigint() }));
+
+const BUSY_NOTICE_EVENT_AGE_MS = BUSY_NOTICE_WINDOW_MS + 60 * 60_000;
+
+async function stampStatusPost(
+  prisma: SlackTx,
+  key: SlackEventKey,
+  token: string,
+  now: Date,
+): Promise<'reserved' | 'already_posted' | 'claim_lost'> {
+  const { count } = await prisma.channelEvent.updateMany({
+    where: { ...where(key), dispatchClaimToken: token, statusPostedAt: null },
+    data: { statusPostedAt: now },
+  });
+  if (count === 1) return 'reserved';
+  const held = await prisma.channelEvent.count({
+    where: { ...where(key), dispatchClaimToken: token },
+  });
+  return held === 1 ? 'already_posted' : 'claim_lost';
+}
+
+async function toldBusy(
+  prisma: SlackTx,
+  key: SlackEventKey,
+  now: Date,
+): Promise<boolean> {
+  const event = await prisma.channelEvent.findUnique({
+    where: keyed(key),
+    select: { id: true, conversationId: true, threadId: true, senderId: true },
+  });
+  if (event === null) return false;
+  const { id, senderId, ...place } = event;
+  const thread = {
+    channel: SLACK_CHANNEL,
+    realm: slackRealm(key.teamId, key.appId),
+    ...place,
+  };
+  const lock = [
+    'slack-busy-notice',
+    thread.realm,
+    thread.conversationId,
+    thread.threadId,
+    senderId,
+  ].join(':');
+  await prisma.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lock}, 0))`;
+  const notices = await prisma.channelEvent.findMany({
+    where: {
+      ...thread,
+      senderId,
+      id: { not: id },
+      createdAt: { gt: new Date(now.getTime() - BUSY_NOTICE_EVENT_AGE_MS) },
+      statusPostedAt: { not: null },
+      OR: [
+        { dispatchOutcome: null },
+        {
+          dispatchOutcome: {
+            in: ['refused:bot_busy', 'refused:bot_busy:post_unknown'],
+          },
+        },
+      ],
+    },
+    select: { statusPostedAt: true },
+  });
+  if (notices.length === 0) return false;
+  const theirs = {
+    ...thread,
+    OR: [{ ownerId: senderId }, { ownerId: null, senderId }],
+  };
+  const { _max: update } = await prisma.channelDispatchUpdate.aggregate({
+    where: { channelDispatch: theirs },
+    _max: { postedAt: true },
+  });
+  const { _max: last } = await prisma.channelDispatch.aggregate({
+    where: theirs,
+    _max: {
+      sentAt: true,
+      finalPostedAt: true,
+      resultPostedAt: true,
+      replyCompletedAt: true,
+    },
+  });
+  const active = [update.postedAt, ...Object.values(last)].flatMap((at) =>
+    at === null ? [] : [at.getTime()],
+  );
+  return toldBusyThisSpell(
+    notices.flatMap(({ statusPostedAt }) => statusPostedAt ?? []),
+    active.length === 0 ? null : new Date(Math.max(...active)),
+    now,
+  );
+}
 
 const ClaimedRowsSchema = z.array(
   z.object({
@@ -242,7 +340,16 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
           RETURNING "channel", "realm", "event_key", "event_type"
         `),
       );
-      return cleared.length;
+      const posts = await prisma.channelAgentPost.updateMany({
+        where: {
+          channel: SLACK_CHANNEL,
+          createdAt: { lt: createdBefore },
+          OR: [{ textEnc: { not: null } }, { keyVersion: { not: null } }],
+        },
+        data: { textEnc: null, keyVersion: null },
+        limit,
+      });
+      return cleared.length + posts.count;
     }),
   deleteExpired: (createdBefore, limit) =>
     inSlackWrite(async (prisma) => {
@@ -256,6 +363,10 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
       });
       await prisma.channelMemberList.deleteMany({
         where: { channel: SLACK_CHANNEL, updatedAt: { lt: createdBefore } },
+        limit,
+      });
+      await prisma.channelAgentPost.deleteMany({
+        where: { channel: SLACK_CHANNEL, createdAt: { lt: createdBefore } },
         limit,
       });
       return count;
@@ -395,22 +506,12 @@ export const CHANNEL_SLACK_DISPATCH_EVENT_STORE: SlackDispatchEventStore = {
       return held === 1 ? 'ok' : 'claim_lost';
     }),
   reserveStatusPost: (key, token, now) =>
-    inSlackWrite(
-      async (prisma): Promise<'reserved' | 'already_posted' | 'claim_lost'> => {
-        const { count } = await prisma.channelEvent.updateMany({
-          where: {
-            ...where(key),
-            dispatchClaimToken: token,
-            statusPostedAt: null,
-          },
-          data: { statusPostedAt: now },
-        });
-        if (count === 1) return 'reserved';
-        const held = await prisma.channelEvent.count({
-          where: { ...where(key), dispatchClaimToken: token },
-        });
-        return held === 1 ? 'already_posted' : 'claim_lost';
-      },
+    inSlackWrite((prisma) => stampStatusPost(prisma, key, token, now)),
+  reserveBusyStatusPost: (key, token, now) =>
+    inSlackWrite(async (prisma) =>
+      (await toldBusy(prisma, key, now))
+        ? 'suppressed'
+        : stampStatusPost(prisma, key, token, now),
     ),
   clearStatusPost: (key, token, stampedAt) =>
     inSlackWrite(async (prisma) => {
@@ -654,6 +755,10 @@ const RouteRowsSchema = z.array(
   }),
 );
 
+const ReactedRowsSchema = z.array(
+  z.object({ thread_id: z.string(), owner: z.string() }),
+);
+
 const AmbientRowsSchema = z.array(
   z.object({
     claimed: z.boolean(),
@@ -670,6 +775,7 @@ const AmbientBudgetRowsSchema = z.array(
 
 function threadPostsCte(key: SlackThreadKey): Prisma.Sql {
   return Prisma.sql`
+    agent AS MATERIALIZED (${agentPostsIn(key)}),
     conv AS MATERIALIZED (
       SELECT s."id", ${DISPATCH_OWNER} AS "owner", s."source", s."message_id",
              s."follow_ups_stopped_at", s."final_kind", s."final_posted_at",
@@ -682,20 +788,22 @@ function threadPostsCte(key: SlackThreadKey): Prisma.Sql {
     ),
     posts AS (
       SELECT "owner", "channel_event_id", "final_posted_at" AS "at",
-             "final_message_ref" AS "ref"
+             "final_message_ref" AS "ref", NULL::text AS "owner_realm"
         FROM conv
        WHERE "final_kind" = 'reply' AND "final_posted_at" IS NOT NULL
       UNION ALL
       SELECT "owner", "channel_event_id", "result_posted_at",
-             "result_message_ref"
+             "result_message_ref", NULL::text
         FROM conv
        WHERE "result_kind" = 'reply' AND "result_posted_at" IS NOT NULL
       UNION ALL
       SELECT conv."owner", conv."channel_event_id", u."posted_at",
-             u."message_ref"
+             u."message_ref", NULL::text
         FROM "channel_dispatch_updates" u
         JOIN conv ON u."channel_dispatch_id" = conv."id"
        WHERE u."posted_at" IS NOT NULL
+      UNION ALL
+      SELECT "owner", NULL::bigint, "at", "ref", "owner_realm" FROM agent
     )`;
 }
 
@@ -704,6 +812,39 @@ function threadRowFilter(key: SlackThreadKey): Prisma.Sql {
     AND t."realm" = ${slackRealm(key.teamId, key.appId)}
     AND t."conversation_id" = ${key.channelId}
     AND t."thread_id" = ${key.threadTs}`;
+}
+
+async function stopFollowUpsIn(
+  prisma: SlackTx,
+  key: SlackConversationKey,
+  beforeMessageTs: string,
+  now: Date,
+): Promise<void> {
+  await prisma.$executeRaw(Prisma.sql`
+    UPDATE "channel_dispatches"
+       SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${now}),
+           "updated_at" = now()
+     WHERE "id" = (
+       SELECT s."id" FROM "channel_dispatches" s
+        WHERE s."channel" = ${SLACK_CHANNEL}
+          AND ${channelConversationFilter(key)}
+          AND s."source" IN ('mention', 'ambient')
+          AND ${tsNumeric('s."message_id"')} < ${beforeMessageTs}::numeric
+        ORDER BY ${tsNumeric('s."message_id"')} DESC
+        LIMIT 1
+     )
+  `);
+  await prisma.$executeRaw(Prisma.sql`
+    UPDATE "channel_agent_posts"
+       SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${now}),
+           "updated_at" = now()
+     WHERE "id" IN (
+       SELECT p."id" FROM ${AGENT_POSTS}
+        WHERE ${agentThreadFilter(key)}
+          AND ${AGENT_POST_OWNER} = ${key.senderUserId}
+          AND ${tsNumeric('p."message_id"')} < ${beforeMessageTs}::numeric
+     )
+  `);
 }
 
 async function stopThreadAmbientIn(
@@ -731,7 +872,8 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
     const { prisma } = await import('@/lib/prisma');
     const rows = WindowRowsSchema.parse(
       await prisma.$queryRaw(Prisma.sql`
-        WITH conv AS MATERIALIZED (
+        WITH agent AS MATERIALIZED (${agentPostsIn(key)}),
+        conv AS MATERIALIZED (
           SELECT s."id", s."source", s."message_id", s."follow_ups_stopped_at",
                  s."final_kind", s."final_posted_at", s."reply_completed_at",
                  s."result_kind", s."result_posted_at", s."sent_at"
@@ -739,10 +881,13 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
            WHERE s."channel" = ${SLACK_CHANNEL}
              AND ${channelConversationFilter(key)}
         )
-        SELECT (SELECT "follow_ups_stopped_at" IS NULL FROM conv
-                 WHERE "source" IN ('mention', 'ambient')
-                   AND ${tsNumeric('"message_id"')} < ${message.messageTs}::numeric
-                 ORDER BY ${tsNumeric('"message_id"')} DESC LIMIT 1) AS "open",
+        SELECT COALESCE(
+                 (SELECT "follow_ups_stopped_at" IS NULL FROM conv
+                   WHERE "source" IN ('mention', 'ambient')
+                     AND ${tsNumeric('"message_id"')} < ${message.messageTs}::numeric
+                   ORDER BY ${tsNumeric('"message_id"')} DESC LIMIT 1),
+                 ${agentThreadOpen(key.senderUserId, message.messageTs)}
+               ) AS "open",
                GREATEST(
                  (SELECT max("final_posted_at") FROM conv
                    WHERE "final_kind" = 'reply'),
@@ -752,7 +897,9 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
                     FROM "channel_dispatch_updates" u
                     JOIN conv ON u."channel_dispatch_id" = conv."id"),
                  (SELECT max("sent_at") FROM conv
-                   WHERE "reply_completed_at" IS NULL)
+                   WHERE "reply_completed_at" IS NULL),
+                 (SELECT max("at") FROM agent
+                   WHERE "owner" = ${key.senderUserId})
                ) AS "anchor"
       `),
     );
@@ -771,18 +918,21 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
         await prisma.$queryRaw(Prisma.sql`
           WITH ${threadPostsCte(reply)},
           candidate AS (
-            SELECT "owner", "channel_event_id" FROM posts
+            SELECT "owner", "channel_event_id", "owner_realm" FROM posts
              WHERE "owner" <> ${reply.senderUserId}
                AND ${tsNumeric('"ref"')} < ${reply.messageTs}::numeric
              ORDER BY ${tsNumeric('"ref"')} DESC
              LIMIT 1
           )
           SELECT
-            (SELECT "follow_ups_stopped_at" IS NULL FROM conv
-              WHERE "owner" = ${reply.senderUserId}
-                AND "source" IN ('mention', 'ambient')
-                AND ${tsNumeric('"message_id"')} < ${reply.messageTs}::numeric
-              ORDER BY ${tsNumeric('"message_id"')} DESC LIMIT 1) AS "own_open",
+            COALESCE(
+              (SELECT "follow_ups_stopped_at" IS NULL FROM conv
+                WHERE "owner" = ${reply.senderUserId}
+                  AND "source" IN ('mention', 'ambient')
+                  AND ${tsNumeric('"message_id"')} < ${reply.messageTs}::numeric
+                ORDER BY ${tsNumeric('"message_id"')} DESC LIMIT 1),
+              ${agentThreadOpen(reply.senderUserId, reply.messageTs)}
+            ) AS "own_open",
             GREATEST(
               (SELECT max("at") FROM posts
                 WHERE "owner" = ${reply.senderUserId}),
@@ -791,10 +941,11 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
                   AND "reply_completed_at" IS NULL)
             ) AS "own_anchor",
             (SELECT "owner" FROM candidate) AS "ambient_owner",
-            (SELECT CASE WHEN e."owner_id" IS NULL THEN e."sender_realm"
+            (SELECT CASE WHEN e."id" IS NULL THEN c."owner_realm"
+                         WHEN e."owner_id" IS NULL THEN e."sender_realm"
                          ELSE e."owner_realm" END
                FROM candidate c
-               JOIN "channel_events" e ON e."id" = c."channel_event_id")
+               LEFT JOIN "channel_events" e ON e."id" = c."channel_event_id")
               AS "ambient_owner_realm",
             (SELECT max(p."at") FROM posts p
               WHERE p."owner" = (SELECT "owner" FROM candidate))
@@ -946,24 +1097,10 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
   },
   stopConversation: (key, beforeMessageTs, now) =>
     inSlackWrite(async (prisma) => {
-      await prisma.$executeRaw(Prisma.sql`
-        UPDATE "channel_dispatches"
-           SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${now}),
-               "updated_at" = now()
-         WHERE "id" = (
-           SELECT s."id" FROM "channel_dispatches" s
-            WHERE s."channel" = ${SLACK_CHANNEL}
-              AND ${channelConversationFilter(key)}
-              AND s."source" IN ('mention', 'ambient')
-              AND ${tsNumeric('s."message_id"')} < ${beforeMessageTs}::numeric
-            ORDER BY ${tsNumeric('s."message_id"')} DESC
-            LIMIT 1
-         )
-      `);
+      await stopFollowUpsIn(prisma, key, beforeMessageTs, now);
       await stopThreadAmbientIn(prisma, key, now);
     }),
   stopByReaction: async (input) => {
-    const bound = slackReactionTsBound(input.eventTime);
     const realm = slackRealm(input.teamId, input.appId);
     const reacted = Prisma.sql`
       r."channel" = ${SLACK_CHANNEL}
@@ -975,30 +1112,39 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
                            FROM "channel_dispatch_updates" u
                           WHERE u."message_ref" = ${input.replyTs}))
     `;
-    const ownReacted = Prisma.sql`${reacted}
-      AND COALESCE(r."owner_id", r."sender_id") = ${input.reactorUserId}`;
     await inSlackWrite(async (prisma) => {
-      await prisma.$executeRaw(Prisma.sql`
-        UPDATE "channel_dispatches"
-           SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${input.now}),
-               "updated_at" = now()
-         WHERE "id" = (
-           SELECT m."id"
-             FROM "channel_dispatches" r
-             JOIN "channel_dispatches" m
-               ON m."channel" = r."channel"
-              AND m."realm" = r."realm"
-              AND m."conversation_id" = r."conversation_id"
-              AND m."thread_id" = r."thread_id"
-              AND COALESCE(m."owner_id", m."sender_id")
-                  = COALESCE(r."owner_id", r."sender_id")
-            WHERE ${ownReacted}
-              AND m."source" IN ('mention', 'ambient')
-              AND ${tsNumeric('m."message_id"')} < ${bound}::numeric
-            ORDER BY ${tsNumeric('m."message_id"')} DESC
-            LIMIT 1
-         )
-      `);
+      const [post] = ReactedRowsSchema.parse(
+        await prisma.$queryRaw(Prisma.sql`
+          SELECT r."thread_id", COALESCE(r."owner_id", r."sender_id") AS "owner"
+            FROM "channel_dispatches" r
+           WHERE ${reacted}
+          UNION ALL
+          SELECT p."thread_id", ${AGENT_POST_OWNER} AS "owner"
+            FROM ${AGENT_POSTS}
+           WHERE p."channel" = ${SLACK_CHANNEL}
+             AND p."realm" = ${realm}
+             AND p."conversation_id" = ${input.channelId}
+             AND p."message_id" = ${input.replyTs}
+             AND p."thread_id" IS NOT NULL
+             AND p."state" = 'POSTED'
+          LIMIT 1
+        `),
+      );
+      if (post === undefined) return;
+      const thread = {
+        teamId: input.teamId,
+        appId: input.appId,
+        channelId: input.channelId,
+        threadTs: post.thread_id,
+      };
+      if (post.owner === input.reactorUserId) {
+        await stopFollowUpsIn(
+          prisma,
+          { ...thread, senderUserId: post.owner },
+          slackReactionTsBound(input.eventTime),
+          input.now,
+        );
+      }
       await prisma.$executeRaw(Prisma.sql`
         UPDATE "channel_dispatches" t
            SET "tracking_state" = 'stopped',
@@ -1008,7 +1154,8 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
             SELECT r."channel", r."realm", r."conversation_id", r."thread_id",
                    COALESCE(r."owner_id", r."sender_id") AS "owner"
               FROM "channel_dispatches" r
-             WHERE ${ownReacted}
+             WHERE ${reacted}
+               AND COALESCE(r."owner_id", r."sender_id") = ${input.reactorUserId}
                AND r."reply_completed_at" IS NULL
              LIMIT 1
           ) c
@@ -1020,22 +1167,7 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
            AND t."tracking_state" = 'active'
            AND t."reply_completed_at" IS NULL
       `);
-      await prisma.$executeRaw(Prisma.sql`
-        INSERT INTO "channel_threads" (
-          "channel", "realm", "conversation_id", "thread_id",
-          "ambient_stopped_at", "created_at", "updated_at"
-        )
-        SELECT r."channel", r."realm", r."conversation_id", r."thread_id",
-               ${input.now}, now(), now()
-          FROM "channel_dispatches" r
-         WHERE ${reacted}
-         LIMIT 1
-        ON CONFLICT ("channel", "realm", "conversation_id", "thread_id")
-        DO UPDATE SET "ambient_stopped_at" =
-                        COALESCE("channel_threads"."ambient_stopped_at",
-                                 EXCLUDED."ambient_stopped_at"),
-                      "updated_at" = now()
-      `);
+      await stopThreadAmbientIn(prisma, thread, input.now);
     });
   },
 };
@@ -1057,7 +1189,7 @@ async function noteHumanMessageIn(
       ) OR EXISTS (
         SELECT 1 FROM "channel_threads" t
          WHERE ${threadRowFilter(key)}
-      )`;
+      ) OR EXISTS (${agentPostsIn(key)})`;
   const last = tsNumeric('"channel_threads"."last_human_message_id"');
   const other = tsNumeric('"channel_threads"."last_other_human_message_id"');
   const noted = tsNumeric('EXCLUDED."last_human_message_id"');

@@ -7,6 +7,7 @@ export {
   IssueTrackerAgentAccessRowView,
   IssueTrackerKeyRowView,
   type IssueTrackerAgentAccessRowViewProps,
+  type IssueTrackerAgentAccessStarter,
   type IssueTrackerKeyRowState,
   type IssueTrackerKeyRowViewProps,
 } from './IssueTrackerSettingsRows';

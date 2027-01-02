@@ -395,15 +395,10 @@ export interface RemoteControlChatSetterTarget {
   chatId: string;
 }
 
-export type RemoteControlChatSetModelPayload = RemoteControlChatSetterTarget &
-  (
-    | {
-        selectionMode?: 'manual';
-        model: string;
-        executionHarness?: AgentExecutionHarness;
-      }
-    | { selectionMode: 'auto'; model?: never }
-  );
+export interface RemoteControlChatSetModelPayload extends RemoteControlChatSetterTarget {
+  model: string;
+  executionHarness?: AgentExecutionHarness;
+}
 
 export interface RemoteControlChatSetThinkingLevelPayload extends RemoteControlChatSetterTarget {
   thinkingLevel: RemoteControlChatThinkingLevel;
@@ -1261,7 +1256,6 @@ export interface RemoteControlStandaloneChatSummary {
   chatId: string;
   title: string;
   modelLabel?: string;
-  modelSelectionMode?: 'auto';
   description?: string;
   lastMessageAt?: string;
 }
@@ -1502,8 +1496,6 @@ export interface RemoteControlChatSummaryEntity {
   lastMessageAt?: string;
   messageCount?: number;
   modelLabel?: string;
-  modelSelectionMode?: 'auto';
-  modelRoutingSupported?: true;
   providerType?: string;
   selectedRepoId?: string;
   active?: boolean;

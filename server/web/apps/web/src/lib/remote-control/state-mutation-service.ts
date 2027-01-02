@@ -99,15 +99,10 @@ function composerSetterTarget(input: RemoteControlChatSetterTargetInput): {
 }
 
 export function buildRemoteControlChatSetModelCommand(
-  input: RemoteControlChatSetterTargetInput &
-    (
-      | {
-          selectionMode?: 'manual';
-          model: string;
-          executionHarness?: AgentExecutionHarness;
-        }
-      | { selectionMode: 'auto'; model?: never }
-    ),
+  input: RemoteControlChatSetterTargetInput & {
+    model: string;
+    executionHarness?: AgentExecutionHarness;
+  },
 ): {
   type: 'portal.chat.set_model';
   target: { workspaceLocalId: string; worktreeLocalId: string };
@@ -120,14 +115,10 @@ export function buildRemoteControlChatSetModelCommand(
       projectId: input.workspaceLocalId,
       worktreeId: input.worktreeLocalId,
       chatId: input.chatId,
-      ...(input.selectionMode === 'auto'
-        ? { selectionMode: 'auto' as const }
-        : {
-            model: input.model,
-            ...(input.executionHarness
-              ? { executionHarness: input.executionHarness }
-              : {}),
-          }),
+      model: input.model,
+      ...(input.executionHarness
+        ? { executionHarness: input.executionHarness }
+        : {}),
     },
   };
 }
@@ -204,7 +195,6 @@ export function buildRemoteControlWorktreeCreateCommand(input: {
     text: string;
     baseBranch?: string;
     model?: string;
-    modelSelectionMode?: 'auto';
     thinkingLevel?: RemoteControlChatThinkingLevel;
     fastMode?: boolean;
     pluginSelections?: RemoteControlChatTabPluginSelections;
@@ -243,9 +233,6 @@ export function buildRemoteControlWorktreeCreateCommand(input: {
         ? { pluginSelections: submission.pluginSelections }
         : {}),
       ...(submission?.model ? { model: submission.model } : {}),
-      ...(submission?.modelSelectionMode === 'auto'
-        ? { modelSelectionMode: 'auto' as const }
-        : {}),
       ...(submission?.thinkingLevel !== undefined ||
       submission?.fastMode !== undefined
         ? {

@@ -172,26 +172,6 @@ function projectUsage(response: TeamUsageResponse): UsageGetOutput {
       inputTokens: run.inputTokens,
       outputTokens: run.outputTokens,
     })),
-    ...(response.autoRoutingSavings === undefined
-      ? {}
-      : {
-          autoRoutingSavings: {
-            autoTurnCount: response.autoRoutingSavings.autoTurnCount,
-            comparableTurnCount:
-              response.autoRoutingSavings.comparableTurnCount,
-            benchmarkEstimatedExecutionCostUsd:
-              response.autoRoutingSavings.benchmarkEstimatedExecutionCostUsd,
-            selectedExecutionCostUsd:
-              response.autoRoutingSavings.selectedExecutionCostUsd,
-            routingCostUsd: response.autoRoutingSavings.routingCostUsd,
-            actualWithAutoCostUsd:
-              response.autoRoutingSavings.actualWithAutoCostUsd,
-            netEstimatedSavingsUsd:
-              response.autoRoutingSavings.netEstimatedSavingsUsd,
-            previousNetEstimatedSavingsUsd:
-              response.autoRoutingSavings.previousNetEstimatedSavingsUsd,
-          },
-        }),
     ...(response.billedCost === undefined
       ? {}
       : {

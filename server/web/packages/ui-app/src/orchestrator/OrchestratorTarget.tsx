@@ -14,6 +14,7 @@ export function useOrchestratorTarget(): BotTarget | null {
         : {
             name: orchestratorDisplayName(identity.name),
             glyph: identity.glyph,
+            botId: identity.botId,
           },
     [identity],
   );

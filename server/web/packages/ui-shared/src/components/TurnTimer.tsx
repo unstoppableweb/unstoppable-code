@@ -34,7 +34,6 @@ export interface TurnTimerProps {
   planCopy?: PlanCopyState;
   readAloud?: ReactNode;
   moreMenu?: ReactNode;
-  modelLabel?: string;
   inset?: boolean;
   hostTurnGap?: boolean;
   workingLabel?: string;
@@ -417,7 +416,6 @@ export function TurnTimer({
   planCopy,
   readAloud,
   moreMenu,
-  modelLabel,
   inset = false,
   hostTurnGap = false,
   workingLabel,
@@ -580,7 +578,7 @@ export function TurnTimer({
               {relativeLabel}
             </span>
           );
-          const hover = completionStampTooltip(completedAtMs, modelLabel);
+          const hover = completionStampTooltip(completedAtMs);
           return hover === undefined ? (
             stamp
           ) : (
@@ -600,9 +598,7 @@ export function AgentSentStampLine({
 }): JSX.Element | null {
   const validTime = !Number.isNaN(new Date(timestamp).getTime());
   const relativeLabel = useCompletionStampLabel(validTime ? timestamp : null);
-  const hover = validTime
-    ? completionStampTooltip(timestamp, undefined)
-    : undefined;
+  const hover = validTime ? completionStampTooltip(timestamp) : undefined;
   if (relativeLabel == null && actions == null) return null;
   const stamp =
     relativeLabel == null ? null : (

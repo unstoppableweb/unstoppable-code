@@ -1,12 +1,13 @@
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
 import { randomUUID } from 'node:crypto';
+import { standIn } from '@/test/stand-in';
 import {
   CORE_INSTRUCTION_DEFINITIONS,
+  CORE_QUERY_DEFINITIONS,
   CORE_PIPELINE_CLOUD_RUN_OPERATIONS,
   CORE_PIPELINE_RUN_READ_QUERY_DEFINITIONS,
   CORE_PIPELINE_STEP_LOG_READ_LIMIT_MAX,
-  CORE_QUERY_DEFINITIONS,
   WORKER_PIPELINE_INSTRUCTION_DEFINITIONS,
   WORKER_PIPELINE_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
@@ -15,7 +16,11 @@ import {
   cloudRunEventsEpoch,
   cloudRunReadOperations,
 } from '../cloud-run-reads';
-import { cancelWebCoreOperation, getWebCoreOperation } from '../operation-get';
+import {
+  cancelWebCoreOperation,
+  getWebCoreOperation,
+  type WebCoreOperationCancelDeps,
+} from '../operation-get';
 import {
   WEB_CORE_STEP_LOG_EVENTS_TAKE_MAX,
   WebCoreEventPayloadSchema,
@@ -47,6 +52,90 @@ function baseOf(
     2 ** 31
   );
 }
+
+type Harness = ReturnType<typeof harness>;
+
+function cancelDeps(
+  reads: Harness['reads'],
+  idempotencyKey: string,
+): WebCoreOperationCancelDeps {
+  return {
+    readRecord: () => Promise.resolve(null),
+    git: { resolveTarget: jest.fn(), read: jest.fn(), cancel: jest.fn() },
+    combine: standIn({
+      findCombine: (): Promise<null> => Promise.resolve(null),
+    }),
+    cancelRun: async (who, params) => {
+      const answer = await reads.cancel(who, {
+        operationId: params.operationId,
+        idempotencyKey,
+        reason: params.reason,
+      });
+      return (
+        answer && { operation: answer.run.record, outcome: answer.outcome }
+      );
+    },
+  };
+}
+
+const DISPATCHED = { status: 'running', dispatched: true } as const;
+
+const stepLog = (
+  wire: Harness['wire'],
+  who: Parameters<Harness['wire']['stepLog']>[0],
+  executionId: string,
+  jobId: string,
+  stepId: string,
+  window: { fromIndex?: number; limit?: number } = {},
+) => wire.stepLog(who, { executionId, jobId, stepId, ...window });
+
+const logNotFound = {
+  ok: false,
+  error: { code: 'core.pipeline.executionNotFound' },
+};
+
+const addVariant = (
+  store: Harness['store'],
+  parentId: string,
+  status: 'running' | 'completed',
+  kind: 'job' | 'pipeline' = 'job',
+) =>
+  store.add(MINE, {
+    status,
+    child: {
+      parentOperationId: parentId,
+      startParams: {
+        version: 1,
+        child: {
+          parentExecutionId: parentId,
+          rootExecutionId: parentId,
+          hostExecutionId: parentId,
+          placement: 'own_sandbox',
+          kind,
+        },
+        ...(kind === 'job' && {
+          isolatedJob: {
+            prefix: 'web-core-runs/d/1/isolated-jobs/v/',
+            commit: 'a'.repeat(40),
+            request: { sha256: 'b'.repeat(64), byteSize: 1 },
+            logicalJobId: 'shard',
+          },
+        }),
+      },
+    },
+  });
+
+const cancelOutcome = async (
+  reads: Harness['reads'],
+  run: { readonly record: { readonly operationId: string } },
+  idempotencyKey: string,
+) =>
+  (
+    await reads.cancel(ME, {
+      operationId: run.record.operationId,
+      idempotencyKey,
+    })
+  )?.outcome;
 
 describe('cloud run reads through the web core (CAN-6214)', () => {
   it('serves every cloud run operation behind the flag, with the grants they need', () => {
@@ -211,15 +300,12 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       ok: false,
       error: { kind: 'failed_precondition', retry: { kind: 'never' } },
     });
-    expect(store.runs.get(id)?.record.cancellation ?? null).toBeNull();
+    expect(store.runs.get(id)?.record.cancellation).toBeNull();
   });
 
   it('answers from a runner this pod holds, and from the records when it is slow or failing', async () => {
     const { store, runners, wire } = harness();
-    const run = store.add(MINE, {
-      status: 'running',
-      dispatched: true,
-    });
+    const run = store.add(MINE, DISPATCHED);
     const id = run.record.operationId;
     const asked: boolean[] = [];
     runners.set(
@@ -244,7 +330,7 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     expect(recorded.execution.status).toBe('running');
   });
 
-  it('lists only runs the caller may read, newest first, a page at a time', async () => {
+  it('lists only runs the caller may read, newest first, a page at a time, filtered by owner, status, place and workflow', async () => {
     const { store, wire } = harness();
     const personal = store.add(MINE);
     const organization = store.add(OURS, {
@@ -253,58 +339,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     });
     store.add({ kind: 'organization', id: OTHER_ORG });
     store.add({ kind: 'principal', id: 'user:u-2' });
-    const listed = await wire.list(ME, {});
-    WORKER_PIPELINE_QUERY_DEFINITIONS[
-      'worker.pipeline.execution.list'
-    ].result.parse(listed);
-    expect(
-      listed.executions.map(({ execution }) => execution.executionId),
-    ).toEqual([organization.record.operationId, personal.record.operationId]);
-    const first = await wire.list(ME, { limit: 1 });
-    expect(first.executions).toHaveLength(1);
-    expect(first.nextCursor).not.toBeNull();
-    const second = await wire.list(ME, {
-      limit: 1,
-      cursor: first.nextCursor ?? undefined,
-    });
-    expect(second.executions[0]?.execution.executionId).toBe(
-      personal.record.operationId,
-    );
-    expect(second.nextCursor).toBeNull();
-    expect(
-      (await wire.list(ME, { owner: `org:${ORG}` })).executions,
-    ).toHaveLength(1);
-    expect(
-      (await wire.list(ME, { owner: `org:${OTHER_ORG}` })).executions,
-    ).toHaveLength(0);
-    expect(
-      (await wire.list(ME, { pipelineId: 'shared:canopy-cloud:2' })).executions,
-    ).toHaveLength(1);
-    store.append(personal.record.operationId, 'execution', {
-      item: {
-        kind: 'execution',
-        event: 'started',
-        execution: reported(personal),
-      },
-    });
-    expect(
-      (await wire.list(ME, { statuses: ['running'] })).executions.map(
-        ({ execution }) => execution.executionId,
-      ),
-    ).toEqual([organization.record.operationId, personal.record.operationId]);
-    expect((await wire.list(ME, { statuses: ['pending'] })).executions).toEqual(
-      [],
-    );
-    expect(
-      (await wire.list(ME, { scope: { targetId: 'cloud_sandbox_worker' } }))
-        .executions,
-    ).toHaveLength(2);
-    expect(
-      (await wire.list(ME, { scope: { workspaceId: 'ws-1' } })).executions,
-    ).toEqual([]);
-    expect(
-      (await wire.list(ME, { runScopes: ['worktree'] })).executions,
-    ).toEqual([]);
     const PROJECT = '00000000-0000-4000-8000-0000000000a1';
     const WORKTREE = '00000000-0000-4000-8000-0000000000b1';
     const inWorktree = store.add(MINE, {
@@ -313,29 +347,66 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const inFolder = store.add(MINE, {
       location: { kind: 'cowork', projectId: PROJECT },
     });
+    const ended = store.add(MINE, { status: 'running' });
+    store.append(ended.record.operationId, 'execution', {
+      item: {
+        kind: 'execution',
+        event: 'completed',
+        execution: reported(ended, { status: 'success', completedAt: AT }),
+      },
+    });
     const ids = async (
       params: Parameters<typeof wire.list>[1],
-    ): Promise<string[]> =>
-      (await wire.list(ME, params)).executions.map(
-        ({ execution }) => execution.executionId,
-      );
-    expect(await ids({ runScopes: ['worktree'] })).toEqual([
-      inWorktree.record.operationId,
-    ]);
+    ): Promise<string[]> => {
+      const listed = await wire.list(ME, params);
+      WORKER_PIPELINE_QUERY_DEFINITIONS[
+        'worker.pipeline.execution.list'
+      ].result.parse(listed);
+      return listed.executions.map(({ execution }) => execution.executionId);
+    };
+    const [p, o, w, d, e] = [
+      personal,
+      organization,
+      inWorktree,
+      inFolder,
+      ended,
+    ].map((run) => run.record.operationId);
+    expect(await ids({})).toEqual([e, d, w, o, p]);
+    expect(await ids({ owner: `org:${ORG}` })).toEqual([o]);
+    expect(await ids({ owner: `org:${OTHER_ORG}` })).toEqual([]);
+    expect(await ids({ pipelineId: 'shared:canopy-cloud:2' })).toEqual([o]);
+    expect(await ids({ statuses: ['running'] })).toEqual([o]);
+    expect(await ids({ statuses: ['success'] })).toEqual([e]);
+    expect(await ids({ runScopes: ['worktree'] })).toEqual([w]);
+    expect(await ids({ runScopes: ['global'] })).toEqual([e, o, p]);
     expect(
       await ids({ scope: { workspaceId: PROJECT.toUpperCase() } }),
-    ).toEqual([inFolder.record.operationId, inWorktree.record.operationId]);
+    ).toEqual([d, w]);
     expect(
       await ids({ scope: { workspaceId: PROJECT, worktreeId: WORKTREE } }),
-    ).toEqual([inWorktree.record.operationId]);
-    expect(await ids({ runScopes: ['global'] })).toEqual([
-      organization.record.operationId,
-      personal.record.operationId,
+    ).toEqual([w]);
+    expect(await ids({ scope: { workspaceId: 'ws-1' } })).toEqual([]);
+    expect(await ids({ scope: { targetId: 'cloud_sandbox_worker' } })).toEqual([
+      e,
+      d,
+      w,
+      o,
+      p,
     ]);
-    const shown = await wire.get(ME, {
-      executionId: inWorktree.record.operationId,
-    });
-    expect(shown.execution).toMatchObject({
+    const pages = [await wire.list(ME, { limit: 2 })];
+    for (let cursor = pages[0]?.nextCursor; cursor && pages.length < 4;) {
+      const page = await wire.list(ME, { limit: 2, cursor });
+      pages.push(page);
+      cursor = page.nextCursor;
+    }
+    expect(pages.map((page) => page.executions.length)).toEqual([2, 2, 1]);
+    expect(pages.at(-1)?.nextCursor ?? null).toBeNull();
+    expect(
+      pages.flatMap((page) =>
+        page.executions.map((v) => v.execution.executionId),
+      ),
+    ).toEqual([e, d, w, o, p]);
+    expect((await wire.get(ME, { executionId: w })).execution).toMatchObject({
       runScope: 'worktree',
       workspaceId: PROJECT,
       worktreeId: WORKTREE,
@@ -357,7 +428,7 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     });
   });
 
-  it("never serves another person's run or one of an organization the caller left, and nothing with the flag off", async () => {
+  it("never serves or cancels another person's run or one of an organization the caller left, and nothing with the flag off", async () => {
     const state = harness();
     const { store, reads, wire } = state;
     const theirs = store.add({ kind: 'principal', id: 'user:u-2' });
@@ -387,6 +458,12 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     ).toBeNull();
     state.enabled = false;
     expect(
+      await reads.cancel(ME, {
+        operationId: ours.record.operationId,
+        idempotencyKey: 'k',
+      }),
+    ).toBeNull();
+    expect(
       await outcome(wire.get(ME, { executionId: ours.record.operationId })),
     ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
     expect(await outcome(wire.list(ME, {}))).toMatchObject({
@@ -394,6 +471,18 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       error: { kind: 'capability_unavailable' },
     });
     expect(await reads.operation(ME, ours.record.operationId)).toBeNull();
+    expect(
+      await outcome(
+        cancelWebCoreOperation(
+          ME,
+          { operationId: randomUUID(), reason: 'Stop' },
+          cancelDeps(reads, 'k'),
+        ),
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'core.operation.notFound' } });
+    expect(store.runs.get(ours.record.operationId)?.record.status).toBe(
+      'queued',
+    );
   });
 
   it("reads a step's full log by position, past the events stream's bounds", async () => {
@@ -404,13 +493,7 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     store.append(id, 'redaction.rejected', { kind: 'output' });
     store.output(id, 'build', 'compile', ['four', 'five']);
     const read = (fromIndex: number, limit: number) =>
-      wire.stepLog(ME, {
-        executionId: id,
-        jobId: 'build',
-        stepId: 'compile',
-        fromIndex,
-        limit,
-      });
+      stepLog(wire, ME, id, 'build', 'compile', { fromIndex, limit });
     const first = await read(0, 2);
     CORE_PIPELINE_RUN_READ_QUERY_DEFINITIONS[
       'core.pipeline.execution.stepLog.read'
@@ -434,17 +517,8 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       complete: true,
     });
     expect(
-      await outcome(
-        wire.stepLog(session(2), {
-          executionId: id,
-          jobId: 'build',
-          stepId: 'compile',
-        }),
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: { code: 'core.pipeline.executionNotFound' },
-    });
+      await outcome(stepLog(wire, session(2), id, 'build', 'compile')),
+    ).toMatchObject(logNotFound);
   });
 
   it("reads a read-only job variant's step log from its parent's variant job and from its own run", async () => {
@@ -454,50 +528,15 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const jobChild = (
       kind: 'job' | 'pipeline',
       status: 'running' | 'completed' = 'completed',
-    ): ReturnType<typeof store.add> =>
-      store.add(MINE, {
-        status,
-        child: {
-          parentOperationId: parentId,
-          startParams: {
-            version: 1,
-            child: {
-              parentExecutionId: parentId,
-              rootExecutionId: parentId,
-              hostExecutionId: parentId,
-              placement: 'own_sandbox',
-              kind,
-            },
-            ...(kind === 'job'
-              ? {
-                  isolatedJob: {
-                    prefix: 'web-core-runs/d/1/isolated-jobs/v/',
-                    commit: 'a'.repeat(40),
-                    request: { sha256: 'b'.repeat(64), byteSize: 1 },
-                    logicalJobId: 'shard',
-                  },
-                }
-              : {}),
-          },
-        },
-      });
+    ) => addVariant(store, parentId, status, kind);
     const other = jobChild('pipeline');
     store.output(other.record.operationId, '__matrix__shard__0', 'probe', [
       'not the variant',
     ]);
     store.output(parentId, '__matrix__shard__1', 'probe', ['shard b\n']);
-    const read = (
-      executionId: string,
-      jobId: string,
-      fromIndex?: number,
-      limit?: number,
-    ) =>
-      wire.stepLog(ME, {
-        executionId,
-        jobId,
-        stepId: 'probe',
-        ...(fromIndex === undefined ? {} : { fromIndex }),
-        ...(limit === undefined ? {} : { limit }),
+    const read = (executionId: string, jobId: string, fromIndex?: number) =>
+      stepLog(wire, ME, executionId, jobId, 'probe', {
+        ...(fromIndex !== undefined && { fromIndex }),
       });
 
     const withdrawn = jobChild('job', 'running');
@@ -561,47 +600,17 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     });
     expect(
       await outcome(
-        wire.stepLog(session(2), {
-          executionId: parentId,
-          jobId: '__matrix__shard__0',
-          stepId: 'probe',
-        }),
+        stepLog(wire, session(2), parentId, '__matrix__shard__0', 'probe'),
       ),
-    ).toMatchObject({
-      ok: false,
-      error: { code: 'core.pipeline.executionNotFound' },
-    });
+    ).toMatchObject(logNotFound);
   });
 
   it("reads each variant's step log while its sibling variants still run", async () => {
     const { store, wire } = harness();
     const parent = store.add(MINE, { status: 'running' });
     const parentId = parent.record.operationId;
-    const variantChild = () =>
-      store.add(MINE, {
-        status: 'running',
-        child: {
-          parentOperationId: parentId,
-          startParams: {
-            version: 1,
-            child: {
-              parentExecutionId: parentId,
-              rootExecutionId: parentId,
-              hostExecutionId: parentId,
-              placement: 'own_sandbox',
-              kind: 'job',
-            },
-            isolatedJob: {
-              prefix: 'web-core-runs/d/1/isolated-jobs/v/',
-              commit: 'a'.repeat(40),
-              request: { sha256: 'b'.repeat(64), byteSize: 1 },
-              logicalJobId: 'shard',
-            },
-          },
-        },
-      });
-    const read = (jobId: string) =>
-      wire.stepLog(ME, { executionId: parentId, jobId, stepId: 'probe' });
+    const variantChild = () => addVariant(store, parentId, 'running');
+    const read = (jobId: string) => stepLog(wire, ME, parentId, jobId, 'probe');
     const first = variantChild();
     const second = variantChild();
     store.output(first.record.operationId, '__matrix__shard__0', 'probe', [
@@ -735,21 +744,7 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const cancelled = await cancelWebCoreOperation(
       bob,
       { operationId: id, reason: 'Not needed' },
-      {
-        readRecord: () => Promise.resolve(null),
-        git: { resolveTarget: jest.fn(), read: jest.fn(), cancel: jest.fn() },
-        combine: { findCombine: () => Promise.resolve(null) } as never,
-        cancelRun: async (who, params) => {
-          const answer = await reads.cancel(who, {
-            operationId: params.operationId,
-            idempotencyKey: 'bob',
-            reason: params.reason,
-          });
-          return (
-            answer && { operation: answer.run.record, outcome: answer.outcome }
-          );
-        },
-      },
+      cancelDeps(reads, 'bob'),
     );
     CORE_INSTRUCTION_DEFINITIONS['core.operation.cancel'].result.parse(
       cancelled,
@@ -812,10 +807,7 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
 
   it('cancels on the runner that holds the run, or leaves the request for whoever holds it', async () => {
     const { store, reads, runners, released, wire } = harness();
-    const held = store.add(MINE, {
-      status: 'running',
-      dispatched: true,
-    });
+    const held = store.add(MINE, DISPATCHED);
     const runner = fakeRunner(() => ({ execution: reported(held) }));
     runners.set(held.record.operationId, runner);
     const operations = cloudRunReadOperations(
@@ -840,10 +832,7 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     );
     expect(released).toEqual([held.record.operationId]);
 
-    const away = store.add(MINE, {
-      status: 'running',
-      dispatched: true,
-    });
+    const away = store.add(MINE, DISPATCHED);
     const requested = await reads.cancel(ME, {
       operationId: away.record.operationId,
       idempotencyKey: 'cancel-2',
@@ -857,34 +846,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       idempotencyKey: 'cancel-3',
     });
     expect(again?.run.record.cancellation).toEqual(asked);
-    expect(released).toEqual([held.record.operationId]);
-    const stopping = store.add(MINE, {
-      status: 'running',
-      dispatched: true,
-    });
-    const slow = fakeRunner(() => ({ execution: reported(stopping) }));
-    slow.cancelled = 'running';
-    runners.set(stopping.record.operationId, slow);
-    expect(
-      (
-        await reads.cancel(ME, {
-          operationId: stopping.record.operationId,
-          idempotencyKey: 'cancel-4',
-        })
-      )?.outcome,
-    ).toBe('requested');
-    expect(
-      (
-        await reads.cancel(ME, {
-          operationId: held.record.operationId,
-          idempotencyKey: 'cancel-5',
-        })
-      )?.outcome,
-    ).toBe('already-terminal');
-    expect(released).toEqual([
-      held.record.operationId,
-      held.record.operationId,
-    ]);
     expect(
       await outcome(
         reads.cancel(ME, {
@@ -897,20 +858,28 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       ok: false,
       error: { kind: 'conflict', code: 'core.operation.revisionConflict' },
     });
-    const failing = store.add(MINE, { status: 'running', dispatched: true });
+    expect(released).toEqual([held.record.operationId]);
+    const stopping = store.add(MINE, DISPATCHED);
+    const slow = fakeRunner(() => ({ execution: reported(stopping) }));
+    slow.cancelled = 'running';
+    runners.set(stopping.record.operationId, slow);
+    expect(await cancelOutcome(reads, stopping, 'cancel-4')).toBe('requested');
+    expect(await cancelOutcome(reads, held, 'cancel-5')).toBe(
+      'already-terminal',
+    );
+    expect(released).toEqual([
+      held.record.operationId,
+      held.record.operationId,
+    ]);
+    const failing = store.add(MINE, DISPATCHED);
     const failed = fakeRunner(() => ({
       execution: reported(failing, { error: 'Step build failed.' }),
     }));
     failed.cancelled = 'failure';
     runners.set(failing.record.operationId, failed);
-    expect(
-      (
-        await reads.cancel(ME, {
-          operationId: failing.record.operationId,
-          idempotencyKey: 'cancel-failed',
-        })
-      )?.outcome,
-    ).toBe('already-terminal');
+    expect(await cancelOutcome(reads, failing, 'cancel-failed')).toBe(
+      'already-terminal',
+    );
     runners.delete(failing.record.operationId);
     expect(
       (await wire.get(ME, { executionId: failing.record.operationId }))
@@ -923,7 +892,7 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const { store, reads, runners, released } = h;
     const theirs = store.add(
       { kind: 'principal', id: 'user:someone-else' },
-      { status: 'running', dispatched: true },
+      DISPATCHED,
     );
     const runner = fakeRunner(() => ({ execution: reported(theirs) }));
     runners.set(theirs.record.operationId, runner);
@@ -934,12 +903,14 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       }),
     ).toBeNull();
     h.enabled = false;
-    const cancelled = await reads.adminCancel({
-      operationId: theirs.record.operationId,
-      idempotencyKey: 'admin-1',
-      requestedBy: 'user:admin-1',
-      reason: 'Support: stuck run.',
-    });
+    const admin = (operationId: string, idempotencyKey: string) =>
+      reads.adminCancel({
+        operationId,
+        idempotencyKey,
+        requestedBy: 'user:admin-1',
+        reason: 'Support: stuck run.',
+      });
+    const cancelled = await admin(theirs.record.operationId, 'admin-1');
     expect(cancelled?.outcome).toBe('cancelled');
     expect(runner.cancels).toEqual(['cancel:admin-1']);
     expect(cancelled?.run.record.cancellation).toMatchObject({
@@ -948,27 +919,13 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     });
     expect(released).toEqual([theirs.record.operationId]);
     const queued = store.add(OURS);
-    expect(
-      (
-        await reads.adminCancel({
-          operationId: queued.record.operationId,
-          idempotencyKey: 'admin-2',
-          requestedBy: 'user:admin-1',
-          reason: 'Support: stuck run.',
-        })
-      )?.outcome,
-    ).toBe('cancelled');
+    expect((await admin(queued.record.operationId, 'admin-2'))?.outcome).toBe(
+      'cancelled',
+    );
     expect(store.runs.get(queued.record.operationId)?.record.status).toBe(
       'cancelled',
     );
-    expect(
-      await reads.adminCancel({
-        operationId: randomUUID(),
-        idempotencyKey: 'admin-3',
-        requestedBy: 'user:admin-1',
-        reason: 'Support: stuck run.',
-      }),
-    ).toBeNull();
+    expect(await admin(randomUUID(), 'admin-3')).toBeNull();
   });
 
   it('cancels a delegated child for the run that started it, and no other run', async () => {
@@ -997,25 +954,19 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const id = child.record.operationId;
     const runner = fakeRunner(() => ({ execution: reported(child) }));
     runners.set(id, runner);
-    expect(
-      await reads.cancelDelegated({
-        operationId: id,
-        parentExecutionId: randomUUID(),
-      }),
-    ).toBeNull();
-    expect(
-      await reads.cancelDelegated({
+    for (const refused of [
+      { operationId: id, parentExecutionId: randomUUID() },
+      {
         operationId: delegated('parent_host').record.operationId,
         parentExecutionId: parentId,
-      }),
-    ).toBeNull();
-    expect(
-      await reads.cancelDelegated({
+      },
+      {
         operationId: id,
         parentExecutionId: parentId,
         hostExecutionId: randomUUID(),
-      }),
-    ).toBeNull();
+      },
+    ])
+      expect(await reads.cancelDelegated(refused)).toBeNull();
     const cancelled = await reads.cancelDelegated({
       operationId: id,
       parentExecutionId: parentId,
@@ -1055,53 +1006,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     });
   });
 
-  it('finds no cloud run to cancel with the flag off, so an unknown id is not found', async () => {
-    const state = harness();
-    const run = state.store.add(MINE);
-    state.enabled = false;
-    expect(
-      await state.reads.cancel(ME, {
-        operationId: run.record.operationId,
-        idempotencyKey: 'k',
-      }),
-    ).toBeNull();
-    expect(
-      await outcome(
-        cancelWebCoreOperation(
-          ME,
-          { operationId: randomUUID(), reason: 'Stop' },
-          {
-            readRecord: () => Promise.resolve(null),
-            git: {
-              resolveTarget: jest.fn(),
-              read: jest.fn(),
-              cancel: jest.fn(),
-            },
-            combine: { findCombine: () => Promise.resolve(null) } as never,
-            cancelRun: async (who, params) => {
-              const answer = await state.reads.cancel(who, {
-                operationId: params.operationId,
-                idempotencyKey: 'k',
-              });
-              return (
-                answer && {
-                  operation: answer.run.record,
-                  outcome: answer.outcome,
-                }
-              );
-            },
-          },
-        ),
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: { code: 'core.operation.notFound' },
-    });
-    expect(state.store.runs.get(run.record.operationId)?.record.status).toBe(
-      'queued',
-    );
-  });
-
   it('pages a step log past the largest read, and reads one past it from the records', async () => {
     const { store, wire } = harness();
     const run = store.add(MINE, { status: 'running' });
@@ -1113,10 +1017,7 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     store.output(id, 'build', 'compile', lines);
     await store.finish(id, 'completed');
     const read = (fromIndex: number) =>
-      wire.stepLog(ME, {
-        executionId: id,
-        jobId: 'build',
-        stepId: 'compile',
+      stepLog(wire, ME, id, 'build', 'compile', {
         fromIndex,
         limit: CORE_PIPELINE_STEP_LOG_READ_LIMIT_MAX,
       });
@@ -1167,23 +1068,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       status: 'queued',
       cancellation: null,
     });
-  });
-
-  it('lists a live run its runner reported ended under the ended status', async () => {
-    const { store, wire } = harness();
-    const run = store.add(MINE, { status: 'running' });
-    store.append(run.record.operationId, 'execution', {
-      item: {
-        kind: 'execution',
-        event: 'completed',
-        execution: reported(run, { status: 'success', completedAt: AT }),
-      },
-    });
-    expect(
-      (await wire.list(ME, { statuses: ['success'] })).executions.map(
-        ({ execution }) => execution.executionId,
-      ),
-    ).toEqual([run.record.operationId]);
   });
 
   it('keeps the newest full detail when a later read was too large to record', async () => {

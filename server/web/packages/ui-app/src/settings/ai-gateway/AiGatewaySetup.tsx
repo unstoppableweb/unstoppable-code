@@ -1,6 +1,15 @@
 'use client';
 
-import { useEffect, useId, useMemo, useRef, useState, type JSX } from 'react';
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type JSX,
+  type KeyboardEvent,
+} from 'react';
 import {
   Button,
   ErrorBanner,
@@ -155,6 +164,15 @@ function initialStep(
   return { kind: 'connect', preset: initialPreset(current, initialPresetId) };
 }
 
+function ignoreHeldEnter(event: KeyboardEvent<HTMLFormElement>): void {
+  if (
+    event.key === 'Enter' &&
+    event.repeat &&
+    event.target instanceof HTMLInputElement
+  )
+    event.preventDefault();
+}
+
 export function AiGatewaySetup({
   adapter,
   current,
@@ -173,6 +191,7 @@ export function AiGatewaySetup({
   const KeyRow = useSettingsAiGatewayConnectionKey();
   const keepsKeys = KeyRow !== undefined;
   const statusId = useId();
+  const nameFormId = useId();
 
   const [step, setStep] = useState<SetupStep>(() =>
     initialStep(current, initialPresetId),
@@ -383,7 +402,7 @@ export function AiGatewaySetup({
             Back
           </Button>
           <Button
-            type="button"
+            type="submit"
             variant="primary"
             size="compact"
             disabled={baseUrl.trim().length === 0}
@@ -391,13 +410,16 @@ export function AiGatewaySetup({
             loadingLabel="Connecting…"
             loadingSpinnerOnly
             data-testid="ai-gateway-connect"
-            onClick={() => void connect(preset)}
           >
             Connect
           </Button>
         </div>
       </div>
     );
+    const submitConnect = (event: FormEvent<HTMLFormElement>): void => {
+      event.preventDefault();
+      void connect(preset);
+    };
     const urlField = (
       <FormField
         label="Gateway URL"
@@ -428,7 +450,7 @@ export function AiGatewaySetup({
               mono
               type="url"
               value={baseUrl}
-              disabled={connecting}
+              readOnly={connecting}
               placeholder={
                 preset?.urlPlaceholder ?? 'https://gateway.example.com'
               }
@@ -453,16 +475,13 @@ export function AiGatewaySetup({
               mono
               type="password"
               value={apiKey}
-              disabled={connecting}
+              readOnly={connecting}
               autoComplete="off"
               autoFocus={hosted}
               data-testid="ai-gateway-setup-key"
               onChange={(event) => {
                 setApiKey(event.target.value);
                 editInput();
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') void connect(preset);
               }}
             />
           </div>
@@ -472,7 +491,13 @@ export function AiGatewaySetup({
 
     if (preset === null) {
       return (
-        <div className="flex flex-col gap-3" data-testid="ai-gateway-setup">
+        <form
+          noValidate
+          className="flex flex-col gap-3"
+          data-testid="ai-gateway-setup"
+          onKeyDown={ignoreHeldEnter}
+          onSubmit={submitConnect}
+        >
           <ErrorBanner
             errorSource="ai-gateway-setup"
             error={error?.copy}
@@ -487,12 +512,18 @@ export function AiGatewaySetup({
             {keyField}
           </div>
           {connectFooter}
-        </div>
+        </form>
       );
     }
 
     return (
-      <div className="flex flex-col gap-3" data-testid="ai-gateway-setup">
+      <form
+        noValidate
+        className="flex flex-col gap-3"
+        data-testid="ai-gateway-setup"
+        onKeyDown={ignoreHeldEnter}
+        onSubmit={submitConnect}
+      >
         <ErrorBanner
           errorSource="ai-gateway-setup"
           error={error?.copy}
@@ -533,7 +564,7 @@ export function AiGatewaySetup({
           </p>
         ) : null}
         {connectFooter}
-      </div>
+      </form>
     );
   }
 
@@ -639,34 +670,44 @@ export function AiGatewaySetup({
           Change
         </Button>
       </div>
-      <FormField
-        label="Name"
-        description={
-          takenName !== null &&
-          name === uniqueGatewayName(takenName, otherGatewayNames)
-            ? `You already have a gateway named ${takenName}.`
-            : undefined
-        }
+      <form
+        id={nameFormId}
+        onKeyDown={ignoreHeldEnter}
+        noValidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          void save();
+        }}
       >
-        {(control) => (
-          <div className={maskClassName}>
-            <TextInput
-              {...control}
-              density="settings"
-              type="text"
-              value={name}
-              maxLength={MODEL_GATEWAY_MAX_DISPLAY_NAME_LENGTH}
-              disabled={saving}
-              placeholder={host}
-              data-testid="ai-gateway-setup-name"
-              onChange={(event) => {
-                nameTouchedRef.current = true;
-                setName(event.target.value);
-              }}
-            />
-          </div>
-        )}
-      </FormField>
+        <FormField
+          label="Name"
+          description={
+            takenName !== null &&
+            name === uniqueGatewayName(takenName, otherGatewayNames)
+              ? `You already have a gateway named ${takenName}.`
+              : undefined
+          }
+        >
+          {(control) => (
+            <div className={maskClassName}>
+              <TextInput
+                {...control}
+                density="settings"
+                type="text"
+                value={name}
+                maxLength={MODEL_GATEWAY_MAX_DISPLAY_NAME_LENGTH}
+                readOnly={saving}
+                placeholder={host}
+                data-testid="ai-gateway-setup-name"
+                onChange={(event) => {
+                  nameTouchedRef.current = true;
+                  setName(event.target.value);
+                }}
+              />
+            </div>
+          )}
+        </FormField>
+      </form>
       <GatewayModelBrowser
         models={models}
         selected={selected}
@@ -727,7 +768,8 @@ export function AiGatewaySetup({
           </Button>
         )}
         <Button
-          type="button"
+          type="submit"
+          form={nameFormId}
           variant="primary"
           size="compact"
           disabled={chosen.length === 0 || overLimit}
@@ -735,7 +777,6 @@ export function AiGatewaySetup({
           loadingLabel="Saving…"
           loadingSpinnerOnly
           data-testid="ai-gateway-save"
-          onClick={() => void save()}
         >
           Save
         </Button>

@@ -1,5 +1,6 @@
 import {
   curatedMcpDesktopOnly,
+  curatedMcpSignsInOnDevice,
   type CuratedMcpServerEntry,
 } from '@canopy/protocol/mcp-catalog';
 import type { McpHttpAuthHandler } from '@canopy/protocol/mcp-servers';
@@ -44,6 +45,7 @@ type CuratedMcpAddEntry = Pick<
   | 'key'
   | 'providerConnector'
   | 'oauthHints'
+  | 'platformOAuth'
   | 'requiredConfigFields'
   | 'availability'
 >;
@@ -73,7 +75,8 @@ export function curatedMcpAddTarget(
   const accountReady =
     context.accountConnectionsEnabled &&
     context.accountConnectionsAvailable === true &&
-    !curatedMcpDesktopOnly(entry);
+    !curatedMcpDesktopOnly(entry) &&
+    !curatedMcpSignsInOnDevice(entry);
   const device = context.deviceServer;
   const replaced =
     accountReady && device

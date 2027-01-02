@@ -538,7 +538,6 @@ async function runManaged(
     if (!preflight.ok) return preflight;
     if (
       input.settings?.model !== undefined ||
-      input.settings?.auto === true ||
       input.settings?.plugins !== undefined
     ) {
       initialSettingsState = preflight.state;
@@ -893,7 +892,6 @@ async function runManaged(
 
     if (
       input.settings?.model !== undefined ||
-      input.settings?.auto === true ||
       input.settings?.plugins !== undefined
     ) {
       chat = await getOwnedChat(context.user.id, chatExternalId);

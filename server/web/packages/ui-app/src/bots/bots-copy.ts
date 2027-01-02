@@ -3,6 +3,7 @@ import {
   SHARED_BOT_MAX_ROUTINES,
   type BotShareFixFailure,
 } from '@canopy/protocol/bots';
+import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 import { LINEAR_APP_NAME } from '@canopy/protocol/settings/account-linear-link';
 
 export const BOTS_COPY = {
@@ -32,6 +33,7 @@ export const BOTS_COPY = {
   openSettings: 'Settings',
   searchHistory: 'Search history',
   rowOpening: 'Opening',
+  rowStates: (states: readonly string[]): string => states.join('. '),
   rowUnavailable: 'Unavailable',
   rowUnavailableTooltip:
     'This Bot belongs to an organization you’re no longer in. You can still delete it.',
@@ -70,6 +72,7 @@ export const BOTS_COPY = {
 
 export const NEW_BOT_COPY = {
   newBot: 'New Bot',
+  avatar: 'Avatar',
   name: 'Name',
   namePlaceholder: 'Release coordinator',
   description: 'Description',
@@ -185,23 +188,16 @@ export const BOT_START_COPY = {
   telegramChecking: 'Checking your Telegram connection…',
 } as const;
 
-export const BOT_WORK_AT_ONCE_COPY = {
-  label: 'Work at once',
-  description:
-    'How many tasks this Bot can work on at the same time. Lowering it doesn’t stop tasks already running.',
-  loading: 'Loading Work at once',
-  loadFailed: 'Couldn’t load how many tasks this Bot works on at once.',
-  unreadable:
-    'Couldn’t save Work at once, because this Bot’s settings file couldn’t be read. Try again.',
-} as const;
+export const BOT_WORK_AT_ONCE_COPY = { label: 'Work at once' } as const;
 
 export const BOT_RESUME_AFTER_USAGE_LIMITS_COPY = {
   label: 'Resume after usage limits',
-  description: 'Continue on its own after a usage limit clears.',
-  loading: 'Loading Resume after usage limits',
-  loadFailed: 'Couldn’t load whether this Bot resumes after usage limits.',
+} as const;
+
+export const BOT_ADVANCED_SETTINGS_COPY = {
+  loadFailed: 'Couldn’t load this Bot’s settings.',
   unreadable:
-    'Couldn’t save Resume after usage limits, because this Bot’s settings file couldn’t be read. Try again.',
+    'Couldn’t save, because this Bot’s settings file couldn’t be read. Try again.',
 } as const;
 
 export const BOT_SETTINGS_COPY = {
@@ -209,10 +205,11 @@ export const BOT_SETTINGS_COPY = {
   description: 'Description (optional)',
   readOnlyBody: 'These settings are read-only. Edit them in the desktop app.',
   saveFailedTitle: 'Couldn’t save this Bot',
-  deleteTitle: 'Delete Bot',
-  deleteDescription:
-    'Stops this Bot’s own work and moves its tasks to Archived and deleted. Restore one there to bring the Bot back.',
-  deleteAction: 'Delete Bot',
+  leaveTitle: 'Leave without saving?',
+  leaveMessage: 'Your changes to these settings won’t be kept.',
+  leaveConfirm: 'Discard changes',
+  deleteTitle: 'Delete this Bot',
+  deleteAction: 'Delete',
   deleteConfirmTitle: 'Delete this Bot?',
   deleteConfirmBody:
     'This stops the Bot’s own work: its workflow runs, queued messages and watchers. Its schedules, and workflows that run it, are turned off. Its tasks move to Archived and deleted, where restoring one brings the Bot back with its settings, instructions and memory. A Bot with a running chat can’t be deleted until the chat finishes. Tasks it started in your projects keep running; ones still waiting for a free slot won’t start.',
@@ -225,6 +222,16 @@ export const BOT_SETTINGS_COPY = {
   insertGuidance: 'Insert orchestration guidance',
   insertGuidanceHelp:
     'Adds the orchestration paragraphs that new Bots start with. Your own text stays as it is.',
+} as const;
+
+export const DEFAULT_BOT_SETTINGS_COPY = {
+  alsoAnswersTo: `Also answers to ${ORCHESTRATOR_LABEL}`,
+  pinsNote: 'It still works in all your projects.',
+  answersSlack:
+    'This Bot also answers Slack messages that aren’t for another Bot.',
+  answersTelegram:
+    'This Bot answers messages that don’t name another Bot, even when this is off.',
+  cannotDelete: 'This is your default Bot. It can’t be deleted.',
 } as const;
 
 export const BOT_ALWAYS_ALLOW_COPY = {
@@ -269,10 +276,8 @@ export const BOT_SETTINGS_FAILURE_COPY = {
   offline:
     'The change may not have been saved. Check the settings and try again.',
   settings_unreadable:
-    'Couldn’t save how long to keep chats, because this Bot’s settings file couldn’t be read. Your other changes were saved.',
+    'Couldn’t save how long to keep chats, because this Bot’s settings file couldn’t be read. Try again.',
   fallback: 'The change wasn’t saved. Try again.',
-  pluginsUnreadable:
-    'Couldn’t save plugins, because this Bot’s settings file couldn’t be read. Try again.',
 } as const;
 
 export const NEW_BOT_FIELD_ERRORS = {

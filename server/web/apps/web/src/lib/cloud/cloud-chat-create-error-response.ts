@@ -2,12 +2,7 @@ import { CapabilityBundleTooLargeError } from '@/lib/capabilities/cloud-chat-cap
 import { INSTRUMENTED_ERROR_CODE_HEADER } from '@/lib/observability/instrumented-route';
 import { jsonError } from '@/lib/session-user';
 import { ModelPolicyDeniedError } from '@/lib/model-policy/model-policy-service';
-import {
-  ModelRoutingDigestConflictError,
-  ModelRoutingInProgressError,
-} from '@/lib/model-routing/model-routing-service';
 import { WorkOwnerRefusedError } from '@/lib/work-owner/verified-work-owner';
-import { CloudAutoModelReplayUnavailableError } from './auto-model-routing';
 import { CloudBillingError, cloudBillingErrorBody } from './cloud-billing';
 import {
   CloudLifecycleConflictError,
@@ -18,7 +13,6 @@ import { cloudRepositoryErrorResponse } from './cloud-repository-responses';
 import {
   CloudConversationV2UnavailableError,
   CloudInvalidModelError,
-  CloudModelRoutingUnavailableError,
   CloudNotFoundError,
   CloudProvisioningLimitError,
   CloudWorkspaceProvisioningError,
@@ -51,21 +45,6 @@ function inputErrorResponse(error: unknown): Response | null {
   }
   if (error instanceof CloudInvalidModelError) {
     return jsonError(400, error.message);
-  }
-  if (
-    error instanceof CloudModelRoutingUnavailableError ||
-    error instanceof ModelRoutingDigestConflictError
-  ) {
-    return jsonError(409, error.message);
-  }
-  if (error instanceof CloudAutoModelReplayUnavailableError) {
-    return codedResponse(error, { status: 409 });
-  }
-  if (error instanceof ModelRoutingInProgressError) {
-    return codedResponse(error, {
-      status: 409,
-      headers: { 'Retry-After': String(error.retryAfterSeconds) },
-    });
   }
   if (error instanceof GuestModelUnavailableError) {
     return jsonError(503, error.message);

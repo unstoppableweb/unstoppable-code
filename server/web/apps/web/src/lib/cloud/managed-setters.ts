@@ -5,7 +5,6 @@ import {
   isModelLibraryRequiresPurchaseForUserId,
 } from '@/lib/feature-flags/model-library';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
-import { isModelRoutingEnabledForBrowserUser } from '@/lib/feature-flags/model-routing';
 import {
   assertCoreModelAllowedForUser,
   resolvePolicyOwner,
@@ -63,7 +62,6 @@ export interface ManagedChatFields {
   title: string | null;
   titleGeneration: number;
   modelDefinitionId: string | null;
-  modelSelectionMode: 'MANUAL' | 'AUTO';
   thinkingLevel: string | null;
   fastMode: boolean | null;
   pluginSelectionObservation: ManagedChatSelectionObservation | null;
@@ -76,7 +74,6 @@ export interface ManagedChatTitleFields {
 
 export interface ManagedChatModelSelectionFields {
   modelDefinitionId: string | null;
-  modelSelectionMode: 'MANUAL' | 'AUTO';
   thinkingLevel: string | null;
   fastMode: boolean | null;
 }
@@ -90,20 +87,10 @@ export interface ManagedChatModelFacts {
   readonly modelAvailable: boolean;
   readonly modelLibraryRequiresPurchase: boolean;
   readonly modelLibraryUnlocked: boolean;
-  readonly autoRoutingAvailable: boolean;
   readonly guestAllowedCoreModel: boolean;
   readonly thinkingLevels?: readonly string[];
   readonly fastModeSupported?: boolean;
   readonly resolvedAt: number;
-}
-
-export interface ManagedChatModelTargetManual {
-  kind: 'manual';
-  modelDefinitionId: string | null;
-}
-
-export interface ManagedChatModelTargetAuto {
-  kind: 'auto';
 }
 
 const ownedChatSelect = {
@@ -113,7 +100,6 @@ const ownedChatSelect = {
   title: true,
   titleGeneration: true,
   modelDefinitionId: true,
-  modelSelectionMode: true,
   thinkingLevel: true,
   fastMode: true,
   cloudWorktreeId: true,
@@ -294,12 +280,11 @@ function titleFields(
 function modelFields(
   chat: Pick<
     OwnedManagedChat,
-    'modelDefinitionId' | 'modelSelectionMode' | 'thinkingLevel' | 'fastMode'
+    'modelDefinitionId' | 'thinkingLevel' | 'fastMode'
   >,
 ): ManagedChatModelSelectionFields {
   return {
     modelDefinitionId: chat.modelDefinitionId,
-    modelSelectionMode: chat.modelSelectionMode,
     thinkingLevel: chat.thinkingLevel,
     fastMode: chat.fastMode,
   };
@@ -414,9 +399,6 @@ export async function resolveManagedChatModelFacts(
     modelAvailable: option !== undefined,
     modelLibraryRequiresPurchase,
     modelLibraryUnlocked: access === 'unlocked',
-    autoRoutingAvailable: await isModelRoutingEnabledForBrowserUser(
-      chat.workspace.account.user,
-    ),
     guestAllowedCoreModel:
       access !== 'unlocked' && option?.libraryEligibility === 'available',
     ...(capabilityOption?.thinkingLevels === undefined
@@ -439,7 +421,6 @@ export async function readManagedChatFields(
     title: chat.title,
     titleGeneration: chat.titleGeneration,
     modelDefinitionId: chat.modelDefinitionId,
-    modelSelectionMode: chat.modelSelectionMode,
     thinkingLevel: chat.thinkingLevel,
     fastMode: chat.fastMode,
     pluginSelectionObservation: await readManagedChatSelectionObservation(
@@ -552,44 +533,13 @@ function currentModelSelection(
   return modelFields(chat);
 }
 
-function selectionTarget(
-  chat: OwnedManagedChat,
-  target: ManagedChatModelTargetManual | ManagedChatModelTargetAuto,
-): { modelDefinitionId: string | null; modelSelectionMode: 'MANUAL' | 'AUTO' } {
-  return target.kind === 'manual'
-    ? {
-        modelDefinitionId: target.modelDefinitionId,
-        modelSelectionMode: 'MANUAL',
-      }
-    : {
-        modelDefinitionId: chat.modelDefinitionId,
-        modelSelectionMode: 'AUTO',
-      };
-}
-
-function selectionIsTarget(
-  chat: OwnedManagedChat,
-  target: {
-    modelDefinitionId: string | null;
-    modelSelectionMode: 'MANUAL' | 'AUTO';
-  },
-): boolean {
-  return (
-    chat.modelDefinitionId === target.modelDefinitionId &&
-    chat.modelSelectionMode === target.modelSelectionMode
-  );
-}
-
 export async function setManagedChatModelSelection(
   tx: Prisma.TransactionClient,
   args: {
     user: ManagedChatModelUser;
     chatExternalId: string;
-    target: ManagedChatModelTargetManual | ManagedChatModelTargetAuto;
-    expected: {
-      modelDefinitionId: string | null;
-      modelSelectionMode: 'MANUAL' | 'AUTO';
-    };
+    modelDefinitionId: string | null;
+    expectedModelDefinitionId: string | null;
     resolved: ManagedChatModelFacts;
   },
 ): Promise<ManagedCasResult<ManagedChatModelSelectionFields>> {
@@ -598,22 +548,15 @@ export async function setManagedChatModelSelection(
   const chat = await findOwnedManagedChatForUpdate(tx, identity);
   if (!chat) return { status: 'not_found' };
   const current = currentModelSelection(chat);
-  const target = selectionTarget(chat, args.target);
-  const selectedModelId =
-    args.target.kind === 'manual'
-      ? args.target.modelDefinitionId
-      : chat.modelDefinitionId;
+  const target = args.modelDefinitionId;
   if (!(await ownerStillAuthorized(tx, chat, userId))) {
     return { status: 'not_found' };
   }
-  if (selectionIsTarget(chat, target)) return applied(current, false);
+  if (chat.modelDefinitionId === target) return applied(current, false);
 
   if (
-    !factsMatchChat(args.resolved, chat, userId, selectedModelId) ||
-    (args.target.kind === 'manual' &&
-      selectedModelId !== null &&
-      !args.resolved.modelAvailable) ||
-    (args.target.kind === 'auto' && !args.resolved.autoRoutingAvailable)
+    !factsMatchChat(args.resolved, chat, userId, target) ||
+    (target !== null && !args.resolved.modelAvailable)
   ) {
     return conflict(current);
   }
@@ -626,59 +569,35 @@ export async function setManagedChatModelSelection(
   );
   if (
     !libraryUnlocked &&
-    (args.target.kind === 'auto' ||
-      selectedModelId === null ||
-      !args.resolved.guestAllowedCoreModel)
+    (target === null || !args.resolved.guestAllowedCoreModel)
   ) {
     return conflict(current);
   }
-  if (
-    chat.modelDefinitionId !== args.expected.modelDefinitionId ||
-    chat.modelSelectionMode !== args.expected.modelSelectionMode
-  ) {
+  if (chat.modelDefinitionId !== args.expectedModelDefinitionId) {
     return conflict(current);
   }
+  const thinkingLevel =
+    target !== null && args.resolved.thinkingLevels?.length === 0
+      ? null
+      : chat.thinkingLevel;
+  const fastMode =
+    chat.fastMode === true &&
+    (target === null || args.resolved.fastModeSupported !== true)
+      ? false
+      : chat.fastMode;
 
   const update = await tx.cloudChat.updateMany({
     where: {
       ...ownedChatWhere(chat, userId),
-      modelDefinitionId: args.expected.modelDefinitionId,
-      modelSelectionMode: args.expected.modelSelectionMode,
+      modelDefinitionId: args.expectedModelDefinitionId,
       thinkingLevel: chat.thinkingLevel,
       fastMode: chat.fastMode,
     },
-    data: {
-      ...target,
-      ...(args.target.kind === 'manual' &&
-      selectedModelId !== null &&
-      args.resolved.thinkingLevels?.length === 0
-        ? { thinkingLevel: null }
-        : {}),
-      ...(args.target.kind === 'manual' &&
-      chat.fastMode === true &&
-      (selectedModelId === null || args.resolved.fastModeSupported !== true)
-        ? { fastMode: false }
-        : {}),
-    },
+    data: { modelDefinitionId: target, thinkingLevel, fastMode },
   });
   if (update.count === 1) {
     return applied(
-      {
-        modelDefinitionId: target.modelDefinitionId,
-        modelSelectionMode: target.modelSelectionMode,
-        thinkingLevel:
-          args.target.kind === 'manual' &&
-          selectedModelId !== null &&
-          args.resolved.thinkingLevels?.length === 0
-            ? null
-            : chat.thinkingLevel,
-        fastMode:
-          args.target.kind === 'manual' &&
-          chat.fastMode === true &&
-          (selectedModelId === null || args.resolved.fastModeSupported !== true)
-            ? false
-            : chat.fastMode,
-      },
+      { modelDefinitionId: target, thinkingLevel, fastMode },
       true,
     );
   }
@@ -686,8 +605,7 @@ export async function setManagedChatModelSelection(
   const latest = await findOwnedManagedChat(tx, identity);
   if (!latest) return { status: 'not_found' };
   const latestFields = currentModelSelection(latest);
-  const latestTarget = selectionTarget(latest, args.target);
-  return selectionIsTarget(latest, latestTarget)
+  return latest.modelDefinitionId === target
     ? applied(latestFields, false)
     : conflict(latestFields);
 }
@@ -722,7 +640,6 @@ export async function setManagedChatThinkingLevel(
       ...ownedChatWhere(chat, args.userId),
       thinkingLevel: args.expectedThinkingLevel,
       modelDefinitionId: chat.modelDefinitionId,
-      modelSelectionMode: chat.modelSelectionMode,
     },
     data: { thinkingLevel: args.thinkingLevel },
   });
@@ -766,7 +683,6 @@ export async function setManagedChatFastMode(
       ...ownedChatWhere(chat, args.userId),
       fastMode: args.expectedFastMode,
       modelDefinitionId: chat.modelDefinitionId,
-      modelSelectionMode: chat.modelSelectionMode,
     },
     data: { fastMode: args.fastMode },
   });

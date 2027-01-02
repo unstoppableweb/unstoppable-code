@@ -236,10 +236,6 @@ function isBoolean(value: unknown): value is boolean {
   return typeof value === 'boolean';
 }
 
-function isAutoSelection(value: unknown): value is 'AUTO' {
-  return value === 'AUTO';
-}
-
 function isSidebarGroupTarget(value: unknown): value is string {
   return (
     isSidebarItemGroupId(value) &&
@@ -250,7 +246,6 @@ function isSidebarGroupTarget(value: unknown): value is string {
 interface FirstChatFields {
   readonly chatId: unknown;
   readonly modelDefinitionId: unknown;
-  readonly modelSelectionMode: unknown;
   readonly thinkingLevel: unknown;
   readonly fastMode: unknown;
   readonly title: unknown;
@@ -262,7 +257,6 @@ interface FirstChatParts {
   readonly chatId: string;
   readonly title: string | undefined;
   readonly modelDefinitionId: string | undefined;
-  readonly auto: boolean;
   readonly thinkingLevel: CoreThinkingUpdate | undefined;
   readonly fastMode: boolean | undefined;
   readonly sidebarItemGroupId: string | undefined;
@@ -277,7 +271,6 @@ function firstChatInput(parts: FirstChatParts): CloudWorktreeFirstChatInput {
     ...(parts.modelDefinitionId === undefined
       ? {}
       : { modelDefinitionId: parts.modelDefinitionId }),
-    ...(parts.auto ? { modelSelectionMode: 'auto' as const } : {}),
     ...(parts.thinkingLevel === undefined
       ? {}
       : { thinkingLevel: parts.thinkingLevel }),
@@ -301,7 +294,6 @@ function parseFirstChatFields(
   const {
     chatId,
     modelDefinitionId,
-    modelSelectionMode,
     thinkingLevel,
     fastMode,
     title,
@@ -311,15 +303,11 @@ function parseFirstChatFields(
   if (typeof chatId !== 'string' || !isUuid(chatId)) return null;
   if (
     !absentOr(modelDefinitionId, isNonEmptyString) ||
-    !absentOr(modelSelectionMode, isAutoSelection) ||
     !absentOr(thinkingLevel, isThinkingUpdate) ||
     !absentOr(fastMode, isBoolean) ||
     !absentOr(title, isChatTitle) ||
     !absentOr(sidebarItemGroupId, isSidebarGroupTarget)
   ) {
-    return null;
-  }
-  if (modelSelectionMode !== undefined && modelDefinitionId !== undefined) {
     return null;
   }
   const selections =
@@ -332,7 +320,6 @@ function parseFirstChatFields(
     chatId,
     title,
     modelDefinitionId,
-    auto: modelSelectionMode !== undefined,
     thinkingLevel,
     fastMode,
     sidebarItemGroupId,
@@ -348,15 +335,19 @@ export function parseCloudWorktreeCreateBody(
   const {
     chatId,
     modelDefinitionId,
-    modelSelectionMode,
     thinkingLevel,
     fastMode,
     title,
     sidebarItemGroupId,
     pluginSelections,
     firstMessage: firstMessageField,
-    ...createFields
+    ...remainingFields
   } = body;
+  const createFields = Object.fromEntries(
+    Object.entries(remainingFields).filter(
+      ([field]) => field !== 'modelSelectionMode',
+    ),
+  );
 
   const request = parseCloudWorktreeCreateRequest(createFields);
   if (!request.ok) {
@@ -366,7 +357,6 @@ export function parseCloudWorktreeCreateBody(
     {
       chatId,
       modelDefinitionId,
-      modelSelectionMode,
       thinkingLevel,
       fastMode,
       title,

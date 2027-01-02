@@ -1,5 +1,9 @@
 'use client';
 import { useRouter } from 'next/navigation';
+import {
+  usePairedChatsServed,
+  useRunningPairedChatIds,
+} from '@/components/chat/paired-chat-thread';
 import { customizeManagementPath } from '@/lib/marketplace/marketplace-params';
 
 import {
@@ -287,7 +291,11 @@ import {
   FirstSteerNoteToggleProvider,
   useFirstSteerNoteArming,
 } from '@canopy/ui-app/onboarding-tips';
-import type { RemoteControlPanelProps } from './remote-control-panel-stub';
+import type {
+  RemoteControlPanelProps,
+  RemoteControlCommandResult,
+} from './remote-control-panel-stub';
+import { reportWebAppError } from '@/lib/web-app-error';
 import type { RemoteControlSidebarTarget } from './remote-control-target-types';
 import type {
   RemoteControlChatMessageView,
@@ -486,6 +494,19 @@ interface SendFailure {
   chatId: string;
   message: string;
   authored?: boolean;
+}
+
+async function stopWasTaken(
+  answer: Promise<RemoteControlCommandResult>,
+): Promise<boolean> {
+  try {
+    const result = await answer;
+    if (result.ok !== false && result.error === undefined) return true;
+    throw sendResultError(result, 'Stop was refused.');
+  } catch (error) {
+    reportWebAppError(error, { source: 'remote-control-chat-stop' });
+    return false;
+  }
 }
 
 function generateClientChatId(): string {
@@ -1372,6 +1393,8 @@ function RemoteControlWorktreeChatView({
     effectiveChatId,
   ]);
   const sharedChat = sharedChatIds?.includes(activeChatId) === true;
+  const startsChats =
+    usePairedChatsServed(workspaceLocalId) !== true && !sharedChat;
   const olderFormatChat = olderFormatChatIds?.includes(activeChatId) === true;
   const promptingEnabled =
     viewOnlySharedChatIds?.includes(activeChatId) !== true && !olderFormatChat;
@@ -1711,30 +1734,6 @@ function RemoteControlWorktreeChatView({
     modelOverride?.chatId === activeChatId
       ? (modelOverride.executionHarness ?? activeSummary?.executionHarness)
       : activeSummary?.executionHarness;
-  const [modelModeOverride, setModelModeOverride] = useState<{
-    chatId: string;
-    mode: 'auto' | 'manual';
-    selectionToken?: symbol;
-    commandId?: string;
-  } | null>(null);
-  const projectedModelMode = activeSummary?.modelSelectionMode ?? 'manual';
-  const modelModeOverrideApplies =
-    modelModeOverride?.chatId === activeChatId ||
-    (modelModeOverride?.chatId === provisionalChatId &&
-      activeChatFollowsProvisional);
-  if (
-    modelModeOverride &&
-    (!modelModeOverrideApplies ||
-      projectedModelMode === modelModeOverride.mode ||
-      (modelModeOverride.commandId !== undefined &&
-        state.failedCommandErrors[modelModeOverride.commandId] !== undefined))
-  ) {
-    setModelModeOverride(null);
-  }
-  const effectiveModelMode =
-    modelModeOverride && modelModeOverrideApplies
-      ? modelModeOverride.mode
-      : projectedModelMode;
   const effectiveModelMetadata = resolveModelSelectionMetadata({
     catalog: availableModels,
     selection: effectiveModel,
@@ -2314,7 +2313,7 @@ function RemoteControlWorktreeChatView({
   }, []);
   useEffect(() => {
     if (!onRegisterCreateChat) return;
-    if (sharedChat) {
+    if (!startsChats) {
       onRegisterCreateChat(null);
       return;
     }
@@ -2322,7 +2321,7 @@ function RemoteControlWorktreeChatView({
     return (): void => {
       onRegisterCreateChat(null);
     };
-  }, [onRegisterCreateChat, sharedChat, stableCreateNewChat]);
+  }, [onRegisterCreateChat, startsChats, stableCreateNewChat]);
 
   const pendingPlanCommands = useRef(
     new Map<string, (activated: boolean) => void>(),
@@ -2461,16 +2460,8 @@ function RemoteControlWorktreeChatView({
       executionHarness,
       selectionToken,
     });
-    setModelModeOverride({
-      chatId: activeChatId,
-      mode: 'manual',
-      selectionToken,
-    });
     const clearMatchingOverride = (): void => {
       setModelOverride((current) =>
-        current?.selectionToken === selectionToken ? null : current,
-      );
-      setModelModeOverride((current) =>
         current?.selectionToken === selectionToken ? null : current,
       );
     };
@@ -2495,51 +2486,12 @@ function RemoteControlWorktreeChatView({
             ? { ...current, commandId }
             : current,
         );
-        setModelModeOverride((current) =>
-          current?.selectionToken === selectionToken
-            ? { ...current, commandId }
-            : current,
-        );
         return true;
       })
       .catch((cause: unknown) => {
         clearMatchingOverride();
         throw cause;
       });
-  };
-  const handleAutoModelCommand = (): void => {
-    if (!effectiveChatId && !awaitingFirstCloudChat) return;
-    const selectionToken = Symbol();
-    setModelModeOverride({
-      chatId: activeChatId,
-      mode: 'auto',
-      selectionToken,
-    });
-    const clearMatchingOverride = (): void => {
-      setModelModeOverride((current) =>
-        current?.selectionToken === selectionToken ? null : current,
-      );
-    };
-    void onSendCommand(
-      buildRemoteControlChatSetModelCommand({
-        workspaceLocalId,
-        worktreeLocalId,
-        chatId: effectiveChatId ?? provisionalChatId,
-        selectionMode: 'auto',
-      }),
-    )
-      .then(({ commandId, error }) => {
-        if (error !== undefined) {
-          clearMatchingOverride();
-          return;
-        }
-        setModelModeOverride((current) =>
-          current?.selectionToken === selectionToken
-            ? { ...current, commandId }
-            : current,
-        );
-      })
-      .catch(clearMatchingOverride);
   };
   const handlePluginSelectionsCommand = (
     next: RemoteControlChatTabPluginSelections,
@@ -2602,8 +2554,9 @@ function RemoteControlWorktreeChatView({
       });
   };
 
+  const runningPairedChatIds = useRunningPairedChatIds();
   const streamingChatIds = useMemo(() => {
-    const set = new Set<string>();
+    const set = new Set<string>(runningPairedChatIds);
     for (const m of state.chatMessages) {
       if (
         m.scope === 'worktree' &&
@@ -2614,7 +2567,7 @@ function RemoteControlWorktreeChatView({
       }
     }
     return set;
-  }, [state.chatMessages, worktreeLocalId]);
+  }, [runningPairedChatIds, state.chatMessages, worktreeLocalId]);
 
   const handleSend = async (
     text: string,
@@ -2903,31 +2856,29 @@ function RemoteControlWorktreeChatView({
     return true;
   };
 
-  const handleStop = (): void => {
+  const handleStop = async (): Promise<boolean> => {
     if (firstMessageWaiting && showsFirstMessage) {
       void withdrawFirstMessage('stop').catch(() => undefined);
-      return;
+      return true;
     }
     if (!effectiveChatId) {
       const pending = pendingFirstSendsRef.current.get(activeChatId);
       if (pending) {
         pending.stopRequested = true;
       }
-      return;
+      return true;
     }
-    void (async (): Promise<void> => {
-      try {
-        await onSendCommand({
-          type: 'portal.chat.cancel',
-          target: { workspaceLocalId, worktreeLocalId },
-          payload: {
-            projectId: workspaceLocalId,
-            worktreeId: worktreeLocalId,
-            chatId: effectiveChatId,
-          },
-        });
-      } catch {}
-    })();
+    return stopWasTaken(
+      onSendCommand({
+        type: 'portal.chat.cancel',
+        target: { workspaceLocalId, worktreeLocalId },
+        payload: {
+          projectId: workspaceLocalId,
+          worktreeId: worktreeLocalId,
+          chatId: effectiveChatId,
+        },
+      }),
+    );
   };
 
   const cloudQuestion = useCloudComposerQuestion(
@@ -3084,7 +3035,7 @@ function RemoteControlWorktreeChatView({
                 summaries={tabSummaries}
                 selectedChatId={effectiveChatId ?? null}
                 onSelect={handleSelectChatTab}
-                onCreateNew={sharedChat ? undefined : handleCreateNewChat}
+                onCreateNew={startsChats ? handleCreateNewChat : undefined}
                 onCloseChat={
                   commandsDisabled || sharedChat ? undefined : handleCloseChat
                 }
@@ -3346,13 +3297,6 @@ function RemoteControlWorktreeChatView({
                     usage={activeSummary?.usage}
                     streamingStatus={activeSummary?.streamingStatus}
                     onSelectModel={handleModelCommand}
-                    modelSelectionMode={
-                      effectiveModelMode === 'auto' ? 'auto' : undefined
-                    }
-                    modelRoutingSupported={
-                      activeSummary?.modelRoutingSupported === true
-                    }
-                    onSelectAuto={handleAutoModelCommand}
                     pluginSelections={effectivePluginSelections}
                     inheritedPluginSelections={
                       activeSummary?.inheritedPluginSelectionsDetail
@@ -4266,11 +4210,11 @@ function RemoteControlStandaloneChatView({
     }
   };
 
-  const handleStop = async (): Promise<void> => {
-    if (!resolvedChatId) return;
+  const handleStop = async (): Promise<boolean> => {
+    if (!resolvedChatId) return true;
     const request = buildStandaloneChatCancelRequest(state, resolvedChatId);
-    if (!request) return;
-    await onSendCommand(request);
+    if (!request) return true;
+    return stopWasTaken(onSendCommand(request));
   };
 
   const [voiceModeHost, setVoiceModeHost] = useState<HTMLElement | null>(null);

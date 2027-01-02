@@ -2,7 +2,7 @@
 title: 'Use the composer'
 description: 'Write to an agent, attach files, choose plugins, schedule a message, run a terminal command, dictate, and queue or steer messages while the agent works.'
 date: 2026-11-03
-updated: 2026-12-28
+updated: 2027-01-01
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -60,7 +60,7 @@ The first time you select the microphone, the app downloads a one-time speech mo
 
 ## Stash a draft for later
 
-Version 1.36.1 doesn't have this feature. In versions after 1.36.1, open **Settings** and select **Labs**. If the page lists **Prompt stash**, switch it on.
+Version 1.36.x doesn't have this feature. In versions after 1.36.x, open **Settings** and select **Labs**. If the page lists **Prompt stash**, switch it on.
 
 Press ⌘S (Ctrl+S on Windows and Linux), or select **+** and then **Stash draft**, to put the draft away and clear the composer. A stashed draft keeps its text and its @ file mentions. If the draft has attached files or code selections, send or remove them first. Each chat keeps its own stashed drafts, and in chats on this computer they stay after you quit and reopen the app. In a paired computer's chats, stashed drafts last only until you quit the app or the pairing ends. Stashing isn't available in cloud chats.
 

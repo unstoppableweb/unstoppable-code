@@ -129,7 +129,7 @@ export const SCRIPT_ACTION_RESERVED_SHORTCUTS = [
   },
   {
     id: 'open-app-advisor-quick-prompt',
-    title: `${ORCHESTRATOR_LABEL} Quick Prompt`,
+    title: 'Quick Prompt',
     darwin: 'Command+Shift+L',
     other: 'Control+Shift+L',
   },

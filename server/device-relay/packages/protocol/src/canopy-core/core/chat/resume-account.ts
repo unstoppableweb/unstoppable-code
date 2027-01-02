@@ -8,6 +8,22 @@ export const CORE_CHAT_RESUME_OTHER_ACCOUNT_MESSAGE =
 export const CORE_CHAT_RESUME_PAYER_CHANGED_MESSAGE =
   'What pays for this chat changed after this reply was paused, so it was not continued. Nothing was sent. Switch back to your own sign-in and the model you used, or send a message in the chat to continue.';
 
+export const CORE_CHAT_RESUME_NOT_HERE_MESSAGE =
+  "This reply can't be resumed, because another program started it or it isn't known who did. Nothing was sent. Send a message in the chat to continue.";
+export const CORE_CHAT_RESUME_AGENT_REMOVED_MESSAGE =
+  "The outside agent that sent this message can't use this chat any more, so its reply was not continued. Nothing was sent. Send a message in the chat to continue.";
+export const CORE_CHAT_RESUME_AGENT_UNCONFIRMED_MESSAGE =
+  "It couldn't be confirmed that the outside agent that sent this message may still use this chat, so its reply was not continued. Nothing was sent. Try again, or send a message in the chat to continue.";
+
+const REFUSED_RESUME_MESSAGES: ReadonlySet<string> = new Set([
+  CORE_CHAT_RESUME_NOT_HERE_MESSAGE,
+  CORE_CHAT_RESUME_AGENT_REMOVED_MESSAGE,
+  CORE_CHAT_RESUME_AGENT_UNCONFIRMED_MESSAGE,
+]);
+
+export const isRefusedResumeMessage = (message: string): boolean =>
+  REFUSED_RESUME_MESSAGES.has(message);
+
 export const CORE_CHAT_RESUME_BUSY_REASON = 'resume_chat_busy';
 
 const SIGN_IN_RESUMES: ReadonlySet<AutoResumeReason | undefined> = new Set([

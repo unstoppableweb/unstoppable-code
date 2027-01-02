@@ -2,7 +2,7 @@
 title: 'Choose which account a chat uses'
 description: 'Pin one Multi-account proxy account to a chat, or run a Claude chat on your own Claude sign-in, and see what the chat does at a limit.'
 date: 2026-12-20
-updated: 2026-12-28
+updated: 2027-01-01
 author: drew-steadman
 category: accounts-and-billing
 keywords:
@@ -28,7 +28,7 @@ When the Multi-account proxy runs your chats, it picks an account for each one. 
 2. Find the account cards under **Proxy accounts**. In a Claude chat, the section is called **Accounts**, and the cards are under **Multi-account proxy**. If no cards show, select the section's name to open it.
 3. Select the pin on an account's card. Its tooltip reads "Pin to this chat".
 
-The line under the cards now starts with "Pinned to" and ends with "This chat only." To undo it, select the pin again or choose **Automatic**. If the agent is replying, the line reads "After this reply:" until that reply ends on the account it started on. Then your choice applies. In versions after 1.36.1, the same goes for a spoken reply.
+The line under the cards now starts with "Pinned to" and ends with "This chat only." To undo it, select the pin again or choose **Automatic**. If the agent is replying, the line reads "After this reply:" until that reply ends on the account it started on. Then your choice applies. In versions after 1.36.x, the same goes for a spoken reply.
 
 A pin is not the same as **Keep a chat on one account** in the proxy's settings. That setting keeps a chat on the account it started on until that account reaches a limit. A pin chooses the account, and the chat doesn't move on its own.
 
@@ -37,7 +37,7 @@ A pin works like this:
 - It applies to that chat only. There's no pin for a project or for all chats.
 - It stays after you restart the app.
 - It covers the chat's turns, its helper agents, and the agent's background calls, such as compacting a long conversation.
-- In version 1.36.1, it doesn't cover spoken replies, which stay on **Automatic**. In versions after 1.36.1, it pays for them only if your **Voice agent model** is from the same provider. Otherwise, they're paid for as in a chat with no pin.
+- In version 1.36.x, it doesn't cover spoken replies, which stay on **Automatic**. In versions after 1.36.x, it pays for them only if your **Voice agent model** is from the same provider. Otherwise, they're paid for as in a chat with no pin.
 - The app's own small tasks stay on **Automatic**. These include branch names, commit messages, summaries, and the chat's title.
 
 Some accounts can't be pinned. Their pin's tooltip reads "Can't pin this account", and the card says why. For example, the account is turned off, or another account shares its model prefix.
@@ -50,7 +50,7 @@ In a Claude chat, **Accounts** also offers **Claude login**. Choose it to run th
 
 With **Claude login**, the chat can use your claude.ai connectors, such as Slack and Linear. Codex chats don't have this choice.
 
-In version 1.36.1, spoken replies don't follow this choice. In versions after 1.36.1, while the proxy runs Codex, spoken replies in a **Claude login** chat need a Claude **Voice agent model**. With a Codex one, the app asks you to choose a Claude model. An account you pinned in that chat earlier, for Codex, doesn't pay for them.
+In version 1.36.x, spoken replies don't follow this choice. In versions after 1.36.x, while the proxy runs Codex, spoken replies in a **Claude login** chat need a Claude **Voice agent model**. With a Codex one, the app asks you to choose a Claude model. An account you pinned in that chat earlier, for Codex, doesn't pay for them.
 
 Sometimes the choice is off, and the app says why:
 
@@ -60,7 +60,7 @@ Sometimes the choice is off, and the app says why:
 
 ## When the chosen account can't take work
 
-A pinned chat doesn't move to another account. When its account reaches its limit, the card shows **Limit reached**, and the chat waits for that account. To continue sooner, choose another account or **Automatic**. In versions after 1.36.1, voice doesn't wait longer than a minute. If the account isn't back by then, voice can't answer.
+A pinned chat doesn't move to another account. When its account reaches its limit, the card shows **Limit reached**, and the chat waits for that account. To continue sooner, choose another account or **Automatic**. In versions after 1.36.x, voice doesn't wait longer than a minute. If the account isn't back by then, voice can't answer.
 
 When the pinned account has another problem, the card names it, and the chat sends nothing to another account until you choose again:
 
@@ -77,7 +77,7 @@ A chat on **Claude login** doesn't move to the proxy or to AI credits. If Claude
 
 A few settings take priority:
 
-- **Use AI Credits** in a chat's model picker runs a pinned chat on AI credits. In version 1.36.1, its spoken replies use them only when nothing else can pay. In versions after 1.36.1, credits pay for those too. A chat on **Claude login** stays on your Claude sign-in.
+- **Use AI Credits** in a chat's model picker runs a pinned chat on AI credits. In version 1.36.x, its spoken replies use them only when nothing else can pay. In versions after 1.36.x, credits pay for those too. A chat on **Claude login** stays on your Claude sign-in.
 - When you turn off **Use for Claude** or **Use for Codex**, those chats run as they would without the proxy. Their choices wait until the proxy runs them again.
 - When your organization requires its AI gateway, the gateway runs the chat.
 

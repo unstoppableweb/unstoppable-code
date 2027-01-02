@@ -245,10 +245,6 @@ jest.mock('@/lib/billing/entitlements', () => ({
     capabilities: world.entitled ? ['custom_model_gateway'] : [],
   }),
 }));
-jest.mock('@/lib/feature-flags/model-routing', () => ({
-  applyModelRoutingCapability: (capabilities: string[]) => capabilities,
-  isModelRoutingEnabledForApiUser: async () => false,
-}));
 jest.mock('@/lib/feature-flags/memory-sync', () => ({
   applyMemorySyncCapabilities: (capabilities: string[]) => capabilities,
   isMemorySyncEnabledForApiUser: async () => false,

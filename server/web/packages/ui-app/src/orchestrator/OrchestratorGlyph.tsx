@@ -16,7 +16,14 @@ export function OrchestratorGlyph({
   running = false,
 }: OrchestratorGlyphProps): JSX.Element {
   const identity = useBotIdentity(APP_ADVISOR_BOT_ID);
-  if (running || identity === null || identity.glyph.kind === 'default')
-    return <>{fallback}</>;
-  return <BotGlyph value={identity.glyph} size={size} />;
+  if (running || identity === null) return <>{fallback}</>;
+  return (
+    <BotGlyph
+      key={identity.glyph.kind}
+      value={identity.glyph}
+      botId={APP_ADVISOR_BOT_ID}
+      size={size}
+      fallback={fallback}
+    />
+  );
 }

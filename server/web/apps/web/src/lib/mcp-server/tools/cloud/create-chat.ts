@@ -12,7 +12,7 @@ import {
 
 type ActorChatSettings = Pick<
   CreateCloudChatForActorInput,
-  'modelDefinitionId' | 'modelSelectionMode' | 'thinkingLevel' | 'fastMode'
+  'modelDefinitionId' | 'thinkingLevel' | 'fastMode'
 >;
 
 type ManagedTaskBindingSource =
@@ -68,22 +68,12 @@ export function managedTaskChatSettings(
   if (settings?.speed === 'ultrafast' || settings?.thinkingLevel === 'ultra') {
     return unavailableSettings();
   }
-  if (settings?.auto === true && settings.model !== undefined) {
-    return {
-      ok: false,
-      error: toolError(
-        'invalid_argument',
-        'Choose either an automatic model or a specific model, not both.',
-      ),
-    };
-  }
   return {
     ok: true,
     settings: {
       ...(settings?.model === undefined
         ? {}
         : { modelDefinitionId: settings.model }),
-      ...(settings?.auto === true ? { modelSelectionMode: 'auto' } : {}),
       ...(settings?.thinkingLevel === undefined
         ? {}
         : { thinkingLevel: settings.thinkingLevel }),

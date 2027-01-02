@@ -286,7 +286,7 @@ function drawTerminal(frame: Frame, time: number): void {
   dot(frame, cursorX, at(THREAD_MINE, cursorX).y, 3.5, accent);
 }
 
-const GRAPH_SYMBOLS: readonly (readonly [number, number])[] = [
+const IMPORT_PLACES: readonly (readonly [number, number])[] = [
   [0.5, 0.5],
   [0.2, 0.28],
   [0.18, 0.74],
@@ -295,7 +295,7 @@ const GRAPH_SYMBOLS: readonly (readonly [number, number])[] = [
   [0.82, 0.72],
   [0.5, 0.88],
 ];
-const GRAPH_LINKS: readonly (readonly [number, number])[] = [
+const IMPORT_LINKS: readonly (readonly [number, number])[] = [
   [0, 1],
   [0, 2],
   [0, 3],
@@ -307,31 +307,31 @@ const GRAPH_LINKS: readonly (readonly [number, number])[] = [
   [2, 6],
   [6, 5],
 ];
-const GRAPH_ROUTE: readonly number[] = [0, 1, 3, 4, 0, 5, 6, 2];
-const GRAPH_HOP = 1.2;
-const GRAPH_WIDTH = 320;
+const IMPORT_ROUTE: readonly number[] = [0, 1, 3, 4, 0, 5, 6, 2];
+const IMPORT_HOP = 1.2;
+const IMPORT_WIDTH = 320;
 
-function drawGraph(frame: Frame, time: number): void {
+function drawImport(frame: Frame, time: number): void {
   const { width, height, ink, accent, hair } = frame;
-  const across = Math.min(width, GRAPH_WIDTH);
+  const across = Math.min(width, IMPORT_WIDTH);
   const seat = (index: number): { x: number; y: number } => {
-    const [x, y] = GRAPH_SYMBOLS[index] ?? [0.5, 0.5];
+    const [x, y] = IMPORT_PLACES[index] ?? [0.5, 0.5];
     return {
       x: (width - across) / 2 + x * across,
       y: 8 + y * (height - 16),
     };
   };
-  const hops = GRAPH_ROUTE.length;
-  const step = Math.floor(time / GRAPH_HOP);
-  const share = ease(fraction(time / GRAPH_HOP));
-  const fromIndex = GRAPH_ROUTE[step % hops] ?? 0;
-  const toIndex = GRAPH_ROUTE[(step + 1) % hops] ?? 0;
+  const hops = IMPORT_ROUTE.length;
+  const step = Math.floor(time / IMPORT_HOP);
+  const share = ease(fraction(time / IMPORT_HOP));
+  const fromIndex = IMPORT_ROUTE[step % hops] ?? 0;
+  const toIndex = IMPORT_ROUTE[(step + 1) % hops] ?? 0;
   const from = seat(fromIndex);
   const to = seat(toIndex);
-  const queryX = mix(from.x, to.x, share);
-  const queryY = mix(from.y, to.y, share);
+  const itemX = mix(from.x, to.x, share);
+  const itemY = mix(from.y, to.y, share);
 
-  for (const [first, second] of GRAPH_LINKS) {
+  for (const [first, second] of IMPORT_LINKS) {
     const a = seat(first);
     const b = seat(second);
     const travelled =
@@ -339,13 +339,13 @@ function drawGraph(frame: Frame, time: number): void {
       (first === toIndex && second === fromIndex);
     line(frame, a.x, a.y, b.x, b.y, ink, travelled ? 0.7 : 0.25);
   }
-  line(frame, from.x, from.y, queryX, queryY, accent, 0.9, hair * 1.5);
-  GRAPH_SYMBOLS.forEach((_, index) => {
+  line(frame, from.x, from.y, itemX, itemY, accent, 0.9, hair * 1.5);
+  IMPORT_PLACES.forEach((_, index) => {
     const at = seat(index);
-    const near = bell(Math.hypot(at.x - queryX, at.y - queryY), 26);
+    const near = bell(Math.hypot(at.x - itemX, at.y - itemY), 26);
     dot(frame, at.x, at.y, 3 + 1.2 * near, ink);
   });
-  dot(frame, queryX, queryY, 3.5, accent);
+  dot(frame, itemX, itemY, 3.5, accent);
 }
 
 const REVIEW_ROWS = 6;
@@ -494,8 +494,8 @@ const CONNECTOR_MARKS: readonly { mark: JSX.Element; scale: number }[] = [
 const SCENES: readonly Scene[] = [
   { still: 2.4, draw: drawBrowser },
   { still: 1.9, draw: drawTerminal, bleed: true },
-  { still: 0.6, draw: drawGraph },
   { still: 5.6, draw: drawReview },
+  { still: 0.6, draw: drawImport },
   { still: 3, draw: drawMemory },
   {
     still: 1,

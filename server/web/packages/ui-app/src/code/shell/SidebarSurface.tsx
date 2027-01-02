@@ -210,6 +210,10 @@ import {
 import { projectDeletionWarning } from '@canopy/ui-shared/lib/project-deletion-discard-copy';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
+  useOrchestratorName,
+  useOrchestratorNameMask,
+} from '../../orchestrator/OrchestratorName';
+import {
   isSidebarActivityAvailable,
   withSidebarActivitySpaceMute,
   type SidebarActivityHost,
@@ -1041,7 +1045,7 @@ function NavItemTooltip({
   attention,
   children,
 }: {
-  readonly label: string;
+  readonly label: ReactNode;
   readonly compact: boolean;
   readonly attention?: string;
   readonly children: JSX.Element;
@@ -1134,23 +1138,45 @@ function SidebarCurrentDestinationRow({
   );
 }
 
-function SidebarNavItemRow({
+function SidebarNavItemRow(props: SidebarNavItemRowProps): JSX.Element | null {
+  const orchestratorName = useOrchestratorName();
+  const orchestratorNameMask = useOrchestratorNameMask();
+  if (props.navKey !== 'app-advisor' || orchestratorNameMask === '')
+    return <LabeledSidebarNavItemRow {...props} />;
+  return (
+    <span className={`contents ${orchestratorNameMask}`}>
+      <LabeledSidebarNavItemRow {...props} label={orchestratorName} />
+    </span>
+  );
+}
+
+function LabeledSidebarNavItemRow({
   navKey,
+  label: givenLabel,
   action,
   touch,
   compact = false,
   onNavigateHref,
   attention,
-}: SidebarNavItemRowProps): JSX.Element | null {
+}: SidebarNavItemRowProps & {
+  readonly label?: string;
+}): JSX.Element | null {
   const def = navItemDef(navKey);
   if (!def || !action) return null;
+  const label = givenLabel ?? def.label;
+  const tooltipLabel =
+    givenLabel === undefined ? (
+      def.label
+    ) : (
+      <span className={REPLAY_MASK_CLASS}>{givenLabel}</span>
+    );
   const testId =
     navKey === 'app-advisor'
       ? 'remote-control-sidebar-advisor'
       : `remote-control-sidebar-nav-${navKey}`;
   const { content, ariaLabel } = sidebarNavItemPresentation(
     def.icon,
-    def.label,
+    label,
     action.active === true,
     touch,
     compact,
@@ -1159,7 +1185,11 @@ function SidebarNavItemRow({
   const href = action.href;
   if (href !== undefined) {
     return (
-      <NavItemTooltip label={def.label} compact={compact} attention={attention}>
+      <NavItemTooltip
+        label={tooltipLabel}
+        compact={compact}
+        attention={attention}
+      >
         <TextLink
           href={href}
           onClick={(event): void => {
@@ -1191,7 +1221,11 @@ function SidebarNavItemRow({
   }
   if (!compact) {
     return (
-      <NavItemTooltip label={def.label} compact={false} attention={attention}>
+      <NavItemTooltip
+        label={tooltipLabel}
+        compact={false}
+        attention={attention}
+      >
         <SidebarNavRow
           icon={def.icon}
           touchTarget={touch ? 'always' : 'none'}
@@ -1203,7 +1237,7 @@ function SidebarNavItemRow({
             activateSidebarNavItem(action, attention !== undefined)
           }
         >
-          {def.label}
+          {label}
           {attention === undefined ? null : (
             <Dot
               tone="attention"
@@ -1217,7 +1251,11 @@ function SidebarNavItemRow({
     );
   }
   return (
-    <NavItemTooltip label={def.label} compact={compact} attention={attention}>
+    <NavItemTooltip
+      label={tooltipLabel}
+      compact={compact}
+      attention={attention}
+    >
       <ControlButton
         onClick={(): void =>
           activateSidebarNavItem(action, attention !== undefined)
@@ -3149,7 +3187,11 @@ function SidebarSurfaceContent(
       capabilitiesOf(worktree.localId).worktreeRetention === 'archive-or-delete'
         ? ['delete']
         : ['archive', 'delete'];
-    const directActions = props.transformWorktreeMenuItems
+    const autoDeleteArmed = isAutoDeleteArmed(
+      workspace.localId,
+      worktree.localId,
+    );
+    const availableDirectActions = props.transformWorktreeMenuItems
       ? menu.directActions.filter((action) =>
           action.key === 'show'
             ? transformedItems.some((item) => item.key === 'toggle-hidden')
@@ -3160,6 +3202,9 @@ function SidebarSurfaceContent(
               : true,
         )
       : menu.directActions;
+    const directActions = autoDeleteArmed
+      ? availableDirectActions.filter((action) => action.key !== 'remove')
+      : availableDirectActions;
     const allMenuItems = bulkMenu
       ? transformedItems
       : withHostMenuItems(
@@ -3219,7 +3264,7 @@ function SidebarSurfaceContent(
                   },
                 ]
               : []),
-            ...(isAutoDeleteArmed(workspace.localId, worktree.localId)
+            ...(autoDeleteArmed
               ? []
               : archiveSelect
                 ? [

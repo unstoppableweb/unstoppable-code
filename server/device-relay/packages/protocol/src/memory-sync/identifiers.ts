@@ -1,31 +1,36 @@
 import { z } from 'zod';
 import { MEMORY_SYNC_LIMITS } from './constants';
-import { MEMORY_ULID_PATTERN } from './ulid';
+import { ULID_PATTERN } from '../ulid';
+import {
+  CloudAccountIdSchema,
+  CloudDeviceIdSchema,
+  CloudOrganizationIdSchema,
+  CloudProjectIdSchema,
+  CloudTimestampSchema,
+  InstallationGenerationSchema,
+  LowercaseUuidSchema,
+  isPortableFileName,
+  portableFileNameIdentity,
+} from '../cloud-identifiers';
 
-export const MemoryUlidSchema = z.string().regex(MEMORY_ULID_PATTERN);
+export { isPortableFileName, portableFileNameIdentity };
+
+export const MemoryUlidSchema = z.string().regex(ULID_PATTERN);
 export const MemoryNoteIdSchema = MemoryUlidSchema;
 export const MemoryCommitIdSchema = MemoryUlidSchema;
 
-export const MemoryUuidSchema = z
-  .uuid()
-  .refine(
-    (value: string): boolean => value === value.toLowerCase(),
-    'Expected a lower-case UUID',
-  );
-export const MemoryAccountIdSchema = MemoryUuidSchema;
-export const MemoryDeviceIdSchema = MemoryUuidSchema;
-export const MemoryScopeIdSchema = MemoryUuidSchema;
-export const MemoryProjectIdSchema = MemoryUuidSchema;
-export const MemoryOrganizationIdSchema = MemoryUuidSchema;
+export const MemoryUuidSchema = LowercaseUuidSchema;
+export const MemoryAccountIdSchema = CloudAccountIdSchema;
+export const MemoryDeviceIdSchema = CloudDeviceIdSchema;
+export const MemoryScopeIdSchema = LowercaseUuidSchema;
+export const MemoryProjectIdSchema = CloudProjectIdSchema;
+export const MemoryOrganizationIdSchema = CloudOrganizationIdSchema;
 
 export const MemorySha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
-export const MemoryTimestampSchema = z.iso.datetime();
+export const MemoryTimestampSchema = CloudTimestampSchema;
 export const MemoryRevisionSchema = z.int().min(0).max(2_147_483_647);
 export const MemoryLeaseEpochSchema = z.int().min(1).max(2_147_483_647);
-export const MemoryInstallationGenerationSchema = z
-  .int()
-  .min(0)
-  .max(2_147_483_647);
+export const MemoryInstallationGenerationSchema = InstallationGenerationSchema;
 
 export const MemoryChangeSeqSchema = z.string().regex(/^(0|[1-9][0-9]{0,17})$/);
 
@@ -33,22 +38,6 @@ export const MEMORY_INDEX_PATH = 'MEMORY.md';
 const TOPIC_PREFIX = 'topics/';
 const MARKDOWN_EXTENSION = '.md';
 const FILE_STEM_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-const WINDOWS_DEVICE_NAME_PATTERN =
-  /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)/i;
-const TRAILING_DOTS_AND_SPACES_PATTERN = /[. ]+$/;
-
-export function isPortableFileName(name: string): boolean {
-  return (
-    name.length > 0 &&
-    !TRAILING_DOTS_AND_SPACES_PATTERN.test(name) &&
-    !WINDOWS_DEVICE_NAME_PATTERN.test(name)
-  );
-}
-
-export function portableFileNameIdentity(name: string): string {
-  return name.toLowerCase().replace(TRAILING_DOTS_AND_SPACES_PATTERN, '');
-}
 
 function utf8Length(value: string): number {
   return new TextEncoder().encode(value).length;

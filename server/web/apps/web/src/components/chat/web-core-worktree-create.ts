@@ -32,7 +32,6 @@ function createParams(
     chatId,
     sidebarItemGroupId,
     modelDefinitionId,
-    modelSelectionMode,
     thinkingLevel,
     fastMode,
     pluginSelections,
@@ -42,7 +41,6 @@ function createParams(
     Object.entries({
       chatId,
       model: modelDefinitionId,
-      modelSelectionMode: modelSelectionMode === 'AUTO' ? 'auto' : undefined,
       thinkingLevel,
       fastMode,
       pluginSelections,

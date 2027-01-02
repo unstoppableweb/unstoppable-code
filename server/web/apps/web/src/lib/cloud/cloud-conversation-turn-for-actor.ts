@@ -358,11 +358,6 @@ export async function sendCloudConversationTurnForActor(
             coreBaseUrl: getAgenticCoreConfig().baseUrl,
             signal: options.signal,
           });
-    const routingUser =
-      target.ownerRoutingUser ?? (access.actor.isOwner ? user : undefined);
-    if (routingUser === undefined) {
-      throw new Error('Cloud chat owner routing context is unavailable');
-    }
     const turnChat = await measureCloudLatency(
       'capability_reconcile',
       {
@@ -451,7 +446,6 @@ export async function sendCloudConversationTurnForActor(
             filledDefaultRefs(turnChat).length > 0
               ? { holdCapabilityState: true }
               : {}),
-            user: routingUser,
           },
         ),
     );

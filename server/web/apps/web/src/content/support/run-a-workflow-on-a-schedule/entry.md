@@ -2,7 +2,7 @@
 title: 'Run a workflow on a schedule'
 description: 'Schedules run only while the desktop app is open. After missed times, the app usually runs the oldest one once and lists the rest as Missed.'
 date: 2026-12-17
-updated: 2026-12-28
+updated: 2027-01-01
 author: drew-steadman
 category: workflows
 keywords:
@@ -65,7 +65,7 @@ A **One-time** schedule whose time passed while the app was closed usually runs 
 
 When you quit the app, its background service can keep working for a while, for example on a workflow run. If it's still working about 2 minutes later, it starts marking due times as **Skipped**. The run says "The app was not running when this was due, so it was skipped". Those times aren't caught up when you open the app again.
 
-In version 1.36.1, a **One-time** schedule skipped this way turns off without running. Set a new time and make sure the schedule is on, or select **Run now**.
+In version 1.36.x, a **One-time** schedule skipped this way turns off without running. Set a new time and make sure the schedule is on, or select **Run now**.
 
 ## When runs overlap or can't start
 
@@ -73,7 +73,9 @@ A schedule doesn't wait for its last run to finish. If that run's workflow is st
 
 When a schedule sends a message to an existing chat that is still busy, the message waits in that chat's queue. It's sent when the chat finishes. The run stays **Running** until the chat replies.
 
-A run that can't start because too many workflows are running shows as **Failed**, with "Couldn't start: too many workflows were running at once". Select **Edit limit** to change the cap. If the workflow ran more than once that day, open its row first. A **One-time** schedule that couldn't start for this reason stays off. Set a new time and make sure it's on, or select **Run now**.
+In versions after 1.36.x, a run that comes due while too many workflows are running waits for a free place. The schedule stays on, a **One-time** schedule too, and the app shows "Waiting for other workflows to finish". The run starts when another workflow finishes or you raise the cap. **Run now** is refused while every place is taken, and the schedule keeps waiting. If you turn off, edit or delete the schedule first, the old version doesn't run.
+
+In version 1.36.x, a run that can't start because too many workflows are running shows as **Failed**, with "Couldn't start: too many workflows were running at once". Select **Edit limit** to change the cap. If the workflow ran more than once that day, open its row first. A **One-time** schedule that couldn't start for this reason stays off. Set a new time and make sure it's on, or select **Run now**.
 
 ## Next steps
 

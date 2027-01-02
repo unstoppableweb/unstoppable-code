@@ -2,6 +2,7 @@
 
 import type { JSX, ReactNode } from 'react';
 import { HighlightedText, SidebarNavRow } from '@canopy/ui-shared/components';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { SidebarPageNavGroup } from './SidebarPageNav';
 
 export interface SettingsSearchTab {
@@ -16,6 +17,7 @@ export interface SettingsSearchEntry {
   readonly label: string;
   readonly tabId: string;
   readonly keywords?: string;
+  readonly labelIsPrivate?: boolean;
 }
 
 export interface SettingsSearchMatches {
@@ -125,7 +127,9 @@ export function SettingsSearchResults({
                 data-testid={`${testIdPrefix}search-setting-${entry.id}`}
                 onClick={() => onOpenSetting(entry)}
               >
-                <span className="min-w-0 truncate-fade">
+                <span
+                  className={`min-w-0 truncate-fade ${entry.labelIsPrivate === true ? REPLAY_MASK_CLASS : ''}`}
+                >
                   <HighlightedText
                     text={entry.label}
                     indices={settingsSearchMatchIndices(entry.label, query)}

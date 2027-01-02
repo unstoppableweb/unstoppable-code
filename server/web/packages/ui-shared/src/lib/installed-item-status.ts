@@ -113,9 +113,6 @@ export const ORCHESTRATOR_PLUGINS_SELECTION_COPY: PluginPickerSelectionCopy = {
 
 export const BOT_PLUGINS_LABEL = 'Plugins';
 
-export const BOT_PLUGINS_DESCRIPTION =
-  'Loaded when this Bot starts a new chat.';
-
 export const BOT_PLUGINS_SELECTION_COPY: PluginPickerSelectionCopy = {
   ...ORCHESTRATOR_PLUGINS_SELECTION_COPY,
   title: BOT_PLUGINS_LABEL,

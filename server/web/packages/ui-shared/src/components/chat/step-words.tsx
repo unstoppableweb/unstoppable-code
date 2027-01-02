@@ -5,7 +5,6 @@ import {
   AgentIcon,
   DocumentIcon,
   GlobeIcon,
-  GraphIcon,
   MagnifyingGlassIcon,
   QuestionMarkIcon,
   TaskIcon,
@@ -31,7 +30,6 @@ export type StepKind =
   | 'edit'
   | 'plan'
   | 'command'
-  | 'graph'
   | 'web'
   | 'tasks'
   | 'agent'
@@ -67,7 +65,6 @@ const STEP_PHRASES: Record<StepPhraseKind, (count: number) => string> = {
   plan: (count) =>
     count === 1 ? 'wrote a plan' : `wrote the plan ${count} times`,
   command: (count) => `ran ${countOf(count, 'command', 'commands')}`,
-  graph: () => 'checked the code graph',
   web: () => 'used the web',
   tasks: () => 'updated the task list',
   agent: (count) => `ran ${countOf(count, 'agent', 'agents')}`,
@@ -103,7 +100,6 @@ const STEP_KIND_PHRASES: Record<StepPhraseKind, (count: number) => string> = {
   plan: (count) =>
     count === 1 ? 'wrote a plan' : `wrote the plan ${count} times`,
   command: (count) => oneOrMany(count, 'ran a command', 'ran commands'),
-  graph: () => 'checked the code graph',
   web: () => 'used the web',
   tasks: () => 'updated the task list',
   agent: (count) => oneOrMany(count, 'ran an agent', 'ran agents'),
@@ -140,8 +136,6 @@ export function stepKindOfToolFamily(
     case 'bash':
     case 'script-output':
       return 'command';
-    case 'graph':
-      return 'graph';
     case 'web':
       return 'web';
     case 'todo':
@@ -183,8 +177,6 @@ export function stepKindIcon(kind: StepKind): JSX.Element {
       return <PlanModeIcon />;
     case 'command':
       return <TerminalIcon />;
-    case 'graph':
-      return <GraphIcon />;
     case 'web':
       return <GlobeIcon />;
     case 'tasks':

@@ -32,7 +32,7 @@ import type {
   DelegationModelChoice,
   DelegationModelDiscovery,
 } from '@canopy/protocol/delegation/discovery';
-import { canonicalModelRoutingModelId } from '@canopy/protocol/model-routing';
+import { canonicalGatewayModelId } from '@canopy/protocol/gateway-model-aliases';
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { readAccountDelegationSettings } from '@/lib/account/delegation-settings-service';
 import { delegatedChildCapabilityBundle } from '@/lib/agent-actions/bundle-server';
@@ -500,7 +500,7 @@ function offeredDelegateModel(
 function delegateModelNames(name: string): readonly string[] {
   const lowered = name.toLowerCase();
   if (lowered.length === 0) return [];
-  const canonical = canonicalModelRoutingModelId(lowered).toLowerCase();
+  const canonical = canonicalGatewayModelId(lowered).toLowerCase();
   return [lowered, canonical, canonical.slice(canonical.indexOf('/') + 1)];
 }
 

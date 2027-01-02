@@ -5,9 +5,7 @@ import type { BotWorkApplyOutcome, BotsClient } from '@canopy/app-core';
 import type {
   BotWorkItem,
   BotWorkPersonStatus,
-  BotWorkQuestion,
 } from '@canopy/protocol/canopy-core';
-import { botWorkQuestionId } from '@canopy/protocol/canopy-core';
 import { BOT_WORK_COPY } from './bot-work-copy';
 import type { BotWorkItemActions } from './BotWorkItemView';
 import type { BotWorkPanelState } from './BotWorkPanel';
@@ -40,6 +38,9 @@ export function useBotWorkRecord(
                 status: 'ready',
                 items: reply.items,
                 checkIns: reply.checkIns,
+                ...(reply.decisionWaits === undefined
+                  ? {}
+                  : { decisionWaits: reply.decisionWaits }),
               },
         );
       });
@@ -65,12 +66,9 @@ export type BotWorkChange =
 export interface BotWorkControllerInput {
   readonly bots: BotsClient | undefined;
   readonly botId: string;
-  readonly questions?: readonly BotWorkQuestion[] | undefined;
-  readonly canAnswer: boolean;
   readonly record: ReturnType<typeof useBotWorkRecord>;
   readonly selectedItemId: string | null;
   readonly onSelectItem: (itemId: string | null) => void;
-  readonly offline: boolean;
   readonly onChanged?: ((event: BotWorkChange) => void) | undefined;
 }
 
@@ -79,19 +77,14 @@ export interface BotWorkController {
   readonly actions: BotWorkItemActions | undefined;
   readonly busy: boolean;
   readonly problem: string | null;
-  readonly pending: BotWorkQuestion | undefined;
-  readonly canCompleteUnlinked: boolean;
 }
 
 export function useBotWorkController({
   bots,
   botId,
-  questions,
-  canAnswer,
   record: { state, refresh },
   selectedItemId,
   onSelectItem,
-  offline,
   onChanged,
 }: BotWorkControllerInput): BotWorkController {
   const [writing, setWriting] = useState<ReadonlySet<string>>(new Set());
@@ -149,6 +142,9 @@ export function useBotWorkController({
     [refresh, setProblem],
   );
 
+  const closeItem = (itemId: string): void => {
+    if (shownItemId.current === itemId) onSelectItem(null);
+  };
   const actions: BotWorkItemActions | undefined = !canApply
     ? undefined
     : {
@@ -162,7 +158,10 @@ export function useBotWorkController({
                 status,
                 expectedRevision: item.revision,
               })) ?? failed,
-            () => onChanged?.({ kind: 'status', status }),
+            () => {
+              if (status === 'done') closeItem(item.itemId);
+              onChanged?.({ kind: 'status', status });
+            },
           ),
         delete: (item) =>
           run(
@@ -174,7 +173,7 @@ export function useBotWorkController({
                 expectedRevision: item.revision,
               })) ?? failed,
             () => {
-              if (shownItemId.current === item.itemId) onSelectItem(null);
+              closeItem(item.itemId);
               onChanged?.({ kind: 'deleted' });
             },
           ),
@@ -200,54 +199,11 @@ export function useBotWorkController({
     state.status === 'ready' && selectedItemId !== null
       ? state.items.find((entry) => entry.itemId === selectedItemId)
       : undefined;
-  const pendingId =
-    item?.status === 'needs_you'
-      ? botWorkQuestionId(botId, item)
-      : item?.status === 'active' && item.revision > 1
-        ? botWorkQuestionId(botId, {
-            itemId: item.itemId,
-            revision: item.revision - 1,
-          })
-        : undefined;
-  const matches =
-    pendingId && canAnswer
-      ? questions?.filter(
-          ({ question }) =>
-            !question.secret &&
-            !question.secretRequest &&
-            question.id === pendingId,
-        )
-      : undefined;
-  const currentQuestion = matches?.length === 1 ? matches[0] : undefined;
-  const [lastQuestion, setLastQuestion] = useState<BotWorkQuestion>();
-  useEffect(() => {
-    if (!offline)
-      setLastQuestion((previous) =>
-        previous?.requestId === currentQuestion?.requestId &&
-        previous?.chatId === currentQuestion?.chatId
-          ? previous
-          : currentQuestion,
-      );
-  }, [offline, currentQuestion]);
-  const pending =
-    offline && pendingId && lastQuestion?.question.id === pendingId
-      ? lastQuestion
-      : currentQuestion;
-
-  const canCompleteUnlinked =
-    !offline &&
-    item?.status === 'needs_you' &&
-    questions?.every(
-      ({ question }) => question.id !== botWorkQuestionId(botId, item),
-    ) === true;
-
   return {
     item,
     actions,
     busy: selectedItemId !== null && writing.has(selectedItemId),
     problem:
       selectedItemId === null ? null : (problems.get(selectedItemId) ?? null),
-    pending,
-    canCompleteUnlinked,
   };
 }

@@ -94,6 +94,7 @@ import {
   ledgerGlobalContextLabel,
 } from './ledger-global-labels';
 import type { LedgerFeedScopeOption } from './LedgerFeedComposer';
+import { useBotsOn } from '../workflows/use-bots-on';
 import { Divider } from '@canopy/ui-shared/components';
 
 const SEARCH_DEBOUNCE_MS = 250;
@@ -113,17 +114,22 @@ const SCOPE_KIND_LABELS: { readonly [Kind in LedgerScopeKind]: string } = {
   global: LEDGER_GLOBAL_CONTEXT_LABEL,
 };
 
+function scopeKindLabel(kind: LedgerScopeKind, botsOn: boolean): string {
+  return kind === 'advisor_entry' && botsOn ? 'Bot' : SCOPE_KIND_LABELS[kind];
+}
+
 function localRowContext(
   row: LedgerFeedRow,
   scope: LedgerViewScope,
   describeScope: (scope: LedgerViewScope) => string | null,
+  botsOn: boolean,
 ): string {
   const described = describeScope(scope);
   if (described !== null) return described;
   if (!isLedgerTaskViewScope(scope)) {
     return ledgerGlobalContextLabel(scope.owner, row.global?.organizationName);
   }
-  return SCOPE_KIND_LABELS[row.scopeKind];
+  return scopeKindLabel(row.scopeKind, botsOn);
 }
 
 function remoteRowContext(row: LedgerFeedRow): string | undefined {
@@ -266,6 +272,7 @@ export function LedgerFeed({
   const scopeStore = local?.scopeStore;
   const scopeHasDraft = local?.scopeHasDraft;
   const describeScope = local?.describeScope ?? describeNoScope;
+  const botsOn = useBotsOn();
   const addableScopes = local?.addableScopes;
   const {
     audience,
@@ -666,13 +673,13 @@ export function LedgerFeed({
           return {
             workPath: ledgerScopeWorkPath(scope, scopeNames(scope) ?? null, {
               fallback:
-                describeScope(scope) ?? SCOPE_KIND_LABELS[row.scopeKind],
+                describeScope(scope) ?? scopeKindLabel(row.scopeKind, botsOn),
               ...(onOpenScope === undefined ? {} : { onOpenScope }),
             }),
           };
         }
         return {
-          context: localRowContext(row, scope, describeScope),
+          context: localRowContext(row, scope, describeScope, botsOn),
         };
       }
       const attribution = attributionOf(row.origin);
@@ -684,6 +691,7 @@ export function LedgerFeed({
     },
     [
       rowsById,
+      botsOn,
       describeScope,
       onOpenScope,
       remoteDetail.entryId,

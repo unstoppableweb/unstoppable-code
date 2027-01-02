@@ -93,6 +93,7 @@ export interface AttachmentsSource {
   };
   readonly download?: (row: AttachmentListRow) => Promise<void>;
   readonly remove?: (row: AttachmentListRow) => Promise<void>;
+  readonly removeRefusal?: (error: unknown) => string | undefined;
   readonly emptyMessage?: string;
 }
 
@@ -531,10 +532,12 @@ export function AttachmentsSectionBody({
         };
         setAnnouncement('Attachment deleted.');
       })
-      .catch((): void => {
+      .catch((error: unknown): void => {
         if (!isCurrent(generation)) return;
         pendingFocusRef.current = { kind: 'delete-button', rowId: row.id };
-        setActionError('Delete failed. Try again.');
+        setActionError(
+          source.removeRefusal?.(error) ?? 'Delete failed. Try again.',
+        );
       })
       .finally((): void => {
         if (!isCurrent(generation)) return;

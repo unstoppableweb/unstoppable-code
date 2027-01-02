@@ -2,7 +2,7 @@
 title: 'Connect other tools with webhooks'
 description: 'Let Shortcuts, n8n, Zapier, Home Assistant, CI, or a script message Orchestrator on your computer or run a workflow there and get the results back.'
 date: 2026-12-08
-updated: 2026-12-28
+updated: 2027-01-01
 author: drew-steadman
 category: messaging-and-webhooks
 keywords:
@@ -111,7 +111,7 @@ If you edit the workflow, its webhook shows **Needs review** and refuses new req
 
 ### Start a workflow that uses the browser
 
-A workflow with a **Browser Actions** step can post, fill in a form, or read a page on sites where you're logged in, and send back what it read. This one posts the text it receives and returns the link of the new post:
+Version 1.36.x of the desktop app doesn't have the **Browser Actions** step. In versions after 1.36.x, a workflow with that step can post, fill in a form, or read a page on sites where you're signed in, and send back what it read. This one posts the text it receives and returns the link of the new post:
 
 ```yaml
 name: Post an update
@@ -159,7 +159,7 @@ When `status` is `succeeded`, the link is in `outputs.link`.
 - **Read the review before you allow it.** It lists the sites the workflow can use. Anyone with the token can start it, and it acts there as you. Editing the workflow, or one it calls, asks for a new review.
 - **Choose where it runs.** Under **Run in**, pick a task to use that task's browser. A workflow that a Bot wrote uses that Bot's browser instead.
 - **Uploads can wait for you.** When a Bot's workflow needs your approval to upload a file, `status` is `needs_approval` until you answer in the app.
-- **Log in again when asked.** If a site has logged you out, the run fails with the error code `needs_sign_in`. Log in to that site in the same browser before you try again.
+- **Sign in again when asked.** If a site has signed you out, the run fails with the error code `needs_sign_in`. Sign in to that site in the same browser before you try again.
 - **Check the site after any failure, including `needs_sign_in`.** A click may have gone through even though the run failed. A new `Idempotency-Key` runs every action again, so make sure the post isn't already there.
 
 ### Ideas for workflow webhooks

@@ -32,7 +32,7 @@
     "@swc/core": "^1.15.40",
     "@swc/jest": "0.2.39",
     "esbuild": "^0.25.12",
-    "ws": "^8.20.0"
+    "ws": "^8.23.4"
   },
   "scripts": {
     "build:public": "node scripts/public-build/device-relay.mjs build",

@@ -37,7 +37,6 @@ export interface ComposerModelViewInput {
   readonly canSelectModel: boolean;
   readonly hasModelNotice?: boolean;
   readonly commandsDisabled: boolean;
-  readonly autoSelected: boolean;
   readonly pluginSelections: RemoteControlChatTabPluginSelections | undefined;
 }
 
@@ -146,9 +145,7 @@ function pickerTriggerLabel(
   model: string | undefined,
   modelLabel: string | undefined,
   providerType: ChatThinkingProviderHint | undefined,
-  autoSelected: boolean,
 ): string {
-  if (autoSelected) return 'Auto';
   const selected = resolveModelSelectionMetadata({
     catalog,
     selection: model,
@@ -213,7 +210,7 @@ export function resolveComposerModelView(
     input.canSelectModel &&
     ((availableModels?.length ?? 0) > 0 || input.hasModelNotice === true) &&
     !input.commandsDisabled;
-  if (input.autoSelected || isGuest) {
+  if (isGuest) {
     levels = levels.filter((effort) => effort !== 'persistent');
   }
   const level = composerThinkingLevel(thinkingLevel, levels);
@@ -222,13 +219,7 @@ export function resolveComposerModelView(
       live,
       label:
         live && availableModels
-          ? pickerTriggerLabel(
-              availableModels,
-              model,
-              modelLabel,
-              providerType,
-              input.autoSelected,
-            )
+          ? pickerTriggerLabel(availableModels, model, modelLabel, providerType)
           : isGuest
             ? (modelLabel ?? guestModel?.label ?? resolvedLabel)
             : resolvedLabel,

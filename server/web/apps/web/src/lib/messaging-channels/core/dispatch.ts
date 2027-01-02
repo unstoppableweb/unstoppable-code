@@ -2,6 +2,10 @@ import 'server-only';
 import { createHash } from 'node:crypto';
 import type { PublishResult } from '@canopy/pubsub';
 import {
+  HOSTED_AGENT_SEND_UNQUEUED_REFUSAL,
+  HOSTED_BACKGROUND_WORK_REFUSAL,
+  HOSTED_BOT_STILL_WORKING_REFUSAL,
+  HOSTED_CHAT_BUSY_REFUSAL,
   HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS,
   HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS,
   HOSTED_SLACK_AMBIENT_TURN,
@@ -26,6 +30,9 @@ import type {
   ChannelSessionTarget,
 } from './orchestrator-session';
 import type {
+  ChannelAgentThread,
+  ChannelAgentThreadStore,
+  ChannelBusyStatusReservation,
   ChannelDispatchClaimResult,
   ChannelDispatchEventStore,
   ChannelDispatchInsert,
@@ -55,6 +62,8 @@ export function isChannelStopCommand(text: string): boolean {
   return STOP_COMMAND.test(text.trim());
 }
 
+const BOT_BUSY_OUTCOME = 'refused:bot_busy';
+
 export type ChannelSendRefusalClass =
   | 'gate_off'
   | 'gate_unavailable'
@@ -63,6 +72,7 @@ export type ChannelSendRefusalClass =
   | 'thread_just_closed'
   | 'thread_too_long'
   | 'thread_removed'
+  | 'bot_busy'
   | 'other';
 
 function gateRefusalsOf(
@@ -93,6 +103,11 @@ export function classifyChannelSendRefusal(
       return 'thread_too_long';
     case SLACK_THREAD_REMOVED_REFUSAL:
       return 'thread_removed';
+    case HOSTED_CHAT_BUSY_REFUSAL:
+    case HOSTED_BACKGROUND_WORK_REFUSAL:
+    case HOSTED_BOT_STILL_WORKING_REFUSAL:
+    case HOSTED_AGENT_SEND_UNQUEUED_REFUSAL:
+      return 'bot_busy';
     default:
       return 'other';
   }
@@ -119,6 +134,7 @@ export function channelDispatchOutcomes(
     'refused:desktop_gate_off',
     'refused:desktop_gate_unavailable',
     'refused:desktop_outdated',
+    BOT_BUSY_OUTCOME,
   ];
   const posted = [...noticed, 'stale', 'offline', 'send_rejected', 'failed'];
   const suffixes = ['', ':post_failed', ':post_unknown', ':suppressed'];
@@ -157,6 +173,7 @@ export interface ChannelDispatchCopy<N> {
   offline(computerName: string, surface: ChannelSurface): string;
   threadRefused(surface: ChannelSurface): string;
   desktopRefused(surface: ChannelSurface): string;
+  busy(surface: ChannelSurface): string;
   gaveUp(surface: ChannelSurface): string;
   greeting(row: ChannelDispatchRow<N>, surface: ChannelSurface): string;
   setupNotice(notice: ChannelSetupNotice, surface: ChannelSurface): string;
@@ -182,6 +199,7 @@ export interface ChannelDispatchBinding<K, N, C, T extends ChannelTarget> {
   readonly dispatches: ChannelDispatchStore<K>;
   readonly notices: ChannelSetupNoticeStore<N>;
   readonly followUps: ChannelFollowUpStore<N>;
+  readonly agentThreads?: ChannelAgentThreadStore<N>;
   resolve(row: ChannelDispatchRow<N>): Promise<T>;
   noticeForRefusal(
     target: Extract<T, { ok: false }>,
@@ -193,7 +211,10 @@ export interface ChannelDispatchBinding<K, N, C, T extends ChannelTarget> {
   readonly egress: ChannelDispatchEgress<C>;
   prepareText(raw: string, credential: C): string;
   isStopCommand(text: string): boolean;
-  tab(row: ChannelDispatchRow<N>): {
+  tab(
+    row: ChannelDispatchRow<N>,
+    agentChatId?: string,
+  ): {
     readonly chatId: string;
     readonly userMessageId: string;
   };
@@ -250,7 +271,9 @@ class DispatchRun<K, N, C, T extends ChannelTarget> {
   readonly surface: ChannelSurface;
   stopped = false;
   sendStarted: boolean;
+  refusedUnsaved = false;
   resolved: ResolvedTarget | null = null;
+  agentThread: ChannelAgentThread | null = null;
   private credentialRead: Promise<C | null> | null = null;
 
   get silent(): boolean {
@@ -327,16 +350,26 @@ class DispatchRun<K, N, C, T extends ChannelTarget> {
     );
   }
 
-  async postStatus(text: string): Promise<PostOutcome> {
+  private reserveStatus(
+    stampedAt: Date,
+    oncePerBusySpell: boolean,
+  ): Promise<ChannelBusyStatusReservation> {
+    const { events } = this.binding;
+    if (oncePerBusySpell && events.reserveBusyStatusPost !== undefined)
+      return events.reserveBusyStatusPost(this.key, this.token, stampedAt);
+    return events.reserveStatusPost(this.key, this.token, stampedAt);
+  }
+
+  async postStatus(
+    text: string,
+    oncePerBusySpell = false,
+  ): Promise<PostOutcome | 'suppressed'> {
     const credential = await this.credential();
     if (credential === null) return 'no_token';
     this.guard();
     const stampedAt = this.binding.now();
-    const reserved = await this.binding.events.reserveStatusPost(
-      this.key,
-      this.token,
-      stampedAt,
-    );
+    const reserved = await this.reserveStatus(stampedAt, oncePerBusySpell);
+    if (reserved === 'suppressed') return 'suppressed';
     if (reserved === 'claim_lost') throw new ClaimLostError();
     if (reserved === 'already_posted') return 'already';
     const outcome = this.classifyFailure(
@@ -483,6 +516,49 @@ class DispatchRun<K, N, C, T extends ChannelTarget> {
     return this.endAfterPost(await this.postStatus(text), outcome, postKind);
   }
 
+  async offline(computerName: string): Promise<WorkEnd> {
+    const text = this.binding.copy.offline(computerName, this.surface);
+    const threads = this.binding.agentThreads;
+    if (
+      this.silent ||
+      threads === undefined ||
+      (this.agentThread?.thread ?? null) === null
+    )
+      return this.status(text, 'offline', 'offline');
+    this.guard();
+    const notedAt = this.binding.now();
+    const reserved = await threads.reserveOfflineNote(this.row.native, notedAt);
+    if (!reserved && this.kind === 'follow_up')
+      return complete('offline:suppressed');
+    let posted: PostOutcome | 'suppressed' = 'transient';
+    try {
+      posted = await this.postStatus(text);
+    } finally {
+      if (
+        reserved &&
+        (posted === 'transient' ||
+          posted === 'permanent' ||
+          posted === 'no_token')
+      )
+        await threads.revertOfflineNote(this.row.native, notedAt);
+    }
+    return this.endAfterPost(posted, 'offline', 'offline');
+  }
+
+  async busy(): Promise<WorkEnd> {
+    if (this.silent) return complete(BOT_BUSY_OUTCOME);
+    const posted = await this.postStatus(
+      this.binding.copy.busy(this.surface),
+      this.kind === 'follow_up',
+    );
+    if (posted === 'transient')
+      return transient(
+        'bot_busy_post_failed',
+        `${BOT_BUSY_OUTCOME}:post_failed`,
+      );
+    return this.endAfterPost(posted, BOT_BUSY_OUTCOME, 'bot_busy');
+  }
+
   async notice(
     notice: ChannelSetupNotice,
     reason: string,
@@ -548,7 +624,11 @@ function openRefusalAction(code: ChannelSessionRefusal): OpenRefusalAction {
 }
 
 type SendAttempt =
-  | { readonly kind: 'reply'; readonly reply: ChannelOrchestratorSendReply }
+  | {
+      readonly kind: 'reply';
+      readonly reply: ChannelOrchestratorSendReply;
+      readonly tab: { readonly chatId: string; readonly userMessageId: string };
+    }
   | { readonly kind: 'refused'; readonly code: ChannelSessionRefusal }
   | { readonly kind: 'failed' };
 
@@ -576,15 +656,19 @@ async function sendWithTimeout<K, N, C, T extends ChannelTarget>(
       if (timedOut || run.stopped || run.context.signal.aborted) {
         return { kind: 'failed' };
       }
-      const tab = binding.tab(run.row);
+      const agentThread =
+        opened.session.takesAgentThreads === true ? run.agentThread : null;
+      const thread = agentThread?.thread ?? null;
+      const tab = binding.tab(run.row, agentThread?.chatId);
       const reply = await opened.session.send({
         commandId: binding.commandId(run.key),
         chatId: tab.chatId,
         userMessageId: tab.userMessageId,
         text,
         ...(run.kind === 'ambient' ? { turn: HOSTED_SLACK_AMBIENT_TURN } : {}),
+        ...(thread === null ? {} : { thread }),
       });
-      return { kind: 'reply', reply };
+      return { kind: 'reply', reply, tab };
     } finally {
       release();
     }
@@ -857,13 +941,11 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
       ? binding.copy.sessionTitle(prepared)
       : null;
 
-  if (!resolved.online) {
-    return run.status(
-      binding.copy.offline(resolved.name, run.surface),
-      'offline',
-      'offline',
-    );
-  }
+  run.agentThread =
+    (await binding.agentThreads?.find(row.native, run.kind, resolved.userId)) ??
+    null;
+
+  if (!resolved.online) return run.offline(resolved.name);
 
   if (
     (await binding.events.markSendStarted(
@@ -881,11 +963,7 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
     const action = openRefusalAction(sent.code);
     switch (action.kind) {
       case 'offline':
-        return run.status(
-          binding.copy.offline(resolved.name, run.surface),
-          'offline',
-          'offline',
-        );
+        return run.offline(resolved.name);
       case 'transient':
         return transient(`open_${sent.code}`);
       case 'unreachable':
@@ -919,7 +997,7 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   switch (reply.outcome) {
     case 'applied':
     case 'already_applied': {
-      const tab = binding.tab(row);
+      const { tab } = sent;
       const end = await recordAndHandOff(
         run,
         {
@@ -979,6 +1057,15 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
             'send_rejected',
             'thread',
           );
+        case 'bot_busy':
+          run.refusedUnsaved = run.row.dispatchSendStartedAt === null;
+          binding.logger.info(run.event('send_rejected'), {
+            ...run.logIds(),
+            refusal,
+            ...reasonFingerprint(reply.reason ?? ''),
+            messageKind: run.kind,
+          });
+          return run.busy();
         case 'other': {
           const meta = {
             ...run.logIds(),
@@ -1074,6 +1161,7 @@ async function completeRun<K, N, C, T extends ChannelTarget>(
   if (written === 'claim_lost') return 'nack';
   if (
     run.sendStarted &&
+    !run.refusedUnsaved &&
     outcome !== 'dispatched' &&
     outcome !== 'duplicate_message'
   ) {

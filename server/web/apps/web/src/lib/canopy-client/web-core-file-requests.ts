@@ -19,6 +19,7 @@ import {
 } from '@canopy/protocol/cloud-session';
 import {
   classifyFileLinkRefusal,
+  isDeadFileLink,
   withFileLinkFailure,
 } from '@canopy/ui-app/file-link-status';
 import { clientCloudErrorCode } from '@/lib/cloud-client/transport/send-error';
@@ -164,7 +165,7 @@ export async function resolveCloudFileLinkOverWebCore(
   connection: WebCoreConnection,
   chatId: string,
   href: string,
-): Promise<{ fileRootId: string; relativePath: string } | null> {
+): Promise<{ fileRootId: string; relativePath: string }> {
   const reply = await connection.invoker.request(
     'worker.filesystem.link.resolve',
     { scope: { chatId }, mode: 'transcript', href },
@@ -172,8 +173,7 @@ export async function resolveCloudFileLinkOverWebCore(
   );
   if (!reply.ok) {
     const failure = classifyFileLinkRefusal(reply.error);
-    if (failure.kind === 'refused') return null;
-    if (failure.kind === 'missing')
+    if (isDeadFileLink(failure))
       throw withFileLinkFailure(new Error(reply.error.message), failure);
     const error = cloudFileErrorFromWebCore(reply.error);
     throw failure.kind === 'not-awake'

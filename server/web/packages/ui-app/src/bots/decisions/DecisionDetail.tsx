@@ -2,7 +2,6 @@
 
 import type { JSX, ReactNode } from 'react';
 import type {
-  BotDecisionAnswer,
   BotDecisionArtifact,
   BotDecisionChatAddress,
   BotDecisionComment,
@@ -12,8 +11,6 @@ import {
   Badge,
   BotGlyph,
   Button,
-  ChoiceField,
-  ChoiceList,
   Heading,
   Inline,
   ListRow,
@@ -32,6 +29,7 @@ import {
   FileIcon,
   FolderIcon,
   GitPullRequestIcon,
+  TaskIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { DECISIONS_COPY } from './decisions-copy';
@@ -52,6 +50,8 @@ import type {
   PendingDecisionAnswer,
 } from './decisions-store';
 import { DecisionAnswerBar } from './DecisionAnswerBar';
+import { AnswerSummary, formatWhen } from './DecisionAnswerSummary';
+import { DecisionQuestionList } from './DecisionQuestionList';
 import { DecisionDeliveryLine } from './DecisionDeliveryLine';
 
 export interface DecisionLinkActions {
@@ -61,6 +61,10 @@ export interface DecisionLinkActions {
     readonly taskId: string;
   }) => void;
   readonly onOpenUrl?: (url: string) => void;
+  readonly onOpenWork?: (target: {
+    readonly botId: string;
+    readonly itemId: string | null;
+  }) => void;
 }
 
 export interface DecisionDetailProps extends DecisionLinkActions {
@@ -79,30 +83,19 @@ export interface DecisionDetailProps extends DecisionLinkActions {
   readonly onRemoveComment: (index: number) => void;
   readonly onApprove: () => void;
   readonly onApproveChanges: () => void;
+  readonly shortcutReady: boolean;
   readonly onHold: () => void;
   readonly onSnooze: (choice: SnoozeChoice) => void;
   readonly onUndo: () => void;
   readonly onSendNow: () => void;
-  readonly onRetry: () => void;
-  readonly onDismissOutcome: () => void;
   readonly previewPath: string | null;
   readonly onPreview: (
     artifact: BotDecisionArtifact & { kind: 'file' },
   ) => void;
   readonly onBack: () => void;
+  readonly inList: boolean;
   readonly onNext: (() => void) | null;
   readonly onOpenReplacement: ((decisionId: string) => void) | null;
-}
-
-const timeFormat = new Intl.DateTimeFormat(undefined, {
-  weekday: 'short',
-  hour: 'numeric',
-  minute: '2-digit',
-});
-
-function formatWhen(iso: string): string {
-  const at = Date.parse(iso);
-  return Number.isFinite(at) ? timeFormat.format(at) : iso;
 }
 
 function Block({
@@ -126,99 +119,6 @@ function Block({
       </Heading>
       {children}
     </Surface>
-  );
-}
-
-function AnswerSummary({
-  decision,
-  answer,
-  botName,
-}: {
-  readonly decision: BotDecisionView;
-  readonly answer: BotDecisionAnswer;
-  readonly botName: string;
-}): JSX.Element {
-  const picks =
-    answer.kind === 'approve_with_changes'
-      ? answer.picks.flatMap((pick) => {
-          const question = decision.content.questions.find(
-            (candidate) => candidate.id === pick.questionId,
-          );
-          const option = question?.options.find(
-            (candidate) => candidate.id === pick.optionId,
-          );
-          return question === undefined || option === undefined
-            ? []
-            : [
-                {
-                  key: pick.questionId,
-                  prompt: question.prompt,
-                  label: option.label,
-                },
-              ];
-        })
-      : [];
-  const nextStep =
-    answer.kind === 'hold'
-      ? DECISIONS_COPY.nextStepHeld(botName)
-      : answer.kind === 'snooze'
-        ? DECISIONS_COPY.nextStepSnoozed(formatWhen(answer.until))
-        : DECISIONS_COPY.nextStepApproved(botName);
-  return (
-    <Stack gap="inline">
-      <Inline gap="inline" align="center">
-        <Badge
-          tone={
-            answer.kind === 'hold' || answer.kind === 'snooze'
-              ? 'neutral'
-              : 'success'
-          }
-        >
-          {DECISIONS_COPY.answerKinds[answer.kind]}
-        </Badge>
-      </Inline>
-      {picks.length === 0 ? null : (
-        <ul
-          className={`${REPLAY_BLOCK_CLASS} flex flex-col gap-1 text-s fg-primary`}
-        >
-          {picks.map((pick) => (
-            <li key={pick.key} className="text-pretty">
-              <span className="fg-secondary">{pick.prompt}</span> {pick.label}
-            </li>
-          ))}
-        </ul>
-      )}
-      {answer.note === undefined ? null : (
-        <p className={`${REPLAY_BLOCK_CLASS} text-s text-pretty fg-primary`}>
-          <span className="fg-secondary">{DECISIONS_COPY.noteLabel}: </span>
-          {answer.note}
-        </p>
-      )}
-      {answer.comments === undefined ? null : (
-        <ul
-          className={`${REPLAY_BLOCK_CLASS} flex flex-col gap-1 text-s fg-primary`}
-        >
-          {answer.comments.map((comment, index) => (
-            <li
-              key={`${comment.artifactPath}:${String(index)}`}
-              className="text-pretty"
-            >
-              <span className="fg-secondary">
-                {comment.screenTitle ?? fileName(comment.artifactPath)}:{' '}
-              </span>
-              {comment.text}
-            </li>
-          ))}
-        </ul>
-      )}
-      <p
-        className="text-s text-pretty fg-secondary"
-        data-testid="decisions-next-step"
-      >
-        <span className="fg-tertiary">{DECISIONS_COPY.nextStep}: </span>
-        {nextStep}
-      </p>
-    </Stack>
   );
 }
 
@@ -290,6 +190,7 @@ export function DecisionDetail(props: DecisionDetailProps): JSX.Element {
     onOpenChat,
     onOpenWorktree,
     onOpenUrl,
+    onOpenWork,
   } = props;
   const { content } = decision;
   const answerable =
@@ -298,10 +199,13 @@ export function DecisionDetail(props: DecisionDetailProps): JSX.Element {
     outcome?.kind !== 'sending';
   const ticket = content.links.ticket;
   const worktree = content.links.worktree;
-  const shownAnswer = pending?.answer ?? latestAnswer(decision)?.answer ?? null;
+  const workItemIds = content.links.workItemIds ?? [];
+  const sending = outcome?.kind === 'sending' ? outcome.attempt : undefined;
+  const shownAnswer =
+    (pending ?? sending)?.answer ?? latestAnswer(decision)?.answer ?? null;
   const showSummary =
     pending !== undefined ||
-    outcome?.kind === 'sending' ||
+    sending !== undefined ||
     (shownAnswer !== null && decision.state !== 'open');
   const waited = formatDuration(waitedMsNow(decision, now));
   const snoozed = decisionIsSnoozed(decision, now);
@@ -321,7 +225,7 @@ export function DecisionDetail(props: DecisionDetailProps): JSX.Element {
       >
         <Inline gap="inline" justify="between" align="center">
           <Inline gap="inline" align="center" className="min-w-0">
-            <span className="@3xl:hidden">
+            <span className={props.inList ? '@3xl:hidden' : undefined}>
               <Tooltip label={DECISIONS_COPY.back}>
                 <Button
                   variant="ghost"
@@ -335,7 +239,9 @@ export function DecisionDetail(props: DecisionDetailProps): JSX.Element {
                 </Button>
               </Tooltip>
             </span>
-            {botGlyph === null ? null : <BotGlyph value={botGlyph} size="xs" />}
+            {botGlyph === null ? null : (
+              <BotGlyph value={botGlyph} botId={decision.botId} size="xs" />
+            )}
             <span className="truncate text-xs fg-secondary">
               {botName}
               {ticket === undefined ? null : ` · ${ticketLabel(ticket)}`}
@@ -372,6 +278,24 @@ export function DecisionDetail(props: DecisionDetailProps): JSX.Element {
               {DECISIONS_COPY.openChat}
             </Button>
           )}
+          {workItemIds.length === 0 || onOpenWork === undefined ? null : (
+            <Button
+              variant="ghost"
+              size="sm"
+              leadingIcon
+              onClick={(): void =>
+                onOpenWork({
+                  botId: decision.botId,
+                  itemId:
+                    workItemIds.length === 1 ? (workItemIds[0] ?? null) : null,
+                })
+              }
+              data-testid="decisions-open-work"
+            >
+              <TaskIcon size="sm" aria-hidden />
+              {DECISIONS_COPY.openWork}
+            </Button>
+          )}
           {worktree === undefined || onOpenWorktree === undefined ? null : (
             <Button
               variant="ghost"
@@ -404,53 +328,6 @@ export function DecisionDetail(props: DecisionDetailProps): JSX.Element {
       >
         <div className="px-4 py-4">
           <Stack gap="item">
-            {outcome?.kind === 'changed' ? (
-              <Notice
-                intent="attention"
-                title={DECISIONS_COPY.changedTitle}
-                onDismiss={props.onDismissOutcome}
-                dismissLabel={DECISIONS_COPY.dismiss}
-                data-testid="decisions-outcome-changed"
-              >
-                {DECISIONS_COPY.changedBody}
-              </Notice>
-            ) : null}
-            {outcome?.kind === 'refused' ? (
-              <Notice
-                intent="attention"
-                title={DECISIONS_COPY.refusedTitle}
-                onDismiss={props.onDismissOutcome}
-                dismissLabel={DECISIONS_COPY.dismiss}
-                data-testid="decisions-outcome-refused"
-              >
-                {DECISIONS_COPY.refusedBody}
-              </Notice>
-            ) : null}
-            {outcome?.kind === 'failed' ? (
-              <Notice
-                intent="attention"
-                title={DECISIONS_COPY.failedTitle}
-                onDismiss={props.onDismissOutcome}
-                dismissLabel={DECISIONS_COPY.dismiss}
-                actions={
-                  decisionIsAnswerable(decision) ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={props.onRetry}
-                      data-testid="decisions-retry"
-                    >
-                      {DECISIONS_COPY.retry}
-                    </Button>
-                  ) : null
-                }
-                data-testid="decisions-outcome-failed"
-              >
-                {outcome.unconfirmed === true
-                  ? DECISIONS_COPY.unconfirmedBody
-                  : DECISIONS_COPY.failedBody}
-              </Notice>
-            ) : null}
             {undelivered && pending === undefined ? (
               <Notice
                 intent="attention"
@@ -539,54 +416,12 @@ export function DecisionDetail(props: DecisionDetailProps): JSX.Element {
               title={DECISIONS_COPY.questions}
               testId="decisions-questions"
             >
-              <Stack gap="item">
-                {content.questions.map((question, index) => (
-                  <Stack key={question.id} gap="inline">
-                    <p
-                      className={`${REPLAY_BLOCK_CLASS} text-s font-medium text-pretty fg-primary`}
-                    >
-                      {String(index + 1)}. {question.prompt}
-                    </p>
-                    <ChoiceList
-                      kind="radio"
-                      aria-label={question.prompt}
-                      data-testid={`decisions-question-${question.id}`}
-                    >
-                      {question.options.map((option) => (
-                        <ChoiceField
-                          key={option.id}
-                          layout="row"
-                          kind="radio"
-                          name={`${decision.decisionId}:${question.id}`}
-                          checked={picks[question.id] === option.id}
-                          disabled={!answerable}
-                          onChange={(): void => onPick(question.id, option.id)}
-                          data-testid={`decisions-option-${question.id}-${option.id}`}
-                          label={
-                            <span className={REPLAY_BLOCK_CLASS}>
-                              {option.label}
-                            </span>
-                          }
-                          description={
-                            option.detail === undefined ? undefined : (
-                              <span className={REPLAY_BLOCK_CLASS}>
-                                {option.detail}
-                              </span>
-                            )
-                          }
-                          trailing={
-                            option.recommended === true ? (
-                              <Badge tone="info" size="compact">
-                                {DECISIONS_COPY.recommended}
-                              </Badge>
-                            ) : undefined
-                          }
-                        />
-                      ))}
-                    </ChoiceList>
-                  </Stack>
-                ))}
-              </Stack>
+              <DecisionQuestionList
+                decision={decision}
+                picks={picks}
+                disabled={!answerable}
+                onPick={onPick}
+              />
             </Block>
             {content.artifacts.length === 0 ? null : (
               <Block
@@ -631,6 +466,7 @@ export function DecisionDetail(props: DecisionDetailProps): JSX.Element {
           onRemoveComment={props.onRemoveComment}
           onApprove={props.onApprove}
           onApproveChanges={props.onApproveChanges}
+          shortcutReady={props.shortcutReady}
           onHold={props.onHold}
           onSnooze={props.onSnooze}
           canHold={decision.state !== 'held'}

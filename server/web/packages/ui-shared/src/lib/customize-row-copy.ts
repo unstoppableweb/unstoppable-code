@@ -80,6 +80,7 @@ function refCreatedByViewer(
     case 'shared-automation':
     case 'curated-automation':
     case 'provider-connector':
+    case 'claude-code-mcp':
       return false;
     default: {
       const unhandled: never = ref;

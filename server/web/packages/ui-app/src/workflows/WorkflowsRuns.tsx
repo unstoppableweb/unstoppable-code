@@ -51,11 +51,11 @@ import {
   WORKFLOW_RUN_ACTION_LABELS,
   WORKFLOW_RUN_KIND_LABELS,
   WORKFLOW_RUN_LOCATION_LABELS,
-  WORKFLOW_RUN_STARTER_LABELS,
   WORKFLOW_RUN_STATUS_LABELS,
   menuWorkflowRunActions,
   primaryWorkflowRunAction,
   workflowRunDurationLabel,
+  workflowRunStarterLabel,
   workflowRunStatusGlyphState,
   workflowRunStatusLabel,
   workflowRunWhereLabel,
@@ -65,6 +65,7 @@ import {
   type WorkflowRunStarter,
   type WorkflowRunStatus,
 } from './workflow-run-model';
+import { useBotsOn } from './use-bots-on';
 import { formatRunStarted } from './workflow-time';
 import {
   WorkflowsRowMenu,
@@ -154,6 +155,7 @@ export function WorkflowsRunsToolbar({
   kinds,
   starters,
 }: WorkflowsRunsToolbarProps): JSX.Element {
+  const botsOn = useBotsOn();
   const hint = runSearchHint(query);
   const pageFilters = [
     pageFilter<WorkflowRunStatus>({
@@ -200,11 +202,11 @@ export function WorkflowsRunsToolbar({
       label:
         filters.starter === null
           ? 'Started by'
-          : WORKFLOW_RUN_STARTER_LABELS[filters.starter],
+          : workflowRunStarterLabel(filters.starter, botsOn),
       anyLabel: 'Anything',
       options: starters.map((starter) => ({
         value: starter,
-        label: WORKFLOW_RUN_STARTER_LABELS[starter],
+        label: workflowRunStarterLabel(starter, botsOn),
       })),
       selected: filters.starter === null ? [] : [filters.starter],
       onToggle: (starter): void =>
@@ -458,6 +460,7 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
   highlightKey = null,
   showKind = true,
 }: WorkflowsRunsTableProps): JSX.Element {
+  const botsOn = useBotsOn();
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [renderLimit, setRenderLimit] = useState(WORKFLOWS_RUNS_RENDER_BATCH);
   const [drawnLimit, setDrawnLimit] = useState(WORKFLOWS_RUNS_FIRST_FRAME_ROWS);
@@ -540,7 +543,9 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
                 </DataTableCell>
               )}
               <DataTableCell overflow="truncate" showFrom="lg">
-                {row.starter ? WORKFLOW_RUN_STARTER_LABELS[row.starter] : ''}
+                {row.starter
+                  ? workflowRunStarterLabel(row.starter, botsOn)
+                  : ''}
               </DataTableCell>
               <DataTableCell overflow="truncate" showFrom="xl" replay="mask">
                 {workflowRunWhereLabel(row)}

@@ -12,6 +12,7 @@ import { resolveTrustedClientIp } from '@/lib/client-ip';
 import { isLiveArtifactsEnabledForUserId } from '@/lib/feature-flags/live-artifacts';
 import { loggerFor } from '@/lib/logger';
 import { getCurrentSessionUser } from '@/lib/session-user';
+import { WEB_CORE_ERROR_STATUS } from '@/lib/web-core/error-status';
 import { mapSharedArtifactError } from '@/lib/web-core/shared-artifacts';
 import { WebCoreError } from '@/lib/web-core/operations';
 import {
@@ -29,11 +30,7 @@ import {
   liveArtifactViewerCodeUserLimiter,
 } from './rate-limit';
 import { resolveSharedArtifactReadViewer } from './reads';
-import {
-  SHARED_ARTIFACT_OPERATION_STATUS,
-  isSameOriginBrowserWrite,
-  readCappedText,
-} from './routes';
+import { isSameOriginBrowserWrite, readCappedText } from './routes';
 
 const logger = loggerFor('live-artifact-routes');
 
@@ -58,11 +55,7 @@ function failure(
   payload: CanopyErrorPayload,
   extra: Record<string, string> = {},
 ): Response {
-  return json(
-    SHARED_ARTIFACT_OPERATION_STATUS[payload.kind],
-    { error: payload },
-    extra,
-  );
+  return json(WEB_CORE_ERROR_STATUS[payload.kind], { error: payload }, extra);
 }
 
 function refusal(

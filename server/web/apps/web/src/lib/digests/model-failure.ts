@@ -2,8 +2,8 @@ import {
   GatewayHttpError,
   GatewayRequestTimeoutError,
   GatewayTransportError,
-} from '@/lib/memory/gateway';
-import { LlmCompletionError } from '@/lib/memory/llm';
+} from '@/lib/ai-gateway/gateway';
+import { LlmCompletionError } from '@/lib/ai-gateway/llm';
 import { DigestNarrativeGenerationError } from './digest-narrative';
 
 export function digestModelFailureRootCause(error: unknown): unknown {

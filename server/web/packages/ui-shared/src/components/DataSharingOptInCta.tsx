@@ -63,7 +63,7 @@ export const DATA_SHARING_OPT_IN_SHEET_COPY = {
     `You already share this work with ${organizationName}.`,
 } as const;
 
-export const DATA_SHARING_OPT_IN_STATE_COPY = {
+const DATA_SHARING_OPT_IN_STATE_COPY = {
   savedTitle: 'Sharing settings saved.',
   savedDetail:
     "Future sharing follows these settings and each organization's rules.",
@@ -77,7 +77,7 @@ export const DATA_SHARING_OPT_IN_STATE_COPY = {
     `Turn this on in the ${productName} desktop app.`,
   fallbackLink: 'Open Privacy settings',
 } as const;
-export const DATA_SHARING_OPT_IN_PERSONAL_COPY = {
+const DATA_SHARING_OPT_IN_PERSONAL_COPY = {
   actionLabel: 'Turn on project data sharing',
   saves: (
     scopes: readonly DataSharingScopeKey[],

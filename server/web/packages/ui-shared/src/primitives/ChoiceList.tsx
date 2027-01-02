@@ -15,8 +15,7 @@ import {
 } from './choice-list-context';
 import { OverlayScrollArea } from './OverlayScrollArea';
 
-export interface ChoiceListProps {
-  readonly 'aria-label': string;
+interface ChoiceListBaseProps {
   readonly children: ReactNode;
   readonly 'data-testid'?: string;
   readonly height?: 'bounded';
@@ -25,10 +24,17 @@ export interface ChoiceListProps {
   readonly onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
 }
 
+export type ChoiceListProps = ChoiceListBaseProps &
+  (
+    | { readonly 'aria-label': string; readonly 'aria-labelledby'?: string }
+    | { readonly 'aria-label'?: string; readonly 'aria-labelledby': string }
+  );
+
 export const ChoiceList = forwardRef<HTMLDivElement, ChoiceListProps>(
   function ChoiceList(
     {
       'aria-label': ariaLabel,
+      'aria-labelledby': ariaLabelledBy,
       children,
       'data-testid': dataTestId,
       className = '',
@@ -54,6 +60,7 @@ export const ChoiceList = forwardRef<HTMLDivElement, ChoiceListProps>(
             viewportProps={{
               role: radio ? 'radiogroup' : 'group',
               'aria-label': ariaLabel,
+              'aria-labelledby': ariaLabelledBy,
               onKeyDown,
               ...(dataTestId === undefined
                 ? {}

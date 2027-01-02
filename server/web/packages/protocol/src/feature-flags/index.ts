@@ -266,15 +266,6 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Controls whether MCP-aware suggested prompts render on the desktop New Task and blank chat empty states.',
   },
-  canopySharedAutoModelRouting: {
-    key: 'canopy-shared-auto-model-routing',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Controls Jev-powered per-turn Auto model routing and its organization Statistics attribution.',
-  },
   canopyDesktopCloudChats: {
     key: 'canopy-desktop-cloud-chats',
     launchDarklyDisabledDefaultValue: false,
@@ -491,7 +482,6 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyBillingEnabled.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopCloudCopyInstalledSkills.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyFreeAccessEnabled.key]: boolean;
@@ -602,9 +592,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats
@@ -747,9 +734,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats
         .launchDarklyEnabledUnavailableValue,
@@ -872,8 +856,6 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
       CLIENT_FEATURE_FLAGS.canopyBillingEnabled.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopSuggestedPrompts.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedAutoModelRouting.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopCloudCopyInstalledSkills.key]:

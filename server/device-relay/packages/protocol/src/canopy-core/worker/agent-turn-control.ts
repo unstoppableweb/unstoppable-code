@@ -23,7 +23,7 @@ import {
   WORKER_AGENT_TURN_LAUNCH_LIMITS,
   WORKER_AGENT_TURN_QUESTION_LIMITS,
 } from './agent-turns';
-import { WorkerCodeGraphJsonValueSchema } from './code-graph-reads';
+import { WorkerJsonValueSchema } from './json-value';
 
 export const WORKER_AGENT_TURN_CONTROL_ERROR_CODES = [
   'worker.agent.runNotFound',
@@ -198,7 +198,7 @@ export type WorkerAgentTurnWithdrawalMatches = Assert<
 const utf8 = new TextEncoder();
 
 const answers = boundedRecord(
-  z.record(z.string().min(1).max(512), WorkerCodeGraphJsonValueSchema).refine(
+  z.record(z.string().min(1).max(512), WorkerJsonValueSchema).refine(
     (value) => {
       try {
         return (

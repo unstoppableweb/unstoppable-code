@@ -674,7 +674,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         {
           ...cached.state,
           binding,
-          autoRoutingByTurnId: {},
           toolActivity: [],
           agentTaskLive: EMPTY_AGENT_TASK_FOLD,
           wakeParked: undefined,
@@ -1978,7 +1977,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         state: {
           ...state,
           outbox: state.outbox.map(withoutEditHold),
-          autoRoutingByTurnId: {},
           toolActivity: [],
           agentTaskLive: EMPTY_AGENT_TASK_FOLD,
           wakeParked: undefined,

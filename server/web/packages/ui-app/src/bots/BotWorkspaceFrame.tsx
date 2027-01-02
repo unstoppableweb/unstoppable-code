@@ -59,7 +59,7 @@ export function BotWorkspaceFrame({
           }
           identity={{
             name: bot.name,
-            glyph: <BotGlyph value={bot.glyph} size="xs" />,
+            glyph: <BotGlyph value={bot.glyph} botId={bot.botId} size="xs" />,
           }}
         />
       }

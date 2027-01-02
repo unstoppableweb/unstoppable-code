@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useSelectedDirectComputerClient } from '@/components/chat/direct-remote-control-provider';
 import {
   dispatchRemoteControlSetViewMode,
   type RemoteControlCommandSender,
@@ -21,6 +22,8 @@ import {
 } from './remote-control-selection-persistence';
 import type { RemoteControlLastViewedCandidate } from './continue-last-viewed-from-shell-state';
 
+const NOTHING_OPEN: RemoteControlSidebarTarget = { kind: 'empty' };
+
 interface RemoteControlTargetSelectionOptions {
   readonly sessionId: string;
   readonly state: RemoteControlSessionShellState;
@@ -39,6 +42,17 @@ interface RemoteControlTargetSelection {
 interface LastViewedOffer {
   readonly sessionId: string;
   readonly candidate: RemoteControlLastViewedCandidate | null;
+}
+
+function isComputerAway(
+  target: RemoteControlSidebarTarget,
+  state: RemoteControlSessionShellState,
+): boolean {
+  return (
+    target.kind === 'worktree' &&
+    !target.workspaceLocalId.startsWith('cloud:') &&
+    state.workspaces.every((row) => row.localId.startsWith('cloud:'))
+  );
 }
 
 function captureLastViewedOffer(
@@ -97,6 +111,8 @@ export function useRemoteControlTargetSelection({
   );
   const [target, setTarget] =
     useState<RemoteControlSidebarTarget>(initialTarget);
+  const computerChosen = useSelectedDirectComputerClient().selection !== null;
+  const waiting = computerChosen && isComputerAway(target, state);
   const previousChatsRef = useRef(state.chatSummaries);
   const restoreResolvedRef = useRef(false);
   const userSelectedRef = useRef(false);
@@ -142,6 +158,7 @@ export function useRemoteControlTargetSelection({
         return next.kind === 'empty' ? current : next;
       }
       if (isTargetAvailable(current, state)) return current;
+      if (computerChosen && isComputerAway(current, state)) return current;
       const moved =
         current.kind === 'worktree'
           ? state.worktrees.find(
@@ -159,7 +176,7 @@ export function useRemoteControlTargetSelection({
       writePersistedRemoteControlTarget(sessionId, next);
       return next;
     });
-  }, [sessionId, state]);
+  }, [computerChosen, sessionId, state]);
 
   useEffect(() => {
     previousChatsRef.current = state.chatSummaries;
@@ -188,5 +205,9 @@ export function useRemoteControlTargetSelection({
     setTarget(next);
   };
 
-  return { target, select, lastViewed: lastViewedOffer?.candidate ?? null };
+  return {
+    target: waiting ? NOTHING_OPEN : target,
+    select,
+    lastViewed: lastViewedOffer?.candidate ?? null,
+  };
 }

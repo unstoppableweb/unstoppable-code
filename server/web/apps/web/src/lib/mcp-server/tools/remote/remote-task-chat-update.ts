@@ -9,6 +9,7 @@ import {
   writeCloudWriteReceiptProgress,
 } from '../../cloud-write-receipts';
 import { safeDisplayName } from '../../display-name';
+import { withoutSavedAuto } from '../../saved-auto-setting';
 import type { ConnectedHostRoute } from '../../host-tool';
 import type {
   HostTaskChatUpdateInput,
@@ -91,7 +92,6 @@ type TaskKind = 'worktree' | 'work_entry';
 
 const STEP_FIELDS: Record<string, ChatSettingField> = {
   'set-model': 'model',
-  'set-auto': 'auto',
   'set-thinking-level': 'thinkingLevel',
   'set-speed': 'speed',
   'set-plan-mode': 'planMode',
@@ -99,7 +99,6 @@ const STEP_FIELDS: Record<string, ChatSettingField> = {
 };
 const SETTING_FIELD_ORDER: readonly ChatSettingField[] = [
   'model',
-  'auto',
   'providerType',
   'thinkingLevel',
   'speed',
@@ -156,11 +155,13 @@ function storedResult(
   if (isRecord(value) && value.kind === 'connected_task_chat_update_result') {
     if (typeof value.text !== 'string') return null;
     const parsed = hostTaskChatUpdateResultSchemaForInput(input).safeParse(
-      value.output,
+      withoutSavedAuto(value.output),
     );
     return parsed.success ? { output: parsed.data, text: value.text } : null;
   }
-  const parsed = hostTaskChatUpdateResultSchemaForInput(input).safeParse(value);
+  const parsed = hostTaskChatUpdateResultSchemaForInput(input).safeParse(
+    withoutSavedAuto(value),
+  );
   return parsed.success ? { output: parsed.data, text: SUCCESS_TEXT } : null;
 }
 
@@ -249,11 +250,10 @@ async function readOutcomeSnapshot(
     operationKey,
     claimToken,
   });
-  if (!isRecord(progress) || !isRecord(progress.connectedChatUpdate)) {
-    return null;
-  }
-  const saved = progress.connectedChatUpdate;
+  if (!isRecord(progress)) return null;
+  const saved = withoutSavedAuto(progress.connectedChatUpdate);
   if (
+    !isRecord(saved) ||
     saved.version !== 1 ||
     !isRecord(saved.chat) ||
     !isRecord(saved.fields) ||
@@ -427,11 +427,6 @@ function buildEnvelopes(
         ? {}
         : { providerType: values.providerType },
     );
-  }
-  if (settings.auto === true && isWorktree && messages.auto === undefined) {
-    add('set-auto', 'portal.chat.set_model', () => ({
-      selectionMode: 'auto',
-    }));
   }
   if (
     settings.thinkingLevel !== undefined &&
@@ -905,9 +900,6 @@ async function run(
         continue;
       }
       if (field === 'model') expectedStepKeys.push('set-model');
-      if (field === 'auto' && kind === 'worktree') {
-        expectedStepKeys.push('set-auto');
-      }
       if (field === 'thinkingLevel' && kind === 'worktree') {
         expectedStepKeys.push('set-thinking-level');
       }

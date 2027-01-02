@@ -1,4 +1,3 @@
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { BadgeTone } from '@canopy/ui-shared';
 
 function titleCaseEnum(value: string): string {
@@ -12,7 +11,7 @@ function titleCaseEnum(value: string): string {
 const EVENT_TYPE_LABELS: Readonly<Record<string, string>> = {
   WORKTREE_CHAT: 'Worktree chat',
   STANDALONE_CHAT: 'Standalone chat',
-  APP_ADVISOR: ORCHESTRATOR_LABEL,
+  APP_ADVISOR: 'Bots',
   PIPELINE_EDITOR: 'Workflow editor',
   PIPELINE_AGENT_TURN: 'Workflow',
   PIPELINE_ADVISOR: 'Workflow Advisor',

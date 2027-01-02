@@ -7,7 +7,7 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import { Notice, NoticeButton } from '../../primitives/Notice';
 
-export const QUEUED_MESSAGES_STALL_COPY: Readonly<
+const QUEUED_MESSAGES_STALL_COPY: Readonly<
   Record<QueuedMessageStallReason, { title: string; message: string }>
 > = {
   turn_not_released: {
@@ -46,7 +46,7 @@ export const QUEUED_MESSAGES_STALL_COPY: Readonly<
   },
 };
 
-export const QUEUED_MESSAGES_START_NOW_LABEL = 'Start now';
+const QUEUED_MESSAGES_START_NOW_LABEL = 'Start now';
 export const QUEUED_MESSAGES_STARTING_LABEL = 'Starting…';
 
 export interface QueuedMessagesStallNoticeProps {

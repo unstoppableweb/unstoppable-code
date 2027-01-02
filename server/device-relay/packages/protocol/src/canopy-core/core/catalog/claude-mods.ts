@@ -1,5 +1,9 @@
 import { z } from 'zod';
 import {
+  AGENT_SETTINGS_FILES_MAX,
+  AGENT_SETTINGS_RULES_MAX,
+} from '../../../claude-mods';
+import {
   CLAUDE_MOD_COMPOSER_TEXT_LIMIT,
   EXTENSION_UI_LIMITS,
   parseClaudeModSurfaceCommand,
@@ -203,6 +207,173 @@ export type CatalogClaudeProjectServersGetResult = z.output<
   typeof CatalogClaudeProjectServersGetResultSchema
 >;
 
+const agentSettingsFile = {
+  path: z.string().min(1).max(4096),
+  fingerprint: z.string().min(1).max(512),
+};
+
+export const CatalogClaudeAgentSettingsGetParamsSchema = z.strictObject({
+  context: CatalogClaudeModsChatContextSchema,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CatalogClaudeAgentSettingsGetParams = z.output<
+  typeof CatalogClaudeAgentSettingsGetParamsSchema
+>;
+
+export const CatalogClaudeAgentSettingsGetResultSchema = z.strictObject({
+  agentSettings: z
+    .strictObject({
+      files: z
+        .array(
+          z.strictObject({
+            ...agentSettingsFile,
+            kind: z.enum(['new', 'changed', 'removed']),
+          }),
+        )
+        .max(AGENT_SETTINGS_FILES_MAX),
+      unsearched: z.boolean(),
+      project: z.string().optional(),
+      waitingMessageId: z.string().max(512).optional(),
+    })
+    .nullable(),
+});
+export type CatalogClaudeAgentSettingsGetResult = z.output<
+  typeof CatalogClaudeAgentSettingsGetResultSchema
+>;
+
+const agentSettingsRules = z
+  .array(z.string().max(10_000))
+  .max(AGENT_SETTINGS_RULES_MAX);
+
+export const CatalogClaudeAgentSettingsCheckParamsSchema = z.strictObject({
+  folder: z.string().min(1).max(4096),
+  reach: z.enum(['loaded', 'below']),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CatalogClaudeAgentSettingsCheckParams = z.output<
+  typeof CatalogClaudeAgentSettingsCheckParamsSchema
+>;
+
+export const CatalogClaudeAgentSettingsCheckResultSchema = z.strictObject({
+  isWatched: z.boolean(),
+  withheld: z
+    .strictObject({
+      files: z
+        .array(
+          z.strictObject({
+            ...agentSettingsFile,
+            repository: z.string().max(4096),
+            name: z.string().max(4096),
+            kind: z.enum(['new', 'changed', 'removed']),
+          }),
+        )
+        .max(AGENT_SETTINGS_FILES_MAX),
+      unsearched: z.boolean(),
+      rules: z.strictObject({
+        deny: agentSettingsRules,
+        ask: agentSettingsRules,
+      }),
+    })
+    .nullable(),
+});
+export type CatalogClaudeAgentSettingsCheckResult = z.output<
+  typeof CatalogClaudeAgentSettingsCheckResultSchema
+>;
+
+export const CatalogClaudeAgentSettingsCheckCodexParamsSchema = z.strictObject({
+  folder: z.string().min(1).max(4096),
+  asking: z
+    .strictObject({
+      context: CatalogClaudeModsChatContextSchema,
+      messageId: z.string().min(1).max(512),
+      waitId: z.uuid(),
+      wasAsked: z.boolean(),
+    })
+    .optional(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CatalogClaudeAgentSettingsCheckCodexParams = z.output<
+  typeof CatalogClaudeAgentSettingsCheckCodexParamsSchema
+>;
+
+export const CatalogClaudeAgentSettingsCheckCodexResultSchema = z.strictObject({
+  files: z.array(z.string().max(4200)).max(AGENT_SETTINGS_FILES_MAX).nullable(),
+  isAsked: z.boolean(),
+});
+export type CatalogClaudeAgentSettingsCheckCodexResult = z.output<
+  typeof CatalogClaudeAgentSettingsCheckCodexResultSchema
+>;
+
+const agentSettingsMoment = z.strictObject({
+  run: z.string().min(1).max(64),
+  count: z.int().nonnegative(),
+});
+
+export const CatalogClaudeAgentSettingsEndedParamsSchema = z.strictObject({
+  after: agentSettingsMoment.nullable(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CatalogClaudeAgentSettingsEndedParams = z.output<
+  typeof CatalogClaudeAgentSettingsEndedParamsSchema
+>;
+
+export const CatalogClaudeAgentSettingsEndedResultSchema = z.strictObject({
+  now: agentSettingsMoment,
+  folders: z
+    .array(z.string().max(4096))
+    .max(AGENT_SETTINGS_FILES_MAX)
+    .nullable(),
+});
+export type CatalogClaudeAgentSettingsEndedResult = z.output<
+  typeof CatalogClaudeAgentSettingsEndedResultSchema
+>;
+
+export const CatalogClaudeAgentSettingsNoteParamsSchema = z.strictObject({
+  noteId: z.uuid(),
+  folder: z.string().min(1).max(4096),
+  pid: z.int().positive(),
+  contained: z.boolean(),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type CatalogClaudeAgentSettingsNoteParams = z.output<
+  typeof CatalogClaudeAgentSettingsNoteParamsSchema
+>;
+
+export const CatalogClaudeAgentSettingsEndParamsSchema = z.strictObject({
+  noteId: z.uuid(),
+  commands: z.enum(['nothing ran', 'over', 'running']),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type CatalogClaudeAgentSettingsEndParams = z.output<
+  typeof CatalogClaudeAgentSettingsEndParamsSchema
+>;
+
+export const CatalogClaudeAgentSettingsAgreeParamsSchema = z.strictObject({
+  context: CatalogClaudeModsChatContextSchema,
+  files: z
+    .array(z.strictObject(agentSettingsFile))
+    .min(1)
+    .max(AGENT_SETTINGS_FILES_MAX),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type CatalogClaudeAgentSettingsAgreeParams = z.output<
+  typeof CatalogClaudeAgentSettingsAgreeParamsSchema
+>;
+
+export const CatalogClaudeAgentSettingsAgreeResultSchema = z.discriminatedUnion(
+  'ok',
+  [
+    z.strictObject({ ok: z.literal(true) }),
+    z.strictObject({
+      ok: z.literal(false),
+      code: z.enum(['plugin-not-found', 'digest-changed', 'save-failed']),
+    }),
+  ],
+);
+export type CatalogClaudeAgentSettingsAgreeResult = z.output<
+  typeof CatalogClaudeAgentSettingsAgreeResultSchema
+>;
+
 export const CatalogClaudeProjectServersAnswerParamsSchema = z.strictObject({
   admissionEnabled: z.boolean(),
   pluginId: ClaudeModsPluginIdSchema,
@@ -339,6 +510,50 @@ export const CORE_CATALOG_CLAUDE_MODS_QUERY_DEFINITIONS =
       result: CatalogClaudeProjectServersGetResultSchema,
       error: inherentOperationErrorSchema(CORE_CATALOG_CLAUDE_MODS_ERROR_CODES),
     }),
+    'core.catalog.claudeMods.agentSettings.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_CATALOG_CLAUDE_MODS_GRANTS.read],
+      params: CatalogClaudeAgentSettingsGetParamsSchema,
+      result: CatalogClaudeAgentSettingsGetResultSchema,
+      error: inherentOperationErrorSchema(CORE_CATALOG_CLAUDE_MODS_ERROR_CODES),
+    }),
+    'core.catalog.claudeMods.agentSettings.check': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_CATALOG_CLAUDE_MODS_GRANTS.read],
+      params: CatalogClaudeAgentSettingsCheckParamsSchema,
+      result: CatalogClaudeAgentSettingsCheckResultSchema,
+      error: inherentOperationErrorSchema(CORE_CATALOG_CLAUDE_MODS_ERROR_CODES),
+    }),
+    'core.catalog.claudeMods.agentSettings.checkCodex': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_CATALOG_CLAUDE_MODS_GRANTS.read],
+      params: CatalogClaudeAgentSettingsCheckCodexParamsSchema,
+      result: CatalogClaudeAgentSettingsCheckCodexResultSchema,
+      error: inherentOperationErrorSchema(CORE_CATALOG_CLAUDE_MODS_ERROR_CODES),
+    }),
+    'core.catalog.claudeMods.agentSettings.ended': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_CATALOG_CLAUDE_MODS_GRANTS.read],
+      params: CatalogClaudeAgentSettingsEndedParamsSchema,
+      result: CatalogClaudeAgentSettingsEndedResultSchema,
+      error: inherentOperationErrorSchema(CORE_CATALOG_CLAUDE_MODS_ERROR_CODES),
+    }),
   });
 
 export const CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS =
@@ -366,6 +581,39 @@ export const CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_CATALOG_CLAUDE_MODS_GRANTS.write],
       params: CatalogClaudeProjectServersAnswerParamsSchema,
       result: CatalogClaudeProjectServersAnswerResultSchema,
+      error: claudeModsInstructionError,
+    }),
+    'core.catalog.claudeMods.agentSettings.agree': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'none',
+      requiredGrants: [CORE_CATALOG_CLAUDE_MODS_GRANTS.write],
+      params: CatalogClaudeAgentSettingsAgreeParamsSchema,
+      result: CatalogClaudeAgentSettingsAgreeResultSchema,
+      error: claudeModsInstructionError,
+    }),
+    'core.catalog.claudeMods.agentSettings.note': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'none',
+      requiredGrants: [CORE_CATALOG_CLAUDE_MODS_GRANTS.write],
+      params: CatalogClaudeAgentSettingsNoteParamsSchema,
+      result: z.strictObject({}),
+      error: claudeModsInstructionError,
+    }),
+    'core.catalog.claudeMods.agentSettings.end': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'none',
+      requiredGrants: [CORE_CATALOG_CLAUDE_MODS_GRANTS.write],
+      params: CatalogClaudeAgentSettingsEndParamsSchema,
+      result: z.strictObject({}),
       error: claudeModsInstructionError,
     }),
     'core.catalog.claudeMods.update': defineCanopyInstruction({

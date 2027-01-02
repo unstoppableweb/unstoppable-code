@@ -126,6 +126,7 @@ export interface FileViewerState {
   readonly activeFileKey: string | null;
   readonly activeDiffKey: string | null;
   readonly canEdit: boolean;
+  readonly endedProjects: Readonly<Record<string, string>>;
 
   openFile: (request: RemoteControlFileReadPayload) => Promise<string>;
   updateContent: (key: string, content: string) => void;
@@ -138,6 +139,7 @@ export interface FileViewerState {
       request: RemoteControlFileReadPayload,
     ) => string | null | undefined,
   ) => void;
+  setEndedProjects: (endedProjects: Readonly<Record<string, string>>) => void;
   renamePath: (
     from: RemoteControlFileReadPayload,
     toRelativePath: string,
@@ -1348,6 +1350,7 @@ export function createFileViewerStore(
       activeFileKey: null,
       activeDiffKey: null,
       canEdit,
+      endedProjects: {},
 
       async openFile(request): Promise<string> {
         const key = fileViewerKey(request);
@@ -1681,6 +1684,10 @@ export function createFileViewerStore(
             continue;
           withdrawContent(key, reason);
         }
+      },
+
+      setEndedProjects(endedProjects): void {
+        set({ endedProjects });
       },
 
       renamePath(from, toRelativePath): ReadonlySet<string> {

@@ -10,7 +10,6 @@ export const BotWorkChangeNoticeSchema = z.discriminatedUnion('kind', [
     status: BotWorkStatusSchema,
     statusChanged: z.boolean(),
   }),
-  z.strictObject({ kind: z.literal('question') }),
   z.strictObject({ kind: z.literal('checkIn.ended'), quiet: z.boolean() }),
   z.strictObject({ kind: z.literal('suggestion.granted') }),
   z.strictObject({

@@ -178,7 +178,6 @@ function toTurnSummary(
     claude: summary.claudeCount,
     watcher: summary.watcherCount,
     canopy: summary.canopyCount,
-    graph: summary.graphCount,
     computerUse: summary.computerUseCount,
     other: summary.otherCount,
   };

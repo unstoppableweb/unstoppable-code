@@ -44,6 +44,7 @@ import { WorkflowStepPicker } from './WorkflowStepPicker';
 import type { WorkflowDesignerEntry } from './WorkflowTriggerPanel';
 import type { WorkflowDesignerCardLines } from './step-card-lines';
 import type { DesignerFocusRequest } from './designer-outline';
+import { useBotsOn } from '../use-bots-on';
 
 export interface WorkflowDesignerStepCard {
   readonly kind: 'step';
@@ -601,6 +602,7 @@ function GroupJobColumn({
     ? { ...context, nested: true }
     : {
         nested: true,
+        botsOn: context.botsOn,
         numbers: context.numbers,
         jobMarks: context.jobMarks,
         selectedKey: context.selectedKey,
@@ -750,6 +752,7 @@ function UnsupportedGroup({
 const NO_CARD_LINES: ReadonlyMap<string, WorkflowDesignerCardLines> = new Map();
 
 interface RenderContext {
+  readonly botsOn: boolean;
   readonly nested: boolean;
   readonly numbers: ReadonlyMap<string, number>;
   readonly jobMarks: ReadonlyMap<string, string>;
@@ -955,12 +958,13 @@ export function workflowDesignerStepHeader(
   options: {
     readonly editing?: WorkflowDesignerEditing;
     readonly onSelectJob?: (jobId: string) => void;
+    readonly botsOn?: boolean;
   } = {},
 ): WorkflowDesignerStepHeader | null {
   const key = `step:${jobId}:${String(stepIndex)}`;
   const node = findStepCard(stack.nodes, key);
   if (!node) return null;
-  const display = workflowStepDisplay(node);
+  const display = workflowStepDisplay(node, options.botsOn === true);
   const Icon = display.icon;
   const items = stepMenuItems(node, {
     jobSteps: countJobSteps(stack.nodes),
@@ -1038,7 +1042,7 @@ function StackNode({
         <ActionCard node={node} number={context.numbers.get(node.key) ?? 0} />
       );
     case 'step': {
-      const display = workflowStepDisplay(node);
+      const display = workflowStepDisplay(node, context.botsOn);
       const Icon = display.icon;
       const { conditions, entryNote } = stepCardNotes(
         node,
@@ -1420,6 +1424,7 @@ export function WorkflowDesigner({
     </div>
   ) : null;
 
+  const botsOn = useBotsOn();
   const triggerBlock = trigger ? (
     <>
       <div className="w-80 max-w-full">
@@ -1431,6 +1436,7 @@ export function WorkflowDesigner({
 
   const context: RenderContext = {
     nested: false,
+    botsOn,
     numbers,
     jobMarks,
     selectedKey,

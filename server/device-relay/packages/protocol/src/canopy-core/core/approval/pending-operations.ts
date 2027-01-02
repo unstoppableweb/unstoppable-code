@@ -270,6 +270,7 @@ export const CoreApprovalPendingEventItemSchema = z.discriminatedUnion('kind', [
     requestId: id,
     policyRevision: PolicyRevisionSchema,
     presentation: CoreApprovalPendingPresentationSchema,
+    denyOnly: z.literal(true).optional(),
   }),
   z.strictObject({ kind: z.literal('withdraw'), requestId: id }),
   z.strictObject({
@@ -314,6 +315,7 @@ export const CORE_APPROVAL_PENDING_QUERY_DEFINITIONS =
             requestId: id,
             policyRevision: PolicyRevisionSchema,
             presentation: CoreApprovalPendingPresentationSchema,
+            denyOnly: z.literal(true).optional(),
           }),
         ),
       }),

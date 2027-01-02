@@ -2,7 +2,6 @@ import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remo
 import type { CloudItemGroupState } from './cloud-item-group-contract';
 import { createChatWithWorkspaceDefaults } from '@/lib/capabilities/cloud-chat-create-service';
 import type { McpNotConnectedWarning } from '@/lib/capabilities/mcp-connection-warnings';
-import { resolveCloudAutoNewChatModel } from '@/lib/cloud/auto-model-routing';
 import {
   cloudChatActorCatalogBrand,
   cloudChatActorModelLibraryRequiresPurchase,
@@ -15,7 +14,6 @@ import {
 import { cloudItemGroups } from '@/lib/cloud/cloud-item-group-service';
 import { measureCloudLatency } from '@/lib/cloud/cloud-latency';
 import {
-  CloudModelRoutingUnavailableError,
   getOwnedWorkspace,
   type CloudChatAgentLineage,
   type CloudChatSummary,
@@ -23,18 +21,12 @@ import {
 import { assertCloudWorkOwner } from '@/lib/cloud/cloud-work-owner';
 import type { CoreThinkingUpdate } from '@/lib/cloud/thinking';
 import { isCloudAgentActionsEnabledForBrowserUser } from '@/lib/feature-flags/cloud-agent-actions';
-import { isModelRoutingEnabledForBrowserUser } from '@/lib/feature-flags/model-routing';
 import {
   assertCoreModelAllowedForUser,
   resolvePolicyOwner,
 } from '@/lib/model-policy/model-policy-service';
-import {
-  getAutoModelRoutingDecisionStatus,
-  ModelRoutingInProgressError,
-} from '@/lib/model-routing/model-routing-service';
 import { recordCloudChatTurnActivity } from '@/lib/product-activity/product-activity-service';
 import { recordCloudChatTurnSender } from '@/lib/cloud/cloud-chat-attention';
-import { isUuid } from '@/lib/uuid';
 import { verifiedWorkOwnerForWorkspace } from '@/lib/work-owner/verified-work-owner';
 
 export interface CreateCloudChatForActorInput {
@@ -45,7 +37,6 @@ export interface CreateCloudChatForActorInput {
   readonly prompt?: string;
   readonly clientRequestId?: string;
   readonly modelDefinitionId?: string;
-  readonly modelSelectionMode?: 'auto';
   readonly thinkingLevel?: CoreThinkingUpdate;
   readonly fastMode?: boolean;
   readonly taskChatExternalId?: string;
@@ -77,23 +68,6 @@ function assertCreateInput(
   ) {
     throw new CloudChatActorInputError(400, 'Invalid sidebar group target.');
   }
-  const autoSelected = input.modelSelectionMode === 'auto';
-  if (autoSelected && input.modelDefinitionId !== undefined) {
-    throw new CloudChatActorInputError(
-      400,
-      'Auto cannot include modelDefinitionId',
-    );
-  }
-  if (
-    autoSelected &&
-    input.prompt?.trim() &&
-    (input.clientRequestId === undefined || !isUuid(input.clientRequestId))
-  ) {
-    throw new CloudChatActorInputError(
-      400,
-      'clientRequestId is required for Auto',
-    );
-  }
 }
 
 export async function createCloudChatForActor(
@@ -105,8 +79,6 @@ export async function createCloudChatForActor(
   const { user } = actor;
   const { workspaceId } = input;
   const requestContext = cloudChatActorRequest(actor);
-  const autoSelected = input.modelSelectionMode === 'auto';
-  const openingPrompt = input.prompt?.trim() ? input.prompt : undefined;
   const clientRequestId = input.clientRequestId;
 
   const workspace = await getOwnedWorkspace(
@@ -175,47 +147,6 @@ export async function createCloudChatForActor(
         );
       },
       modelDefinitionId,
-      ...(autoSelected ? { modelSelectionMode: 'auto' as const } : {}),
-      ...(autoSelected
-        ? {
-            assertAutoModelRoutingAvailable: async (): Promise<void> => {
-              if (await isModelRoutingEnabledForBrowserUser(user)) return;
-              const decisionStatus =
-                clientRequestId === undefined
-                  ? null
-                  : await getAutoModelRoutingDecisionStatus({
-                      userId: user.id,
-                      requestId: clientRequestId,
-                    });
-              if (
-                decisionStatus === 'SELECTED' ||
-                decisionStatus === 'FALLBACK'
-              )
-                return;
-              if (decisionStatus === 'IN_FLIGHT') {
-                throw new ModelRoutingInProgressError();
-              }
-              throw new CloudModelRoutingUnavailableError();
-            },
-          }
-        : {}),
-      ...(autoSelected &&
-      openingPrompt !== undefined &&
-      clientRequestId !== undefined
-        ? {
-            resolveAutoModelDefinitionId: ({
-              ownerOrganization,
-            }): Promise<string> =>
-              resolveCloudAutoNewChatModel({
-                user,
-                workspaceOwnerOrganization: ownerOrganization,
-                prompt: openingPrompt,
-                requestId: clientRequestId,
-                thinkingLevel: input.thinkingLevel,
-                fast: input.fastMode ?? false,
-              }),
-          }
-        : {}),
       thinkingLevel: input.thinkingLevel,
       fastMode: input.fastMode,
       ...(input.requireConversationV2 === true

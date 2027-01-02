@@ -1,6 +1,16 @@
 'use client';
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { INSERT_CHAT_TEXT_EVENT } from '@canopy/app-core';
+
+const COMPOSING_EVENTS = [
+  'beforeinput',
+  'paste',
+  'drop',
+  'change',
+  'canopy:insert-file-reference',
+  INSERT_CHAT_TEXT_EVENT,
+];
 
 export interface RemoteControlQuestionLandingSummary {
   readonly chatId: string;
@@ -114,8 +124,12 @@ export function useRemoteControlQuestionLanding({
   useEffect(() => {
     if (!pending) return undefined;
     const stay = (): void => setPendingEntryKey(null);
-    document.addEventListener('beforeinput', stay, true);
-    return (): void => document.removeEventListener('beforeinput', stay, true);
+    for (const name of COMPOSING_EVENTS)
+      document.addEventListener(name, stay, true);
+    return (): void => {
+      for (const name of COMPOSING_EVENTS)
+        document.removeEventListener(name, stay, true);
+    };
   }, [pending, entryKey]);
 
   const onLandRef = useRef(onLand);

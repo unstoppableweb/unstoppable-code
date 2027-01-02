@@ -1,7 +1,7 @@
 import {
-  BOT_WORK_STATUS_WORDS,
   isBotWorkOpenStatus,
   type BotActiveHours,
+  type BotWorkDecisionWaits,
   type BotWorkItem,
   type BotWorkStatus,
   type BotWorkUpdate,
@@ -19,18 +19,27 @@ export const BOT_WORK_FILTERS: readonly BotWorkFilter[] = [
 
 const GLYPHS: Readonly<Record<BotWorkStatus, StatusGlyphState>> = {
   active: 'running',
-  needs_you: 'needs-you',
+  needs_you: 'queued',
   paused: 'paused',
   done: 'done',
   failed: 'failed',
   stopped: 'cancelled',
 };
 
+const WORDS: Readonly<Record<BotWorkStatus, string>> = {
+  active: 'Running',
+  needs_you: 'Waiting',
+  paused: 'Paused',
+  done: 'Done',
+  failed: 'Failed',
+  stopped: 'Stopped',
+};
+
 export function botWorkStatusView(status: BotWorkStatus): {
   readonly word: string;
   readonly glyph: StatusGlyphState;
 } {
-  return { word: BOT_WORK_STATUS_WORDS[status], glyph: GLYPHS[status] };
+  return { word: WORDS[status], glyph: GLYPHS[status] };
 }
 
 export function filterBotWork(
@@ -48,26 +57,30 @@ export function filterBotWork(
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 }
 
-export interface BotWorkDayGroup {
-  readonly label: string;
+export interface BotWorkGroup {
+  readonly key: 'open' | 'done';
   readonly items: readonly BotWorkItem[];
 }
 
-export function groupBotWorkByDay(
+export function groupBotWork(
   items: readonly BotWorkItem[],
+  filter: BotWorkFilter,
+): BotWorkGroup[] {
+  const keys = ['open', 'done'] as const;
+  return keys.flatMap((key) => {
+    if (filter !== 'all' && filter !== key) return [];
+    const grouped = filterBotWork(items, key);
+    return grouped.length === 0 ? [] : [{ key, items: grouped }];
+  });
+}
+
+export function formatBotWorkDay(
+  iso: string,
   now: number,
   locale?: string,
-): BotWorkDayGroup[] {
-  const groups: { label: string; items: BotWorkItem[] }[] = [];
-  for (const item of [...items].sort((left, right) =>
-    right.updatedAt.localeCompare(left.updatedAt),
-  )) {
-    const label = formatRunDay(Date.parse(item.updatedAt), now, locale);
-    const last = groups[groups.length - 1];
-    if (last !== undefined && last.label === label) last.items.push(item);
-    else groups.push({ label, items: [item] });
-  }
-  return groups;
+): string {
+  const at = Date.parse(iso);
+  return Number.isFinite(at) ? formatRunDay(at, now, locale) : '';
 }
 
 export function formatBotWorkTime(
@@ -80,21 +93,42 @@ export function formatBotWorkTime(
   return `${formatRunDay(at, now, locale)}, ${formatRunClock(at, locale)}`;
 }
 
-export const BOT_WORK_VISIBLE_UPDATES = 5;
-
-export function botWorkProgress(updates: readonly BotWorkUpdate[]): {
-  readonly shown: readonly BotWorkUpdate[];
-  readonly earlier: readonly BotWorkUpdate[];
-} {
-  const newestFirst = [...updates].reverse();
-  return {
-    shown: newestFirst.slice(0, BOT_WORK_VISIBLE_UPDATES),
-    earlier: newestFirst.slice(BOT_WORK_VISIBLE_UPDATES),
-  };
+export function botWorkHistory(item: BotWorkItem): BotWorkUpdate[] {
+  return item.updates
+    .filter(
+      (update, index, updates) =>
+        index !== updates.length - 1 ||
+        update.detail !== null ||
+        (update.title !== item.summary && update.title !== item.title),
+    )
+    .reverse();
 }
 
-export function botWorkNeedsYou(items: readonly BotWorkItem[]): boolean {
-  return items.some((item) => item.status === 'needs_you');
+export function botWorkWaitsForDecision(
+  item: BotWorkItem,
+  waits: BotWorkDecisionWaits | undefined,
+): boolean {
+  return (
+    isBotWorkOpenStatus(item.status) &&
+    waits?.waitingItemIds.includes(item.itemId) === true
+  );
+}
+
+export function botWorkListedFirst(
+  item: BotWorkItem,
+  waits: BotWorkDecisionWaits | undefined,
+): boolean {
+  return waits === undefined
+    ? item.status === 'needs_you'
+    : isBotWorkOpenStatus(item.status) &&
+        waits.attentionItemIds.includes(item.itemId);
+}
+
+export function botWorkNeedsYou(
+  items: readonly BotWorkItem[],
+  waits: BotWorkDecisionWaits | undefined,
+): boolean {
+  return items.some((item) => botWorkListedFirst(item, waits));
 }
 
 export function formatBotClockTime(value: string, locale?: string): string {

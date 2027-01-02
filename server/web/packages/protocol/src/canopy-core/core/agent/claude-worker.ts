@@ -23,6 +23,7 @@ import { WORKER_AGENT_CLAUDE_WORKER_APPROVAL_ALLOWANCES } from '../../worker/age
 
 export const CORE_AGENT_CLAUDE_WORKER_GRANTS = {
   host: 'core.agent.claudeWorker.host',
+  read: 'core.agent.claudeWorker.read',
 } as const;
 
 export const CORE_AGENT_CLAUDE_WORKER_MAX_PROMPT_BYTES = 512 * 1024;
@@ -247,6 +248,28 @@ export type CoreAgentClaudeWorkerListResult = z.output<
   typeof CoreAgentClaudeWorkerListResultSchema
 >;
 
+export const CoreAgentClaudeWorkerActiveListParamsSchema = z.strictObject({
+  scope: z.strictObject({ workspaceId: id, worktreeId: id }),
+});
+export type CoreAgentClaudeWorkerActiveListParams = z.output<
+  typeof CoreAgentClaudeWorkerActiveListParamsSchema
+>;
+
+export const CoreAgentClaudeWorkerActiveListResultSchema = z.strictObject({
+  workers: z
+    .array(
+      CoreAgentClaudeWorkerSnapshotSchema.pick({
+        workerId: true,
+        label: true,
+        status: true,
+      }),
+    )
+    .max(CORE_AGENT_CLAUDE_WORKER_MAX_LIST_ITEMS),
+});
+export type CoreAgentClaudeWorkerActiveListResult = z.output<
+  typeof CoreAgentClaudeWorkerActiveListResultSchema
+>;
+
 export const CoreAgentClaudeWorkerRetryParamsSchema = z
   .strictObject({
     workerId: id.optional(),
@@ -406,6 +429,14 @@ export const CORE_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS =
       idempotency: 'inherent',
       params: CoreAgentClaudeWorkerListParamsSchema,
       result: CoreAgentClaudeWorkerListResultSchema,
+      error: coreError,
+    }),
+    'core.agent.claudeWorker.active.list': defineCanopyQuery({
+      ...coreBase,
+      requiredGrants: [CORE_AGENT_CLAUDE_WORKER_GRANTS.read],
+      idempotency: 'inherent',
+      params: CoreAgentClaudeWorkerActiveListParamsSchema,
+      result: CoreAgentClaudeWorkerActiveListResultSchema,
       error: coreError,
     }),
   });

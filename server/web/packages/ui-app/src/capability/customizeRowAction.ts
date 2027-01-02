@@ -138,6 +138,12 @@ function noStatus(entry: UnifiedPluginEntry):
           ? `Set up in your ${entry.sourceLabel}. Turn it off there.`
           : 'Set up in your harness account. Turn it off there.',
       };
+    case 'claude-code-mcp':
+      return {
+        label: INSTALLED_ITEM_STATUS_COPY.active.label,
+        glyph: 'active',
+        reason: 'Set up in Claude Code. Change or remove it there.',
+      };
     case 'local-agent':
     case 'shared-agent':
       return {

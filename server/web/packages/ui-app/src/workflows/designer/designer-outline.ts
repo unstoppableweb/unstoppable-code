@@ -84,6 +84,7 @@ export function designerOutlineRows(
   options?: {
     readonly trigger?: WorkflowDesignerTriggerCard;
     readonly cardLines?: ReadonlyMap<string, WorkflowDesignerCardLines>;
+    readonly botsOn?: boolean;
   },
 ): readonly DesignerOutlineRow[] {
   const numbers = numberCards(stack.nodes);
@@ -122,7 +123,10 @@ export function designerOutlineRows(
         node.kind === 'action'
       ) {
         const number = numbers.get(node.key) ?? null;
-        const display = node.kind === 'step' ? workflowStepDisplay(node) : null;
+        const display =
+          node.kind === 'step'
+            ? workflowStepDisplay(node, options?.botsOn === true)
+            : null;
         const lines = options?.cardLines?.get(node.key);
         const fallback =
           node.kind === 'action' && node.detail !== undefined

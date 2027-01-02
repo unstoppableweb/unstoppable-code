@@ -5,6 +5,8 @@ import {
   ChoiceList,
   DialogModal,
   Notice,
+  SettingsFieldButton,
+  SettingsRowsRow,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { BOT_SCOPE_COPY } from './bots-copy';
@@ -132,30 +134,32 @@ export function BotScopeField({
     move.reset();
   };
   return (
-    <div
-      className="flex items-center justify-between gap-3"
-      data-testid="bot-scope-field"
-    >
-      <div className="flex flex-col">
-        <span className="text-m fg-primary">{BOT_SCOPE_COPY.livesIn}</span>
-        <span
-          className={`text-s fg-secondary ${REPLAY_MASK_CLASS}`}
-          data-testid="bot-scope-current"
-        >
-          {currentLabel}
-        </span>
-      </div>
-      {choices.length === 0 ? null : (
-        <Button
-          variant="secondary"
-          size="compact"
-          disabled={disabled}
-          onClick={(): void => setMoving(true)}
-          data-testid="bot-scope-move"
-        >
-          {BOT_SCOPE_COPY.moveTo}
-        </Button>
-      )}
+    <>
+      <SettingsRowsRow
+        label={BOT_SCOPE_COPY.livesIn}
+        dataTestId="bot-scope-field"
+        control={
+          choices.length === 0 ? (
+            <span
+              className={`text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
+              data-testid="bot-scope-current"
+            >
+              {currentLabel}
+            </span>
+          ) : (
+            <div className={`w-72 max-w-full ${REPLAY_MASK_CLASS}`}>
+              <SettingsFieldButton
+                aria-label={`${BOT_SCOPE_COPY.livesIn}: ${currentLabel}. ${BOT_SCOPE_COPY.moveTo}`}
+                disabled={disabled}
+                onClick={(): void => setMoving(true)}
+                data-testid="bot-scope-move"
+              >
+                <span data-testid="bot-scope-current">{currentLabel}</span>
+              </SettingsFieldButton>
+            </div>
+          )
+        }
+      />
       {moving && (
         <DialogModal
           title={BOT_SCOPE_COPY.moveTitle}
@@ -205,7 +209,7 @@ export function BotScopeField({
           </div>
         </DialogModal>
       )}
-    </div>
+    </>
   );
 }
 

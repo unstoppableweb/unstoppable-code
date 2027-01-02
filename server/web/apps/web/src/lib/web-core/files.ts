@@ -599,7 +599,10 @@ async function linkResolve(
     decoded === null
   )
     throw linkUnsupported('The link names no workspace file.');
-  if (!decoded.absolute && decoded.path.split('/').includes('..'))
+  if (
+    !decoded.absolute &&
+    cloudFileLinkPath(href, undefined).kind === 'outside'
+  )
     throw linkOutsideRoots();
   const chat = await rootSession(files, session, namespace, params);
   const workspace = value(namespace, await files.list(chat, '.'));

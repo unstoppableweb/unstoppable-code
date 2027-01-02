@@ -1,12 +1,11 @@
+import { isMessageRequestConflict } from '@/lib/agentic-core/core-facade';
 import { recordCloudMemoryTurn } from '@/lib/memory-sync/cloud-trusted-admission';
-import type { RemoteControlTurnTimerAutoRoutedModel } from '@canopy/protocol/remote-control/shell';
 import { getAgenticCoreConfig } from '@/lib/agentic-core/config';
 import type { CoreUserContextItem } from '@/lib/agentic-core/types';
 import { CLOUD_CHAT_CAPABILITIES } from '@/lib/canopy-client/cloud-capabilities';
 import { reconcileChatCapabilitiesBeforeTurn } from '@/lib/capabilities/capability-defaults-reconcile-service';
 import { filledDefaultRefs } from '@/lib/capabilities/capability-run-variant';
 import type { PrunedCapability } from '@/lib/capabilities/capability-hot-swap-service';
-import { resolveCloudAutoModel } from '@/lib/cloud/auto-model-routing';
 import {
   adoptCloudChatActorCatalogBrand,
   CloudChatActorInputError,
@@ -28,11 +27,15 @@ import {
   assertCloudModelSelectableForUser,
   nameChatFromFirstMessage,
   postTurn,
-  prepareChatModelLibraryForTurn,
   resolveEffectiveChatModelDefinitionId,
   type OwnedChat,
 } from '@/lib/cloud/cloud-service';
+import { assertCloudWorkOwner } from '@/lib/cloud/cloud-work-owner';
 import { adoptCloudChatAttachments } from '@/lib/cloud/cloud-workspace-files';
+import {
+  autoPickModelDefinitionId,
+  savedAutoPick,
+} from '@/lib/cloud/saved-auto-model';
 import type { CoreThinkingUpdate } from '@/lib/cloud/thinking';
 import {
   assertCoreModelAllowedForUser,
@@ -74,9 +77,6 @@ export type SendCloudChatMessageForActorResult = Awaited<
 > & {
   readonly coreAgentSessionId: string;
   readonly modelDefinitionId: string | null;
-  readonly modelSelectionMode: 'auto' | 'manual';
-  readonly modelRoutingNotice?: string;
-  readonly autoRouting?: RemoteControlTurnTimerAutoRoutedModel;
   readonly capabilityPruned?: PrunedCapability[];
 };
 
@@ -99,18 +99,12 @@ function parseAdditionalContext(
 }
 
 function assertSendInput(input: SendCloudChatMessageForActorInput): void {
-  const { chat, clientRequestId } = input;
+  const { clientRequestId } = input;
   if (input.text.trim().length === 0) {
     throw new CloudChatActorInputError(400, 'text is required');
   }
   if (clientRequestId !== undefined && !isUuid(clientRequestId)) {
     throw new CloudChatActorInputError(400, 'invalid clientRequestId');
-  }
-  if (chat.modelSelectionMode === 'auto' && clientRequestId === undefined) {
-    throw new CloudChatActorInputError(
-      400,
-      'clientRequestId is required for Auto',
-    );
   }
   const attachmentSubmissionRequested =
     input.cloudAttachments !== undefined &&
@@ -124,82 +118,21 @@ function assertSendInput(input: SendCloudChatMessageForActorInput): void {
   }
 }
 
-interface AutoTurnRouting {
-  readonly modelDefinitionId: string;
-  readonly modelSelectionMode: 'auto' | 'manual';
-  readonly autoRoutedModel: RemoteControlTurnTimerAutoRoutedModel;
-  readonly modelRoutingNotice?: string;
-}
-
-async function routeAutoTurn(
-  actor: CloudChatActor,
-  input: SendCloudChatMessageForActorInput & {
-    readonly clientRequestId: string;
-  },
-  policyOwner: Awaited<ReturnType<typeof resolvePolicyOwner>>,
-): Promise<AutoTurnRouting> {
-  const { chat, thinkingLevel, fastMode } = input;
-  const cloudAttachments = Array.isArray(input.cloudAttachments)
-    ? input.cloudAttachments
-    : [];
-  const imageCount = cloudAttachments.filter(
-    (item) =>
-      typeof item === 'object' &&
-      item !== null &&
-      'mimeType' in item &&
-      typeof item.mimeType === 'string' &&
-      item.mimeType.startsWith('image/'),
-  ).length;
-  const fileReferenceCount = Array.isArray(input.fileReferences)
-    ? input.fileReferences.length
-    : 0;
-  const resolution = await resolveCloudAutoModel({
-    user: actor.user,
-    chat,
-    policyOwner,
-    prompt: input.text,
-    requestId: input.clientRequestId,
-    thinkingLevel:
-      thinkingLevel === undefined ? chat.thinkingLevel : thinkingLevel,
-    fast: fastMode ?? chat.fastMode ?? false,
-    attachmentCounts: {
-      files: cloudAttachments.length + fileReferenceCount,
-      images: imageCount,
-      documents: cloudAttachments.length - imageCount,
-    },
-  });
-  const notice =
-    resolution.fallbackReason === undefined
-      ? undefined
-      : resolution.fallbackReason === 'policy_blocked'
-        ? `Model routing is unavailable for this account, so this chat is now using ${resolution.modelLabel}.`
-        : `Model routing couldn’t choose a model, so this message used ${resolution.modelLabel}.`;
-  return {
-    modelDefinitionId: resolution.modelId,
-    modelSelectionMode: resolution.modelSelectionMode ?? 'auto',
-    autoRoutedModel: {
-      autoRoutedModel: resolution.modelId,
-      autoRoutedModelLabel: resolution.modelLabel,
-    },
-    ...(notice === undefined ? {} : { modelRoutingNotice: notice }),
-  };
-}
-
 export async function sendCloudChatMessageForActor(
   actor: CloudChatActor,
-  requested: SendCloudChatMessageForActorInput,
+  input: SendCloudChatMessageForActorInput,
   options: CloudChatActorServiceOptions = {},
 ): Promise<SendCloudChatMessageForActorResult> {
-  if (actor.user.isAnonymous && requested.modelDefinitionId !== undefined) {
+  if (actor.user.isAnonymous && input.modelDefinitionId !== undefined) {
     await resolveEffectiveChatModelDefinitionId(
-      requested.chat,
-      requested.modelDefinitionId,
+      input.chat,
+      input.modelDefinitionId,
     );
   }
-  const input = {
-    ...requested,
-    chat: await prepareChatModelLibraryForTurn(requested.chat),
-  };
+  await assertCloudWorkOwner(
+    input.chat.userId,
+    input.chat.workspaceOwnerOrganization ?? null,
+  );
   assertSendInput(input);
   const { user } = actor;
   parseCloudAttachmentRefs(input.cloudAttachments);
@@ -218,8 +151,6 @@ export async function sendCloudChatMessageForActor(
       ...(chat.streamAfter ? { streamAfter: chat.streamAfter } : {}),
       coreAgentSessionId: chat.coreAgentSessionId,
       modelDefinitionId: chat.modelDefinitionId ?? null,
-      modelSelectionMode:
-        chat.modelSelectionMode === 'auto' ? 'auto' : 'manual',
     };
   }
   const cloudAttachments = await prepareCloudChatAttachmentsForTurn({
@@ -253,7 +184,19 @@ export async function sendCloudChatMessageForActor(
   const workOwner = verifiedWorkOwnerForWorkspace(
     chat.workspaceOwnerOrganization,
   );
-  const policyOwner = await resolvePolicyOwner(user, workOwner);
+  const readAutoPick = async (): ReturnType<typeof savedAutoPick> =>
+    clientRequestId === undefined
+      ? undefined
+      : savedAutoPick(chat, {
+          clientRequestId,
+          prompt: text,
+          cloudAttachments: input.cloudAttachments,
+          fileReferences: input.fileReferences,
+        });
+  const [policyOwner, autoPick] = await Promise.all([
+    resolvePolicyOwner(user, workOwner),
+    readAutoPick(),
+  ]);
   const capabilityPruned: PrunedCapability[] = [];
   const turnChat = await measureCloudLatency(
     'capability_reconcile',
@@ -276,29 +219,19 @@ export async function sendCloudChatMessageForActor(
   ) {
     throw new CloudChatSessionChangedError(chat.chatId);
   }
-  const autoRouting =
-    chat.modelSelectionMode === 'auto' && clientRequestId !== undefined
-      ? await routeAutoTurn(
-          actor,
-          { ...input, chat, clientRequestId },
-          policyOwner,
-        )
-      : undefined;
-  const requestedModelDefinitionId =
-    autoRouting?.modelDefinitionId ?? input.modelDefinitionId;
   let authoritativeModelDefinitionId: string | undefined;
-  const resolveModelDefinitionId = async (
-    acceptedModelDefinitionId?: string,
+  let replayedAutoPick = false;
+  let triedAutoPick = false;
+  const checkedModelDefinitionId = async (
+    requestedModelDefinitionId: string | undefined,
+    chosenForMessage: boolean,
   ): Promise<string | undefined> => {
-    if (acceptedModelDefinitionId !== undefined) {
-      authoritativeModelDefinitionId = acceptedModelDefinitionId;
-      return acceptedModelDefinitionId;
-    }
     const resolved = await resolveEffectiveChatModelDefinitionId(
       chat,
       requestedModelDefinitionId,
     );
     if (
+      !chosenForMessage ||
       requestedModelDefinitionId === undefined ||
       resolved !== requestedModelDefinitionId
     ) {
@@ -316,44 +249,80 @@ export async function sendCloudChatMessageForActor(
         workOwner,
       );
     }
-    authoritativeModelDefinitionId = resolved;
     return resolved;
   };
+  const resolveModelDefinitionId = async (
+    acceptedModelDefinitionId?: string,
+  ): Promise<string | undefined> => {
+    if (acceptedModelDefinitionId !== undefined) {
+      authoritativeModelDefinitionId = acceptedModelDefinitionId;
+      replayedAutoPick = autoPick !== undefined;
+      return acceptedModelDefinitionId;
+    }
+    authoritativeModelDefinitionId = await checkedModelDefinitionId(
+      autoPick === undefined
+        ? input.modelDefinitionId
+        : (chat.modelDefinitionId ?? undefined),
+      autoPick === undefined,
+    );
+    return authoritativeModelDefinitionId;
+  };
+  const post = (pick: typeof autoPick): ReturnType<typeof postTurn> =>
+    postTurn(
+      turnChat,
+      {
+        text,
+        clientRequestId,
+        ...(input.replayHint === true || autoPick !== undefined
+          ? { replayHint: true }
+          : {}),
+        thinkingLevel,
+        fastMode,
+        ...(turnContext === undefined
+          ? {}
+          : { additionalContext: turnContext }),
+        ...(attribution.sender === undefined
+          ? {}
+          : { sender: attribution.sender }),
+      },
+      {
+        resolveModelDefinitionId,
+        ...(autoPick === undefined
+          ? {}
+          : {
+              recoverAcceptedModelDefinitionId: async () => {
+                if (pick === undefined) return undefined;
+                const picked = await autoPickModelDefinitionId(chat, pick);
+                if (picked === undefined) return undefined;
+                triedAutoPick = true;
+                return checkedModelDefinitionId(picked, true);
+              },
+            }),
+        after: options.after,
+        ...(options.onEffect === undefined
+          ? {}
+          : { onEffect: options.onEffect }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        ...(options.keepChatSettings === true
+          ? { keepChatSettings: true }
+          : {}),
+        ...(input.unattended === true && filledDefaultRefs(turnChat).length > 0
+          ? { holdCapabilityState: true }
+          : {}),
+      },
+    );
   const result = await measureCloudLatency(
     'post_turn',
     { chatId: chat.chatId, agentSessionId: chat.coreAgentSessionId },
-    () =>
-      postTurn(
-        turnChat,
-        {
-          text,
-          clientRequestId,
-          ...(input.replayHint === true ? { replayHint: true } : {}),
-          thinkingLevel,
-          fastMode,
-          ...(turnContext === undefined
-            ? {}
-            : { additionalContext: turnContext }),
-          ...(attribution.sender === undefined
-            ? {}
-            : { sender: attribution.sender }),
-        },
-        {
-          resolveModelDefinitionId,
-          after: options.after,
-          ...(options.onEffect === undefined
-            ? {}
-            : { onEffect: options.onEffect }),
-          ...(options.signal === undefined ? {} : { signal: options.signal }),
-          ...(options.keepChatSettings === true
-            ? { keepChatSettings: true }
-            : {}),
-          ...(input.unattended === true &&
-          filledDefaultRefs(turnChat).length > 0
-            ? { holdCapabilityState: true }
-            : {}),
-        },
-      ),
+    async () => {
+      try {
+        return await post(autoPick);
+      } catch (error) {
+        if (autoPick === undefined || !isMessageRequestConflict(error))
+          throw error;
+        return post(triedAutoPick ? undefined : await readAutoPick());
+      }
+    },
   );
   if (turnChat.coreAgentSessionId === chat.coreAgentSessionId)
     await recordCloudMemoryTurn(
@@ -402,17 +371,10 @@ export async function sendCloudChatMessageForActor(
   return {
     ...result,
     coreAgentSessionId: chat.coreAgentSessionId,
-    modelDefinitionId: authoritativeModelDefinitionId ?? null,
-    modelSelectionMode:
-      autoRouting?.modelSelectionMode ??
-      (chat.modelSelectionMode === 'auto' ? 'auto' : 'manual'),
-    ...(autoRouting?.modelRoutingNotice === undefined
-      ? {}
-      : { modelRoutingNotice: autoRouting.modelRoutingNotice }),
-    ...(autoRouting !== undefined &&
-    autoRouting.modelDefinitionId === authoritativeModelDefinitionId
-      ? { autoRouting: autoRouting.autoRoutedModel }
-      : {}),
+    modelDefinitionId:
+      (replayedAutoPick
+        ? chat.modelDefinitionId
+        : authoritativeModelDefinitionId) ?? null,
     ...(capabilityPruned.length === 0 ? {} : { capabilityPruned }),
   };
 }

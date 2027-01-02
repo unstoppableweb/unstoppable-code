@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BotsClient, BotsSnapshot } from '@canopy/app-core';
+import { botImageUrl } from '@canopy/protocol/bot-glyph';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 
 export const UNAVAILABLE_BOTS_SNAPSHOT: BotsSnapshot = Object.freeze({
@@ -46,6 +47,7 @@ export function sameBotsSnapshot(a: BotsSnapshot, b: BotsSnapshot): boolean {
         bot.botId === other.botId &&
         bot.revision === other.revision &&
         bot.deletedAt === other.deletedAt &&
+        botImageUrl(bot.glyph) === botImageUrl(other.glyph) &&
         samePins(bot, other)
       );
     })

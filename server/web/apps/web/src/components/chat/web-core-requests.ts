@@ -272,7 +272,6 @@ export interface CloudChatCreateBody {
   readonly taskChatExternalId?: string;
   readonly sidebarItemGroupId?: string;
   readonly modelDefinitionId?: string;
-  readonly modelSelectionMode?: 'AUTO';
   readonly thinkingLevel?: string | null;
   readonly fastMode?: boolean;
   readonly pluginSelections?: unknown;
@@ -336,9 +335,6 @@ export async function createChat(
         ...(body.sidebarItemGroupId === undefined
           ? {}
           : { sidebarItemGroupId: body.sidebarItemGroupId }),
-        ...(body.modelSelectionMode === 'AUTO'
-          ? { modelSelectionMode: 'auto' }
-          : {}),
         ...(body.worktreeId === undefined
           ? {}
           : { cloudWorktreeId: body.worktreeId }),
@@ -519,16 +515,6 @@ export async function respondToInteractionOverWebCore(
   } catch (error) {
     return error instanceof CloudRequestError ? error.status : 0;
   }
-}
-
-export async function setChatAutoModelOverWebCore(
-  connection: WebCoreConnection,
-  target: WebCoreChatTarget,
-): Promise<void> {
-  await chatCommand(connection, 'core.chat.update', target, {
-    type: 'chat.patch_tab_settings',
-    patch: { modelSelectionMode: 'auto' },
-  });
 }
 
 export async function renameChatOverWebCore(

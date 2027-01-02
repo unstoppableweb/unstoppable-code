@@ -940,7 +940,7 @@ describe('a Bot’s answer posted back to Linear', () => {
       return comments.get(ID)?.displayIconUrl;
     };
     expect(await avatar({})).toBe(
-      'https://web.test/api/v1/bots/icons/bug/categorical-4.png',
+      'https://web.test/api/v1/bots/icons/bug/categorical-4.png?v=2',
     );
     for (const input of [
       { botNames: ['Design Review', 'Copy Editor'] },

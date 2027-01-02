@@ -32,8 +32,6 @@ const CARD_DESCRIPTIONS: Record<string, string> = {
     'Estimated cost of the provider subscriptions your team used, amortized across this period.',
   savingsUsd:
     'Observed usage minus subscription cost — the estimated savings from using subscriptions instead of paying list price.',
-  autoRoutingSavingsUsd:
-    'What model routing saved by picking a cheaper model when it could, compared with always using your usual model. The small cost of picking is already taken out.',
   totalTokens: 'Total input and output tokens across all agent turns.',
   turns:
     'Agent turns completed — each turn is one prompt and the agent’s response.',

@@ -1,7 +1,7 @@
 'use client';
 
 import { type JSX, type ReactNode, type SyntheticEvent } from 'react';
-import { CHAT_UNIT_LABEL, ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { CHAT_UNIT_LABEL } from '@canopy/protocol';
 import {
   Badge,
   Button,
@@ -53,6 +53,7 @@ import {
   HookTriggerIndicator,
   type PipelineHookTriggerSource,
 } from './PipelineQueuedCards';
+import { OrchestratorNamedControl } from '../../../workflows/OrchestratorNamedControl';
 
 export type PipelineRunStatus =
   | 'pending'
@@ -511,7 +512,6 @@ export interface ActiveRunRowProps {
   onOpenPlan?: (executionId: string) => void;
   summaryLookup: Readonly<Record<string, PipelineRunSummary>>;
   onOpenSource: (executionId: string) => void;
-  renderAdvisorBadge?: PipelineRunRenderSlot;
   renderWatcherButton?: PipelineRunRenderSlot;
   childrenSection?: ReactNode;
   nested?: boolean;
@@ -530,7 +530,6 @@ export function ActiveRunRow({
   onOpenPlan,
   summaryLookup,
   onOpenSource,
-  renderAdvisorBadge,
   renderWatcherButton,
   childrenSection,
   nested = false,
@@ -573,12 +572,7 @@ export function ActiveRunRow({
         hookTriggerSource={hookTriggerSource}
         glyphState={glyphState}
         stateLabel={stateLabel}
-        markers={
-          <>
-            {renderAdvisorBadge?.(summary)}
-            {renderWatcherButton?.(summary)}
-          </>
-        }
+        markers={renderWatcherButton?.(summary)}
       >
         <RerunLineageLabel
           summary={summary}
@@ -824,20 +818,25 @@ export function CompletedRunRow({
       {hasActions && (
         <Inline gap="inline">
           {canDebug && onDebugFailure !== undefined && (
-            <ExecutionActionButton
-              label="Debug"
-              loading={debuggingFailureId === summary.id}
-              loadingLabel="Debugging…"
-              loadingSpinnerOnly
-              onClick={() => onDebugFailure(summary.id)}
-              disabled={
-                debuggingFailureId !== null && debuggingFailureId !== summary.id
-              }
-              dataTestId={`pipeline-run-debug-failure-${summary.id}`}
-              ariaLabel={`Debug with ${ORCHESTRATOR_LABEL}`}
-              variant="ghost"
-              className={GHOST_LEAD_CLASS}
-            />
+            <OrchestratorNamedControl>
+              {(name) => (
+                <ExecutionActionButton
+                  label="Debug"
+                  loading={debuggingFailureId === summary.id}
+                  loadingLabel="Debugging…"
+                  loadingSpinnerOnly
+                  onClick={() => onDebugFailure(summary.id)}
+                  disabled={
+                    debuggingFailureId !== null &&
+                    debuggingFailureId !== summary.id
+                  }
+                  dataTestId={`pipeline-run-debug-failure-${summary.id}`}
+                  ariaLabel={`Debug with ${name}`}
+                  variant="ghost"
+                  className={GHOST_LEAD_CLASS}
+                />
+              )}
+            </OrchestratorNamedControl>
           )}
           {reportLeads && onViewReport !== undefined && (
             <ExecutionActionButton
@@ -936,7 +935,6 @@ export interface PipelineRunTreeRowProps {
   summaryLookup: Readonly<Record<string, PipelineRunSummary>>;
   onOpenSource: (executionId: string) => void;
   parentChain: readonly PipelineRunBreadcrumbEntry[];
-  renderAdvisorBadge?: PipelineRunRenderSlot;
   renderWatcherButton?: PipelineRunRenderSlot;
 }
 
@@ -967,7 +965,6 @@ export function PipelineRunTreeRow({
   summaryLookup,
   onOpenSource,
   parentChain,
-  renderAdvisorBadge,
   renderWatcherButton,
 }: PipelineRunTreeRowProps): JSX.Element {
   const { summary, children } = node;
@@ -1024,7 +1021,6 @@ export function PipelineRunTreeRow({
               summaryLookup={summaryLookup}
               onOpenSource={onOpenSource}
               parentChain={childParentChain}
-              renderAdvisorBadge={renderAdvisorBadge}
               renderWatcherButton={renderWatcherButton}
             />
           ))}
@@ -1050,7 +1046,6 @@ export function PipelineRunTreeRow({
           onOpenPlan={onOpenPlan}
           summaryLookup={summaryLookup}
           onOpenSource={onOpenSource}
-          renderAdvisorBadge={renderAdvisorBadge}
           renderWatcherButton={renderWatcherButton}
           childrenSection={childrenSection}
           nested={!isRoot}

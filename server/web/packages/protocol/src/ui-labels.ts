@@ -69,6 +69,11 @@ export function botNameTaken(
     botNamesFor(self).some((n) => botNameKey(n) === key)
   )
     return false;
+  if (
+    botId !== APP_ADVISOR_BOT_ID &&
+    key === botNameKey(ORCHESTRATOR_FORMER_LABEL)
+  )
+    return true;
   return bots.some(
     (bot) =>
       bot.botId !== botId &&

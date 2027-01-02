@@ -28,10 +28,7 @@ import {
   webCoreConnectSettled,
   type WebCoreConnection,
 } from '@/lib/web-core-client/web-core-connection';
-import {
-  noteWebCoreCloudChatAutoRouting,
-  refreshWebCoreCloudChatQueue,
-} from '@/lib/web-core-client/cloud-chat-threads';
+import { refreshWebCoreCloudChatQueue } from '@/lib/web-core-client/cloud-chat-threads';
 import { STATUS_BY_KIND, type WebCoreChatTarget } from './web-core-requests';
 
 export interface WebCoreQueueTarget extends WebCoreChatTarget {
@@ -254,12 +251,6 @@ export function webCoreQueueRoute(
             uncertain: true,
           });
         const { sessionId, commandId, entityId, messageId } = receipt;
-        if (receipt.autoRouting !== undefined)
-          noteWebCoreCloudChatAutoRouting(
-            binding.chatId,
-            messageId,
-            receipt.autoRouting,
-          );
         const value = parseConversationSendReceipt({
           protocolVersion: 2,
           sessionId,
@@ -272,9 +263,6 @@ export function webCoreQueueRoute(
           },
           message: { id: messageId, clientRequestId: commandId, role: 'USER' },
           modelDefinitionId: receipt.modelDefinitionId,
-          modelSelectionMode: receipt.modelSelectionMode,
-          autoRouting: receipt.autoRouting,
-          modelRoutingNotice: receipt.modelRoutingNotice,
           ...receipt.capabilities,
         });
         return sessionId === binding.sessionId

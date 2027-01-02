@@ -13,6 +13,7 @@ import { useSharedBotsSnapshot } from '@canopy/app-state/bots';
 import type { BotRecord } from '@canopy/protocol/canopy-core';
 import {
   BotIdentityDirectoryProvider,
+  BotImagesWithheldProvider,
   createBotIdentityDirectory,
   type BotIdentityDirectory,
 } from '@canopy/ui-shared';
@@ -135,8 +136,10 @@ export function SnapshotBotIdentityDirectoryProvider({
     [enabled, snapshot],
   );
   return (
-    <BotIdentityDirectoryProvider directory={directory}>
-      {children}
-    </BotIdentityDirectoryProvider>
+    <BotImagesWithheldProvider>
+      <BotIdentityDirectoryProvider directory={directory}>
+        {children}
+      </BotIdentityDirectoryProvider>
+    </BotImagesWithheldProvider>
   );
 }

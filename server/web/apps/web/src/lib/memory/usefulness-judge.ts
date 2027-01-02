@@ -15,8 +15,8 @@ import {
 import { loadTurnBodies } from '@/lib/telemetry/transcript-body-store';
 import { Prisma } from '../../../generated/client';
 import { getMemoryConfig, isMemoryUsefulnessJudgeEnabled } from './config';
-import { gatewayHttpStatus } from './gateway';
-import { GatewayLlmJson } from './llm';
+import { gatewayHttpStatus } from '@/lib/ai-gateway/gateway';
+import { GatewayLlmJson } from '@/lib/ai-gateway/llm';
 import { messageOf } from './log-safe';
 
 const logger = loggerFor('memory-usefulness-judge');

@@ -28,6 +28,23 @@ export function slackTabChatId(input: {
   );
 }
 
+export function slackAgentThreadChatId(input: {
+  readonly teamId: string;
+  readonly channelId: string;
+  readonly threadTs: string;
+  readonly ownerUserId: string;
+  readonly sourceChatId: string;
+}): string {
+  return derivedUuid(
+    'canopy-slack-agent-thread-v1',
+    input.teamId,
+    input.channelId,
+    input.threadTs,
+    input.ownerUserId,
+    input.sourceChatId,
+  );
+}
+
 export function slackUserMessageId(input: {
   readonly teamId: string;
   readonly channelId: string;

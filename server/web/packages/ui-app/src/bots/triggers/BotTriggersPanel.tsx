@@ -68,7 +68,10 @@ import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
-import { BOT_TRIGGERS_COPY as COPY } from '../bots-copy';
+import {
+  BOT_TRIGGERS_COPY as COPY,
+  DEFAULT_BOT_SETTINGS_COPY,
+} from '../bots-copy';
 import {
   useEnsureDefaultLinearLabel,
   type LinearConnectionState,
@@ -1952,6 +1955,14 @@ function TelegramReady({
               {S.groupOutro}
             </span>
           </div>
+          {telegram.answersUnnamed === true ? (
+            <p
+              className="pt-1 text-xs fg-secondary"
+              data-testid={`${id}-answers-unnamed`}
+            >
+              {DEFAULT_BOT_SETTINGS_COPY.answersTelegram}
+            </p>
+          ) : null}
           {answers === 'unknown' ? (
             <p
               className="pt-1 text-xs fg-tertiary"

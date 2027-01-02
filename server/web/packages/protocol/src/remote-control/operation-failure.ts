@@ -3,6 +3,13 @@ import { CanopyErrorKindSchema } from '../canopy-core/errors';
 
 export const RemoteOperationFailureSchema = z.object({
   status: CanopyErrorKindSchema,
+  code: z
+    .enum([
+      'core.workspace.localRepository.notGitRepository',
+      'core.workspace.localRepository.checkFailed',
+    ])
+    .optional()
+    .catch(undefined),
   retry: z.object({
     kind: z.enum([
       'never',

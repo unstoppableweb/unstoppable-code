@@ -57,6 +57,7 @@ import {
 import {
   downloadSlackFile,
   fileInfo,
+  isSlackAppMessage,
   readThreadPage,
   userInfo,
   type SlackApiOptions,
@@ -167,6 +168,7 @@ export interface SlackThreadContextRow {
   readonly threadTs: string;
   readonly messageTs: string;
   readonly senderUserId: string;
+  readonly ownerUserId: string;
   readonly userId: number;
   readonly slackAccountLinkId: number;
   readonly remoteId: string;
@@ -275,6 +277,7 @@ const CHANNEL_ROW_SELECT = {
   threadId: true,
   messageId: true,
   senderId: true,
+  ownerId: true,
   userId: true,
   channelAccountLinkId: true,
   remoteId: true,
@@ -293,6 +296,7 @@ function threadRowOfChannel(
     readonly threadId: string;
     readonly messageId: string;
     readonly senderId: string;
+    readonly ownerId: string | null;
     readonly userId: number;
     readonly channelAccountLinkId: number;
     readonly remoteId: string;
@@ -311,6 +315,7 @@ function threadRowOfChannel(
     threadTs: row.threadId,
     messageTs: row.messageId,
     senderUserId: row.senderId,
+    ownerUserId: row.ownerId ?? row.senderId,
     userId: row.userId,
     slackAccountLinkId: row.channelAccountLinkId,
     remoteId: row.remoteId,
@@ -642,7 +647,7 @@ async function authorizeRow(
     link === null ||
     link.unlinkedAt !== null ||
     link.userId !== user.id ||
-    link.slackUserId !== row.senderUserId
+    link.slackUserId !== row.ownerUserId
   ) {
     return refuse('not_available');
   }
@@ -681,7 +686,11 @@ function roleOf(
   bot: SlackBotToken,
 ): SlackThreadRole {
   const user = stringOf(message.user);
-  if (user !== undefined && user === bot.botUserId) return 'you';
+  if (
+    isSlackAppMessage(message, { botUserId: bot.botUserId, appId: row.appId })
+  ) {
+    return 'you';
+  }
   if (message.bot_id !== undefined || message.subtype === 'bot_message') {
     return 'app';
   }
@@ -1053,7 +1062,9 @@ async function readAuthorized(
       role === 'app'
         ? appNameOf(message)
         : role === 'you'
-          ? 'you'
+          ? user === undefined
+            ? appNameOf(message)
+            : 'you'
           : user !== undefined
             ? nameOf(user)
             : 'someone';

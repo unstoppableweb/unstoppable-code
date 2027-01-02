@@ -1,6 +1,7 @@
 import { isAgenticCoreConfigured } from '@/lib/agentic-core/config';
 import { authorizeBillingCronRequest } from '@/lib/billing/cron-auth';
 import { isSandboxSettlementDisabled } from '@/lib/billing/config';
+import { deleteExpiredModelRoutingDecisions } from '@/lib/billing/expired-model-routing-decisions';
 import {
   runCloudUsageSweep,
   type CloudUsageSweepOptions,
@@ -19,10 +20,6 @@ import { internalRoute } from '@/lib/observability/api-route';
 import { jsonError } from '@/lib/session-user';
 import { coworkSessions } from '@/hosted/registry';
 import { runPendingSessionDebitSweep } from '@/lib/llm-proxy/pending-session-debits';
-import {
-  reconcileSettledModelRoutingDebit,
-  runModelRoutingDecisionMaintenance,
-} from '@/lib/model-routing/model-routing-service';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -120,10 +117,7 @@ export const POST = internalRoute(
       });
     }
     try {
-      const pending = await runPendingSessionDebitSweep(
-        undefined,
-        reconcileSettledModelRoutingDebit,
-      );
+      const pending = await runPendingSessionDebitSweep();
       if (pending.failed > 0 || pending.hasMore) {
         log.error('cowork session pending debit backlog remains', {
           ...pending,
@@ -135,12 +129,12 @@ export const POST = internalRoute(
       });
     }
     try {
-      const maintained = await runModelRoutingDecisionMaintenance();
-      if (maintained.abandoned > 0 || maintained.deleted > 0) {
-        log.info('model routing decisions maintained', maintained);
+      const deleted = await deleteExpiredModelRoutingDecisions();
+      if (deleted > 0) {
+        log.info('expired model routing decisions deleted', { deleted });
       }
     } catch (error) {
-      log.error('model routing decision maintenance failed', {
+      log.error('expired model routing decision cleanup failed', {
         error,
       });
     }

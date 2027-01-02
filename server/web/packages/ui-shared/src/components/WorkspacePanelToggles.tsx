@@ -4,11 +4,15 @@ import {
   BulletListIcon,
   SidebarHiddenRightWideIcon,
 } from '../icons/AppIcons';
+import { Dot } from '../primitives/Badge';
 import { TitlebarIconButton } from './TitlebarIconButton';
 
 type Toggle = { readonly shown: boolean; readonly toggle: () => void };
 export interface WorkspacePanelOptions {
-  readonly activity?: Toggle & { readonly controls?: string };
+  readonly activity?: Toggle & {
+    readonly controls?: string;
+    readonly attention?: string;
+  };
   readonly terminal?: Toggle & { readonly status?: string };
   readonly side: Toggle;
 }
@@ -26,17 +30,28 @@ export function WorkspacePanelToggles({
       className="electron-no-drag inline-flex items-center gap-1"
     >
       {activity && (
-        <TitlebarIconButton
-          surface="panelChrome"
-          data-testid="worktree-activity-card-toggle"
-          icon={BulletListIcon}
-          aria-label={activityLabel}
-          title={activityLabel}
-          holdHoverWhenExpanded
-          aria-expanded={activity.shown}
-          aria-controls={activity.shown ? activity.controls : undefined}
-          onClick={activity.toggle}
-        />
+        <span className="relative inline-flex">
+          <TitlebarIconButton
+            surface="panelChrome"
+            data-testid="worktree-activity-card-toggle"
+            icon={BulletListIcon}
+            aria-label={activityLabel}
+            aria-description={activity.attention}
+            title={activityLabel}
+            holdHoverWhenExpanded
+            aria-expanded={activity.shown}
+            aria-controls={activity.shown ? activity.controls : undefined}
+            onClick={activity.toggle}
+          />
+          {activity.attention && (
+            <span className="pointer-events-none absolute right-0.5 top-0.5 inline-flex">
+              <Dot
+                tone="attention"
+                data-testid="worktree-activity-card-needs-you"
+              />
+            </span>
+          )}
+        </span>
       )}
       {terminal && (
         <TitlebarIconButton

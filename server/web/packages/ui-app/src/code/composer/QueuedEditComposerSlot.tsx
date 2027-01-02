@@ -12,6 +12,7 @@ import {
   ComposerNoticeSuspend,
   ComposerTrayHost,
 } from '@canopy/ui-shared/components';
+import { messageField } from './message-field';
 
 export interface QueuedEditComposerSlotProps {
   readonly editor: ReactElement | null;
@@ -53,9 +54,7 @@ export function QueuedEditComposerSlot({
     const returnFocus = editorFocusedRef.current;
     editorFocusedRef.current = false;
     if (!returnFocus) return;
-    const input = composerRef.current?.querySelector<HTMLElement>(
-      '[contenteditable="true"], textarea',
-    );
+    const input = messageField(composerRef.current);
     if (!input) return;
     input.focus();
     const caret = composerCaretRef.current;

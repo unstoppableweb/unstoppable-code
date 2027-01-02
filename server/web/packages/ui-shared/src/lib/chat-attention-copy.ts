@@ -1,4 +1,4 @@
-import { isOrchestratorLabel, ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { isOrchestratorLabel } from '@canopy/protocol';
 
 export type UnreadChatToastReason = 'activity' | 'plan' | 'question';
 export type UnreadChatAlertReason = UnreadChatToastReason | 'approval';
@@ -25,21 +25,7 @@ export function getUnreadChatFallbackMessage(options: {
   reason: UnreadChatAlertReason;
   chatLabel: string;
   worktreeName: string | undefined;
-  isAppAdvisor: boolean;
 }): string {
-  if (options.isAppAdvisor) {
-    if (options.reason === 'plan') {
-      return `Plan ready for review in ${ORCHESTRATOR_LABEL}${options.chatLabel}`;
-    }
-    if (options.reason === 'question') {
-      return `Question waiting in ${ORCHESTRATOR_LABEL}${options.chatLabel}`;
-    }
-    if (options.reason === 'approval') {
-      return `Approval needed in ${ORCHESTRATOR_LABEL}${options.chatLabel}`;
-    }
-    return `New ${ORCHESTRATOR_LABEL} activity${options.chatLabel}`;
-  }
-
   const where =
     options.worktreeName === undefined ? '' : ` in ${options.worktreeName}`;
   if (options.reason === 'plan') {

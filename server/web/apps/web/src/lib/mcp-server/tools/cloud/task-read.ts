@@ -102,7 +102,6 @@ export async function readManagedChat(
       title: true,
       archivedAt: true,
       modelDefinitionId: true,
-      modelSelectionMode: true,
       fastMode: true,
       thinkingLevel: true,
     },
@@ -139,11 +138,7 @@ export async function readManagedChat(
   const settings: ChatSettings = {
     ...(thinking.success ? thinking.data : {}),
     planMode: false,
-    ...(row.modelSelectionMode === 'AUTO'
-      ? { auto: true }
-      : row.modelDefinitionId === null
-        ? {}
-        : { model: row.modelDefinitionId }),
+    ...(row.modelDefinitionId === null ? {} : { model: row.modelDefinitionId }),
     ...(row.fastMode === null
       ? {}
       : { speed: row.fastMode ? 'fast' : 'standard' }),

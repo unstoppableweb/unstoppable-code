@@ -82,14 +82,6 @@ import {
   type TelemetryWorktreeSummaryRef,
   type TelemetryWorktreeSummarySnapshot,
 } from '@canopy/protocol/telemetry';
-import {
-  benchmarkModelRoutingUsage,
-  finalizeModelRoutingSavings,
-  MODEL_ROUTING_MAX_CONTEXT_TOKENS,
-  priceModelRoutingUsage,
-  type ModelRoutingAttributionV1,
-  type ModelRoutingSavingsV1,
-} from '@canopy/protocol/model-routing';
 import { notificationSpaceProvenanceSchema } from '@canopy/protocol/space-notifications';
 import { isDeviceId } from '@canopy/protocol/device-relay';
 import { prisma } from '@/lib/prisma';
@@ -827,178 +819,6 @@ function parseObservedCost(
   return observedCost;
 }
 
-function rejectUnknownKeys(
-  value: Record<string, unknown>,
-  allowed: readonly string[],
-  field: string,
-): void {
-  const unknown = Object.keys(value).find((key) => !allowed.includes(key));
-  if (unknown !== undefined) {
-    throw new TelemetryParseError(`${field}.${unknown} is not allowed`);
-  }
-}
-
-function optFiniteNumber(
-  value: Record<string, unknown>,
-  field: string,
-  options: { nonNegative?: boolean } = {},
-): number | undefined {
-  const raw = value[field];
-  if (raw === undefined || raw === null) return undefined;
-  if (
-    typeof raw !== 'number' ||
-    !Number.isFinite(raw) ||
-    (options.nonNegative === true && raw < 0)
-  ) {
-    throw new TelemetryParseError(`${field} must be a valid number`);
-  }
-  return raw;
-}
-
-function parseModelRoutingSavings(
-  value: unknown,
-): ModelRoutingSavingsV1 | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (!isRecord(value)) {
-    throw new TelemetryParseError('modelRouting.savings must be an object');
-  }
-  rejectUnknownKeys(
-    value,
-    [
-      'status',
-      'pricingRevision',
-      'selectedCostBasis',
-      'benchmarkEstimatedExecutionCostUsd',
-      'selectedExecutionCostUsd',
-      'actualWithAutoCostUsd',
-      'netEstimatedSavingsUsd',
-    ],
-    'modelRouting.savings',
-  );
-  const status = reqEnum(value, 'status', [
-    'computed',
-    'default_unavailable',
-    'unpriced_model',
-    'incomplete_usage',
-    'incomparable_basis',
-    'unresolved_routing_cost',
-  ] as const);
-  const pricingRevision = optClampedString(value, 'pricingRevision', 64);
-  const selectedCostBasis = optEnum(value, 'selectedCostBasis', [
-    'gateway_actual',
-    'api_equivalent',
-  ] as const);
-  const benchmarkEstimatedExecutionCostUsd = optFiniteNumber(
-    value,
-    'benchmarkEstimatedExecutionCostUsd',
-    { nonNegative: true },
-  );
-  const selectedExecutionCostUsd = optFiniteNumber(
-    value,
-    'selectedExecutionCostUsd',
-    { nonNegative: true },
-  );
-  const actualWithAutoCostUsd = optFiniteNumber(
-    value,
-    'actualWithAutoCostUsd',
-    { nonNegative: true },
-  );
-  const netEstimatedSavingsUsd = optFiniteNumber(
-    value,
-    'netEstimatedSavingsUsd',
-  );
-  if (
-    status === 'computed' &&
-    (pricingRevision === undefined ||
-      selectedCostBasis === undefined ||
-      benchmarkEstimatedExecutionCostUsd === undefined ||
-      selectedExecutionCostUsd === undefined ||
-      actualWithAutoCostUsd === undefined ||
-      netEstimatedSavingsUsd === undefined)
-  ) {
-    throw new TelemetryParseError(
-      'modelRouting.savings computed status requires all pricing fields',
-    );
-  }
-  return {
-    status,
-    ...(pricingRevision !== undefined ? { pricingRevision } : {}),
-    ...(selectedCostBasis !== undefined ? { selectedCostBasis } : {}),
-    ...(benchmarkEstimatedExecutionCostUsd !== undefined
-      ? { benchmarkEstimatedExecutionCostUsd }
-      : {}),
-    ...(selectedExecutionCostUsd !== undefined
-      ? { selectedExecutionCostUsd }
-      : {}),
-    ...(actualWithAutoCostUsd !== undefined ? { actualWithAutoCostUsd } : {}),
-    ...(netEstimatedSavingsUsd !== undefined ? { netEstimatedSavingsUsd } : {}),
-  };
-}
-
-function parseModelRouting(
-  value: unknown,
-): ModelRoutingAttributionV1 | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (!isRecord(value)) {
-    throw new TelemetryParseError('modelRouting must be an object');
-  }
-  rejectUnknownKeys(
-    value,
-    [
-      'schemaVersion',
-      'selectionMode',
-      'outcome',
-      'executionLane',
-      'benchmarkModelId',
-      'selectedModelId',
-      'routingCostUsd',
-      'routingCredits',
-      'cacheMissContextTokens',
-      'savings',
-    ],
-    'modelRouting',
-  );
-  if (value.schemaVersion !== 1) {
-    throw new TelemetryParseError('modelRouting.schemaVersion must be 1');
-  }
-  const benchmarkModelId = optClampedString(
-    value,
-    'benchmarkModelId',
-    MAX_TELEMETRY_NAME_LENGTH,
-  );
-  const routingCostUsd = optFiniteNumber(value, 'routingCostUsd', {
-    nonNegative: true,
-  });
-  const routingCredits = optFiniteNumber(value, 'routingCredits', {
-    nonNegative: true,
-  });
-  const cacheMissContextTokens = optBoundedNonNegInt(
-    value,
-    'cacheMissContextTokens',
-    MODEL_ROUTING_MAX_CONTEXT_TOKENS,
-  ).value;
-  const savings = parseModelRoutingSavings(value.savings);
-  return {
-    schemaVersion: 1,
-    selectionMode: reqEnum(value, 'selectionMode', ['auto'] as const),
-    outcome: reqEnum(value, 'outcome', ['selected', 'fallback'] as const),
-    executionLane: reqEnum(value, 'executionLane', [
-      'provider_subscription',
-      'ai_credits',
-    ] as const),
-    ...(benchmarkModelId !== undefined ? { benchmarkModelId } : {}),
-    selectedModelId: reqClampedString(
-      value,
-      'selectedModelId',
-      MAX_TELEMETRY_NAME_LENGTH,
-    ),
-    ...(routingCostUsd !== undefined ? { routingCostUsd } : {}),
-    ...(routingCredits !== undefined ? { routingCredits } : {}),
-    ...(cacheMissContextTokens !== undefined ? { cacheMissContextTokens } : {}),
-    ...(savings !== undefined ? { savings } : {}),
-  };
-}
-
 function parseTurn(value: unknown, bodyMaxBytes: number): TelemetryTurnPayload {
   if (!isRecord(value)) {
     throw new TelemetryParseError('turns entries must be objects');
@@ -1040,7 +860,6 @@ function parseTurn(value: unknown, bodyMaxBytes: number): TelemetryTurnPayload {
     tokens: parseTokens(value.tokens),
     totalCostUsd: optNonNegNumber(value, 'totalCostUsd'),
     observedCost: parseObservedCost(value.observedCost),
-    modelRouting: parseModelRouting(value.modelRouting),
     messageCount: optNonNegInt(value, 'messageCount'),
     assistantMessageCount: optNonNegInt(value, 'assistantMessageCount'),
     toolUseCount: optNonNegInt(value, 'toolUseCount'),
@@ -1740,7 +1559,6 @@ interface TurnMetadataColumns {
   cacheCreationInputTokens: bigint;
   totalCostUsd: Prisma.Decimal | null;
   observedCostJson: Prisma.InputJsonValue | typeof Prisma.JsonNull;
-  modelRoutingJson: Prisma.InputJsonValue | typeof Prisma.JsonNull;
   messageCount: number;
   assistantMessageCount: number;
   toolUseCount: number;
@@ -1787,10 +1605,6 @@ function buildTurnMetadata(turn: TelemetryTurnPayload): TurnMetadataColumns {
       turn.observedCost !== undefined
         ? toPrismaJsonValue(turn.observedCost)
         : Prisma.JsonNull,
-    modelRoutingJson:
-      turn.modelRouting !== undefined
-        ? toPrismaJsonValue(turn.modelRouting)
-        : Prisma.JsonNull,
     messageCount: turn.messageCount ?? 0,
     assistantMessageCount: turn.assistantMessageCount ?? 0,
     toolUseCount: turn.toolUseCount ?? 0,
@@ -1807,134 +1621,6 @@ function buildTurnMetadata(turn: TelemetryTurnPayload): TurnMetadataColumns {
     providerAccountEmail: turn.providerAccountEmail ?? null,
     providerPlanType: turn.providerPlanType ?? null,
   };
-}
-
-async function resolveStoredModelRoutingAttribution(
-  tx: Prisma.TransactionClient,
-  userId: number,
-  turn: TelemetryTurnPayload,
-  persistedValue?: unknown,
-): Promise<ModelRoutingAttributionV1 | undefined> {
-  const persisted =
-    isRecord(persistedValue) &&
-    persistedValue.schemaVersion === 1 &&
-    persistedValue.selectionMode === 'auto' &&
-    (persistedValue.outcome === 'selected' ||
-      persistedValue.outcome === 'fallback') &&
-    (persistedValue.executionLane === 'provider_subscription' ||
-      persistedValue.executionLane === 'ai_credits') &&
-    typeof persistedValue.selectedModelId === 'string'
-      ? (persistedValue as unknown as ModelRoutingAttributionV1)
-      : undefined;
-  const supplied = turn.modelRouting
-    ? {
-        ...persisted,
-        ...turn.modelRouting,
-        benchmarkModelId:
-          turn.modelRouting.benchmarkModelId ?? persisted?.benchmarkModelId,
-        routingCostUsd:
-          turn.modelRouting.routingCostUsd ?? persisted?.routingCostUsd,
-        routingCredits:
-          turn.modelRouting.routingCredits ?? persisted?.routingCredits,
-        savings:
-          persisted?.savings?.status === 'computed' &&
-          turn.modelRouting.savings?.status !== 'computed'
-            ? persisted.savings
-            : (turn.modelRouting.savings ?? persisted?.savings),
-      }
-    : persisted;
-  const finalize = (
-    attribution: ModelRoutingAttributionV1,
-  ): ModelRoutingAttributionV1 => {
-    if (attribution.savings?.status === 'computed') return attribution;
-    const benchmark =
-      attribution.benchmarkModelId === undefined || turn.tokens === undefined
-        ? undefined
-        : priceModelRoutingUsage(
-            attribution.benchmarkModelId,
-            benchmarkModelRoutingUsage(
-              turn.tokens,
-              attribution.cacheMissContextTokens,
-            ),
-          );
-    return finalizeModelRoutingSavings({
-      attribution,
-      usageComplete: turn.tokens !== undefined,
-      ...(turn.totalCostUsd === undefined
-        ? {}
-        : { selectedExecutionCostUsd: turn.totalCostUsd }),
-      selectedCostBasis:
-        attribution.executionLane === 'ai_credits'
-          ? 'gateway_actual'
-          : 'api_equivalent',
-      ...(benchmark === undefined ? {} : { benchmark }),
-    });
-  };
-  if (
-    supplied?.routingCostUsd !== undefined &&
-    supplied.routingCredits !== undefined &&
-    supplied.benchmarkModelId !== undefined
-  ) {
-    return finalize(supplied);
-  }
-  if (turn.clientUserMessageId === undefined) {
-    return supplied;
-  }
-  const decision = await tx.modelRoutingDecision.findUnique({
-    where: {
-      userId_requestId: { userId, requestId: turn.clientUserMessageId },
-    },
-    select: {
-      status: true,
-      executionLane: true,
-      fallbackModelId: true,
-      selectedModelId: true,
-      benchmarkModelId: true,
-      costUsd: true,
-      billedCredits: true,
-    },
-  });
-  if (
-    !decision ||
-    (decision.status !== 'SELECTED' && decision.status !== 'FALLBACK') ||
-    (decision.executionLane !== 'provider_subscription' &&
-      decision.executionLane !== 'ai_credits')
-  ) {
-    return supplied;
-  }
-  const selectedModelId = decision.selectedModelId ?? decision.fallbackModelId;
-  const routingCostUsd = decision.costUsd?.toNumber();
-  const attribution: ModelRoutingAttributionV1 = supplied
-    ? {
-        ...supplied,
-        ...(supplied.benchmarkModelId === undefined &&
-        decision.benchmarkModelId !== null
-          ? { benchmarkModelId: decision.benchmarkModelId }
-          : {}),
-        ...(supplied.routingCostUsd === undefined &&
-        routingCostUsd !== undefined
-          ? { routingCostUsd }
-          : {}),
-        ...(supplied.routingCredits === undefined &&
-        decision.billedCredits !== null
-          ? { routingCredits: decision.billedCredits.toNumber() }
-          : {}),
-      }
-    : {
-        schemaVersion: 1,
-        selectionMode: 'auto',
-        outcome: decision.status === 'SELECTED' ? 'selected' : 'fallback',
-        executionLane: decision.executionLane,
-        ...(decision.benchmarkModelId
-          ? { benchmarkModelId: decision.benchmarkModelId }
-          : {}),
-        selectedModelId,
-        ...(routingCostUsd === undefined ? {} : { routingCostUsd }),
-        ...(decision.billedCredits === null
-          ? {}
-          : { routingCredits: decision.billedCredits.toNumber() }),
-      };
-  return finalize(attribution);
 }
 
 async function replaceToolCounts(
@@ -2017,15 +1703,6 @@ async function upsertTurn(
   env: TelemetryEnv,
   memoryExcluded: boolean,
 ): Promise<TelemetryTurnRef> {
-  if (turn.clientUserMessageId !== undefined) {
-    await tx.$queryRaw`
-      SELECT id
-      FROM model_routing_decisions
-      WHERE user_id = ${user.id}
-        AND request_id = ${turn.clientUserMessageId}
-      FOR UPDATE
-    `;
-  }
   const lockedTurns = await tx.$queryRaw<{ hasEncryptedBody: boolean }[]>`
     SELECT id, encrypted_body IS NOT NULL AS "hasEncryptedBody"
     FROM transcript_turns
@@ -2042,7 +1719,6 @@ async function upsertTurn(
       externalId: true,
       bodyArchiveKey: true,
       contentHash: true,
-      modelRoutingJson: true,
       memoryExcluded: true,
       awaitingWake: true,
       ...OWNER_SELECT,
@@ -2063,17 +1739,7 @@ async function upsertTurn(
     ownerData,
     env,
   );
-  const storedModelRouting = await resolveStoredModelRoutingAttribution(
-    tx,
-    user.id,
-    turn,
-    existing?.modelRoutingJson,
-  );
-  const metadata = buildTurnMetadata(
-    storedModelRouting === undefined
-      ? turn
-      : { ...turn, modelRouting: storedModelRouting },
-  );
+  const metadata = buildTurnMetadata(turn);
 
   if (existing) {
     await tx.transcriptTurn.update({

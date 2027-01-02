@@ -174,6 +174,8 @@ export function postMessage(
     readonly threadTs?: string;
     readonly metadata?: SlackDispatchMetadata;
     readonly blocks?: readonly SlackMessageBlock[];
+    readonly username?: string;
+    readonly iconUrl?: string;
   },
   options?: SlackApiOptions,
 ): Promise<SlackApiResult> {
@@ -184,6 +186,8 @@ export function postMessage(
       channel: message.channel,
       text: message.text,
       blocks: message.blocks,
+      username: message.username,
+      icon_url: message.iconUrl,
       thread_ts: message.threadTs,
       metadata: message.metadata,
       unfurl_links: false,
@@ -312,9 +316,45 @@ export function setAgentSessionStatus(
   );
 }
 
-function hasKey(message: unknown, botUserId: string, key: string): boolean {
+export interface SlackAppIdentity {
+  readonly botUserId: string;
+  readonly appId?: string;
+}
+
+export function isSlackAppMessage(
+  message: Record<string, unknown>,
+  app: SlackAppIdentity,
+): boolean {
+  if (typeof message.user === 'string') return message.user === app.botUserId;
+  if (app.appId === undefined || message.subtype !== 'bot_message')
+    return false;
+  const profile = message.bot_profile;
+  return (
+    message.app_id === app.appId ||
+    (isRecord(profile) && profile.app_id === app.appId)
+  );
+}
+
+function namesNoAuthor(message: Record<string, unknown>): boolean {
+  const profile = message.bot_profile;
+  return (
+    typeof message.user !== 'string' &&
+    typeof message.app_id !== 'string' &&
+    !(isRecord(profile) && typeof profile.app_id === 'string')
+  );
+}
+
+function hasKey(
+  message: unknown,
+  app: SlackAppIdentity,
+  key: string,
+): message is Record<string, unknown> {
   if (!isRecord(message)) return false;
-  if (message.user !== botUserId) return false;
+  if (
+    !isSlackAppMessage(message, app) &&
+    !(app.appId !== undefined && namesNoAuthor(message))
+  )
+    return false;
   const metadata = message.metadata;
   if (!isRecord(metadata)) return false;
   if (metadata.event_type !== SLACK_DISPATCH_METADATA_EVENT_TYPE) return false;
@@ -347,10 +387,9 @@ export async function removeReaction(
   return result;
 }
 
-export interface SlackKeyedMessageTarget {
+export interface SlackKeyedMessageTarget extends SlackAppIdentity {
   readonly channel: string;
-  readonly threadTs: string;
-  readonly botUserId: string;
+  readonly threadTs?: string;
   readonly key: string;
   readonly oldest?: string;
   readonly latest?: string;
@@ -389,7 +428,9 @@ export async function findKeyedBotMessage(
   for (let page = 0; page < maxPages; page += 1) {
     const result = await callSlackApi(
       token,
-      'conversations.replies',
+      target.threadTs === undefined
+        ? 'conversations.history'
+        : 'conversations.replies',
       {
         channel: target.channel,
         ts: target.threadTs,
@@ -416,7 +457,7 @@ export async function findKeyedBotMessage(
     const messages = result.body.messages;
     if (Array.isArray(messages)) {
       const match = messages.find((message) =>
-        hasKey(message, target.botUserId, target.key),
+        hasKey(message, target, target.key),
       );
       if (match !== undefined) {
         const ts =
@@ -541,6 +582,49 @@ export function conversationMembers(
     token,
     'conversations.members',
     { channel: page.channel, limit: page.limit, cursor: page.cursor },
+    options,
+  );
+}
+
+export function conversationInfo(
+  token: string,
+  channel: string,
+  options?: SlackApiOptions,
+): Promise<SlackApiResult> {
+  return callSlackApi(token, 'conversations.info', { channel }, options);
+}
+
+export function joinedConversations(
+  token: string,
+  page: { readonly limit: number; readonly cursor?: string },
+  options?: SlackApiOptions,
+): Promise<SlackApiResult> {
+  return callSlackApi(
+    token,
+    'users.conversations',
+    {
+      types: 'public_channel,private_channel',
+      limit: page.limit,
+      cursor: page.cursor,
+    },
+    options,
+  );
+}
+
+export function publicChannels(
+  token: string,
+  page: { readonly limit: number; readonly cursor?: string },
+  options?: SlackApiOptions,
+): Promise<SlackApiResult> {
+  return callSlackApi(
+    token,
+    'conversations.list',
+    {
+      types: 'public_channel',
+      exclude_archived: true,
+      limit: page.limit,
+      cursor: page.cursor,
+    },
     options,
   );
 }

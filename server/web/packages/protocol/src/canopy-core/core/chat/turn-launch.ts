@@ -29,6 +29,8 @@ export const CORE_CHAT_TURN_LAUNCH_AGENT_SENDER_REVISION = 3 as const;
 
 export const CORE_CHAT_TURN_LAUNCH_AGENT_QUEUE_REVISION = 20 as const;
 
+export const CORE_CHAT_TURN_LAUNCH_WORKTREE_SETUP_REVISION = 21 as const;
+
 export const CORE_CHAT_TURN_LAUNCH_PROMPT_WRITTEN_REVISION = 5 as const;
 
 export const CORE_CHAT_TURN_LAUNCH_BOT_ORIGINS_REVISION = 7 as const;
@@ -351,10 +353,9 @@ export const CoreChatTurnLaunchParamsSchema = z
   )
   .refine(
     (params) =>
-      (params.intent.modelSelectionMode === undefined &&
-        !params.intent.quickTurn) ||
+      !params.intent.quickTurn ||
       params.revision >= CORE_CHAT_TURN_LAUNCH_MODEL_CHOICE_REVISION,
-    { message: 'Automatic model choice and quick turns need revision 12.' },
+    { message: 'Quick turns need revision 12.' },
   )
   .refine(
     ({ intent, revision, host }) =>
@@ -366,7 +367,7 @@ export const CoreChatTurnLaunchParamsSchema = z
 export function chatTurnLaunchRevisionOf(
   intent: Pick<
     z.output<typeof CoreChatTurnLaunchIntentSchema>,
-    'billing' | 'modelSelectionMode' | 'quickTurn' | 'model' | 'activePlan'
+    'billing' | 'quickTurn' | 'model' | 'activePlan'
   >,
 ):
   | typeof CORE_CHAT_TURN_LAUNCH_REVISION
@@ -375,8 +376,7 @@ export function chatTurnLaunchRevisionOf(
   | typeof CORE_CHAT_TURN_LAUNCH_MODEL_CHOICE_REVISION
   | typeof CORE_CHAT_TURN_LAUNCH_ACTIVE_PLAN_REVISION {
   if (intent.activePlan) return CORE_CHAT_TURN_LAUNCH_ACTIVE_PLAN_REVISION;
-  if (intent.modelSelectionMode !== undefined || intent.quickTurn)
-    return CORE_CHAT_TURN_LAUNCH_MODEL_CHOICE_REVISION;
+  if (intent.quickTurn) return CORE_CHAT_TURN_LAUNCH_MODEL_CHOICE_REVISION;
   if (intent.billing !== undefined)
     return CORE_CHAT_TURN_LAUNCH_BILLING_REVISION;
   return intent.model.thinkingLevel === 'persistent'

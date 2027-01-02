@@ -19,6 +19,14 @@ export interface ComposerAccessOption<Value extends string> {
   icon: AppIcon;
   tone: MenuItemIconTone;
   className?: string;
+  disabled?: boolean;
+}
+
+export interface ComposerAccessPickerCopy {
+  tooltip: string;
+  compactPrefix: string;
+  trigger: string;
+  menu: string;
 }
 
 export interface ComposerAccessPickerProps<Value extends string> {
@@ -35,11 +43,16 @@ export interface ComposerAccessPickerProps<Value extends string> {
   menuAlignRef?: RefObject<HTMLElement | null>;
   menuAlignEdge?: 'left' | 'right';
   hideTriggerChevron?: boolean;
+  copy?: ComposerAccessPickerCopy;
+  testIdPrefix?: string;
 }
 
-const TOOLTIP_LABEL = 'Change permissions';
-const COMPACT_TOOLTIP_PREFIX = 'Permissions';
-const MENU_ID = 'approval-mode-picker-menu';
+const APPROVAL_COPY: ComposerAccessPickerCopy = {
+  tooltip: 'Change permissions',
+  compactPrefix: 'Permissions',
+  trigger: 'Tool approval mode, current mode',
+  menu: 'Approval mode options',
+};
 
 export function ComposerAccessPicker<Value extends string>({
   options,
@@ -55,10 +68,13 @@ export function ComposerAccessPicker<Value extends string>({
   hideTriggerChevron = false,
   openSignal,
   returnFocusRef,
+  copy = APPROVAL_COPY,
+  testIdPrefix = 'approval-mode',
 }: ComposerAccessPickerProps<Value>): JSX.Element {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const triggerless = anchorRef !== undefined;
+  const menuId = `${testIdPrefix}-picker-menu`;
 
   const lastOpenSignalRef = useRef(openSignal);
   useEffect(() => {
@@ -87,15 +103,15 @@ export function ComposerAccessPicker<Value extends string>({
         <Tooltip
           label={
             compact && compactStyle === 'icon'
-              ? `${COMPACT_TOOLTIP_PREFIX}: ${label}`
-              : TOOLTIP_LABEL
+              ? `${copy.compactPrefix}: ${label}`
+              : copy.tooltip
           }
           delay="long"
           suppressed={open}
         >
           <PickerTrigger
             ref={triggerRef}
-            data-testid="approval-mode-picker"
+            data-testid={`${testIdPrefix}-picker`}
             textLead={hideTriggerIcon || (compact && compactStyle === 'label')}
             textTrail={
               hideTriggerChevron && (!compact || compactStyle === 'label')
@@ -103,14 +119,14 @@ export function ComposerAccessPicker<Value extends string>({
             disabled={disabled}
             onClick={(): void => setOpen((prev) => !prev)}
             className="shrink-0"
-            aria-label={`Tool approval mode, current mode ${label}`}
+            aria-label={`${copy.trigger} ${label}`}
             aria-haspopup="menu"
             aria-expanded={open}
-            aria-controls={open ? MENU_ID : undefined}
+            aria-controls={open ? menuId : undefined}
           >
             {compact && compactStyle === 'icon' ? (
               <span
-                data-testid="approval-mode-icon"
+                data-testid={`${testIdPrefix}-icon`}
                 data-approval-mode={mode}
                 className={`inline-flex shrink-0 -translate-y-[var(--border-hairline)] ${selectedOption.className ?? 'fg-secondary'}`}
               >
@@ -119,7 +135,7 @@ export function ComposerAccessPicker<Value extends string>({
             ) : (
               <FoldReveal open={!compact && !hideTriggerIcon} className="-mr-1">
                 <span
-                  data-testid="approval-mode-icon"
+                  data-testid={`${testIdPrefix}-icon`}
                   data-approval-mode={mode}
                   className={`inline-flex shrink-0 -translate-y-[var(--border-hairline)] pr-1.5 ${selectedOption.className ?? 'fg-secondary'}`}
                 >
@@ -140,7 +156,7 @@ export function ComposerAccessPicker<Value extends string>({
       )}
 
       <Menu
-        id={MENU_ID}
+        id={menuId}
         open={open}
         onOpenChange={setOpen}
         anchorRef={anchorRef ?? triggerRef}
@@ -150,9 +166,9 @@ export function ComposerAccessPicker<Value extends string>({
         returnFocusRef={returnFocusRef}
         placement={menuAlignEdge === 'right' ? 'top-right' : 'top-left'}
         motion="none"
-        aria-label="Approval mode options"
+        aria-label={copy.menu}
         data-canopy-browser-native-overlay="true"
-        data-testid="approval-mode-menu"
+        data-testid={`${testIdPrefix}-menu`}
         className="w-70"
       >
         {options.map((entry) => {
@@ -163,8 +179,9 @@ export function ComposerAccessPicker<Value extends string>({
             <MenuItem
               key={option}
               role="menuitemradio"
-              data-testid={`approval-mode-option-${option}`}
+              data-testid={`${testIdPrefix}-option-${option}`}
               aria-checked={selected}
+              disabled={entry.disabled}
               onMouseDown={(event): void => {
                 event.preventDefault();
               }}
@@ -177,14 +194,14 @@ export function ComposerAccessPicker<Value extends string>({
               <Inline gap="item" as="span" className="min-w-0 flex-1">
                 <MenuItemIcon tone={entry.tone}>
                   <OptionIcon
-                    data-testid={`approval-mode-option-icon-${option}`}
+                    data-testid={`${testIdPrefix}-option-icon-${option}`}
                     size="sm"
                   />
                 </MenuItemIcon>
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="truncate">{entry.label}</span>
                   <span
-                    data-testid={`approval-mode-option-description-${option}`}
+                    data-testid={`${testIdPrefix}-option-description-${option}`}
                     className="text-pretty whitespace-normal text-xs fg-secondary"
                   >
                     {entry.description}
@@ -194,7 +211,7 @@ export function ComposerAccessPicker<Value extends string>({
               {selected && (
                 <span
                   aria-hidden="true"
-                  data-testid={`approval-mode-option-check-${option}`}
+                  data-testid={`${testIdPrefix}-option-check-${option}`}
                   className="ml-auto inline-flex h-4 w-4 shrink-0 items-center justify-center"
                 >
                   <CheckIcon size="sm" />

@@ -2,7 +2,7 @@
 title: 'Create and run a Bot'
 description: 'Set up a Bot for a standing job in a guided chat, pin it to projects, see your Bots, and hide, pause, or archive one.'
 date: 2026-12-23
-updated: 2026-12-24
+updated: 2027-01-01
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -15,7 +15,7 @@ heroImage: /support/agents-and-models/create-and-run-a-bot/hero.png
 draft: false
 ---
 
-A Bot is an assistant you name and give a standing job, such as reviewing pull requests or writing a daily standup summary. It works across your projects by starting and watching tasks in them, and it can start on a schedule or when something happens. This article covers version 1.36.1 of the desktop app.
+A Bot is an assistant you name and give a standing job, such as reviewing pull requests or writing a daily standup summary. It works across your projects by starting and watching tasks in them, and it can start on a schedule or when something happens. This article covers version 1.36.x of the desktop app.
 
 A Bot is not a project chat. A project chat works in one project, and in a Code project in one worktree (a separate copy of the repository on its own branch). A Bot lives in the **Bots** section of the sidebar and hands work to your projects. **Orchestrator** is the default Bot, and every Bot you create works the same way, with its own name, instructions, and job.
 

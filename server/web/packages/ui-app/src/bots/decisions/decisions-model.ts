@@ -276,6 +276,13 @@ export function ticketLabel(link: {
   }
 }
 
+export function decisionSubject(decision: BotDecisionView): string {
+  const { ticket } = decision.content.links;
+  const identifier =
+    ticket === undefined ? undefined : TICKET_IDENTIFIER.exec(ticket.url)?.[1];
+  return identifier ?? `“${decision.content.title}”`;
+}
+
 export function fileName(path: string): string {
   const parts = path.split('/');
   return parts[parts.length - 1] ?? path;
@@ -292,10 +299,11 @@ export function nextDecisionId(
   ordered: readonly BotDecisionView[],
   afterId: string,
 ): string | null {
-  const remaining = ordered.filter(
-    (decision) => decision.decisionId !== afterId,
-  );
-  return remaining[0]?.decisionId ?? null;
+  const at = ordered.findIndex((decision) => decision.decisionId === afterId);
+  const next =
+    ordered[at + 1] ??
+    ordered.find((decision) => decision.decisionId !== afterId);
+  return next?.decisionId ?? null;
 }
 
 export function decisionWaitsForPerson(
@@ -351,6 +359,24 @@ export function decisionLinksWorktree(
       link.projectId === row.projectId &&
       (link.taskId === row.worktreeId ||
         resolveWorktreeReference(rows, link.taskId).kind === 'match'),
+  );
+}
+
+export interface DecisionChat extends DecisionWorktreeRow {
+  readonly chatId: string;
+}
+
+export function decisionBelongsToChat(
+  decision: BotDecisionView,
+  chat: DecisionChat,
+): boolean {
+  const { openedIn } = decision;
+  const { worktree } = decision.content.links;
+  return (
+    (openedIn.projectId === chat.projectId &&
+      openedIn.worktreeId === chat.worktreeId &&
+      openedIn.chatId === chat.chatId) ||
+    (worktree !== undefined && decisionLinksWorktree([worktree], chat))
   );
 }
 

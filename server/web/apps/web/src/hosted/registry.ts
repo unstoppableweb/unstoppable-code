@@ -68,5 +68,5 @@ export const downloads: ServerPorts['downloads'] = {
 };
 
 export const serverCapabilities: ServerPorts['serverCapabilities'] = {
-  withheld: ['oauth-links-v1'],
+  withheld: ['oauth-links-v1', 'shared-run-delete-by-id-v2'],
 };

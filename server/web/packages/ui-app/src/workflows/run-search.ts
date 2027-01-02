@@ -6,6 +6,7 @@ import {
   type WorkflowRunRow,
   type WorkflowRunStarter,
   type WorkflowRunStatus,
+  workflowRunStarterLabel,
   workflowRunWhereLabel,
 } from './workflow-run-model';
 import { workflowSearchAlias } from '@canopy/ui-shared/lib/workflow-labels';
@@ -168,6 +169,7 @@ function searchableText(row: WorkflowRunRow): string {
     workflowSearchAlias(row.kind) ?? '',
     WORKFLOW_RUN_STATUS_LABELS[row.status],
     row.starter ? WORKFLOW_RUN_STARTER_LABELS[row.starter] : '',
+    row.starter ? workflowRunStarterLabel(row.starter, true) : '',
   ]
     .join('\n')
     .toLowerCase();

@@ -1,66 +1,19 @@
-jest.mock('server-only', () => ({}));
-jest.mock('@/lib/feature-flags/context', () => ({
-  buildBrowserUserFeatureFlagContext: async () => ({
-    kind: 'user',
-    key: 'member',
-  }),
-}));
-jest.mock('@/lib/prisma', () => ({ prisma: {} }));
-let mockCandidatesStore: RecommendedConnectorCandidatesStore;
-jest.mock('@/lib/capability-setup/prisma-store', () => ({
-  get prismaCapabilitySetupStore() {
-    return mockCandidatesStore;
-  },
-  createPrismaCapabilitySetupStore: () => ({}),
-}));
-jest.mock('@/lib/web-core/idempotency', () => {
-  const outcomes = new Map<string, unknown>();
-  const keyed = async (
-    session: { principalId: string },
-    operation: { name: string },
-    key: string,
-    _params: unknown,
-    run: (tx: unknown) => Promise<unknown>,
-  ) => {
-    const id = `${session.principalId}\0${operation.name}\0${key}`;
-    if (outcomes.has(id)) return outcomes.get(id);
-    const outcome = await run({});
-    outcomes.set(id, outcome);
-    return outcome;
-  };
-  return {
-    withTransactionalIdempotency: keyed,
-    withIdempotency: async (
-      session: { principalId: string },
-      operation: { name: string },
-      key: string,
-      _params: unknown,
-      run: () => Promise<unknown>,
-    ) => {
-      const id = `${session.principalId}\0${operation.name}\0${key}`;
-      if (outcomes.has(id)) return outcomes.get(id);
-      const outcome = await run();
-      outcomes.set(id, outcome);
-      return outcome;
-    },
-  };
-});
-
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { standIn } from '@/test/stand-in';
 import {
+  CanopyJsonValueSchema,
+  CapabilitySetupSuggestedBotItemSchema,
   CatalogOrganizationDefaultsGetResultSchema,
   CatalogOrganizationDefaultsUpdateResultSchema,
+  CatalogOrganizationRecommendedConnectorsListResultSchema,
   CatalogProjectSetupGetResultSchema,
   CatalogProjectSetupUpdateResultSchema,
-  type StoredProjectCapabilitySetup,
+  CatalogRecommendedConnectorCandidatesResultSchema,
+  CatalogRecommendedConnectorProjectsUpdateResultSchema,
+  CatalogRecommendedConnectorsListResultSchema,
+  isBoundedCanopyJsonValue,
 } from '@canopy/protocol/canopy-core';
-import {
-  setCapabilitySetupStoreForTests,
-  WEB_CORE_CAPABILITY_SETUP_HANDLERS,
-} from '@/lib/web-core/catalogs/capability-setup';
-import type { WebCoreSession } from '@/lib/web-core/connections';
-import type { CapabilityUnavailable } from '@canopy/protocol/capability-bundle';
 import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
 import {
   carriesWithdrawnOrganizationRefs,
@@ -74,68 +27,91 @@ import {
   withOnlyAllowedOrganizationOverrides,
   withSelectionOwnersRestored,
 } from '@/lib/capabilities/plugin-selection-overrides';
-import { Prisma } from '../../../../generated/client';
-import { readOrganizationCapabilityLayer } from '../organization-layer';
-import { CapabilitySetupSuggestedBotItemSchema } from '@canopy/protocol/canopy-core';
-import type {
-  CapabilitySetupStore,
-  ConnectorRecord,
-  RecommendedCatalogServer,
-  RecommendedConnectorCandidatesStore,
-  OrganizationItemRecord,
-} from '../service';
-import {
-  capabilitySetupDigestInput,
-  getOrganizationCapabilityDefaults,
-  OrganizationDefaultsUpdateReceiptSchema,
-  organizationDefaultsUpdateResult,
-  updateOrganizationCapabilityDefaults,
-} from '../service';
-import {
-  CanopyJsonValueSchema,
-  isBoundedCanopyJsonValue,
-} from '@canopy/protocol/canopy-core';
-import {
-  CatalogOrganizationRecommendedConnectorsListResultSchema,
-  CatalogRecommendedConnectorCandidatesResultSchema,
-  CatalogRecommendedConnectorProjectsUpdateResultSchema,
-  CatalogRecommendedConnectorsListResultSchema,
-  type RecommendedConnectorScope,
-} from '@canopy/protocol/canopy-core';
 import type { McpConnectionStatusRow } from '@/lib/mcp-connections/service';
 import {
-  recommendationsLeaving,
-  type RecommendedConnectorsStore,
-  type RecommendationDismissal,
-} from '../recommended-connectors';
+  setCapabilitySetupStoreForTests,
+  WEB_CORE_CAPABILITY_SETUP_HANDLERS,
+} from '@/lib/web-core/catalogs/capability-setup';
 import {
-  WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS,
   setOrganizationRecommendedConnectorsStoreForTests,
   setRecommendedConnectorsStoreForTests,
+  WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS,
 } from '@/lib/web-core/catalogs/recommended-connectors';
+import type { WebCoreSession } from '@/lib/web-core/connections';
+import { Prisma } from '../../../../generated/client';
+import { readOrganizationCapabilityLayer } from '../organization-layer';
 import {
-  OrganizationRecommendedConnectorError,
   withOrganizationRecommendationWriteGate,
   type OrganizationRecommendedConnectorProjectRow,
   type OrganizationRecommendedConnectorsStore,
 } from '../organization-recommended-connectors';
-import type { RecommendationsLeavingScope } from '../recommended-connectors';
+import {
+  recommendationsLeaving,
+  type RecommendationDismissal,
+  type RecommendedConnectorsStore,
+} from '../recommended-connectors';
+import {
+  capabilitySetupDigestInput,
+  OrganizationDefaultsUpdateReceiptSchema,
+  organizationDefaultsUpdateResult,
+  updateOrganizationCapabilityDefaults,
+  type CapabilitySetupStore,
+  type ConnectorRecord,
+  type OrganizationBotRecord,
+  type OrganizationItemRecord,
+  type RecommendedCatalogServer,
+  type RecommendedConnectorCandidatesStore,
+} from '../service';
 
-const ORG = { id: 1, externalId: '00000000-0000-4000-8000-0000000000aa' };
-const OTHER_ORG_ID = 2;
-const PROJECT = '00000000-0000-4000-8000-0000000000b1';
-const OTHER_PROJECT = '00000000-0000-4000-8000-0000000000b2';
-const ADMIN = 10;
-const MEMBER = 11;
-const STRANGER = 12;
-const CREATOR = 13;
-const OWNER = 14;
+let mockCandidatesStore: RecommendedConnectorCandidatesStore;
+const mockOutcomes = new Map<string, unknown>();
+jest.mock('server-only', () => ({}));
+jest.mock('@/lib/feature-flags/context', () => ({
+  buildBrowserUserFeatureFlagContext: async () => ({ kind: 'user', key: 'm' }),
+}));
+jest.mock('@/lib/prisma', () => ({ prisma: {} }));
+jest.mock('@/lib/capability-setup/prisma-store', () => ({
+  get prismaCapabilitySetupStore() {
+    return mockCandidatesStore;
+  },
+  createPrismaCapabilitySetupStore: () => ({}),
+}));
+jest.mock('@/lib/web-core/idempotency', () => {
+  const keyed = async (
+    session: { principalId: string },
+    operation: { name: string },
+    key: string,
+    _params: unknown,
+    run: (tx: unknown) => Promise<unknown>,
+  ) => {
+    const id = [session.principalId, operation.name, key].join('|');
+    if (!mockOutcomes.has(id)) mockOutcomes.set(id, await run({}));
+    return mockOutcomes.get(id);
+  };
+  return { withTransactionalIdempotency: keyed, withIdempotency: keyed };
+});
+
+type Role = 'OWNER' | 'ADMIN' | 'MEMBER';
+type ProjectRow = OrganizationRecommendedConnectorProjectRow & {
+  setup: unknown;
+  issueTracker?: unknown;
+};
+type Bot = OrganizationBotRecord & { organizationId: number | null };
+
+const uuid = (tail: string) => `00000000-0000-4000-8000-${tail}`;
+const ORG = { id: 1, externalId: uuid('0000000000aa') };
+const OTHER_ORG = 2;
+const PROJECT = uuid('0000000000b1');
+const OTHER_PROJECT = uuid('0000000000b2');
+const PRIVATE_PROJECT = uuid('0000000000b3');
+const ARCHIVED_PROJECT = uuid('0000000000b4');
+const [ADMIN, MEMBER, STRANGER, CREATOR, OWNER] = [10, 11, 12, 13, 14];
 
 const skill = (id: string) => ({ kind: 'skill' as const, id });
-const REVIEW = skill('00000000-0000-4000-8000-00000000c001');
-const STYLE = skill('00000000-0000-4000-8000-00000000c002');
-const FOREIGN = skill('00000000-0000-4000-8000-00000000c003');
-const RECOMMENDED = {
+const REVIEW = skill(uuid('00000000c001'));
+const STYLE = skill(uuid('00000000c002'));
+const FOREIGN = skill(uuid('00000000c003'));
+const PLUGIN = {
   kind: 'marketplacePlugin' as const,
   ref: {
     type: 'plugin' as const,
@@ -143,1480 +119,784 @@ const RECOMMENDED = {
     plugin_name: 'lint',
   },
 };
+const connection = (id: string) => ({ kind: 'connector' as const, id });
+const SLACK = connection(uuid('00000000d001'));
+const LINEAR = connection(uuid('00000000d002'));
+const OTHER_ORG_SLACK = connection(uuid('00000000d003'));
+const PERSONAL_SLACK = connection(uuid('00000000d004'));
+const DESIGN_BOT = uuid('00000000e001');
+const TRIAGE_BOT = uuid('00000000e002');
+const FOREIGN_BOT = uuid('00000000e003');
+const bot = (botId: string, shareVersion = 1) => ({
+  kind: 'suggestedBot' as const,
+  botId,
+  shareVersion,
+});
+const service = (serverKey: string) => ({
+  kind: 'recommendedConnector' as const,
+  serverKey,
+});
 
-let records: OrganizationItemRecord[] = [];
+let roles: Map<number, Role>;
+let demotedAtLock: number | null;
+let defaults: {
+  items: unknown;
+  connectorItems: unknown;
+  recommendedConnectorItems: unknown;
+  suggestedBotItems: unknown;
+  issueTracker: unknown;
+  revision: number;
+};
+let projects: ProjectRow[];
+let records: OrganizationItemRecord[];
+let connections: ConnectorRecord[];
+let bots: Bot[];
+let hides: Set<string>;
+let catalog: Array<RecommendedCatalogServer & { brandId: string }>;
+let dismissals: Array<RecommendationDismissal & { userId: number }>;
+let accounts: McpConnectionStatusRow[];
+let projectUsers: Set<number>;
 
-const connector = (id: string) => ({ kind: 'connector' as const, id });
-const SLACK = connector('00000000-0000-4000-8000-00000000d001');
-const LINEAR = connector('00000000-0000-4000-8000-00000000d002');
-const OTHER_ORG_SLACK = connector('00000000-0000-4000-8000-00000000d003');
-const PERSONAL_SLACK = connector('00000000-0000-4000-8000-00000000d004');
-const sharedConnectionUsers = new Set<number>();
-const connectorRecords: ConnectorRecord[] = [
-  {
-    id: SLACK.id,
-    name: 'Acme Slack',
-    serverKey: 'slack',
-    configId: 'default',
-    identityKind: 'bot',
-    status: 'connected',
-    ownerOrganizationId: ORG.id,
-    connectedByName: 'Dana Chen',
-  },
-  {
-    id: LINEAR.id,
-    name: 'Linear',
-    serverKey: 'linear',
-    configId: 'default',
-    identityKind: 'user',
-    status: 'needsSignIn',
-    ownerOrganizationId: ORG.id,
-    connectedByName: null,
-  },
-  {
-    id: OTHER_ORG_SLACK.id,
-    name: 'Globex Slack',
-    serverKey: 'slack',
-    configId: 'default',
-    identityKind: 'bot',
-    status: 'connected',
-    ownerOrganizationId: OTHER_ORG_ID,
-  },
-  {
-    id: PERSONAL_SLACK.id,
-    name: 'My Slack',
-    serverKey: 'slack',
-    configId: 'default',
-    identityKind: 'user',
-    status: 'connected',
-    ownerOrganizationId: null,
-  },
-];
-
-const DESIGN_BOT = '00000000-0000-4000-8000-00000000e001';
-const TRIAGE_BOT = '00000000-0000-4000-8000-00000000e002';
-const TEAM_BOT = '00000000-0000-4000-8000-00000000e003';
-let orgBots: Array<{
-  id: string;
-  name: string;
-  description: string | null;
-  contentHash: string;
-  organizationId: number | null;
-  shareVersion: number;
-}> = [];
-function moveBot(id: string, organizationId: number | null | undefined) {
-  orgBots = orgBots.flatMap((record) =>
-    record.id !== id
-      ? [record]
-      : organizationId === undefined
-        ? []
-        : [
-            {
-              ...record,
-              organizationId,
-              shareVersion: record.shareVersion + 1,
-            },
-          ],
+const projectRow = (
+  id: number,
+  externalId: string,
+  name: string,
+  change: Partial<ProjectRow> = {},
+): ProjectRow => ({
+  id,
+  externalId,
+  name,
+  state: 'ACTIVE',
+  visibility: 'ORGANIZATION',
+  purpose: 'PROJECT',
+  recommendedConnectorSetup: { added: [], removed: [] },
+  capabilitySetupRevision: 0,
+  setup: null,
+  ...change,
+});
+const server = (
+  key: string,
+  change: Partial<RecommendedCatalogServer & { brandId: string }> = {},
+) => ({
+  key,
+  name: key[0].toUpperCase() + key.slice(1),
+  logoUrl: null,
+  desktopOnly: false,
+  available: true,
+  brandId: 'test-brand',
+  ...change,
+});
+const connectionRecord = (
+  { id }: { id: string },
+  name: string,
+  serverKey: string,
+  ownerOrganizationId: number | null,
+): ConnectorRecord => ({
+  id,
+  name,
+  serverKey,
+  configId: 'default',
+  identityKind: 'bot',
+  status: 'connected',
+  ownerOrganizationId,
+  connectedByName: 'Dana Chen',
+});
+const botRecord = (id: string, name: string, organizationId: number): Bot => ({
+  id,
+  name,
+  description: `About ${name}`,
+  contentHash: 'a'.repeat(64),
+  organizationId,
+  shareVersion: 1,
+});
+const json = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+const projectOf = (match: number | string) => {
+  const found = projects.find(
+    (row) => row.id === match || row.externalId === match,
   );
+  if (!found) throw new Error(`no project ${match}`);
+  return found;
+};
+function saveProject(id: number, expected: number, change: object) {
+  if (projectOf(id).capabilitySetupRevision !== expected) return false;
+  projects = projects.map((row) =>
+    row.id === id
+      ? { ...row, ...change, capabilitySetupRevision: expected + 1 }
+      : row,
+  );
+  return true;
 }
-let suggestedBotHides = new Set<string>();
-let roleLocks: number[] = [];
-let demotedBeforeRoleLock: number | null = null;
-let departedMember: number | null = null;
+function moveBot(id: string, organizationId: number | null | undefined) {
+  bots = bots.flatMap((row) => {
+    if (row.id !== id) return [row];
+    if (organizationId === undefined) return [];
+    return [{ ...row, organizationId, shareVersion: row.shareVersion + 1 }];
+  });
+}
 
-let catalog: Array<RecommendedCatalogServer & { brandId: string }> = [];
-function memoryStore(): CapabilitySetupStore {
-  orgBots = [
-    {
-      id: DESIGN_BOT,
-      name: 'Design Review Bot',
-      description: 'Reviews designs',
-      contentHash: 'a'.repeat(64),
-      organizationId: ORG.id,
-      shareVersion: 1,
-    },
-    {
-      id: TRIAGE_BOT,
-      name: 'Triage Bot',
-      description: null,
-      contentHash: 'b'.repeat(64),
-      organizationId: ORG.id,
-      shareVersion: 1,
-    },
-    {
-      id: TEAM_BOT,
-      name: 'Other Bot',
-      description: null,
-      contentHash: 'c'.repeat(64),
-      organizationId: OTHER_ORG_ID,
-      shareVersion: 1,
-    },
-  ];
-  suggestedBotHides = new Set();
-  roleLocks = [];
-  demotedBeforeRoleLock = null;
-  departedMember = null;
-  catalog = [
-    {
-      key: 'slack',
-      name: 'Slack',
-      logoUrl: 'https://x.test/slack.png',
-      desktopOnly: false,
-      available: true,
-      brandId: 'test-brand',
-    },
-    {
-      key: 'linear',
-      name: 'Linear',
-      logoUrl: null,
-      desktopOnly: false,
-      available: true,
-      brandId: 'test-brand',
-    },
-    {
-      key: 'inactive',
-      name: 'Inactive',
-      logoUrl: null,
-      desktopOnly: false,
-      available: false,
-      brandId: 'test-brand',
-    },
-    {
-      key: 'other-brand',
-      name: 'Other brand',
-      logoUrl: null,
-      desktopOnly: false,
-      available: true,
-      brandId: 'other-brand',
-    },
-    {
-      key: 'desktop',
-      name: 'Desktop',
-      logoUrl: null,
-      desktopOnly: true,
-      available: false,
-      brandId: 'test-brand',
-    },
-    {
-      key: 'provider',
-      name: 'Provider',
-      logoUrl: null,
-      desktopOnly: true,
-      available: false,
-      brandId: 'test-brand',
-    },
-    {
-      key: 'long-logo',
-      name: 'Long logo',
-      logoUrl: `https://x.test/${'\u{1F600}'.repeat(300)}.png`,
-      desktopOnly: false,
-      available: true,
-      brandId: 'test-brand',
-    },
-  ];
-  let defaults = {
-    items: [] as unknown,
-    connectorItems: [] as unknown,
-    recommendedConnectorItems: [] as unknown,
-    suggestedBotItems: [] as unknown,
-    issueTracker: null as unknown,
+const catalogServers = async (brandId: string, keys: readonly string[]) =>
+  catalog.filter((row) => row.brandId === brandId && keys.includes(row.key));
+
+const store: CapabilitySetupStore = {
+  catalogServers,
+  organization: async (externalId) =>
+    externalId === ORG.externalId ? ORG : null,
+  role: async (_organization, userId) => roles.get(userId) ?? null,
+  lockRole: async (_organization, userId) =>
+    userId === demotedAtLock ? 'MEMBER' : (roles.get(userId) ?? null),
+  projectAccess: async (userId, projectId) => {
+    const row = projects.find((project) => project.externalId === projectId);
+    if (!row || !roles.has(userId)) return null;
+    return {
+      trackedWorkspaceId: row.id,
+      projectExternalId: projectId,
+      organization: ORG,
+      canRead: true,
+      canEdit: userId === ADMIN || userId === CREATOR,
+    };
+  },
+  readDefaults: async () => defaults,
+  writeDefaults: async (_organization, written, expected) => {
+    if (expected !== defaults.revision) return { ok: false };
+    defaults = {
+      items: json(written.items),
+      connectorItems: json(written.connectorItems),
+      recommendedConnectorItems: json(written.recommendedConnectorItems),
+      suggestedBotItems: json(written.suggestedBotItems),
+      issueTracker:
+        written.issueTracker === undefined
+          ? defaults.issueTracker
+          : written.issueTracker,
+      revision: expected + 1,
+    };
+    return { ok: true, revision: expected + 1 };
+  },
+  readProjectSetup: async (id) => ({
+    ...projectOf(id),
+    revision: projectOf(id).capabilitySetupRevision,
+  }),
+  writeProjectSetup: async (id, setup, expected, recommended, issueTracker) =>
+    saveProject(id, expected, {
+      setup: json(setup),
+      recommendedConnectorSetup: json(recommended),
+      ...(issueTracker !== undefined && { issueTracker }),
+    })
+      ? { ok: true, revision: expected + 1 }
+      : { ok: false },
+  suggestedBotHides: async (userId, organizationId, ids) =>
+    ids.filter((id) => hides.has(`${userId}|${organizationId}|${id}`)),
+  setSuggestedBotHide: async (userId, organizationId, id, hidden) => {
+    const key = `${userId}|${organizationId}|${id}`;
+    if (hidden) hides.add(key);
+    else hides.delete(key);
+  },
+  organizationBots: async (organizationId, viewer, refs) => {
+    const role = roles.get(viewer.userId);
+    if (!role || (viewer.editor && role === 'MEMBER')) return [];
+    return bots.filter(
+      (row) =>
+        row.organizationId === organizationId &&
+        (!refs ||
+          refs.some(
+            (ref) =>
+              ref.botId === row.id && ref.shareVersion === row.shareVersion,
+          )),
+    );
+  },
+  items: async (refs) =>
+    records.filter((row) =>
+      refs.some((ref) => ref.kind === row.kind && ref.id === row.id),
+    ),
+  ownedItems: async (organizationId) =>
+    records.filter((row) => row.ownerOrganizationId === organizationId),
+  connections: async (ids) => connections.filter((row) => ids.includes(row.id)),
+  ownedConnections: async (organizationId) =>
+    connections.filter((row) => row.ownerOrganizationId === organizationId),
+  canUseSharedConnections: async (userId) => projectUsers.has(userId),
+};
+
+const memberStore: RecommendedConnectorsStore = {
+  setup: store,
+  organizations: async (userId) =>
+    roles.has(userId) ? [{ ...ORG, name: 'Acme' }] : [],
+  projects: async (userId, _organizations, only) =>
+    projectUsers.has(userId) && (only ?? PROJECT) === PROJECT
+      ? [
+          {
+            trackedWorkspaceId: projectOf(PROJECT).id,
+            externalId: PROJECT,
+            name: 'Alpha',
+            organizationId: ORG.id,
+          },
+        ]
+      : [],
+  lockScope: async () => undefined,
+  accounts: async () => accounts,
+  accountEligible: async (brand, requestBrand) => brand === requestBrand,
+  dismissals: async (userId) =>
+    dismissals.filter((row) => row.userId === userId),
+  setDismissal: async (userId, scope) => {
+    dismissals.push({ ...scope, userId });
+  },
+  clearDismissal: async (userId, scope, serverKey) => {
+    const scopeKey =
+      scope.kind === 'project' ? `project:${scope.projectId}` : 'organization';
+    dismissals = dismissals.filter(
+      (row) =>
+        row.userId !== userId ||
+        row.scopeKey !== scopeKey ||
+        row.serverKey !== serverKey,
+    );
+  },
+};
+
+const organizationStore: OrganizationRecommendedConnectorsStore = {
+  organization: store.organization,
+  role: store.role,
+  lockRole: store.lockRole,
+  lockOrganizationWrite: async () => undefined,
+  readDefaults: async () => defaults,
+  listProjects: async () => projects,
+  writeProjectSetup: async (id, expected, recommendedConnectorSetup) =>
+    saveProject(id, expected, { recommendedConnectorSetup }),
+  writeDefaults: async (_organization, expected, items) => {
+    if (defaults.revision !== expected) return false;
+    defaults = {
+      ...defaults,
+      recommendedConnectorItems: items,
+      revision: expected + 1,
+    };
+    return true;
+  },
+  deleteDismissals: async (organizationId, scopes) => {
+    dismissals = dismissals.filter(
+      (row) =>
+        row.organizationId !== organizationId ||
+        !scopes.some(
+          (scope) =>
+            scope.scopeKey === row.scopeKey &&
+            scope.serverKeys.includes(row.serverKey),
+        ),
+    );
+  },
+  catalogServers,
+};
+
+beforeEach(() => {
+  mockOutcomes.clear();
+  roles = new Map<number, Role>([
+    [OWNER, 'OWNER'],
+    [ADMIN, 'ADMIN'],
+    [MEMBER, 'MEMBER'],
+    [CREATOR, 'MEMBER'],
+  ]);
+  demotedAtLock = null;
+  defaults = {
+    items: [],
+    connectorItems: [],
+    recommendedConnectorItems: [],
+    suggestedBotItems: [],
+    issueTracker: null,
     revision: 0,
   };
-  const setups = new Map<
-    number,
-    {
-      setup: unknown;
-      recommendedConnectorSetup: unknown;
-      issueTracker?: unknown;
-      revision: number;
-    }
-  >();
-  records = [
-    {
-      ...REVIEW,
-      name: 'Review',
-      description: 'Reviews',
-      ownerOrganizationId: ORG.id,
-      sharedByName: 'Dana Chen',
-    },
-    {
-      ...STYLE,
-      name: 'Style',
-      description: null,
-      ownerOrganizationId: ORG.id,
-      sharedByName: 'Alex Rivera',
-    },
-    {
-      ...FOREIGN,
-      name: 'Foreign',
-      description: null,
-      ownerOrganizationId: OTHER_ORG_ID,
-    },
+  projects = [
+    projectRow(100, PROJECT, 'Alpha'),
+    projectRow(101, OTHER_PROJECT, 'Beta'),
   ];
-  const roleOf = (userId: number) =>
-    userId === departedMember
-      ? null
-      : userId === OWNER
-        ? 'OWNER'
-        : userId === ADMIN
-          ? 'ADMIN'
-          : userId === MEMBER || userId === CREATOR
-            ? 'MEMBER'
-            : null;
-  return {
-    catalogServers: async (brandId, keys) =>
-      catalog
-        .filter((record) => keys.includes(record.key))
-        .map((record) => ({
-          ...record,
-          available: record.available && record.brandId === brandId,
-        })),
-    organization: async (externalId) =>
-      externalId === ORG.externalId ? ORG : null,
-    role: async (_org, userId) => roleOf(userId),
-    lockRole: async (_org, userId) => {
-      roleLocks.push(userId);
-      return userId === demotedBeforeRoleLock ? 'MEMBER' : roleOf(userId);
-    },
-    projectAccess: async (userId, projectId) => {
-      if (userId === STRANGER) return null;
-      const trackedWorkspaceId =
-        projectId === PROJECT ? 100 : projectId === OTHER_PROJECT ? 101 : null;
-      if (trackedWorkspaceId === null) return null;
-      return {
-        trackedWorkspaceId,
-        projectExternalId: projectId,
-        organization: ORG,
-        canRead: true,
-        canEdit: userId === ADMIN || userId === CREATOR,
-      };
-    },
-    readDefaults: async () => defaults,
-    writeDefaults: async (_org, written, expected) => {
-      if (expected !== defaults.revision) return { ok: false };
-      defaults = {
-        items: JSON.parse(JSON.stringify(written.items)),
-        connectorItems: JSON.parse(JSON.stringify(written.connectorItems)),
-        recommendedConnectorItems: written.recommendedConnectorItems,
-        suggestedBotItems: JSON.parse(
-          JSON.stringify(written.suggestedBotItems),
-        ),
-        issueTracker:
-          written.issueTracker === undefined
-            ? defaults.issueTracker
-            : written.issueTracker,
-        revision: expected + 1,
-      };
-      return { ok: true, revision: defaults.revision };
-    },
-    suggestedBotHides: async (userId, organizationId, botIds) =>
-      botIds.filter(
-        (botId) =>
-          suggestedBotHides.has(`${userId}|${organizationId}|${botId}`) &&
-          orgBots.some((record) => record.id === botId),
-      ),
-    setSuggestedBotHide: async (userId, organizationId, botId, hidden) => {
-      const key = `${userId}|${organizationId}|${botId}`;
-      if (!hidden) suggestedBotHides.delete(key);
-      else if (orgBots.some((record) => record.id === botId))
-        suggestedBotHides.add(key);
-    },
-    organizationBots: async (organizationId, viewer, refs) =>
-      orgBots
-        .filter(
-          (bot) =>
-            bot.organizationId === organizationId &&
-            (viewer.editor
-              ? ['OWNER', 'ADMIN'].includes(roleOf(viewer.userId) ?? '')
-              : roleOf(viewer.userId) !== null) &&
-            (refs === undefined ||
-              refs.some(
-                (ref) =>
-                  ref.botId === bot.id && ref.shareVersion === bot.shareVersion,
-              )),
-        )
-        .map(({ id, name, description, contentHash, shareVersion }) => ({
-          id,
-          name,
-          description,
-          contentHash,
-          shareVersion,
-        })),
-    readProjectSetup: async (id) =>
-      setups.get(id) ?? {
-        setup: null,
-        recommendedConnectorSetup: { added: [], removed: [] },
-        revision: 0,
-      },
-    writeProjectSetup: async (
-      id,
-      setup: StoredProjectCapabilitySetup,
-      expected,
-      recommendedConnectorSetup,
-      issueTracker,
-    ) => {
-      const current = setups.get(id) ?? {
-        setup: null,
-        recommendedConnectorSetup: { added: [], removed: [] },
-        revision: 0,
-      };
-      if (current.revision !== expected) return { ok: false };
-      setups.set(id, {
-        setup: JSON.parse(JSON.stringify(setup)),
-        recommendedConnectorSetup,
-        issueTracker:
-          issueTracker === undefined
-            ? setups.get(id)?.issueTracker
-            : issueTracker,
-        revision: expected + 1,
-      });
-      return { ok: true, revision: expected + 1 };
-    },
-    items: async (refs) =>
-      records.filter((record) =>
-        refs.some((ref) => ref.kind === record.kind && ref.id === record.id),
-      ),
-    ownedItems: async (organizationId) =>
-      records.filter((record) => record.ownerOrganizationId === organizationId),
-    connections: async (ids) =>
-      connectorRecords.filter((record) => ids.includes(record.id)),
-    ownedConnections: async (organizationId) =>
-      connectorRecords.filter(
-        (record) => record.ownerOrganizationId === organizationId,
-      ),
-    canUseSharedConnections: async (userId) =>
-      sharedConnectionUsers.has(userId),
+  records = [
+    { ...REVIEW, name: 'Review', description: 'Reviews' },
+    { ...STYLE, name: 'Style', description: null },
+  ].map((row) => ({
+    ...row,
+    ownerOrganizationId: ORG.id,
+    sharedByName: 'Dana Chen',
+  }));
+  records.push({
+    ...FOREIGN,
+    name: 'Foreign',
+    description: null,
+    ownerOrganizationId: OTHER_ORG,
+  });
+  connections = [
+    connectionRecord(SLACK, 'Acme Slack', 'slack', ORG.id),
+    connectionRecord(LINEAR, 'Acme Linear', 'linear', ORG.id),
+    connectionRecord(OTHER_ORG_SLACK, 'Globex Slack', 'slack', OTHER_ORG),
+    connectionRecord(PERSONAL_SLACK, 'My Slack', 'slack', null),
+  ];
+  bots = [
+    botRecord(DESIGN_BOT, 'Design Bot', ORG.id),
+    botRecord(TRIAGE_BOT, 'Triage Bot', ORG.id),
+    botRecord(FOREIGN_BOT, 'Foreign Bot', OTHER_ORG),
+  ];
+  hides = new Set();
+  catalog = [
+    server('slack', { logoUrl: 'https://x.test/slack.png' }),
+    server('linear'),
+    server('inactive', { available: false }),
+    server('other-brand', { brandId: 'other-brand' }),
+    server('desktop', { desktopOnly: true, available: false }),
+    server('long-logo', { logoUrl: `https://x.test/${'l'.repeat(600)}` }),
+  ];
+  dismissals = [];
+  accounts = [];
+  projectUsers = new Set([MEMBER]);
+  mockCandidatesStore = {
+    ...store,
+    listCatalogServers: async (brandId) =>
+      catalog.filter((row) => row.brandId === brandId),
   };
-}
+  setCapabilitySetupStoreForTests(store);
+  setRecommendedConnectorsStoreForTests(memberStore);
+  setOrganizationRecommendedConnectorsStoreForTests(organizationStore);
+});
+afterAll(() => {
+  setCapabilitySetupStoreForTests(null);
+  setRecommendedConnectorsStoreForTests(null);
+  setOrganizationRecommendedConnectorsStoreForTests(null);
+});
 
-function session(userId: number): WebCoreSession {
-  return {
+function session(userId: number, isAnonymous = false): WebCoreSession {
+  return standIn({
     brandId: 'test-brand',
     principalId: `user:${userId}`,
-    user: { id: userId, isAnonymous: false },
-  } as unknown as WebCoreSession;
+    user: { id: userId, isAnonymous },
+  });
 }
-
-function guestSession(userId: number): WebCoreSession {
-  const signedIn = session(userId);
-  return { ...signedIn, user: { ...signedIn.user, isAnonymous: true } };
-}
-
-type Name =
-  | 'core.catalog.organizationDefaults.get'
-  | 'core.catalog.organizationDefaults.update'
-  | 'core.catalog.projectSetup.get'
-  | 'core.catalog.projectSetup.update'
-  | 'core.catalog.suggestedBots.hide';
-
-async function handle(name: Name, userId: number, params: unknown) {
-  const operation = WEB_CORE_CAPABILITY_SETUP_HANDLERS[name];
+const operationOf = (name: string) => {
+  const operation = {
+    ...WEB_CORE_CAPABILITY_SETUP_HANDLERS,
+    ...WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS,
+  }[`core.catalog.${name}`];
   if (!operation) throw new Error(`no handler for ${name}`);
-  return operation.handle({ session: session(userId), params });
-}
-
-const defaultsGet = async (userId: number, params: unknown) =>
-  CatalogOrganizationDefaultsGetResultSchema.parse(
-    await handle('core.catalog.organizationDefaults.get', userId, params),
-  );
-const defaultsUpdate = async (userId: number, params: unknown) =>
-  CatalogOrganizationDefaultsUpdateResultSchema.parse(
-    await handle('core.catalog.organizationDefaults.update', userId, params),
-  );
-const setupGet = async (userId: number, params: unknown) =>
-  CatalogProjectSetupGetResultSchema.parse(
-    await handle('core.catalog.projectSetup.get', userId, params),
-  );
-const setupUpdate = async (userId: number, params: unknown) =>
-  CatalogProjectSetupUpdateResultSchema.parse(
-    await handle('core.catalog.projectSetup.update', userId, params),
-  );
-
-async function refusal(
-  name: Name,
+  return operation;
+};
+let keys = 0;
+async function call(
+  name: string,
   userId: number,
-  params: unknown,
-): Promise<{ kind: string; code?: string }> {
-  try {
-    await handle(name, userId, params);
-  } catch (error) {
-    const payload = (error as { payload?: { kind: string; code?: string } })
-      .payload;
-    if (payload) return payload;
-    throw error;
-  }
-  throw new Error(`${name} did not refuse`);
+  params: object,
+  key = `call-${(keys += 1)}`,
+): Promise<unknown> {
+  const writes = /update|hide|dismiss$/.test(name);
+  return operationOf(name).handle({
+    session: session(userId),
+    params: writes ? { ...params, _meta: { idempotencyKey: key } } : params,
+  });
 }
+async function refusalPayload(answer: Promise<unknown>): Promise<unknown> {
+  const error: unknown = await answer.then(
+    () => null,
+    (reason: unknown) => reason,
+  );
+  if (!(error instanceof Error) || !('payload' in error))
+    throw new Error(`not refused: ${String(error)}`);
+  return error.payload;
+}
+async function refused(answer: Promise<unknown>) {
+  const { kind, code } = Object(await refusalPayload(answer));
+  return [kind, String(code ?? '').replace(/^core\.catalog\.\w+\./, '')];
+}
+const INVALID_ITEM = ['invalid_argument', 'invalidItem'];
+const CHANGED = ['failed_precondition', 'changed'];
 
-const meta = (key: string) => ({ idempotencyKey: key });
-
-let store: CapabilitySetupStore;
-beforeEach(() => {
-  store = memoryStore();
-  setCapabilitySetupStoreForTests(store);
-});
-afterAll(() => setCapabilitySetupStoreForTests(null));
-
-describe('member recommended connectors (CAN-8460)', () => {
-  const ref = (serverKey: string) => ({
-    kind: 'recommendedConnector' as const,
-    serverKey,
-  });
-  let dismissals: Array<RecommendationDismissal & { userId: number }>;
-  let accounts: McpConnectionStatusRow[];
-  let memberStore: RecommendedConnectorsStore;
-  let previousSharedConnectionUsers: number[];
-  let locks: number[];
-  const organizationScope: RecommendedConnectorScope = {
-    kind: 'organization',
-    organizationId: ORG.externalId,
-  };
-  const projectScope: RecommendedConnectorScope = {
-    kind: 'project',
-    projectId: PROJECT,
-  };
-
-  async function memberCall(
-    name:
-      | 'core.catalog.recommendedConnectors.list'
-      | 'core.catalog.recommendedConnectors.dismiss',
-    params: unknown,
-    userId = MEMBER,
-  ): Promise<unknown> {
-    const operation = WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[name];
-    if (!operation) throw new Error(`no handler for ${name}`);
-    return operation.handle({ session: session(userId), params });
-  }
-  async function list(
-    params: { organizationId?: string; projectId?: string } = {},
-    userId = MEMBER,
-  ) {
-    return CatalogRecommendedConnectorsListResultSchema.parse(
-      await memberCall(
-        'core.catalog.recommendedConnectors.list',
-        params,
-        userId,
-      ),
-    );
-  }
-  const dismiss = (
-    scope: RecommendedConnectorScope,
-    serverKey: string,
-    dismissed = true,
-    key = `member-${JSON.stringify(scope)}-${serverKey}-${dismissed}`,
-    userId = MEMBER,
-  ) =>
-    memberCall(
-      'core.catalog.recommendedConnectors.dismiss',
-      { scope, serverKey, dismissed, _meta: meta(key) },
+const inOrganization = { organizationId: ORG.externalId };
+const readDefaults = async (userId: number) =>
+  CatalogOrganizationDefaultsGetResultSchema.parse(
+    await call('organizationDefaults.get', userId, inOrganization),
+  );
+const saveDefaults = async (userId: number, change: object, key?: string) =>
+  CatalogOrganizationDefaultsUpdateResultSchema.parse(
+    await call(
+      'organizationDefaults.update',
       userId,
-    );
-
-  beforeEach(() => {
-    dismissals = [];
-    accounts = [];
-    locks = [];
-    previousSharedConnectionUsers = [...sharedConnectionUsers];
-    sharedConnectionUsers.add(MEMBER);
-    memberStore = {
-      setup: store,
-      organizations: async (userId) =>
-        userId === STRANGER ? [] : [{ ...ORG, name: 'Acme' }],
-      projects: async (userId, organizationIds, projectExternalId) =>
-        organizationIds.includes(ORG.id) &&
-        sharedConnectionUsers.has(userId) &&
-        (projectExternalId === undefined || projectExternalId === PROJECT)
-          ? [
-              {
-                trackedWorkspaceId: 100,
-                externalId: PROJECT,
-                name: 'Project',
-                organizationId: ORG.id,
-              },
-            ]
-          : [],
-      lockScope: async (organizationId) => {
-        locks.push(organizationId);
-      },
-      accounts: async () => accounts,
-      accountEligible: async (brand, requestBrand) =>
-        brand !== null && brand === requestBrand,
-      dismissals: async (userId) =>
-        dismissals.filter((row) => row.userId === userId),
-      setDismissal: async (userId, scope) => {
-        if (
-          !dismissals.some(
-            (row) =>
-              row.userId === userId &&
-              row.organizationId === scope.organizationId &&
-              row.scopeKey === scope.scopeKey &&
-              row.serverKey === scope.serverKey,
-          )
-        )
-          dismissals.push({ ...scope, userId });
-      },
-      clearDismissal: async (userId, scope, serverKey) => {
-        const scopeKey =
-          scope.kind === 'organization'
-            ? 'organization'
-            : `project:${scope.projectId}`;
-        dismissals = dismissals.filter(
-          (row) =>
-            !(
-              row.userId === userId &&
-              row.scopeKey === scopeKey &&
-              row.serverKey === serverKey &&
-              (scope.kind !== 'organization' ||
-                scope.organizationId === ORG.externalId)
-            ),
-        );
-      },
-    };
-    setRecommendedConnectorsStoreForTests(memberStore);
-  });
-  afterEach(() => {
-    setRecommendedConnectorsStoreForTests(null);
-    sharedConnectionUsers.clear();
-    for (const userId of previousSharedConnectionUsers)
-      sharedConnectionUsers.add(userId);
-  });
-
-  async function seed(
-    org = ['slack'],
-    added = ['linear'],
-    removed: string[] = [],
-  ): Promise<void> {
-    await store.writeDefaults(
-      ORG.id,
       {
+        ...inOrganization,
+        expectedRevision: defaults.revision,
         items: [],
-        connectorItems: [],
-        recommendedConnectorItems: org.map(ref),
-        suggestedBotItems: [],
-        issueTracker: null,
+        ...change,
       },
-      0,
-      ADMIN,
-    );
-    await store.writeProjectSetup(
-      100,
-      { version: 1, added: [], removed: [], dismissedRecommendations: [] },
-      0,
-      { added: added.map(ref), removed: removed.map(ref) },
-      null,
+      key,
+    ),
+  );
+const readSetup = async (userId: number, projectId = PROJECT) =>
+  CatalogProjectSetupGetResultSchema.parse(
+    await call('projectSetup.get', userId, { projectId }),
+  );
+const saveSetup = async (userId: number, change: object) =>
+  CatalogProjectSetupUpdateResultSchema.parse(
+    await call('projectSetup.update', userId, {
+      projectId: PROJECT,
+      expectedRevision: projectOf(PROJECT).capabilitySetupRevision,
+      added: [],
+      removed: [],
+      dismissedRecommendations: [],
+      ...change,
+    }),
+  );
+const refsOf = (rows: ReadonlyArray<{ ref: unknown }> | undefined) =>
+  rows?.map((row) => row.ref);
+
+it('serves the recommendation operations to a signed-in person, never a guest', async () => {
+  for (const name of [
+    'recommendedConnectors.list',
+    'recommendedConnectors.candidates',
+    'recommendedConnectors.organization.list',
+    'recommendedConnectors.projects.update',
+  ]) {
+    expect(await operationOf(name).available?.(session(ADMIN))).toBe(true);
+    expect(await operationOf(name).available?.(session(ADMIN, true))).toBe(
+      false,
     );
   }
-
-  it('reports organization and project scopes and every account state with brand refusal precedence', async () => {
-    await seed();
-    const account = (
-      id: string,
-      status: McpConnectionStatusRow['status'],
-      enabled = true,
-      brandExternalId: string | null = 'test-brand',
-    ): McpConnectionStatusRow => ({
-      id,
-      kind: 'CURATED',
-      serverKey: 'slack',
-      configId: id,
-      status,
-      enabled,
-      brandExternalId,
-      label: null,
-      displayName: 'Account',
-      isDefault: id === 'a',
-    });
-    accounts = [
-      account('a', 'CONNECTED'),
-      account('b', 'REAUTH_REQUIRED'),
-      account('c', 'PENDING'),
-      account('d', 'DISCONNECTED'),
-      account('e', 'CONNECTED', false, null),
-      account('f', 'CONNECTED', true, 'delisted-brand'),
-      account('g', 'REAUTH_REQUIRED', true, null),
-    ];
-    const result = await list();
-    expect(result.items.map((item) => [item.serverKey, item.scopes])).toEqual([
-      [
-        'linear',
-        [
-          {
-            kind: 'project',
-            projectId: PROJECT,
-            projectName: 'Project',
-            organizationId: ORG.externalId,
-            dismissed: false,
-          },
-        ],
-      ],
-      [
-        'slack',
-        [
-          {
-            kind: 'organization',
-            organizationId: ORG.externalId,
-            organizationName: 'Acme',
-            dismissed: false,
-          },
-        ],
-      ],
-    ]);
-    expect(
-      result.items[1]?.accounts.map((row) => [
-        row.connectionId,
-        row.state,
-        row.label,
-      ]),
-    ).toEqual([
-      ['a', 'connected', 'Account'],
-      ['b', 'needsSignIn', 'Account'],
-      ['c', 'needsSignIn', 'Account'],
-      ['d', 'needsSignIn', 'Account'],
-      ['e', 'disabled', 'Account'],
-      ['f', 'unavailable', 'Account'],
-      ['g', 'unavailable', 'Account'],
-    ]);
-    expect(result.items[1]?.hasUsableAccount).toBe(true);
-    expect(result.items[0]?.hasUsableAccount).toBe(false);
-    accounts = accounts.filter((row) => row.id !== 'a');
-    expect((await list()).items[1]?.hasUsableAccount).toBe(false);
-  });
-
-  it('keeps listed desktop-only recommendations actionable without a usable hosted account', async () => {
-    await seed(['desktop', 'inactive', 'other-brand'], []);
-    accounts = [
-      {
-        id: 'old-desktop-account',
-        kind: 'CURATED',
-        serverKey: 'desktop',
-        configId: 'default',
-        status: 'CONNECTED',
-        enabled: true,
-        brandExternalId: 'test-brand',
-        isDefault: true,
-        displayName: 'Old desktop account',
-        label: null,
-      },
-    ];
-
-    const result = await list();
-    expect(result.items).toEqual([
-      expect.objectContaining({
-        serverKey: 'desktop',
-        desktopOnly: true,
-        hasUsableAccount: false,
-        accounts: [expect.objectContaining({ state: 'unavailable' })],
-        scopes: [
-          expect.objectContaining({ kind: 'organization', dismissed: false }),
-        ],
-      }),
-    ]);
-
-    await dismiss(organizationScope, 'desktop');
-    expect((await list()).items[0]?.scopes[0]?.dismissed).toBe(true);
-  });
-
-  it('stores one dismissal per caller and scope, replays a key, and clears unknown scopes', async () => {
-    await seed(['slack'], ['slack']);
-    await dismiss(organizationScope, 'slack');
-    await dismiss(organizationScope, 'slack');
-    await dismiss(organizationScope, 'slack', true, 'member-another-key');
-    expect(dismissals).toHaveLength(1);
-    expect(
-      (await list()).items[0]?.scopes.map((scope) => scope.dismissed),
-    ).toEqual([true, false]);
-    await dismiss(projectScope, 'slack');
-    expect(dismissals).toHaveLength(2);
-    expect((await list({}, ADMIN)).items[0]?.scopes[0]?.dismissed).toBe(false);
-    await dismiss(organizationScope, 'slack', false);
-    expect(dismissals).toHaveLength(1);
-    await expect(
-      dismiss(
-        { kind: 'project', projectId: 'unknown' },
-        'slack',
-        false,
-        'clear-unknown',
-      ),
-    ).resolves.toMatchObject({ dismissed: false });
-    await expect(
-      dismiss(
-        { kind: 'organization', organizationId: 'unknown' },
-        'slack',
-        false,
-        'clear-unknown-org',
-      ),
-    ).resolves.toMatchObject({ dismissed: false });
-    await expect(
-      memberCall('core.catalog.recommendedConnectors.dismiss', {
-        scope: organizationScope,
-        serverKey: 'slack',
-        dismissed: true,
-        userId: ADMIN,
-        _meta: meta('other-person'),
-      }),
-    ).rejects.toBeDefined();
-  });
-
-  it('omits inaccessible projects, retired keys and other organizations, and suppresses only the project that shares a server', async () => {
-    await seed(['slack', 'retired'], ['linear']);
-    sharedConnectionUsers.delete(MEMBER);
-    expect((await list()).items.map((item) => item.serverKey)).toEqual([
-      'slack',
-    ]);
-    expect((await list({ projectId: PROJECT })).items).toEqual([]);
-    sharedConnectionUsers.add(MEMBER);
-    await store.writeProjectSetup(
-      100,
-      {
-        version: 1,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        connectors: { added: [LINEAR], removed: [], limits: {} },
-      },
-      1,
-      { added: [ref('linear')], removed: [] },
-      null,
-    );
-    expect((await list()).items.map((item) => item.serverKey)).toEqual([
-      'slack',
-    ]);
-    expect((await list({ organizationId: 'another-org' })).items).toEqual([]);
-    expect((await list({}, STRANGER)).items).toEqual([]);
-  });
-
-  it('filters inherited recommendations switched off or shared by the selected project', async () => {
-    await seed(['slack', 'linear'], [], ['slack']);
-    expect((await list()).items.map((item) => item.serverKey)).toEqual([
-      'linear',
-      'slack',
-    ]);
-    expect(
-      (await list({ projectId: PROJECT })).items.map((item) => item.serverKey),
-    ).toEqual(['linear']);
-    await store.writeProjectSetup(
-      100,
-      {
-        version: 1,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        connectors: { added: [LINEAR], removed: [], limits: {} },
-      },
-      1,
-      { added: [], removed: [ref('slack')] },
-      null,
-    );
-    expect((await list({ projectId: PROJECT })).items).toEqual([]);
-    expect((await list()).items).toHaveLength(2);
-  });
-
-  it('refuses inaccessible scopes and recommendations not in force but allows inherited project dismissals', async () => {
-    await seed();
-    await expect(
-      dismiss(organizationScope, 'linear', true, 'not-in-force'),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'invalid_argument',
-        code: 'core.catalog.recommendedConnectors.notInForce',
-      },
-    });
-    await expect(
-      dismiss(projectScope, 'slack', true, 'inherited'),
-    ).resolves.toMatchObject({ dismissed: true });
-    expect(locks).toEqual([ORG.id, ORG.id]);
-    const slackScopes = async (
-      params: { projectId?: string } = {},
-    ): Promise<unknown> =>
-      (await list(params)).items.find((item) => item.serverKey === 'slack')
-        ?.scopes;
-    expect(await slackScopes({ projectId: PROJECT })).toMatchObject([
-      { kind: 'organization', dismissed: true },
-    ]);
-    expect(await slackScopes()).toMatchObject([
-      { kind: 'organization', dismissed: false },
-    ]);
-    await store.writeProjectSetup(
-      100,
-      { version: 1, added: [], removed: [], dismissedRecommendations: [] },
-      1,
-      { added: [ref('linear')], removed: [ref('slack')] },
-      null,
-    );
-    await expect(
-      dismiss(projectScope, 'slack', true, 'switched-off'),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.catalog.recommendedConnectors.notInForce' },
-    });
-    sharedConnectionUsers.delete(MEMBER);
-    await expect(
-      dismiss(projectScope, 'linear', true, 'no-project-access'),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'not_found',
-        code: 'core.catalog.recommendedConnectors.notFound',
-      },
-    });
-    await expect(
-      dismiss(organizationScope, 'slack', true, 'no-membership', STRANGER),
-    ).rejects.toMatchObject({ payload: { kind: 'not_found' } });
-  });
-
-  it('lists usable accounts first so the cap never hides them', async () => {
-    await seed(['slack'], []);
-    accounts = Array.from(
-      { length: 70 },
-      (_, index): McpConnectionStatusRow => ({
-        id: `acct-${String(index).padStart(2, '0')}`,
-        kind: 'CURATED',
-        serverKey: 'slack',
-        configId: `config-${index}`,
-        status: index === 69 ? 'CONNECTED' : 'REAUTH_REQUIRED',
-        enabled: true,
-        brandExternalId: 'test-brand',
-        label: null,
-        displayName: 'Account',
-        isDefault: false,
-      }),
-    );
-    const [item] = (await list()).items;
-    expect(item?.accounts).toHaveLength(64);
-    expect(item?.accounts[0]).toMatchObject({
-      connectionId: 'acct-69',
-      state: 'connected',
-    });
-    expect(item?.hasUsableAccount).toBe(true);
-  });
-
-  it('is available to a signed-in person, not a guest', async () => {
-    const operation =
-      WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[
-        'core.catalog.recommendedConnectors.list'
-      ];
-    expect(await operation?.available?.(session(MEMBER))).toBe(true);
-    expect(await operation?.available?.(guestSession(MEMBER))).toBe(false);
-  });
-
-  it('decides which dismissals a setup write clears', () => {
-    const defaults = (before: string[], after: string[]) => ({
-      before: before.map(ref),
-      after: after.map(ref),
-    });
-    const project = (before: unknown, after: unknown) => ({
-      externalId: PROJECT,
-      before,
-      after,
-    });
-    const none = { added: [], removed: [] };
-    expect(
-      recommendationsLeaving(defaults(['slack', 'jira'], ['jira']), [
-        project(none, none),
-      ]),
-    ).toEqual([
-      { scopeKey: 'organization', serverKeys: ['slack'] },
-      { scopeKey: `project:${PROJECT}`, serverKeys: ['slack'] },
-    ]);
-    const adds = { added: [ref('slack')], removed: [] };
-    expect(
-      recommendationsLeaving(defaults(['slack'], []), [project(adds, adds)]),
-    ).toEqual([{ scopeKey: 'organization', serverKeys: ['slack'] }]);
-    expect(
-      recommendationsLeaving(defaults(['slack'], ['slack']), [
-        project(
-          { added: [ref('linear')], removed: [] },
-          { added: [], removed: [ref('slack')] },
-        ),
-      ]),
-    ).toEqual([
-      { scopeKey: `project:${PROJECT}`, serverKeys: ['slack', 'linear'] },
-    ]);
-    expect(
-      recommendationsLeaving(defaults([], ['slack']), [project(none, none)]),
-    ).toEqual([]);
-  });
-
-  it('runs the cleanup and dismissal writes in the Prisma store under the organization lock', async () => {
-    const {
-      createPrismaCapabilitySetupStore,
-      createPrismaRecommendedConnectorsStore,
-    } = jest.requireActual<typeof import('../prisma-store')>('../prisma-store');
-    const calls: unknown[] = [];
-    const trackers: unknown[] = [];
-    let stored: { defaults: unknown; project: unknown } = {
-      defaults: [ref('slack')],
-      project: { added: [ref('linear')], removed: [] },
-    };
-    const tx = {
-      $executeRaw: async (
-        strings: TemplateStringsArray,
-        ...values: unknown[]
-      ) => {
-        calls.push([
-          'lock',
-          strings.join('?').includes('_shared') ? 'shared' : 'exclusive',
-          values[1],
-        ]);
-        return 1;
-      },
-      organizationCapabilityDefaults: {
-        findUnique: async () => ({
-          recommendedConnectorItems: stored.defaults,
-        }),
-        updateMany: async (args: {
-          data: { recommendedConnectorItems: unknown; issueTracker?: unknown };
-        }) => {
-          trackers.push(args.data.issueTracker);
-          stored = { ...stored, defaults: args.data.recommendedConnectorItems };
-          return { count: 1 };
-        },
-      },
-      trackedWorkspace: {
-        findUnique: async () => ({
-          externalId: PROJECT,
-          ownerOrganizationId: ORG.id,
-          recommendedConnectorSetup: stored.project,
-        }),
-        findMany: async () => [
-          { externalId: PROJECT, recommendedConnectorSetup: stored.project },
-        ],
-        updateMany: async (args: {
-          data: {
-            recommendedConnectorSetup: unknown;
-            capabilityIssueTracker?: unknown;
-          };
-        }) => {
-          trackers.push(args.data.capabilityIssueTracker);
-          stored = { ...stored, project: args.data.recommendedConnectorSetup };
-          return { count: 1 };
-        },
-      },
-      recommendedConnectorDismissal: {
-        deleteMany: async (args: unknown) => {
-          calls.push(['delete', args]);
-          return { count: 0 };
-        },
-        createMany: async (args: unknown) => {
-          calls.push(['create', args]);
-          return { count: 1 };
-        },
-      },
-    };
-    const db = tx as unknown as Parameters<
-      typeof createPrismaCapabilitySetupStore
-    >[0];
-    const setupStore = createPrismaCapabilitySetupStore(db);
-    await setupStore.writeDefaults(
-      ORG.id,
-      {
-        items: [],
-        connectorItems: [],
-        recommendedConnectorItems: [],
-        suggestedBotItems: [],
-        issueTracker: null,
-      },
-      1,
-      ADMIN,
-    );
-    expect(calls).toEqual([
-      ['lock', 'exclusive', ORG.id],
-      [
-        'delete',
-        {
-          where: {
-            organizationId: ORG.id,
-            scopeKey: 'organization',
-            serverKey: { in: ['slack'] },
-          },
-        },
-      ],
-      [
-        'delete',
-        {
-          where: {
-            organizationId: ORG.id,
-            scopeKey: `project:${PROJECT}`,
-            serverKey: { in: ['slack'] },
-          },
-        },
-      ],
-    ]);
-    calls.length = 0;
-    await setupStore.writeProjectSetup(
-      100,
-      { version: 1, added: [], removed: [], dismissedRecommendations: [] },
-      1,
-      { added: [], removed: [] },
-      null,
-    );
-    expect(calls).toEqual([
-      ['lock', 'exclusive', ORG.id],
-      [
-        'delete',
-        {
-          where: {
-            organizationId: ORG.id,
-            scopeKey: `project:${PROJECT}`,
-            serverKey: { in: ['linear'] },
-          },
-        },
-      ],
-    ]);
-    trackers.length = 0;
-    const tracker = { providerId: 'linear', site: null };
-    for (const issueTracker of [undefined, null, tracker]) {
-      await setupStore.writeDefaults(
-        ORG.id,
-        {
-          items: [],
-          connectorItems: [],
-          recommendedConnectorItems: [],
-          suggestedBotItems: [],
-          issueTracker,
-        },
-        1,
-        ADMIN,
-      );
-      await setupStore.writeProjectSetup(
-        100,
-        { version: 1, added: [], removed: [], dismissedRecommendations: [] },
-        1,
-        { added: [], removed: [] },
-        issueTracker,
-      );
-    }
-    expect(trackers).toStrictEqual([
-      undefined,
-      undefined,
-      Prisma.DbNull,
-      Prisma.DbNull,
-      tracker,
-      tracker,
-    ]);
-    calls.length = 0;
-    const memberStore = createPrismaRecommendedConnectorsStore(db);
-    await memberStore.lockScope(ORG.id);
-    const scope = {
-      organizationId: ORG.id,
-      scopeKey: 'organization',
-      serverKey: 'slack',
-    };
-    await memberStore.setDismissal(MEMBER, scope, null);
-    expect(calls).toEqual([
-      ['lock', 'shared', ORG.id],
-      [
-        'create',
-        {
-          data: [{ userId: MEMBER, ...scope, trackedWorkspaceId: null }],
-          skipDuplicates: true,
-        },
-      ],
-    ]);
-  });
 });
 
-describe('suggested Bots (CAN-9817)', () => {
-  const bot = (botId: string, shareVersion = 1) => ({
-    kind: 'suggestedBot' as const,
-    botId,
-    shareVersion,
-  });
-  const refsOf = (entries: unknown) =>
-    (Array.isArray(entries) ? entries : []).map(
-      (entry) => CapabilitySetupSuggestedBotItemSchema.parse(entry).ref,
-    );
-  const suggest = (
-    suggestedBots: unknown,
-    expectedRevision: number,
-    key: string,
-  ) => ({
-    organizationId: ORG.externalId,
-    expectedRevision,
-    items: [],
-    suggestedBots,
-    _meta: meta(key),
-  });
-
-  it('lets owners and admins suggest an org-shared Bot and refuses members', async () => {
-    const written = await defaultsUpdate(
-      OWNER,
-      suggest([bot(DESIGN_BOT), bot(DESIGN_BOT)], 0, 'owner-on'),
-    );
-    expect(written.suggestedBots?.items).toEqual([
-      {
-        ref: bot(DESIGN_BOT),
-        name: 'Design Review Bot',
-        description: 'Reviews designs',
-        contentHash: 'a'.repeat(64),
-      },
-    ]);
-    expect(
-      refsOf(
-        (await defaultsUpdate(ADMIN, suggest([bot(TRIAGE_BOT)], 1, 'admin-on')))
-          .suggestedBots?.items,
-      ),
-    ).toEqual([bot(TRIAGE_BOT)]);
-    expect(
-      await refusal(
-        'core.catalog.organizationDefaults.update',
-        MEMBER,
-        suggest([bot(DESIGN_BOT)], 2, 'member-on'),
-      ),
-    ).toMatchObject({ kind: 'permission_denied' });
-
-    const member = await defaultsGet(MEMBER, {
-      organizationId: ORG.externalId,
-    });
-    expect(refsOf(member.suggestedBots?.items)).toEqual([bot(TRIAGE_BOT)]);
-    expect(member.suggestedBots?.candidates).toEqual([]);
-    const admin = await defaultsGet(ADMIN, { organizationId: ORG.externalId });
-    expect(refsOf(admin.suggestedBots?.candidates)).toEqual([
-      bot(DESIGN_BOT),
-      bot(TRIAGE_BOT),
-    ]);
-  });
-
-  it('authorizes the write by the role read under a row lock, so a demotion that commits first refuses it (rule L)', async () => {
-    demotedBeforeRoleLock = ADMIN;
-    expect(
-      await refusal(
-        'core.catalog.organizationDefaults.update',
-        ADMIN,
-        suggest([bot(DESIGN_BOT)], 0, 'demoted'),
-      ),
-    ).toMatchObject({ kind: 'permission_denied' });
-    expect(roleLocks).toEqual([ADMIN]);
-    expect(
-      (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
-        .suggestedBots?.items,
-    ).toEqual([]);
-    demotedBeforeRoleLock = null;
-    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'kept'));
-    expect(roleLocks).toEqual([ADMIN, ADMIN]);
-  });
-
-  it('refuses a Bot not shared with the organization, and a writer without the block keeps the suggestions', async () => {
-    for (const botId of [TEAM_BOT, '00000000-0000-4000-8000-00000000e0ff'])
-      expect(
-        await refusal(
-          'core.catalog.organizationDefaults.update',
-          ADMIN,
-          suggest([bot(DESIGN_BOT), bot(botId)], 0, `bad-${botId}`),
-        ),
-      ).toMatchObject({
-        kind: 'invalid_argument',
-        code: 'core.catalog.capabilitySetup.invalidItem',
-      });
-    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'on'));
-    const older = await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 1,
-      items: [REVIEW],
-      _meta: meta('older'),
-    });
-    expect(refsOf(older.suggestedBots?.items)).toEqual([bot(DESIGN_BOT)]);
-  });
-
-  it('turning the suggestion off, or stopping the share, removes it for every member', async () => {
-    await defaultsUpdate(
-      ADMIN,
-      suggest([bot(DESIGN_BOT), bot(TRIAGE_BOT)], 0, 'both'),
-    );
-    const off = await defaultsUpdate(
-      ADMIN,
-      suggest([bot(TRIAGE_BOT)], 1, 'design-off'),
-    );
-    expect(refsOf(off.suggestedBots?.items)).toEqual([bot(TRIAGE_BOT)]);
-    moveBot(TRIAGE_BOT, null);
-    expect(
-      (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
-        .suggestedBots?.items,
-    ).toEqual([]);
-    expect(
-      await refusal(
-        'core.catalog.organizationDefaults.update',
-        ADMIN,
-        suggest([bot(TRIAGE_BOT)], 2, 'stopped-on'),
-      ),
-    ).toMatchObject({ code: 'core.catalog.capabilitySetup.invalidItem' });
-  });
-
-  it('locks the organization row before the membership row, the order a demotion takes them', async () => {
-    const { createPrismaCapabilitySetupStore } =
-      jest.requireActual<typeof import('../prisma-store')>('../prisma-store');
-    const statements: string[] = [];
-    const tx = {
-      $queryRaw: async (strings: TemplateStringsArray) => {
-        statements.push(strings.join('?').replace(/\s+/g, ' ').trim());
-        return statements.length === 1 ? [{ id: ORG.id }] : [{ role: 'ADMIN' }];
-      },
-    } as unknown as Parameters<typeof createPrismaCapabilitySetupStore>[0];
-    expect(
-      await createPrismaCapabilitySetupStore(tx).lockRole(ORG.id, ADMIN),
-    ).toBe('ADMIN');
-    expect(statements).toEqual([
-      expect.stringMatching(/FROM organizations WHERE id = \? FOR KEY SHARE$/),
-      expect.stringMatching(/FROM organization_users .* FOR SHARE$/),
-    ]);
-  });
-
-  it('a retry answers the write’s revision, with the Bots read live from the defaults still at that revision', async () => {
-    const params = suggest([bot(DESIGN_BOT), bot(TRIAGE_BOT)], 0, 'replay');
-    const first = await defaultsUpdate(ADMIN, params);
-    expect(refsOf(first.suggestedBots?.items)).toEqual([
-      bot(DESIGN_BOT),
-      bot(TRIAGE_BOT),
-    ]);
-    moveBot(TRIAGE_BOT, null);
-    orgBots = orgBots.map((record) =>
-      record.id === DESIGN_BOT ? { ...record, name: 'Renamed Bot' } : record,
-    );
-    const retried = await defaultsUpdate(ADMIN, params);
-    expect(retried.revision).toBe(1);
-    expect(retried.suggestedBots?.items).toEqual([
-      expect.objectContaining({ ref: bot(DESIGN_BOT), name: 'Renamed Bot' }),
-    ]);
-    departedMember = ADMIN;
-    const departed = await defaultsUpdate(ADMIN, params);
-    expect(departed.revision).toBe(1);
-    expect(departed.suggestedBots).toBeUndefined();
-    const text = JSON.stringify(departed);
-    for (const leaked of [
-      DESIGN_BOT,
-      'Renamed Bot',
-      'Reviews designs',
-      'a'.repeat(64),
-    ])
-      expect(text).not.toContain(leaked);
-    departedMember = null;
-    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 1, 'replay-later'));
-    const stale = await defaultsUpdate(ADMIN, params);
-    expect(stale.revision).toBe(1);
-    expect(stale.suggestedBots).toBeUndefined();
-  });
-
-  it('stores a receipt without Bot ids and still reads a receipt stored with them (rule R′)', async () => {
-    const receipt = await updateOrganizationCapabilityDefaults(
-      store,
-      ADMIN,
-      {
-        organizationId: ORG.externalId,
-        expectedRevision: 0,
-        items: [],
-        suggestedBots: [bot(DESIGN_BOT)],
-      },
-      'test-brand',
-    );
-    expect(receipt).not.toHaveProperty('suggestedBotIds');
-    expect(JSON.stringify(receipt)).not.toContain(DESIGN_BOT);
-    expect(
-      refsOf(
-        (await organizationDefaultsUpdateResult(store, ADMIN, receipt))
-          .suggestedBots?.items,
-      ),
-    ).toEqual([bot(DESIGN_BOT)]);
-    const older = OrganizationDefaultsUpdateReceiptSchema.parse({
-      ...receipt,
-      suggestedBotIds: [TRIAGE_BOT],
-    });
-    const answer = await organizationDefaultsUpdateResult(store, ADMIN, older);
-    expect(answer).not.toHaveProperty('suggestedBotIds');
-    expect(refsOf(answer.suggestedBots?.items)).toEqual([bot(DESIGN_BOT)]);
-  });
-
-  it('decides access and visibility in the Bot read itself, so a membership revoked after the role check shows no Bot (rule K)', async () => {
-    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'rule-k'));
-    const receipt = await updateOrganizationCapabilityDefaults(
-      store,
-      ADMIN,
-      { organizationId: ORG.externalId, expectedRevision: 1, items: [] },
-      'test-brand',
-    );
-    const racing: CapabilitySetupStore = {
-      ...store,
-      role: async (organizationId, userId) => {
-        const role = await store.role(organizationId, userId);
-        departedMember = userId;
-        return role;
-      },
-    };
-    const read = await getOrganizationCapabilityDefaults(
-      racing,
-      ADMIN,
-      ORG.externalId,
-      'test-brand',
-    );
-    departedMember = null;
-    const answer = await organizationDefaultsUpdateResult(
-      racing,
-      ADMIN,
-      receipt,
-    );
-    expect(read.suggestedBots).toEqual({ items: [], candidates: [] });
-    expect(answer.suggestedBots?.items ?? []).toEqual([]);
-    for (const result of [read, answer]) {
-      const text = JSON.stringify(result);
-      for (const leaked of [
-        DESIGN_BOT,
-        TRIAGE_BOT,
-        'Design Review Bot',
-        'Reviews designs',
-        'a'.repeat(64),
-      ])
-        expect(text).not.toContain(leaked);
+describe('organization defaults', () => {
+  it('are read by members, changed by owners and admins, and hidden from everyone else', async () => {
+    for (const editor of [OWNER, ADMIN]) {
+      const saved = await saveDefaults(editor, { items: [REVIEW, REVIEW] });
+      expect(saved.items).toMatchObject([
+        { ref: REVIEW, name: 'Review', available: true },
+      ]);
+      expect(JSON.stringify(saved)).not.toContain('Dana Chen');
     }
+    const read = await readDefaults(MEMBER);
+    expect(read).toMatchObject({
+      revision: 2,
+      canEdit: false,
+      items: [{ ref: REVIEW, sharedBy: { name: 'Dana Chen' } }],
+    });
+    expect(refsOf(read.candidates)).toEqual([REVIEW, STYLE]);
+    expect((await readDefaults(ADMIN)).canEdit).toBe(true);
+
+    expect(await refused(saveDefaults(MEMBER, { items: [STYLE] }))).toEqual([
+      'permission_denied',
+      '',
+    ]);
+    demotedAtLock = ADMIN;
+    expect(await refused(saveDefaults(ADMIN, { items: [STYLE] }))).toEqual([
+      'permission_denied',
+      '',
+    ]);
+    for (const attempt of [readDefaults(STRANGER), saveDefaults(STRANGER, {})])
+      expect(await refused(attempt)).toEqual(['not_found', 'notFound']);
+    expect(refsOf((await readDefaults(MEMBER)).items)).toEqual([REVIEW]);
   });
 
-  it('reads the Bots in one statement that matches each ref’s share version and joins the caller’s membership, an owner’s or admin’s for candidates (rules K and S)', async () => {
+  it('read an editor’s role under a lock, taking the organization’s first as a demotion does', async () => {
     const { createPrismaCapabilitySetupStore } =
       jest.requireActual<typeof import('../prisma-store')>('../prisma-store');
-    const queries: unknown[] = [];
-    const tx = {
-      customBot: {
-        findMany: async ({ where }: { where: unknown }) => {
-          queries.push(where);
-          return [];
+    const locks: string[] = [];
+    const locking = createPrismaCapabilitySetupStore(
+      standIn({
+        $queryRaw: async (sql: TemplateStringsArray) => {
+          locks.push(sql.join('?').replace(/\s+/g, ' ').trim());
+          return [{ id: ORG.id, role: 'ADMIN' }];
         },
-      },
-    } as unknown as Parameters<typeof createPrismaCapabilitySetupStore>[0];
-    const reader = createPrismaCapabilitySetupStore(tx);
-    await reader.organizationBots(ORG.id, { userId: MEMBER }, [
-      bot(DESIGN_BOT, 3),
-      bot(TRIAGE_BOT),
-      bot('not-a-uuid'),
-    ]);
-    await reader.organizationBots(ORG.id, { userId: ADMIN, editor: true });
-    const shared = (users: unknown) => ({
-      ownerType: 'ORGANIZATION',
-      ownerOrganizationId: ORG.id,
-      ownerOrganization: { deletedAt: null, users: { some: users } },
-    });
-    expect(queries).toEqual([
-      {
-        ...shared({ userId: MEMBER }),
-        OR: [
-          { externalId: DESIGN_BOT, shareVersion: 3 },
-          { externalId: TRIAGE_BOT, shareVersion: 1 },
-        ],
-      },
-      shared({ userId: ADMIN, role: { in: ['OWNER', 'ADMIN'] } }),
+      }),
+    );
+    expect(await locking.lockRole(ORG.id, ADMIN)).toBe('ADMIN');
+    expect(locks).toEqual([
+      expect.stringMatching(/FROM organizations .*FOR KEY SHARE$/),
+      expect.stringMatching(/FROM organization_users .*FOR SHARE$/),
     ]);
   });
 
-  it('accepts an eligible Bot id in uppercase and stores it lowercase', async () => {
-    const written = await defaultsUpdate(
-      ADMIN,
-      suggest([bot(DESIGN_BOT.toUpperCase()), bot(DESIGN_BOT)], 0, 'uppercase'),
-    );
-    expect(refsOf(written.suggestedBots?.items)).toEqual([bot(DESIGN_BOT)]);
+  it('keep the first of two changes made from the same page, and apply a retried one once', async () => {
+    const first = { items: [REVIEW], expectedRevision: 0 };
+    await saveDefaults(ADMIN, first, 'retried');
+    expect((await saveDefaults(ADMIN, first, 'retried')).revision).toBe(1);
     expect(
-      refsOf(
-        (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
-          .suggestedBots?.items,
+      await refused(
+        saveDefaults(ADMIN, { items: [STYLE], expectedRevision: 0 }),
       ),
-    ).toEqual([bot(DESIGN_BOT)]);
+    ).toEqual(['conflict', 'revisionConflict']);
+    expect(refsOf((await readDefaults(ADMIN)).items)).toEqual([REVIEW]);
   });
 
   it.each([
-    ['stops the share', [null]],
-    ['moves it to a team and back', [null, ORG.id]],
-    ['moves it to another organization and back', [OTHER_ORG_ID, ORG.id]],
-    ['stops the share and shares it again', [null, ORG.id]],
-    ['deletes the Bot', [undefined]],
-  ] as const)(
-    'a suggestion lives only as long as the share it was approved under: a server that %s, with no prune, ends it (rule S)',
-    async (history, moves: readonly (number | null | undefined)[]) => {
-      const key = (step: string) => `rule-s-${step}-${history}`;
-      const params = suggest([bot(DESIGN_BOT), bot(TRIAGE_BOT)], 0, key('on'));
-      await defaultsUpdate(ADMIN, params);
-      for (const organizationId of moves) moveBot(DESIGN_BOT, organizationId);
-      const live = orgBots.find(
-        (record) =>
-          record.id === DESIGN_BOT && record.organizationId === ORG.id,
-      );
+    ['another organization’s skill', { items: [FOREIGN] }],
+    ['a marketplace plugin', { items: [PLUGIN] }],
+    ['another organization’s connection', { connectors: [OTHER_ORG_SLACK] }],
+    ['a person’s own connection', { connectors: [PERSONAL_SLACK] }],
+    ['another organization’s Bot', { suggestedBots: [bot(FOREIGN_BOT)] }],
+    ['an unknown Bot', { suggestedBots: [bot(uuid('00000000e0ff'))] }],
+    ['a Bot’s other share version', { suggestedBots: [bot(DESIGN_BOT, 2)] }],
+  ])('refuse %s', async (_what, change) => {
+    expect(await refused(saveDefaults(ADMIN, change))).toEqual(INVALID_ITEM);
+    expect(defaults.revision).toBe(0);
+  });
 
-      const member = await defaultsGet(MEMBER, {
-        organizationId: ORG.externalId,
-      });
-      const admin = await defaultsGet(ADMIN, {
-        organizationId: ORG.externalId,
-      });
-      const replay = await defaultsUpdate(ADMIN, params);
-      expect(replay.revision).toBe(1);
-      const older = await defaultsUpdate(ADMIN, {
-        organizationId: ORG.externalId,
-        expectedRevision: 1,
-        items: [],
-        _meta: meta(key('older-writer')),
-      });
-      for (const result of [member, admin, replay, older])
-        expect(refsOf(result.suggestedBots?.items)).toEqual([bot(TRIAGE_BOT)]);
-      expect(refsOf(admin.suggestedBots?.candidates)).toEqual(
-        live === undefined
-          ? [bot(TRIAGE_BOT)]
-          : expect.arrayContaining([bot(DESIGN_BOT, live.shareVersion)]),
-      );
-      expect(
-        await refusal(
-          'core.catalog.organizationDefaults.update',
-          ADMIN,
-          suggest([bot(DESIGN_BOT), bot(TRIAGE_BOT)], 2, key('stale')),
-        ),
-      ).toMatchObject({ code: 'core.catalog.capabilitySetup.invalidItem' });
-      if (live === undefined) return;
-      const again = await defaultsUpdate(
-        ADMIN,
-        suggest(
-          [bot(DESIGN_BOT, live.shareVersion), bot(TRIAGE_BOT)],
-          2,
-          key('again'),
-        ),
-      );
-      expect(refsOf(again.suggestedBots?.items)).toEqual([
-        bot(DESIGN_BOT, live.shareVersion),
-        bot(TRIAGE_BOT),
-      ]);
-    },
-  );
-
-  it('a name or content edit keeps the share version, so the Bot stays suggested (rule S control)', async () => {
-    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'rule-s-edit'));
-    orgBots = orgBots.map((record) =>
-      record.id === DESIGN_BOT
-        ? { ...record, name: 'Renamed Bot', contentHash: 'e'.repeat(64) }
-        : record,
-    );
-    expect(
-      (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
-        .suggestedBots?.items,
-    ).toEqual([
-      expect.objectContaining({
-        ref: bot(DESIGN_BOT),
-        name: 'Renamed Bot',
-        contentHash: 'e'.repeat(64),
-      }),
+  it('keep connections, suggested Bots and recommendations when an older app saves without them', async () => {
+    await saveDefaults(ADMIN, {
+      connectors: [SLACK],
+      suggestedBots: [bot(DESIGN_BOT)],
+      recommendedConnectors: [service('linear')],
+    });
+    await saveDefaults(ADMIN, { items: [STYLE] });
+    const read = await readDefaults(MEMBER);
+    expect(refsOf(read.items)).toEqual([STYLE]);
+    expect(read.connectors?.items).toMatchObject([
+      {
+        ref: SLACK,
+        name: 'Acme Slack',
+        identityKind: 'bot',
+        connectedBy: { name: 'Dana Chen' },
+      },
+    ]);
+    expect(read.suggestedBots?.items).toMatchObject([{ ref: bot(DESIGN_BOT) }]);
+    expect(refsOf(read.recommendedConnectors?.items)).toEqual([
+      service('linear'),
     ]);
   });
 
-  it('refuses a save that names a Bot at a share version other than its current one (rule S)', async () => {
-    for (const shareVersion of [2, 7])
-      expect(
-        await refusal(
-          'core.catalog.organizationDefaults.update',
-          ADMIN,
-          suggest(
-            [bot(TRIAGE_BOT), bot(DESIGN_BOT, shareVersion)],
-            0,
-            `rule-s-version-${shareVersion}`,
-          ),
-        ),
-      ).toMatchObject({
-        kind: 'invalid_argument',
-        code: 'core.catalog.capabilitySetup.invalidItem',
-      });
-    expect(
-      (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
-        .suggestedBots?.items,
-    ).toEqual([]);
+  it('clip a long name and description, and hide the details of a skill that left the organization', async () => {
+    records[0] = {
+      ...records[0],
+      name: '😀'.repeat(300),
+      description: `😀${'x'.repeat(5000)}`,
+    };
+    const { items } = await saveDefaults(ADMIN, { items: [REVIEW, STYLE] });
+    expect(items[0]?.name).toHaveLength(512);
+    expect(items[0]?.description).toHaveLength(4000);
+
+    records[1] = {
+      ...records[1],
+      name: 'Private now',
+      ownerOrganizationId: null,
+    };
+    expect((await readSetup(MEMBER)).effective[1]?.item).toEqual({
+      ref: STYLE,
+      name: STYLE.id,
+      description: null,
+      sharedBy: null,
+      available: false,
+    });
+  });
+});
+
+describe('a project’s own setup', () => {
+  const inForce = async (projectId?: string) =>
+    (await readSetup(MEMBER, projectId)).effective.map(({ item, source }) => [
+      item.ref,
+      source,
+    ]);
+
+  it('starts from the organization defaults, and changes only this project', async () => {
+    await saveDefaults(ADMIN, { items: [REVIEW, STYLE] });
+    const inherited = [
+      [REVIEW, 'organization'],
+      [STYLE, 'organization'],
+    ];
+    expect(await inForce()).toEqual(inherited);
+
+    const own = [
+      [STYLE, 'project'],
+      [PLUGIN, 'project'],
+    ];
+    await saveSetup(ADMIN, { added: [STYLE, PLUGIN], removed: [REVIEW] });
+    expect(await inForce()).toEqual(own);
+    expect(await inForce(OTHER_PROJECT)).toEqual(inherited);
+
+    await saveDefaults(ADMIN, { items: [] });
+    expect(await inForce()).toEqual(own);
+    expect(await inForce(OTHER_PROJECT)).toEqual([]);
+  });
+
+  it('is changed only by someone who administers the project, one change at a time', async () => {
+    expect(await readSetup(MEMBER)).toMatchObject({ canEdit: false });
+    expect(await refused(saveSetup(MEMBER, { added: [STYLE] }))).toEqual([
+      'permission_denied',
+      '',
+    ]);
+    expect(await refused(readSetup(STRANGER))).toEqual([
+      'not_found',
+      'notFound',
+    ]);
+    expect((await saveSetup(CREATOR, { added: [STYLE] })).revision).toBe(1);
+    expect(await refused(saveSetup(ADMIN, { expectedRevision: 0 }))).toEqual([
+      'conflict',
+      'revisionConflict',
+    ]);
+    expect(await inForce()).toEqual([[STYLE, 'project']]);
+  });
+
+  it('refuses another organization’s skill and a plugin pinned to a commit', async () => {
+    const pinned = {
+      ...PLUGIN,
+      ref: { ...PLUGIN.ref, revision: 'ab'.repeat(20) },
+    };
+    for (const change of [
+      { added: [FOREIGN] },
+      { added: [pinned] },
+      { removed: [pinned] },
+      { added: [PLUGIN, pinned] },
+    ])
+      expect(await refused(saveSetup(ADMIN, change))).toEqual(INVALID_ITEM);
+    expect(await inForce()).toEqual([]);
+  });
+
+  it('adds, switches off and limits shared connections for this project only', async () => {
+    const inUse = async (projectId?: string) =>
+      (await readSetup(MEMBER, projectId)).connectors?.effective.map(
+        ({ item, source, limit }) => [item.ref, source, limit],
+      );
+    await saveDefaults(ADMIN, { connectors: [SLACK] });
+    expect(await inUse()).toEqual([[SLACK, 'organization', null]]);
+
+    const limits = { [SLACK.id]: ['read_channel', 'read_channel'] };
+    await saveSetup(ADMIN, {
+      connectors: { added: [LINEAR], removed: [], limits },
+    });
+    expect(await inUse()).toEqual([
+      [SLACK, 'organization', ['read_channel']],
+      [LINEAR, 'project', null],
+    ]);
+
+    await saveSetup(ADMIN, {
+      connectors: { added: [LINEAR], removed: [SLACK], limits: {} },
+    });
+    await saveSetup(ADMIN, { added: [STYLE] });
+    expect(await inUse()).toEqual([[LINEAR, 'project', null]]);
+    expect(await inUse(OTHER_PROJECT)).toEqual([[SLACK, 'organization', null]]);
+  });
+
+  it('lets only organization owners and admins change its shared connections', async () => {
+    const using = (added: object[], limits = {}) => ({
+      connectors: { added, removed: [], limits },
+    });
+    await saveSetup(ADMIN, using([LINEAR]));
+    expect((await readSetup(ADMIN)).connectors).toMatchObject({
+      canEdit: true,
+      candidates: [{ ref: SLACK }, { ref: LINEAR }],
+    });
+    expect(await readSetup(CREATOR)).toMatchObject({
+      canEdit: true,
+      connectors: { canEdit: false, canUse: false, candidates: [] },
+    });
+    expect((await readSetup(MEMBER)).connectors?.canUse).toBe(true);
+    for (const change of [
+      using([LINEAR, SLACK]),
+      using([LINEAR], { [LINEAR.id]: [] }),
+    ])
+      expect(await refused(saveSetup(CREATOR, change))).toEqual([
+        'permission_denied',
+        '',
+      ]);
+    const saved = await saveSetup(CREATOR, {
+      ...using([LINEAR]),
+      added: [STYLE],
+    });
+    expect(refsOf(saved.added)).toEqual([STYLE]);
+    for (const change of [
+      using([OTHER_ORG_SLACK]),
+      using([], { [LINEAR.id]: [] }),
+    ])
+      expect(await refused(saveSetup(ADMIN, change))).toEqual(INVALID_ITEM);
+  });
+});
+
+describe('the issue tracker', () => {
+  const LINEAR_TRACKER = { providerId: 'linear', site: null };
+  const ACME = { providerId: 'acme-tracker', site: 'one.acme.example' };
+  const inForce = async () =>
+    Promise.all(
+      [PROJECT, OTHER_PROJECT].map(async (project) => {
+        const { issueTracker } = await readSetup(MEMBER, project);
+        return [issueTracker?.chosen, issueTracker?.organizationDefault];
+      }),
+    );
+
+  it('is the organization’s in every project that chose none, and stays through a save that does not name it', async () => {
+    expect(await inForce()).toEqual([
+      [null, null],
+      [null, null],
+    ]);
+    await saveDefaults(ADMIN, { issueTracker: ACME });
+    await saveSetup(CREATOR, { issueTracker: LINEAR_TRACKER });
+    await saveDefaults(ADMIN, { items: [REVIEW] });
+    await saveSetup(CREATOR, { removed: [REVIEW] });
+    expect(await inForce()).toEqual([
+      [LINEAR_TRACKER, ACME],
+      [null, ACME],
+    ]);
+    await saveDefaults(ADMIN, { issueTracker: null });
+    expect(await inForce()).toEqual([
+      [LINEAR_TRACKER, null],
+      [null, null],
+    ]);
+    await saveSetup(CREATOR, { issueTracker: null });
+    expect((await inForce())[0]).toEqual([null, null]);
+  });
+
+  it('is changed only by who may change the rest, to a tracker that exists, and every member sees it', async () => {
+    await saveDefaults(ADMIN, { issueTracker: ACME });
+    const change = { issueTracker: LINEAR_TRACKER };
+    for (const attempt of [
+      saveDefaults(MEMBER, change),
+      saveDefaults(CREATOR, change),
+      saveSetup(MEMBER, change),
+    ])
+      expect(await refused(attempt)).toEqual(['permission_denied', '']);
+    for (const issueTracker of [
+      { providerId: 'github', site: null },
+      { ...ACME, token: 'not-stored' },
+    ])
+      expect((await refused(saveDefaults(ADMIN, { issueTracker })))[0]).toBe(
+        'invalid_argument',
+      );
+    expect(await readDefaults(MEMBER)).toMatchObject({
+      canEdit: false,
+      issueTracker: ACME,
+    });
+    expect((await inForce())[0]).toEqual([null, ACME]);
+  });
+
+  it('stays stored when this server can’t read one a newer server saved', async () => {
+    const newer = { providerId: 'Newer Tracker', site: null };
+    defaults = { ...defaults, issueTracker: newer };
+    saveProject(100, 0, { issueTracker: newer });
+    expect((await saveDefaults(ADMIN, {})).issueTracker).toBeNull();
+    await saveSetup(ADMIN, {});
+    expect(await inForce()).toEqual([
+      [null, null],
+      [null, null],
+    ]);
+    expect([defaults, projectOf(PROJECT)]).toMatchObject([
+      { issueTracker: newer },
+      { issueTracker: newer },
+    ]);
+  });
+});
+
+describe('suggested Bots', () => {
+  const suggest = (...suggestedBots: object[]) => ({ suggestedBots });
+  const suggestedTo = async (userId: number) =>
+    (await readDefaults(userId)).suggestedBots?.items.map(
+      (entry) => CapabilitySetupSuggestedBotItemSchema.parse(entry).ref,
+    );
+  const offeredTo = async (userId: number) =>
+    (await readDefaults(userId)).suggestedBots?.candidates.map(
+      (entry) => CapabilitySetupSuggestedBotItemSchema.parse(entry).ref,
+    );
+
+  it('reach every member, and only owners and admins are offered more', async () => {
+    const saved = await saveDefaults(
+      OWNER,
+      suggest(bot(DESIGN_BOT.toUpperCase()), bot(DESIGN_BOT)),
+    );
+    expect(saved.suggestedBots?.items).toEqual([
+      {
+        ref: bot(DESIGN_BOT),
+        name: 'Design Bot',
+        description: 'About Design Bot',
+        contentHash: 'a'.repeat(64),
+      },
+    ]);
+    expect(await suggestedTo(MEMBER)).toEqual([bot(DESIGN_BOT)]);
+    expect(await offeredTo(MEMBER)).toEqual([]);
+    expect(await offeredTo(ADMIN)).toEqual([bot(DESIGN_BOT), bot(TRIAGE_BOT)]);
+    await saveDefaults(ADMIN, suggest(bot(TRIAGE_BOT)));
+    expect(await suggestedTo(MEMBER)).toEqual([bot(TRIAGE_BOT)]);
   });
 
   it('bumps the share version in the database on every change to the four owner columns, whichever server writes (rule S)', () => {
@@ -1647,2419 +927,1125 @@ describe('suggested Bots (CAN-9817)', () => {
     );
   });
 
-  it('keeps the suggestedBots block within an older reader’s 32,768-character budget at its largest (rule 3)', async () => {
-    const escaped = '"\u0001'.repeat(100);
-    const ids = Array.from(
-      { length: 50 },
-      (_, index) =>
-        `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+  it.each([
+    ['sharing stops', [null]],
+    ['it is shared again after a stop', [null, ORG.id]],
+    ['it goes to another organization and back', [OTHER_ORG, ORG.id]],
+    ['it is deleted', [undefined]],
+  ])('end when %s, until an admin approves it again', async (_what, moves) => {
+    const first = {
+      ...suggest(bot(DESIGN_BOT), bot(TRIAGE_BOT)),
+      expectedRevision: 0,
+    };
+    await saveDefaults(ADMIN, first, 'first');
+    bots[0] = { ...bots[0], name: 'Renamed' };
+    expect(await suggestedTo(MEMBER)).toEqual([
+      bot(DESIGN_BOT),
+      bot(TRIAGE_BOT),
+    ]);
+    for (const organizationId of moves) moveBot(DESIGN_BOT, organizationId);
+
+    expect(await suggestedTo(MEMBER)).toEqual([bot(TRIAGE_BOT)]);
+    const retried = await saveDefaults(ADMIN, first, 'first');
+    expect(retried.suggestedBots?.items).toMatchObject([
+      { ref: bot(TRIAGE_BOT) },
+    ]);
+    expect(
+      await refused(saveDefaults(ADMIN, suggest(bot(DESIGN_BOT)))),
+    ).toEqual(INVALID_ITEM);
+    await saveDefaults(ADMIN, {});
+    expect(await suggestedTo(MEMBER)).toEqual([bot(TRIAGE_BOT)]);
+
+    const live = bots.find(
+      (row) => row.id === DESIGN_BOT && row.organizationId === ORG.id,
     );
-    orgBots = ids.map((id) => ({
-      id,
-      name: escaped,
-      description: escaped,
-      contentHash: 'd'.repeat(64),
-      organizationId: ORG.id,
-      shareVersion: 1,
-    }));
-    const suggested = ids.slice(0, 20).map((id) => bot(id));
-    const written = await defaultsUpdate(
-      ADMIN,
-      suggest(suggested, 0, 'largest'),
-    );
-    const read = await defaultsGet(ADMIN, { organizationId: ORG.externalId });
-    for (const result of [written, read]) {
-      expect(refsOf(result.suggestedBots?.items)).toEqual(suggested);
-      expect(isBoundedCanopyJsonValue(result.suggestedBots)).toBe(true);
+    if (!live) {
+      expect(await offeredTo(ADMIN)).toEqual([bot(TRIAGE_BOT)]);
+      return;
     }
+    await saveDefaults(ADMIN, suggest(bot(DESIGN_BOT, live.shareVersion)));
+    expect(await suggestedTo(MEMBER)).toEqual([
+      bot(DESIGN_BOT, live.shareVersion),
+    ]);
+  });
+
+  it('are never named to someone who has left, on a retry or in what a retry stores', async () => {
+    const change = { ...suggest(bot(DESIGN_BOT)), expectedRevision: 0 };
+    await saveDefaults(ADMIN, change, 'first');
+    expect(JSON.stringify([...mockOutcomes.values()])).not.toContain(
+      DESIGN_BOT,
+    );
+    roles.delete(ADMIN);
+    const departed = await saveDefaults(ADMIN, change, 'first');
+    expect(departed.revision).toBe(1);
+    expect(JSON.stringify(departed)).not.toMatch(/Design Bot|00000000e001/);
+    roles.set(ADMIN, 'ADMIN');
+    await saveDefaults(ADMIN, suggest(bot(TRIAGE_BOT)));
+    const late = await saveDefaults(ADMIN, change, 'first');
+    expect(late).toMatchObject({ revision: 1 });
+    expect(late.suggestedBots).toBeUndefined();
+
+    setCapabilitySetupStoreForTests({
+      ...store,
+      role: async (organizationId, userId) => {
+        const role = await store.role(organizationId, userId);
+        roles.delete(userId);
+        return role;
+      },
+    });
+    expect((await readDefaults(ADMIN)).suggestedBots).toEqual({
+      items: [],
+      candidates: [],
+    });
+  });
+
+  it('answer a retry stored by an earlier release that kept Bot ids', async () => {
+    const receipt = await updateOrganizationCapabilityDefaults(
+      store,
+      ADMIN,
+      {
+        organizationId: ORG.externalId,
+        expectedRevision: 0,
+        items: [],
+        suggestedBots: [bot(DESIGN_BOT)],
+      },
+      'test-brand',
+    );
+    const older = OrganizationDefaultsUpdateReceiptSchema.parse({
+      ...receipt,
+      suggestedBotIds: [TRIAGE_BOT],
+    });
+    const answer = await organizationDefaultsUpdateResult(store, ADMIN, older);
+    expect(answer.suggestedBots?.items).toMatchObject([
+      { ref: bot(DESIGN_BOT) },
+    ]);
+    expect(JSON.stringify(answer)).not.toContain(TRIAGE_BOT);
+  });
+
+  it('are read in one query limited to the caller’s membership and each approved share', async () => {
+    const { createPrismaCapabilitySetupStore } =
+      jest.requireActual<typeof import('../prisma-store')>('../prisma-store');
+    const queries: unknown[] = [];
+    const reader = createPrismaCapabilitySetupStore(
+      standIn({
+        customBot: {
+          findMany: async ({ where }: { where: unknown }) => {
+            queries.push(where);
+            return [];
+          },
+        },
+      }),
+    );
+    const refs = [bot(DESIGN_BOT, 3), bot('not-a-uuid')];
+    await reader.organizationBots(ORG.id, { userId: MEMBER }, refs);
+    await reader.organizationBots(ORG.id, { userId: ADMIN, editor: true });
+    const seenBy = (user: object) => ({
+      ownerType: 'ORGANIZATION',
+      ownerOrganizationId: ORG.id,
+      ownerOrganization: { deletedAt: null, users: { some: user } },
+    });
+    expect(queries).toEqual([
+      {
+        ...seenBy({ userId: MEMBER }),
+        OR: [{ externalId: DESIGN_BOT, shareVersion: 3 }],
+      },
+      seenBy({ userId: ADMIN, role: { in: ['OWNER', 'ADMIN'] } }),
+    ]);
+  });
+
+  it('fit what an earlier app can read, however many and however long', async () => {
+    const escaped = '"\u0001'.repeat(100);
+    bots = Array.from({ length: 50 }, (_, index) => ({
+      ...botRecord(uuid(String(index).padStart(12, '0')), escaped, ORG.id),
+      description: escaped,
+    }));
+    const refs = bots.slice(0, 20).map((row) => bot(row.id));
+    const saved = await saveDefaults(ADMIN, suggest(...refs));
+    const read = await readDefaults(ADMIN);
+    expect(await suggestedTo(ADMIN)).toEqual(refs);
     expect(read.suggestedBots?.candidates.length).toBeGreaterThan(0);
+    for (const block of [saved.suggestedBots, read.suggestedBots])
+      expect(isBoundedCanopyJsonValue(block)).toBe(true);
     expect(
       CatalogOrganizationDefaultsGetResultSchema.omit({ suggestedBots: true })
         .catchall(CanopyJsonValueSchema)
         .safeParse(read).success,
     ).toBe(true);
-    expect(
-      CatalogOrganizationDefaultsUpdateResultSchema.omit({
-        suggestedBots: true,
-      })
-        .catchall(CanopyJsonValueSchema)
-        .safeParse(written).success,
-    ).toBe(true);
-  });
-});
-
-describe('hiding a suggested Bot (CAN-9818)', () => {
-  const bot = (botId: string, shareVersion = 1) => ({
-    kind: 'suggestedBot' as const,
-    botId,
-    shareVersion,
-  });
-  const hide = (botId: string, name: string, hidden = true) =>
-    handle('core.catalog.suggestedBots.hide', MEMBER, {
-      organizationId: ORG.externalId,
-      botId,
-      hidden,
-      _meta: meta(key(name)),
-    });
-  let run = 0;
-  const key = (name: string) => `${name}-${run}`;
-  const hiddenFor = async (userId: number) =>
-    (await defaultsGet(userId, { organizationId: ORG.externalId }))
-      .suggestedBots?.hiddenBotIds;
-  beforeEach(async () => {
-    run += 1;
-    await defaultsUpdate(OWNER, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [],
-      suggestedBots: [bot(DESIGN_BOT), bot(TRIAGE_BOT)],
-      _meta: meta(key('suggest')),
-    });
   });
 
-  it('keeps a member’s hide for that member only, through the organization’s updates and a new approval (rules H, R)', async () => {
-    expect(await hiddenFor(MEMBER)).toBeUndefined();
-    expect(await hide(DESIGN_BOT.toUpperCase(), 'h1')).toEqual({
-      organizationId: ORG.externalId,
-      botId: DESIGN_BOT,
-      hidden: true,
-    });
-    await hide(DESIGN_BOT, 'h1');
-    await hide(DESIGN_BOT, 'h2');
-    expect(await hiddenFor(MEMBER)).toEqual([DESIGN_BOT]);
-    expect(
-      (
-        await defaultsGet(ADMIN, { organizationId: ORG.externalId })
-      ).suggestedBots?.items.map(
-        (item) => CapabilitySetupSuggestedBotItemSchema.parse(item).ref.botId,
-      ),
-    ).toEqual([DESIGN_BOT, TRIAGE_BOT]);
-    expect(await hiddenFor(ADMIN)).toBeUndefined();
-    orgBots = orgBots.map((record) =>
-      record.id === DESIGN_BOT
-        ? { ...record, contentHash: 'd'.repeat(64) }
-        : record,
+  describe('a member can hide', () => {
+    const hide = (userId: number, botId: string, hidden = true) =>
+      call('suggestedBots.hide', userId, { ...inOrganization, botId, hidden });
+    const hiddenFor = async (userId: number) =>
+      (await readDefaults(userId)).suggestedBots?.hiddenBotIds;
+    beforeEach(() =>
+      saveDefaults(OWNER, suggest(bot(DESIGN_BOT), bot(TRIAGE_BOT))),
     );
-    moveBot(DESIGN_BOT, null);
-    moveBot(DESIGN_BOT, ORG.id);
-    expect(await hiddenFor(MEMBER)).toBeUndefined();
-    await defaultsUpdate(OWNER, {
-      organizationId: ORG.externalId,
-      expectedRevision: 1,
-      items: [],
-      suggestedBots: [bot(DESIGN_BOT, 3), bot(TRIAGE_BOT)],
-      _meta: meta(key('again')),
-    });
-    expect(await hiddenFor(MEMBER)).toEqual([DESIGN_BOT]);
-    await hide(DESIGN_BOT, 'show', false);
-    expect(await hiddenFor(MEMBER)).toBeUndefined();
-  });
 
-  it('refuses a Bot not suggested to the caller, and a non-member, without repeating the request (rule W)', async () => {
-    for (const [userId, botId] of [
-      [MEMBER, TEAM_BOT],
-      [MEMBER, '00000000-0000-4000-8000-00000000e0ff'],
-      [STRANGER, DESIGN_BOT],
-    ] as const) {
-      const refused = await refusal('core.catalog.suggestedBots.hide', userId, {
-        organizationId: ORG.externalId,
-        botId,
+    it('for themselves only, until they show it again', async () => {
+      expect(await hide(MEMBER, DESIGN_BOT.toUpperCase())).toMatchObject({
+        botId: DESIGN_BOT,
         hidden: true,
-        _meta: meta(key(`bad-${userId}-${botId}`)),
       });
-      expect(refused).toMatchObject({ kind: 'not_found' });
-      expect(JSON.stringify(refused)).not.toContain(botId);
-    }
-    expect(suggestedBotHides.size).toBe(0);
-  });
+      expect(await hiddenFor(MEMBER)).toEqual([DESIGN_BOT]);
+      expect(await hiddenFor(ADMIN)).toBeUndefined();
+      expect(await suggestedTo(MEMBER)).toHaveLength(2);
 
-  it('serves only hides of Bots suggested now (rule R)', async () => {
-    await hide(TRIAGE_BOT, 'h');
-    await defaultsUpdate(OWNER, {
-      organizationId: ORG.externalId,
-      expectedRevision: 1,
-      items: [],
-      suggestedBots: [bot(DESIGN_BOT)],
-      _meta: meta(key('fewer')),
+      moveBot(DESIGN_BOT, null);
+      moveBot(DESIGN_BOT, ORG.id);
+      expect(JSON.stringify(await readDefaults(MEMBER))).not.toContain(
+        DESIGN_BOT,
+      );
+      await saveDefaults(OWNER, suggest(bot(DESIGN_BOT, 3)));
+      expect(await hiddenFor(MEMBER)).toEqual([DESIGN_BOT]);
+      await hide(MEMBER, DESIGN_BOT, false);
+      expect(await hiddenFor(MEMBER)).toBeUndefined();
     });
-    const read = await defaultsGet(MEMBER, { organizationId: ORG.externalId });
-    expect(read.suggestedBots?.hiddenBotIds).toBeUndefined();
-    expect(JSON.stringify(read)).not.toContain(TRIAGE_BOT);
-  });
-});
 
-describe('organization defaults (CAN-6237)', () => {
-  it('members read, admins write, others are not told it exists', async () => {
-    const read = await defaultsGet(MEMBER, {
-      organizationId: ORG.externalId,
-    });
-    expect(read).toMatchObject({ revision: 0, items: [], canEdit: false });
-    expect(read.candidates.map((item) => item.ref)).toEqual([REVIEW, STYLE]);
-    expect(
-      await refusal('core.catalog.organizationDefaults.get', STRANGER, {
-        organizationId: ORG.externalId,
-      }),
-    ).toMatchObject({
-      kind: 'not_found',
-      code: 'core.catalog.capabilitySetup.notFound',
-    });
-    expect(
-      await refusal('core.catalog.organizationDefaults.update', MEMBER, {
-        organizationId: ORG.externalId,
-        expectedRevision: 0,
-        items: [REVIEW],
-        _meta: meta('m1'),
-      }),
-    ).toMatchObject({ kind: 'permission_denied' });
-
-    const written = await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW, REVIEW],
-      _meta: meta('a1'),
-    });
-    expect(written.revision).toBe(1);
-    expect(written.items).toEqual([
-      expect.objectContaining({ ref: REVIEW, name: 'Review', available: true }),
-    ]);
-    expect('sharedBy' in written.items[0]!).toBe(false);
-  });
-
-  it('refuses a stale revision, replays a key, and refuses foreign items', async () => {
-    const first = {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW],
-      _meta: meta('k'),
-    };
-    await defaultsUpdate(ADMIN, first);
-    expect((await defaultsUpdate(ADMIN, first)).revision).toBe(1);
-    expect(
-      await refusal('core.catalog.organizationDefaults.update', ADMIN, {
-        ...first,
-        _meta: meta('k2'),
-      }),
-    ).toMatchObject({
-      kind: 'conflict',
-      code: 'core.catalog.capabilitySetup.revisionConflict',
-    });
-    for (const items of [[FOREIGN], [RECOMMENDED]])
-      expect(
-        await refusal('core.catalog.organizationDefaults.update', ADMIN, {
-          organizationId: ORG.externalId,
-          expectedRevision: 1,
-          items,
-          _meta: meta(`bad-${items[0]?.kind}`),
-        }),
-      ).toMatchObject({
-        kind: 'invalid_argument',
-        code: 'core.catalog.capabilitySetup.invalidItem',
-      });
-  });
-});
-
-describe('issue tracker (CAN-11066)', () => {
-  const LINEAR = { providerId: 'linear', site: null };
-  const ACME = { providerId: 'acme-tracker', site: 'one.acme.example' };
-  let saves = 0;
-  const defaultsWrite = (
-    userId: number,
-    expectedRevision: number,
-    change: object,
-  ) =>
-    defaultsUpdate(userId, {
-      organizationId: ORG.externalId,
-      expectedRevision,
-      items: [],
-      _meta: meta(`tracker-default-${++saves}`),
-      ...change,
-    });
-  const projectWrite = (
-    userId: number,
-    expectedRevision: number,
-    change: object,
-  ) =>
-    setupUpdate(userId, {
-      projectId: PROJECT,
-      expectedRevision,
-      added: [],
-      removed: [],
-      dismissedRecommendations: [],
-      _meta: meta(`tracker-project-${++saves}`),
-      ...change,
-    });
-  const trackersOf = async (userId: number) =>
-    Promise.all(
-      [PROJECT, OTHER_PROJECT].map(
-        async (projectId) =>
-          (await setupGet(userId, { projectId })).issueTracker,
-      ),
-    );
-
-  it('reaches every project that made no choice, and keeps the choice of one that did', async () => {
-    expect(await trackersOf(MEMBER)).toEqual([
-      { chosen: null, organizationDefault: null },
-      { chosen: null, organizationDefault: null },
-    ]);
-
-    expect(
-      (await defaultsWrite(ADMIN, 0, { issueTracker: ACME })).issueTracker,
-    ).toEqual(ACME);
-    expect(await trackersOf(MEMBER)).toEqual([
-      { chosen: null, organizationDefault: ACME },
-      { chosen: null, organizationDefault: ACME },
-    ]);
-
-    expect(
-      (await projectWrite(CREATOR, 0, { issueTracker: LINEAR })).issueTracker,
-    ).toEqual({ chosen: LINEAR, organizationDefault: ACME });
-    await defaultsWrite(ADMIN, 1, { issueTracker: null });
-    expect(await trackersOf(MEMBER)).toEqual([
-      { chosen: LINEAR, organizationDefault: null },
-      { chosen: null, organizationDefault: null },
-    ]);
-
-    await projectWrite(CREATOR, 1, { issueTracker: null });
-    expect(await trackersOf(MEMBER)).toEqual([
-      { chosen: null, organizationDefault: null },
-      { chosen: null, organizationDefault: null },
-    ]);
-  });
-
-  it('is changed only by an owner or admin, or by who manages the project, and every member sees it', async () => {
-    await defaultsWrite(ADMIN, 0, { issueTracker: ACME });
-    for (const userId of [MEMBER, CREATOR])
-      expect(
-        await refusal('core.catalog.organizationDefaults.update', userId, {
-          organizationId: ORG.externalId,
-          expectedRevision: 1,
-          items: [],
-          issueTracker: LINEAR,
-          _meta: meta(`refused-${userId}`),
-        }),
-      ).toMatchObject({ kind: 'permission_denied' });
-    expect(
-      await refusal('core.catalog.projectSetup.update', MEMBER, {
-        projectId: PROJECT,
-        expectedRevision: 0,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        issueTracker: LINEAR,
-        _meta: meta('refused-project'),
-      }),
-    ).toMatchObject({ kind: 'permission_denied' });
-    expect(
-      await defaultsGet(MEMBER, { organizationId: ORG.externalId }),
-    ).toMatchObject({ canEdit: false, revision: 1, issueTracker: ACME });
-    expect(
-      (await setupGet(MEMBER, { projectId: PROJECT })).issueTracker,
-    ).toEqual({ chosen: null, organizationDefault: ACME });
-  });
-
-  it('stays stored when this server can’t read it and a save does not name it', async () => {
-    const NEWER = { providerId: 'Newer Tracker', site: null };
-    await store.writeDefaults(
-      ORG.id,
-      {
-        items: [],
-        connectorItems: [],
-        recommendedConnectorItems: [],
-        suggestedBotItems: [],
-        issueTracker: NEWER,
-      },
-      0,
-      ADMIN,
-    );
-    await store.writeProjectSetup(
-      100,
-      { version: 1, added: [], removed: [], dismissedRecommendations: [] },
-      0,
-      { added: [], removed: [] },
-      NEWER,
-    );
-    expect((await defaultsWrite(ADMIN, 1, {})).issueTracker).toBeNull();
-    await projectWrite(ADMIN, 1, {});
-    expect((await store.readDefaults(ORG.id)).issueTracker).toEqual(NEWER);
-    expect((await store.readProjectSetup(100)).issueTracker).toEqual(NEWER);
-  });
-
-  it('is kept by a save that does not name it, and refuses a value that names no tracker', async () => {
-    await defaultsWrite(ADMIN, 0, { issueTracker: ACME });
-    await projectWrite(ADMIN, 0, { issueTracker: LINEAR });
-    await defaultsWrite(ADMIN, 1, { items: [REVIEW] });
-    await projectWrite(ADMIN, 1, { removed: [REVIEW] });
-    expect(await trackersOf(ADMIN)).toEqual([
-      { chosen: LINEAR, organizationDefault: ACME },
-      { chosen: null, organizationDefault: ACME },
-    ]);
-    for (const issueTracker of [
-      { providerId: 'github', site: null },
-      { providerId: 'acme-tracker', site: null, token: 'not-stored' },
-    ])
-      expect(
-        await refusal('core.catalog.organizationDefaults.update', ADMIN, {
-          organizationId: ORG.externalId,
-          expectedRevision: 2,
-          items: [],
-          issueTracker,
-          _meta: meta(`invalid-${issueTracker.providerId}`),
-        }),
-      ).toMatchObject({ kind: 'invalid_argument' });
-  });
-});
-
-describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
-  it('holds default connections apart from the other items', async () => {
-    const before = await defaultsGet(ADMIN, { organizationId: ORG.externalId });
-    expect(before.connectors?.candidates.map((item) => item.ref)).toEqual([
-      SLACK,
-      LINEAR,
-    ]);
-    const written = await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW],
-      connectors: [SLACK],
-      _meta: meta('conn-defaults-1'),
-    });
-    expect(written.items.map((item) => item.ref)).toEqual([REVIEW]);
-    expect(written.connectors?.items).toEqual([
-      expect.objectContaining({
-        ref: SLACK,
-        name: 'Acme Slack',
-        identityKind: 'bot',
-        available: true,
-      }),
-    ]);
-    expect('connectedBy' in written.connectors!.items[0]!).toBe(false);
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 1,
-      items: [REVIEW, STYLE],
-      _meta: meta('conn-defaults-2'),
-    });
-    const read = await defaultsGet(MEMBER, { organizationId: ORG.externalId });
-    expect(read.items).toEqual([
-      expect.objectContaining({
-        ref: REVIEW,
-        sharedBy: { name: 'Dana Chen' },
-      }),
-      expect.objectContaining({
-        ref: STYLE,
-        sharedBy: { name: 'Alex Rivera' },
-      }),
-    ]);
-    expect(read.connectors?.items).toEqual([
-      expect.objectContaining({
-        ref: SLACK,
-        identityKind: 'bot',
-        connectedBy: { name: 'Dana Chen' },
-      }),
-    ]);
-  });
-
-  it('refuses another organization’s or a person’s connection', async () => {
-    for (const ref of [OTHER_ORG_SLACK, PERSONAL_SLACK])
-      expect(
-        await refusal('core.catalog.organizationDefaults.update', ADMIN, {
-          organizationId: ORG.externalId,
-          expectedRevision: 0,
-          items: [],
-          connectors: [ref],
-          _meta: meta(`conn-foreign-${ref.id}`),
-        }),
-      ).toMatchObject({
-        kind: 'invalid_argument',
-        code: 'core.catalog.capabilitySetup.invalidItem',
-      });
-  });
-
-  it('resolves a project’s connections with their limits', async () => {
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [],
-      connectors: [SLACK],
-      _meta: meta('conn-project-defaults'),
-    });
-    const empty = await setupGet(ADMIN, { projectId: PROJECT });
-    expect(empty.connectors?.effective).toEqual([
-      expect.objectContaining({
-        item: expect.objectContaining({ ref: SLACK }),
-        source: 'organization',
-        limit: null,
-      }),
-    ]);
-    expect(
-      (await setupGet(MEMBER, { projectId: PROJECT })).connectors?.candidates,
-    ).toEqual([]);
-
-    const written = await setupUpdate(ADMIN, {
-      projectId: PROJECT,
-      expectedRevision: 0,
-      added: [],
-      removed: [],
-      dismissedRecommendations: [],
-      connectors: {
-        added: [LINEAR],
-        removed: [],
-        limits: { [SLACK.id]: ['read_channel', 'read_channel'] },
-      },
-      _meta: meta('conn-project-1'),
-    });
-    expect(
-      written.connectors?.effective.map(({ item, source, limit }) => [
-        item.ref.id,
-        source,
-        limit,
-      ]),
-    ).toEqual([
-      [SLACK.id, 'organization', ['read_channel']],
-      [LINEAR.id, 'project', null],
-    ]);
-
-    await setupUpdate(ADMIN, {
-      projectId: PROJECT,
-      expectedRevision: 1,
-      added: [],
-      removed: [],
-      dismissedRecommendations: [],
-      connectors: { added: [LINEAR], removed: [SLACK], limits: {} },
-      _meta: meta('conn-project-2'),
-    });
-    expect(
-      (
-        await setupGet(MEMBER, { projectId: PROJECT })
-      ).connectors?.effective.map(({ item }) => item.ref),
-    ).toEqual([LINEAR]);
-    expect(
-      (
-        await setupGet(MEMBER, { projectId: OTHER_PROJECT })
-      ).connectors?.effective.map(({ item }) => item.ref),
-    ).toEqual([SLACK]);
-
-    await setupUpdate(ADMIN, {
-      projectId: PROJECT,
-      expectedRevision: 2,
-      added: [STYLE],
-      removed: [],
-      dismissedRecommendations: [],
-      _meta: meta('conn-project-3'),
-    });
-    expect(
-      (
-        await setupGet(MEMBER, { projectId: PROJECT })
-      ).connectors?.effective.map(({ item }) => item.ref),
-    ).toEqual([LINEAR]);
-  });
-
-  it('lets only organization owners and admins change a project’s connections', async () => {
-    await setupUpdate(ADMIN, {
-      projectId: PROJECT,
-      expectedRevision: 0,
-      added: [],
-      removed: [],
-      dismissedRecommendations: [],
-      connectors: { added: [LINEAR], removed: [], limits: {} },
-      _meta: meta('conn-creator-seed'),
-    });
-    const read = await setupGet(CREATOR, { projectId: PROJECT });
-    expect(read.canEdit).toBe(true);
-    expect(read.connectors).toMatchObject({
-      canEdit: false,
-      candidates: [],
-      canUse: false,
-    });
-    sharedConnectionUsers.add(CREATOR);
-    expect(
-      (await setupGet(CREATOR, { projectId: PROJECT })).connectors?.canUse,
-    ).toBe(true);
-    sharedConnectionUsers.delete(CREATOR);
-    expect(
-      await refusal('core.catalog.projectSetup.update', CREATOR, {
-        projectId: PROJECT,
-        expectedRevision: 1,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        connectors: { added: [LINEAR, SLACK], removed: [], limits: {} },
-        _meta: meta('conn-creator-bind'),
-      }),
-    ).toMatchObject({ kind: 'permission_denied' });
-    expect(
-      await refusal('core.catalog.projectSetup.update', CREATOR, {
-        projectId: PROJECT,
-        expectedRevision: 1,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        connectors: {
-          added: [LINEAR],
-          removed: [],
-          limits: { [LINEAR.id]: [] },
-        },
-        _meta: meta('conn-creator-limit'),
-      }),
-    ).toMatchObject({ kind: 'permission_denied' });
-    const saved = await setupUpdate(CREATOR, {
-      projectId: PROJECT,
-      expectedRevision: 1,
-      added: [STYLE],
-      removed: [],
-      dismissedRecommendations: [],
-      connectors: { added: [LINEAR], removed: [], limits: {} },
-      _meta: meta('conn-creator-skills'),
-    });
-    expect(saved.added.map((item) => item.ref)).toEqual([STYLE]);
-    expect(saved.connectors?.added.map((item) => item.ref)).toEqual([LINEAR]);
-  });
-
-  it('refuses a limit outside the set, a foreign connection and a member', async () => {
-    const write = (connectors: unknown, key: string, userId = ADMIN) =>
-      refusal('core.catalog.projectSetup.update', userId, {
-        projectId: PROJECT,
-        expectedRevision: 0,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        connectors,
-        _meta: meta(key),
-      });
-    expect(
-      await write(
-        { added: [], removed: [], limits: { [LINEAR.id]: [] } },
-        'conn-bad-limit',
-      ),
-    ).toMatchObject({
-      kind: 'invalid_argument',
-      code: 'core.catalog.capabilitySetup.invalidItem',
-    });
-    expect(
-      await write(
-        { added: [OTHER_ORG_SLACK], removed: [], limits: {} },
-        'conn-bad-foreign',
-      ),
-    ).toMatchObject({ kind: 'invalid_argument' });
-    expect(
-      await write(
-        { added: [LINEAR], removed: [], limits: {} },
-        'conn-bad-member',
-        MEMBER,
-      ),
-    ).toMatchObject({ kind: 'permission_denied' });
-  });
-});
-
-describe('project setup (CAN-6236, CAN-6238)', () => {
-  let seeded = 0;
-  beforeEach(async () => {
-    seeded += 1;
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW, STYLE],
-      _meta: meta(`defaults-${seeded}`),
-    });
-  });
-
-  it('a new project starts with the organization defaults', async () => {
-    const setup = await setupGet(MEMBER, {
-      projectId: PROJECT,
-    });
-    expect(setup).toMatchObject({
-      revision: 0,
-      organizationDefaultsRevision: 1,
-      canEdit: false,
-    });
-    expect(
-      setup.effective.map(
-        (entry: { item: { ref: unknown }; source: string }) => [
-          entry.item.ref,
-          entry.source,
-        ],
-      ),
-    ).toEqual([
-      [REVIEW, 'organization'],
-      [STYLE, 'organization'],
-    ]);
-  });
-
-  it('switching a default off here leaves it everywhere else; additions stay', async () => {
-    const written = await setupUpdate(ADMIN, {
-      projectId: PROJECT,
-      expectedRevision: 0,
-      added: [STYLE, RECOMMENDED],
-      removed: [REVIEW],
-      dismissedRecommendations: [],
-      _meta: meta('p1'),
-    });
-    expect(written.revision).toBe(1);
-    const pairs = (setup: {
-      effective: { item: { ref: unknown }; source: string }[];
-    }) => setup.effective.map((entry) => [entry.item.ref, entry.source]);
-    expect(pairs(written)).toEqual([
-      [STYLE, 'project'],
-      [RECOMMENDED, 'project'],
-    ]);
-    const other = await setupGet(MEMBER, {
-      projectId: OTHER_PROJECT,
-    });
-    expect(pairs(other)).toEqual([
-      [REVIEW, 'organization'],
-      [STYLE, 'organization'],
-    ]);
-
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 1,
-      items: [],
-      _meta: meta(`clear-${seeded}`),
-    });
-    expect(
-      pairs(
-        await setupGet(MEMBER, {
-          projectId: PROJECT,
-        }),
-      ),
-    ).toEqual([
-      [STYLE, 'project'],
-      [RECOMMENDED, 'project'],
-    ]);
-    expect(
-      pairs(
-        await setupGet(MEMBER, {
-          projectId: OTHER_PROJECT,
-        }),
-      ),
-    ).toEqual([]);
-  });
-
-  it('only an administrator writes, under the setup revision', async () => {
-    const params = {
-      projectId: PROJECT,
-      expectedRevision: 0,
-      added: [],
-      removed: [STYLE],
-      dismissedRecommendations: ['marketplacePlugin:x'],
-      _meta: meta('w'),
-    };
-    expect(
-      await refusal('core.catalog.projectSetup.update', MEMBER, params),
-    ).toMatchObject({ kind: 'permission_denied' });
-    expect(
-      await refusal('core.catalog.projectSetup.get', STRANGER, {
-        projectId: PROJECT,
-      }),
-    ).toMatchObject({ kind: 'not_found' });
-    await setupUpdate(ADMIN, params);
-    expect(
-      await refusal('core.catalog.projectSetup.update', ADMIN, {
-        ...params,
-        _meta: meta('w2'),
-      }),
-    ).toMatchObject({
-      kind: 'conflict',
-      code: 'core.catalog.capabilitySetup.revisionConflict',
-    });
-    expect(
-      await refusal('core.catalog.projectSetup.update', ADMIN, {
-        ...params,
-        expectedRevision: 1,
-        added: [FOREIGN],
-        _meta: meta('w3'),
-      }),
-    ).toMatchObject({ code: 'core.catalog.capabilitySetup.invalidItem' });
-    const commit = 'ab'.repeat(20);
-    const pinned = {
-      ...RECOMMENDED,
-      ref: { ...RECOMMENDED.ref, revision: commit },
-    };
-    for (const [key, change] of [
-      ['pin-added', { added: [pinned] }],
-      ['pin-removed', { removed: [pinned] }],
-      ['pin-second', { added: [RECOMMENDED, pinned] }],
-    ] as const) {
-      const refused = await refusal('core.catalog.projectSetup.update', ADMIN, {
-        ...params,
-        expectedRevision: 1,
-        ...change,
-        _meta: meta(key),
-      });
-      expect(refused).toMatchObject({
-        code: 'core.catalog.capabilitySetup.invalidItem',
-        message: 'A project’s setup can’t pin a plugin to a commit.',
-      });
-      expect(JSON.stringify(refused)).not.toContain(commit);
-    }
-    const kept = await setupGet(ADMIN, { projectId: PROJECT });
-    expect(kept.revision).toBe(1);
-    expect(JSON.stringify(kept)).not.toContain(commit);
-    expect(
-      await refusal('core.catalog.projectSetup.update', ADMIN, {
-        ...params,
-        expectedRevision: 1,
-        added: [
-          {
-            ...RECOMMENDED,
-            ref: {
-              ...RECOMMENDED.ref,
-              marketplace: { type: 'builtin', id: 'app' },
-              revision: commit,
-            },
-          },
-        ],
-        _meta: meta('pin-builtin'),
-      }),
-    ).toEqual(
-      expect.not.objectContaining({
-        code: 'core.catalog.capabilitySetup.invalidItem',
-      }),
-    );
-    expect(
-      (
-        await setupUpdate(ADMIN, {
-          ...params,
-          expectedRevision: 1,
-          added: [RECOMMENDED],
-          _meta: meta('unpinned'),
-        })
-      ).revision,
-    ).toBe(2);
-  });
-});
-
-describe('what readers are shown (review)', () => {
-  it('clips long descriptions and hides items that left the organization', async () => {
-    records = records.map((record) =>
-      record.id === REVIEW.id
-        ? {
-            ...record,
-            name: '😀'.repeat(300),
-            description: `😀${'x'.repeat(5000)}`,
-          }
-        : record,
-    );
-    const params = {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW, STYLE],
-      _meta: meta('long'),
-    };
-    const written = await defaultsUpdate(ADMIN, params);
-    expect(written.items[0]?.description?.length).toBeLessThanOrEqual(4000);
-    expect(written.items[0]?.name).toHaveLength(512);
-    expect((await defaultsUpdate(ADMIN, params)).revision).toBe(1);
-    const read = await defaultsGet(MEMBER, { organizationId: ORG.externalId });
-    expect(read.candidates[0]?.description?.length).toBeLessThanOrEqual(4000);
-
-    records = records.map((record) =>
-      record.id === STYLE.id
-        ? { ...record, name: 'Private now', ownerOrganizationId: null }
-        : record,
-    );
-    const after = await setupGet(MEMBER, { projectId: PROJECT });
-    expect(after.effective.map((entry) => entry.item)).toContainEqual({
-      ref: STYLE,
-      name: STYLE.id,
-      description: null,
-      sharedBy: null,
-      available: false,
+    it('only when it is suggested to them', async () => {
+      for (const [userId, botId] of [
+        [MEMBER, FOREIGN_BOT],
+        [MEMBER, uuid('00000000e0ff')],
+        [STRANGER, DESIGN_BOT],
+      ] as const) {
+        const payload = await refusalPayload(hide(userId, botId));
+        expect(payload).toMatchObject({ kind: 'not_found' });
+        expect(JSON.stringify(payload)).not.toContain(botId);
+      }
+      expect(hides.size).toBe(0);
     });
   });
 });
 
-describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
-  const db = {} as Prisma.TransactionClient;
+describe('cloud chats in an organization’s workspace', () => {
+  type Skills = RemoteControlChatTabPluginSelections['skillRefs'];
   const owner = {
     type: 'organization' as const,
     organizationId: ORG.externalId,
   };
-  const organizationRef = (item: { id: string }) => ({
+  const own = ({ id }: { id: string }) => ({
     sourceId: 'cloud-custom',
-    skillName: item.id,
-    owner,
+    skillName: id,
   });
-  const personalRef = (item: { id: string }) => ({
-    sourceId: 'cloud-custom',
-    skillName: item.id,
-  });
-  const selection = (
-    skillRefs: RemoteControlChatTabPluginSelections['skillRefs'],
-  ): RemoteControlChatTabPluginSelections => ({
+  const shared = (item: { id: string }) => ({ ...own(item), owner });
+  const picks = (...skillRefs: Skills) => ({
     collectionIds: [],
     skillRefs,
     pluginRefs: [],
     mcpServerRefs: [],
   });
-  const OWN = skill('00000000-0000-4000-8000-00000000c009');
-  const workspaceOwn = selection([personalRef(OWN)]);
+  const MINE = skill(uuid('00000000c009'));
+  const workspace = picks(own(MINE));
+  const layerNow = () =>
+    readOrganizationCapabilityLayer(ORG, standIn({}), store);
+  const save = (...items: object[]) => saveDefaults(ADMIN, { items });
 
-  it('an organization default reaches the chat; a Personal workspace is unchanged', async () => {
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW, STYLE],
-      _meta: meta('cloud-1'),
-    });
-    const layer = await readOrganizationCapabilityLayer(ORG, db, store);
+  it('load the organization’s defaults beside the workspace’s own, less what the chat turned off', async () => {
+    await save(REVIEW, STYLE);
+    const layer = await layerNow();
     expect(layer).toEqual({
       organizationId: ORG.externalId,
       revision: 1,
-      selections: selection([organizationRef(REVIEW), organizationRef(STYLE)]),
+      selections: picks(shared(REVIEW), shared(STYLE)),
     });
-    const overrides = {
-      added: selection([]),
-      removed: selection([organizationRef(STYLE)]),
-    };
+    const inherited = chatDefaultPluginSelections(workspace, layer);
+    const choices = { added: picks(), removed: picks(shared(STYLE)) };
+    expect(effectivePluginSelections(inherited, choices).skillRefs).toEqual([
+      shared(REVIEW),
+      own(MINE),
+    ]);
     expect(
       effectivePluginSelections(
-        chatDefaultPluginSelections(workspaceOwn, layer),
-        overrides,
+        inherited,
+        legacyChatPluginSelectionOverrides(workspace, workspace, layer),
       ).skillRefs,
-    ).toEqual([organizationRef(REVIEW), personalRef(OWN)]);
-
-    expect(await readOrganizationCapabilityLayer(null, db, store)).toBeNull();
-    expect(chatDefaultPluginSelections(workspaceOwn, null)).toBe(workspaceOwn);
+    ).toEqual([shared(REVIEW), shared(STYLE), own(MINE)]);
+    expect(chatDefaultPluginSelections(workspace, null)).toEqual(workspace);
     expect(organizationDefaultsBehind(null, null)).toBe(false);
   });
 
-  it('a change reaches the chat on its next turn and a dropped default leaves its picks', async () => {
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW],
-      _meta: meta('cloud-2'),
-    });
-    const built = await readOrganizationCapabilityLayer(ORG, db, store);
-    expect(organizationDefaultsBehind(built?.revision, built?.revision)).toBe(
-      false,
-    );
+  it('pick up a change on the next turn and drop what the organization took away', async () => {
+    await save(REVIEW);
+    const before = await layerNow();
+    const carried = picks(shared(REVIEW), own(MINE));
+    expect(organizationDefaultsBehind(before?.revision, 1)).toBe(false);
+    expect(carriesWithdrawnOrganizationRefs(carried, before)).toBe(false);
 
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 1,
-      items: [STYLE],
-      _meta: meta('cloud-3'),
-    });
-    const now = await readOrganizationCapabilityLayer(ORG, db, store);
-    expect(now?.revision).toBe(2);
-    expect(organizationDefaultsBehind(built?.revision, now?.revision)).toBe(
+    await save(STYLE);
+    const now = await layerNow();
+    expect(organizationDefaultsBehind(before?.revision, now?.revision)).toBe(
       true,
     );
-    const picks = {
-      added: selection([organizationRef(REVIEW), personalRef(REVIEW)]),
-      removed: selection([]),
-    };
+    const both = picks(shared(REVIEW), own(REVIEW));
     expect(
-      withOnlyAllowedOrganizationOverrides(picks, now)?.added.skillRefs,
-    ).toEqual([personalRef(REVIEW)]);
+      withOnlyAllowedOrganizationOverrides(
+        { added: both, removed: picks() },
+        now,
+      )?.added.skillRefs,
+    ).toEqual([own(REVIEW)]);
 
-    records = records.map((record) =>
-      record.id === STYLE.id
-        ? { ...record, ownerOrganizationId: null }
-        : record,
-    );
+    records = records.filter((row) => row.id !== STYLE.id);
+    const withdrawn = await layerNow();
+    expect(withdrawn).toMatchObject({
+      revision: 2,
+      selections: { skillRefs: [] },
+    });
     expect(
-      (await readOrganizationCapabilityLayer(ORG, db, store))?.selections
-        .skillRefs,
-    ).toEqual([]);
+      carriesWithdrawnOrganizationRefs(picks(shared(STYLE)), withdrawn),
+    ).toBe(true);
   });
 
-  it("an unavailable organization ref is pruned, the person's own ref stays", () => {
-    const gone: CapabilityUnavailable = {
-      ref: {
-        kind: 'skill',
-        sourceId: 'cloud-custom',
-        skillName: REVIEW.id,
-        owner,
-        via: { kind: 'direct' },
+  it('drop an organization skill that was deleted and keep the person’s own copy', () => {
+    const gone = selectionsOfUnavailableRecords([
+      {
+        ref: { kind: 'skill', ...shared(REVIEW), via: { kind: 'direct' } },
+        reason: 'deleted',
+        disposition: 'gone',
       },
-      reason: 'deleted',
-      disposition: 'gone',
-    };
-    expect(
-      subtractPluginSelections(
-        selection([organizationRef(REVIEW), personalRef(REVIEW)]),
-        selectionsOfUnavailableRecords([gone]),
-      ).skillRefs,
-    ).toEqual([personalRef(REVIEW)]);
+    ]);
+    const both = picks(shared(REVIEW), own(REVIEW));
+    expect(subtractPluginSelections(both, gone).skillRefs).toEqual([
+      own(REVIEW),
+    ]);
   });
-  it("a managed write resending an organization default keeps it the organization's", async () => {
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW],
-      _meta: meta('cloud-4'),
-    });
-    const layer = await readOrganizationCapabilityLayer(ORG, db, store);
-    const defaults = chatDefaultPluginSelections(workspaceOwn, layer);
-    const previous = effectivePluginSelections(defaults, {
-      added: selection([]),
-      removed: selection([]),
-    });
-    const resent = selection([personalRef(REVIEW), personalRef(OWN)]);
-    const overrides = splitPluginSelections(
-      withSelectionOwnersRestored(resent, { previous, layer }),
-      defaults,
-    );
-    expect(overrides.removed.skillRefs).toEqual([]);
-    expect(overrides.added.skillRefs).toEqual([]);
 
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 1,
-      items: [],
-      _meta: meta('cloud-5'),
+  it('keep a default the organization’s when an app sends the chat’s skills back without owners', async () => {
+    await save(REVIEW);
+    const layer = await layerNow();
+    const inherited = chatDefaultPluginSelections(workspace, layer);
+    const resent = withSelectionOwnersRestored(picks(own(REVIEW), own(MINE)), {
+      previous: inherited,
+      layer,
     });
-    const after = await readOrganizationCapabilityLayer(ORG, db, store);
     expect(
-      effectivePluginSelections(
-        chatDefaultPluginSelections(workspaceOwn, after),
-        withOnlyAllowedOrganizationOverrides(overrides, after) ?? overrides,
-      ).skillRefs,
-    ).toEqual([personalRef(OWN)]);
-
-    expect(
-      withSelectionOwnersRestored(selection([personalRef(REVIEW)]), {
-        previous: selection([organizationRef(REVIEW), personalRef(REVIEW)]),
+      withSelectionOwnersRestored(picks(own(REVIEW)), {
+        previous: picks(shared(REVIEW), own(REVIEW)),
         layer,
       }).skillRefs,
-    ).toEqual([organizationRef(REVIEW), personalRef(REVIEW)]);
-  });
-
-  it('an item withdrawn without a revision change makes a bundle carrying it stale', async () => {
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW],
-      _meta: meta('cloud-6'),
+    ).toEqual([shared(REVIEW), own(REVIEW)]);
+    const choices = splitPluginSelections(resent, inherited);
+    expect(choices).toMatchObject({
+      added: { skillRefs: [] },
+      removed: { skillRefs: [] },
     });
-    const before = await readOrganizationCapabilityLayer(ORG, db, store);
-    const carried = selection([organizationRef(REVIEW), personalRef(OWN)]);
-    expect(carriesWithdrawnOrganizationRefs(carried, before)).toBe(false);
-    records = records.filter((record) => record.id !== REVIEW.id);
-    const after = await readOrganizationCapabilityLayer(ORG, db, store);
-    expect(after?.revision).toBe(before?.revision);
-    expect(carriesWithdrawnOrganizationRefs(carried, after)).toBe(true);
-    expect(
-      carriesWithdrawnOrganizationRefs(selection([personalRef(OWN)]), null),
-    ).toBe(false);
-  });
-
-  it('a chat from before overrides gains a new organization default', async () => {
-    await defaultsUpdate(ADMIN, {
-      organizationId: ORG.externalId,
-      expectedRevision: 0,
-      items: [REVIEW],
-      _meta: meta('cloud-7'),
-    });
-    const layer = await readOrganizationCapabilityLayer(ORG, db, store);
-    const overrides = legacyChatPluginSelectionOverrides(
-      selection([personalRef(OWN)]),
-      workspaceOwn,
-      layer,
-    );
-    expect(overrides.removed.skillRefs).toEqual([]);
+    await save();
     expect(
       effectivePluginSelections(
-        chatDefaultPluginSelections(workspaceOwn, layer),
-        overrides,
+        chatDefaultPluginSelections(workspace, await layerNow()),
+        choices,
       ).skillRefs,
-    ).toEqual([organizationRef(REVIEW), personalRef(OWN)]);
+    ).toEqual([own(MINE)]);
   });
 });
 
-describe('personal-account recommendations', () => {
-  const ref = (serverKey: string) => ({
-    kind: 'recommendedConnector' as const,
-    serverKey,
-  });
-  const orgWrite = (
-    recommendedConnectors: unknown,
-    expectedRevision = 0,
-    key = 'recommend-org',
-  ) => ({
-    organizationId: ORG.externalId,
-    expectedRevision,
-    items: [],
+describe('recommended connectors', () => {
+  const recommend = (...recommendedConnectors: object[]) => ({
     recommendedConnectors,
-    _meta: meta(key),
   });
-  const projectWrite = (
-    recommendedConnectors: unknown,
-    expectedRevision = 0,
-    key = 'recommend-project',
-  ) => ({
-    projectId: PROJECT,
-    expectedRevision,
-    added: [],
-    removed: [],
-    dismissedRecommendations: [],
-    recommendedConnectors,
-    _meta: meta(key),
+  const forProject = (added: string[], removed: string[] = []) => ({
+    recommendedConnectors: {
+      added: added.map(service),
+      removed: removed.map(service),
+    },
   });
 
-  it('resolves organization defaults, project additions and switched-off defaults without granting connections', async () => {
-    const org = await defaultsUpdate(
+  it('come from the organization and the project, which can switch one off', async () => {
+    const saved = await saveDefaults(
       ADMIN,
-      orgWrite([ref('slack'), ref('slack'), ref('linear')]),
+      recommend(service('slack'), service('slack'), service('long-logo')),
     );
-    expect(
-      org.recommendedConnectors?.items.map((item) => item.ref.serverKey),
-    ).toEqual(['slack', 'linear']);
-    const project = await setupUpdate(
-      CREATOR,
-      projectWrite({
-        added: [ref('linear'), ref('linear')],
-        removed: [ref('slack')],
-      }),
-    );
-    expect(
-      project.recommendedConnectors?.effective.map(({ ref, source }) => [
-        ref.serverKey,
-        source,
-      ]),
-    ).toEqual([['linear', 'project']]);
-    expect(project.recommendedConnectors?.canEdit).toBe(true);
-    expect(project.connectors?.canEdit).toBe(false);
-    expect(project.connectors?.effective).toEqual([]);
-    const inherited = await setupGet(ADMIN, { projectId: OTHER_PROJECT });
-    expect(
-      inherited.recommendedConnectors?.effective.map((item) => item.source),
-    ).toEqual(['organization', 'organization']);
-    const kept = await setupUpdate(
-      CREATOR,
-      projectWrite(undefined, 1, 'recommend-project-keep'),
-    );
-    expect(kept.recommendedConnectors).toEqual(project.recommendedConnectors);
-    const keptOrg = await defaultsUpdate(
-      ADMIN,
-      orgWrite(undefined, 1, 'recommend-org-keep'),
-    );
-    expect(keptOrg.recommendedConnectors).toEqual(org.recommendedConnectors);
+    expect(saved.recommendedConnectors?.items).toMatchObject([
+      { ref: service('slack'), logoUrl: 'https://x.test/slack.png' },
+      { ref: service('long-logo'), logoUrl: null, available: true },
+    ]);
+    await saveSetup(CREATOR, forProject(['linear', 'linear'], ['slack']));
+    await saveSetup(CREATOR, { added: [STYLE] });
+    const effective = async (projectId?: string) =>
+      (await readSetup(MEMBER, projectId)).recommendedConnectors?.effective.map(
+        ({ ref, source }) => [ref.serverKey, source],
+      );
+    expect(await effective()).toEqual([
+      ['long-logo', 'organization'],
+      ['linear', 'project'],
+    ]);
+    expect(await effective(OTHER_PROJECT)).toEqual([
+      ['slack', 'organization'],
+      ['long-logo', 'organization'],
+    ]);
+    for (const attempt of [
+      saveDefaults(MEMBER, recommend(service('linear'))),
+      saveSetup(MEMBER, forProject(['slack'])),
+    ])
+      expect(await refused(attempt)).toEqual(['permission_denied', '']);
   });
 
-  it.each(['unknown', 'inactive', 'other-brand', 'desktop', 'provider'])(
-    'refuses a newly added %s key in either list',
+  it.each(['unknown', 'inactive', 'other-brand', 'desktop', 'bad\u0000key'])(
+    'refuse to add %j, which this product can’t connect',
     async (key) => {
-      expect(
-        await refusal(
-          'core.catalog.organizationDefaults.update',
-          ADMIN,
-          orgWrite([ref(key)], 0, 'reject-org-' + key),
-        ),
-      ).toMatchObject({ kind: 'invalid_argument' });
-      expect(
-        await refusal(
-          'core.catalog.projectSetup.update',
-          CREATOR,
-          projectWrite(
-            { added: [ref(key)], removed: [] },
-            0,
-            'reject-project-' + key,
-          ),
-        ),
-      ).toMatchObject({ kind: 'invalid_argument' });
+      for (const attempt of [
+        saveDefaults(ADMIN, recommend(service(key))),
+        saveSetup(ADMIN, forProject([key])),
+      ])
+        expect((await refused(attempt))[0]).toBe('invalid_argument');
     },
   );
 
-  it('keeps retired refs readable and removable, and never validates removal tombstones', async () => {
-    await defaultsUpdate(ADMIN, orgWrite([ref('slack')], 0, 'retired-org'));
-    await setupUpdate(
-      CREATOR,
-      projectWrite(
-        { added: [ref('linear')], removed: [] },
-        0,
-        'retired-project',
-      ),
-    );
+  it('stay readable and removable after the service leaves the catalog', async () => {
+    expect(
+      (await refused(saveSetup(ADMIN, forProject([], ['bad\u0000key']))))[0],
+    ).toBe('invalid_argument');
+    await saveDefaults(ADMIN, recommend(service('slack')));
+    await saveSetup(ADMIN, forProject(['linear']));
     catalog = [];
-    const read = await setupGet(ADMIN, { projectId: PROJECT });
-    expect(read.recommendedConnectors?.organizationDefaults[0]).toMatchObject({
-      name: 'slack',
-      available: false,
+    expect((await readSetup(ADMIN)).recommendedConnectors).toMatchObject({
+      organizationDefaults: [{ name: 'slack', available: false }],
+      added: [{ name: 'linear', available: false }],
     });
-    expect(read.recommendedConnectors?.added[0]).toMatchObject({
-      name: 'linear',
-      available: false,
-    });
-    await setupUpdate(
-      CREATOR,
-      projectWrite(
-        {
-          added: [ref('linear')],
-          removed: [ref('slack'), ref('never-listed')],
-        },
-        1,
-        'retired-keep',
-      ),
-    );
-    const cleared = await setupUpdate(
-      CREATOR,
-      projectWrite({ added: [], removed: [ref('slack')] }, 2, 'retired-clear'),
-    );
+    await saveSetup(ADMIN, forProject(['linear'], ['slack', 'never-listed']));
+    await saveDefaults(ADMIN, recommend(service('slack')));
+    const cleared = await saveSetup(ADMIN, forProject([], ['slack']));
     expect(cleared.recommendedConnectors?.effective).toEqual([]);
-    await defaultsUpdate(
-      ADMIN,
-      orgWrite([ref('slack')], 1, 'retired-org-keep'),
-    );
-    const org = await defaultsUpdate(
-      ADMIN,
-      orgWrite([], 2, 'retired-org-clear'),
-    );
-    expect(org.recommendedConnectors?.items).toEqual([]);
   });
 
-  it('refuses a key with a control character as an invalid argument, not a failed write', async () => {
-    expect(
-      await refusal(
-        'core.catalog.projectSetup.update',
-        ADMIN,
-        projectWrite(
-          { added: [], removed: [ref('bad\u0000key')] },
-          0,
-          'nul-key',
-        ),
-      ),
-    ).toMatchObject({ kind: 'invalid_argument' });
-  });
-
-  it('refuses more recommendations than a list holds', async () => {
-    const keys = Array.from({ length: 11 }, (_, index) => `server-${index}`);
-    for (const key of keys)
-      catalog.push({
-        key,
-        name: key,
-        logoUrl: null,
-        desktopOnly: false,
-        available: true,
-        brandId: 'test-brand',
-      });
-    expect(
-      await refusal(
-        'core.catalog.organizationDefaults.update',
-        ADMIN,
-        orgWrite(keys.map(ref), 0, 'too-many'),
-      ),
-    ).toMatchObject({ kind: 'invalid_argument' });
-  });
-
-  it('keeps a project block at its largest within what older readers accept', async () => {
-    const key = (prefix: string, index: number) =>
-      `${prefix}-${index}`.padEnd(64, 'k');
-    const longest = (serverKey: string) => ({
-      key: serverKey,
-      name: 'N'.repeat(96),
-      logoUrl: `https://x.test/${'l'.repeat(490)}`,
-      desktopOnly: false,
-      available: true,
-      brandId: 'test-brand',
-    });
-    const org = Array.from({ length: 10 }, (_, index) => key('org', index));
-    const own = Array.from({ length: 10 }, (_, index) => key('own', index));
-    catalog.push(...org.map(longest), ...own.map(longest));
-    await defaultsUpdate(ADMIN, orgWrite(org.map(ref), 0, 'largest-org'));
-    const project = await setupUpdate(
-      ADMIN,
-      projectWrite({ added: own.map(ref), removed: [] }, 0, 'largest-project'),
-    );
-    expect(project.recommendedConnectors?.effective).toHaveLength(20);
-    expect(isBoundedCanopyJsonValue(project.recommendedConnectors)).toBe(true);
-  });
-
-  it('leaves out a logo URL longer than the wire allows instead of failing the result', async () => {
-    const org = await defaultsUpdate(
-      ADMIN,
-      orgWrite([ref('long-logo')], 0, 'recommend-long-logo'),
-    );
-    expect(org.recommendedConnectors?.items).toEqual([
-      expect.objectContaining({
-        ref: ref('long-logo'),
-        logoUrl: null,
-        available: true,
+  it('hold ten each, and the largest lists still fit an earlier app', async () => {
+    const longest = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, index) =>
+        `${prefix}-${index}`.padEnd(64, 'k'),
+      );
+    const [team, own] = [longest('org', 11), longest('own', 10)];
+    catalog = [...team, ...own].map((key) =>
+      server(key, {
+        name: 'N'.repeat(96),
+        logoUrl: `https://x.test/${'l'.repeat(490)}`,
       }),
-    ]);
-  });
-
-  it('lists no candidates and limits changes by the setup permission, not shared-credential permissions', async () => {
-    const admin = await defaultsGet(ADMIN, { organizationId: ORG.externalId });
-    expect(admin.recommendedConnectors).not.toHaveProperty('candidates');
+    );
     expect(
-      (await setupGet(MEMBER, { projectId: PROJECT })).recommendedConnectors,
-    ).not.toHaveProperty('candidates');
-    expect(
-      await refusal(
-        'core.catalog.organizationDefaults.update',
-        MEMBER,
-        orgWrite([ref('slack')], 0, 'member-recommend'),
-      ),
-    ).toMatchObject({ kind: 'permission_denied' });
-    expect(
-      await refusal(
-        'core.catalog.projectSetup.update',
-        MEMBER,
-        projectWrite(
-          { added: [ref('slack')], removed: [] },
-          0,
-          'member-project-recommend',
-        ),
-      ),
-    ).toMatchObject({ kind: 'permission_denied' });
-  });
-});
-
-test('a setup write digests its brand only when it carries recommendations', () => {
-  const legacy = { organizationId: 'org', expectedRevision: 1, items: [] };
-  expect(capabilitySetupDigestInput(legacy, 'brand-a')).toBe(legacy);
-  const meta = { idempotencyKey: 'k', traceparent: 't1' };
-  const withRecommendations = {
-    organizationId: 'org',
-    expectedRevision: 1,
-    items: [],
-    recommendedConnectors: [
-      { kind: 'recommendedConnector' as const, serverKey: 'linear' },
-    ],
-    _meta: meta,
-  };
-  const digest = capabilitySetupDigestInput(withRecommendations, 'brand-a');
-  expect(digest).toEqual({ ...withRecommendations, brandId: 'brand-a' });
-  expect(digest._meta).toBe(meta);
-  expect(
-    capabilitySetupDigestInput(withRecommendations, 'brand-b'),
-  ).not.toEqual(digest);
-});
-
-describe('recommended connector candidates', () => {
-  const organization = {
-    kind: 'organization',
-    organizationId: ORG.externalId,
-  };
-  const project = { kind: 'project', projectId: PROJECT };
-  const operation =
-    WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[
-      'core.catalog.recommendedConnectors.candidates'
-    ];
-
-  function candidates(userId: number, params: unknown): Promise<unknown> {
-    if (!operation) throw new Error('Missing candidates handler');
-    return operation.handle({ session: session(userId), params });
-  }
-
-  beforeEach(() => {
-    mockCandidatesStore = {
-      ...memoryStore(),
-      listCatalogServers: async (brandId) =>
-        catalog.filter((record) => record.brandId === brandId),
-    };
+      (await refused(saveDefaults(ADMIN, recommend(...team.map(service)))))[0],
+    ).toBe('invalid_argument');
+    await saveDefaults(ADMIN, recommend(...team.slice(1).map(service)));
+    const saved = await saveSetup(ADMIN, forProject(own));
+    expect(saved.recommendedConnectors?.effective).toHaveLength(20);
+    expect(isBoundedCanopyJsonValue(saved.recommendedConnectors)).toBe(true);
   });
 
-  test('requires the editor of the requested scope and hides inaccessible scopes', async () => {
-    for (const scope of [organization, project]) {
-      await expect(candidates(ADMIN, { scope })).resolves.toMatchObject({
-        items: expect.any(Array),
-      });
-      await expect(candidates(MEMBER, { scope })).rejects.toMatchObject({
-        payload: {
-          kind: 'permission_denied',
-          code: 'core.catalog.recommendedConnectors.notEditor',
-        },
-      });
-      await expect(candidates(STRANGER, { scope })).rejects.toMatchObject({
-        payload: {
-          kind: 'not_found',
-          code: 'core.catalog.recommendedConnectors.notFound',
-        },
-      });
-    }
-    await expect(
-      candidates(CREATOR, { scope: project }),
-    ).resolves.toMatchObject({
-      items: expect.any(Array),
-    });
-    await expect(
-      candidates(CREATOR, { scope: organization }),
-    ).rejects.toMatchObject({
-      payload: { kind: 'permission_denied' },
-    });
-    await expect(
-      candidates(ADMIN, {
-        scope: { ...project, projectId: 'missing-project' },
-      }),
-    ).rejects.toMatchObject({ payload: { kind: 'not_found' } });
+  it('are checked against the brand a retry was first made on', () => {
+    const legacy = { organizationId: 'org', items: [] };
+    expect(capabilitySetupDigestInput(legacy, 'a')).toEqual(legacy);
+    const change = { ...legacy, ...recommend(service('linear')) };
+    expect(capabilitySetupDigestInput(change, 'a')).not.toEqual(
+      capabilitySetupDigestInput(change, 'b'),
+    );
   });
 
-  test('searches and pages only hosted catalog candidates listed for the request brand', async () => {
-    catalog.push({
-      key: 'a-linear',
-      name: 'Linear',
-      logoUrl: 'https://x.test/"logo"',
-      available: true,
-      desktopOnly: false,
-      brandId: 'test-brand',
-    });
-    const read = async (params: object) =>
+  describe('an editor looking for one to add', () => {
+    const project = { kind: 'project', projectId: PROJECT };
+    const organization = { kind: 'organization', ...inOrganization };
+    const find = async (userId: number, params: object) =>
       CatalogRecommendedConnectorCandidatesResultSchema.parse(
-        await candidates(ADMIN, { scope: organization, ...params }),
-      );
-    const all = await read({});
-    expect(all.items.map(({ ref }) => ref.serverKey)).toEqual([
-      'a-linear',
-      'linear',
-      'long-logo',
-      'slack',
-    ]);
-    expect(
-      all.items.every(
-        ({ available, desktopOnly }) => available && !desktopOnly,
-      ),
-    ).toBe(true);
-    expect(
-      all.items.find(({ ref }) => ref.serverKey === 'long-logo')?.logoUrl,
-    ).toBeNull();
-
-    const first = await read({ query: 'LiNeAr', limit: 1 });
-    expect(first.items).toMatchObject([
-      { ref: { serverKey: 'a-linear' }, logoUrl: null },
-    ]);
-    expect(first.nextCursor).toEqual(expect.any(String));
-    const last = await read({
-      query: 'LiNeAr',
-      limit: 1,
-      cursor: first.nextCursor,
-    });
-    expect(last.items).toMatchObject([{ ref: { serverKey: 'linear' } }]);
-    expect(last.nextCursor).toBeNull();
-    const byKey = await read({ query: 'A-LINEAR' });
-    expect(byKey.items).toMatchObject([{ ref: { serverKey: 'a-linear' } }]);
-    await expect(read({ cursor: 'invalid' })).rejects.toMatchObject({
-      payload: { kind: 'invalid_argument' },
-    });
-  });
-
-  test('defaults to twenty candidates, caps pages at fifty and clips display names', async () => {
-    catalog.push(
-      ...Array.from({ length: 51 }, (_, index) => ({
-        key: `page-${index}`,
-        name: 'N'.repeat(120),
-        logoUrl: null,
-        available: true,
-        desktopOnly: false,
-        brandId: 'test-brand',
-      })),
-    );
-    const scope = organization;
-    const defaultPage = CatalogRecommendedConnectorCandidatesResultSchema.parse(
-      await candidates(ADMIN, { scope, query: 'page-' }),
-    );
-    expect(defaultPage.items).toHaveLength(20);
-    expect(defaultPage.items[0]?.name).toBe('N'.repeat(96));
-    const maxPage = CatalogRecommendedConnectorCandidatesResultSchema.parse(
-      await candidates(ADMIN, { scope, query: 'page-', limit: 50 }),
-    );
-    expect(maxPage.items).toHaveLength(50);
-    expect(maxPage.nextCursor).toEqual(expect.any(String));
-    await expect(candidates(ADMIN, { scope, limit: 51 })).rejects.toMatchObject(
-      {
-        payload: { kind: 'invalid_argument' },
-      },
-    );
-  });
-
-  test('advertises candidates only to a signed-in person', async () => {
-    expect(await operation?.available?.(session(ADMIN))).toBe(true);
-    expect(await operation?.available?.(guestSession(ADMIN))).toBe(false);
-  });
-});
-
-describe('organization recommended connectors management', () => {
-  const listOp =
-    WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[
-      'core.catalog.recommendedConnectors.organization.list'
-    ];
-  const updateOp =
-    WEB_CORE_RECOMMENDED_CONNECTORS_HANDLERS[
-      'core.catalog.recommendedConnectors.projects.update'
-    ];
-  const PRIVATE_PROJECT = '00000000-0000-4000-8000-0000000000b3';
-  const ARCHIVED_PROJECT = '00000000-0000-4000-8000-0000000000b4';
-  const DEFAULT_CHAT = '00000000-0000-4000-8000-0000000000b5';
-
-  let orgDefaults: {
-    recommendedConnectorItems: Array<{
-      kind: 'recommendedConnector';
-      serverKey: string;
-    }>;
-    revision: number;
-  };
-  let orgProjects: OrganizationRecommendedConnectorProjectRow[];
-  let deletedDismissals: Array<{
-    organizationId: number;
-    scopes: readonly RecommendationsLeavingScope[];
-  }>;
-  let adminDemoted: boolean;
-
-  function buildOrgStore(): OrganizationRecommendedConnectorsStore {
-    const roleFor = (userId: number) => {
-      if (userId === ADMIN) return adminDemoted ? 'MEMBER' : 'ADMIN';
-      if (userId === MEMBER || userId === CREATOR) return 'MEMBER';
-      return null;
-    };
-    return {
-      organization: async (externalId) =>
-        externalId === ORG.externalId ? ORG : null,
-      role: async (_organizationId, userId) => roleFor(userId),
-      lockRole: async (_organizationId, userId) => roleFor(userId),
-      lockOrganizationWrite: async () => undefined,
-      readDefaults: async () => ({
-        recommendedConnectorItems: [...orgDefaults.recommendedConnectorItems],
-        revision: orgDefaults.revision,
-      }),
-      listProjects: async () => orgProjects.map((project) => ({ ...project })),
-      writeProjectSetup: async (projectId, expectedRevision, setup) => {
-        const target = orgProjects.find((project) => project.id === projectId);
-        if (!target || target.capabilitySetupRevision !== expectedRevision)
-          return false;
-        Object.assign(target, {
-          recommendedConnectorSetup: {
-            added: [...setup.added],
-            removed: [...setup.removed],
-          },
-          capabilitySetupRevision: expectedRevision + 1,
-        });
-        return true;
-      },
-      writeDefaults: async (_organizationId, expectedRevision, items) => {
-        if (orgDefaults.revision !== expectedRevision) return false;
-        orgDefaults = {
-          recommendedConnectorItems: [...items],
-          revision: expectedRevision + 1,
-        };
-        return true;
-      },
-      deleteDismissals: async (organizationId, scopes) => {
-        deletedDismissals.push({ organizationId, scopes });
-      },
-      catalogServers: async (brandId, keys) =>
-        catalog.filter(
-          (record) => record.brandId === brandId && keys.includes(record.key),
-        ),
-    };
-  }
-
-  const listOrg = (
-    userId: number,
-    options?: {
-      cursor?: string;
-      query?: string;
-      serverKey?: string;
-      projectsCursor?: string;
-    },
-  ) => {
-    if (!listOp) throw new Error('Missing org list handler');
-    return listOp.handle({
-      session: session(userId),
-      params: { organizationId: ORG.externalId, ...options },
-    });
-  };
-  const updateOrgProjects = (
-    userId: number,
-    input: {
-      serverKey: string;
-      everyProject: boolean;
-      expectedEveryProject: boolean;
-      changes: Array<{
-        projectId: string;
-        recommend: boolean;
-        recommending: boolean;
-      }>;
-      applyEveryVisibleProject?: boolean;
-      removeEverywhere?: boolean;
-      expectedAffectedProjectsFingerprint?: string;
-      expectedVisibleProjectsFingerprint?: string;
-      idempotencyKey: string;
-    },
-  ) => {
-    if (!updateOp) throw new Error('Missing org projects update handler');
-    const { idempotencyKey, ...rest } = input;
-    return updateOp.handle({
-      session: session(userId),
-      params: {
-        organizationId: ORG.externalId,
-        ...rest,
-        _meta: { idempotencyKey },
-      },
-    });
-  };
-
-  beforeEach(() => {
-    memoryStore();
-    adminDemoted = false;
-    deletedDismissals = [];
-    orgDefaults = { recommendedConnectorItems: [], revision: 1 };
-    orgProjects = [
-      {
-        id: 1,
-        externalId: PROJECT,
-        name: 'Alpha',
-        state: 'ACTIVE',
-        visibility: 'ORGANIZATION',
-        purpose: 'PROJECT',
-        recommendedConnectorSetup: { added: [], removed: [] },
-        capabilitySetupRevision: 0,
-      },
-      {
-        id: 2,
-        externalId: OTHER_PROJECT,
-        name: 'Beta',
-        state: 'ACTIVE',
-        visibility: 'ORGANIZATION',
-        purpose: 'PROJECT',
-        recommendedConnectorSetup: { added: [], removed: [] },
-        capabilitySetupRevision: 0,
-      },
-      {
-        id: 3,
-        externalId: PRIVATE_PROJECT,
-        name: 'Secret',
-        state: 'ACTIVE',
-        visibility: 'PRIVATE',
-        purpose: 'PROJECT',
-        recommendedConnectorSetup: {
-          added: [{ kind: 'recommendedConnector', serverKey: 'slack' }],
-          removed: [],
-        },
-        capabilitySetupRevision: 0,
-      },
-      {
-        id: 4,
-        externalId: ARCHIVED_PROJECT,
-        name: 'Old',
-        state: 'ARCHIVED',
-        visibility: 'ORGANIZATION',
-        purpose: 'PROJECT',
-        recommendedConnectorSetup: { added: [], removed: [] },
-        capabilitySetupRevision: 0,
-      },
-      {
-        id: 5,
-        externalId: DEFAULT_CHAT,
-        name: 'Default',
-        state: 'ACTIVE',
-        visibility: 'ORGANIZATION',
-        purpose: 'DEFAULT',
-        recommendedConnectorSetup: { added: [], removed: [] },
-        capabilitySetupRevision: 0,
-      },
-    ];
-    setOrganizationRecommendedConnectorsStoreForTests(buildOrgStore());
-  });
-
-  afterEach(() => {
-    setOrganizationRecommendedConnectorsStoreForTests(null);
-  });
-
-  test('restricts list and updates to organization owners and admins and hides private or archived projects', async () => {
-    const listed =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN),
-      );
-    expect(listed).toEqual({
-      organizationId: ORG.externalId,
-      items: [],
-      organizationDefaultCount: 0,
-      nextCursor: null,
-      totalCount: 0,
-      visibleProjectsFingerprint: expect.any(String),
-    });
-
-    await expect(listOrg(MEMBER)).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'core.catalog.recommendedConnectors.notEditor',
-      },
-    });
-    await expect(listOrg(CREATOR)).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'core.catalog.recommendedConnectors.notEditor',
-      },
-    });
-    await expect(listOrg(STRANGER)).rejects.toMatchObject({
-      payload: {
-        kind: 'not_found',
-        code: 'core.catalog.recommendedConnectors.notFound',
-      },
-    });
-    await expect(
-      updateOrgProjects(MEMBER, {
-        serverKey: 'linear',
-        everyProject: true,
-        expectedEveryProject: false,
-        changes: [],
-        idempotencyKey: 'org-rec-member-write',
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'core.catalog.recommendedConnectors.notEditor',
-      },
-    });
-    await expect(
-      updateOrgProjects(ADMIN, {
-        serverKey: 'linear',
-        everyProject: false,
-        expectedEveryProject: false,
-        changes: [
-          {
-            projectId: PRIVATE_PROJECT,
-            recommend: true,
-            recommending: false,
-          },
-        ],
-        idempotencyKey: 'org-rec-private-project',
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'not_found',
-        code: 'core.catalog.recommendedConnectors.notFound',
-      },
-    });
-  });
-
-  test('pre-selects chosen projects, promotes to every project with exclusions, and preserves private projects', async () => {
-    const chosen = CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
-      await updateOrgProjects(ADMIN, {
-        serverKey: 'linear',
-        everyProject: false,
-        expectedEveryProject: false,
-        changes: [
-          {
-            projectId: PROJECT,
-            recommend: true,
-            recommending: false,
-          },
-        ],
-        idempotencyKey: 'org-rec-preselect-alpha',
-      }),
-    );
-    expect(chosen.item).toMatchObject({
-      serverKey: 'linear',
-      organizationDefault: false,
-      projects: [{ id: PROJECT, name: 'Alpha' }],
-      excludedProjects: [],
-    });
-
-    const everyWithExclusion =
-      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
-        await updateOrgProjects(ADMIN, {
-          serverKey: 'linear',
-          everyProject: true,
-          expectedEveryProject: false,
-          changes: [
-            {
-              projectId: OTHER_PROJECT,
-              recommend: false,
-              recommending: false,
-            },
-          ],
-          idempotencyKey: 'org-rec-every-except-beta',
+        await call('recommendedConnectors.candidates', userId, {
+          scope: organization,
+          ...params,
         }),
       );
-    expect(everyWithExclusion.item).toMatchObject({
-      serverKey: 'linear',
-      organizationDefault: true,
-      projects: [{ id: PROJECT, name: 'Alpha' }],
-      excludedProjects: [{ id: OTHER_PROJECT, name: 'Beta' }],
+
+    it.each([
+      ['an admin', ADMIN, project, null],
+      ['an admin', ADMIN, organization, null],
+      ['the project’s creator', CREATOR, project, null],
+      ['the project’s creator', CREATOR, organization, 'notEditor'],
+      ['a member', MEMBER, project, 'notEditor'],
+      ['a member', MEMBER, organization, 'notEditor'],
+      ['a stranger', STRANGER, project, 'notFound'],
+      ['a stranger', STRANGER, organization, 'notFound'],
+      ['an admin', ADMIN, { ...project, projectId: 'missing' }, 'notFound'],
+    ])('as %s (%i) of %j: %s', async (_who, userId, scope, code) => {
+      if (code === null)
+        expect((await find(userId, { scope })).items).not.toEqual([]);
+      else
+        expect(await refused(find(userId, { scope }))).toEqual([
+          code === 'notFound' ? 'not_found' : 'permission_denied',
+          code,
+        ]);
     });
 
-    const privateAfter = orgProjects.find(
-      (project) => project.externalId === PRIVATE_PROJECT,
-    );
-    expect(privateAfter?.recommendedConnectorSetup).toEqual({
-      added: [{ kind: 'recommendedConnector', serverKey: 'slack' }],
-      removed: [],
-    });
-    expect(privateAfter?.capabilitySetupRevision).toBe(0);
-
-    const listed =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN),
+    it('searches names and keys of what this product connects, a page at a time', async () => {
+      catalog.push(server('a-lin', { name: 'Linear' }));
+      const found = async (params: object) => {
+        const page = await find(ADMIN, params);
+        return [page.items.map(({ ref }) => ref.serverKey), page.nextCursor];
+      };
+      expect(await found({})).toEqual([
+        ['a-lin', 'linear', 'long-logo', 'slack'],
+        null,
+      ]);
+      expect(await found({ query: 'A-LIN' })).toEqual([['a-lin'], null]);
+      const [first, cursor] = await found({ query: 'LiNeAr', limit: 1 });
+      expect(first).toEqual(['a-lin']);
+      expect(await found({ query: 'LiNeAr', limit: 1, cursor })).toEqual([
+        ['linear'],
+        null,
+      ]);
+      expect((await refused(find(ADMIN, { cursor: 'invalid' })))[0]).toBe(
+        'invalid_argument',
       );
-    expect(listed.items).toHaveLength(1);
-    expect(listed.items[0]).toMatchObject({
-      serverKey: 'linear',
-      organizationDefault: true,
-      projects: [{ id: PROJECT, name: 'Alpha' }],
-      excludedProjects: [{ id: OTHER_PROJECT, name: 'Beta' }],
-    });
 
-    const removed = CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
-      await updateOrgProjects(ADMIN, {
-        serverKey: 'linear',
-        everyProject: false,
-        expectedEveryProject: true,
-        changes: [
-          {
-            projectId: PROJECT,
-            recommend: false,
-            recommending: true,
-          },
-        ],
-        idempotencyKey: 'org-rec-remove-linear',
-      }),
-    );
-    expect(removed.item).toBeNull();
-    expect(deletedDismissals).toHaveLength(1);
-    expect(deletedDismissals[0]).toEqual({
-      organizationId: ORG.id,
-      scopes: expect.arrayContaining([
-        { scopeKey: 'organization', serverKeys: ['linear'] },
-        { scopeKey: `project:${PROJECT}`, serverKeys: ['linear'] },
-      ]),
+      catalog = Array.from({ length: 51 }, (_, index) =>
+        server(`page-${index}`, { name: 'N'.repeat(120) }),
+      );
+      const page = await find(ADMIN, {});
+      expect(page.items).toHaveLength(20);
+      expect(page.items[0]?.name).toHaveLength(96);
+      expect((await find(ADMIN, { limit: 50 })).items).toHaveLength(50);
+      expect((await refused(find(ADMIN, { limit: 51 })))[0]).toBe(
+        'invalid_argument',
+      );
     });
   });
 
-  test('rejects stale expectations, unavailable additions, and scope limits while pruning stale exclusions', async () => {
-    await expect(
-      updateOrgProjects(ADMIN, {
-        serverKey: 'linear',
-        everyProject: true,
-        expectedEveryProject: true,
-        changes: [],
-        idempotencyKey: 'org-rec-stale-default',
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.catalog.recommendedConnectors.changed',
-      },
-    });
-
-    await expect(
-      updateOrgProjects(ADMIN, {
-        serverKey: 'inactive',
-        everyProject: true,
-        expectedEveryProject: false,
-        changes: [],
-        idempotencyKey: 'org-rec-inactive-add',
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'invalid_argument',
-        code: 'core.catalog.recommendedConnectors.invalidServer',
-      },
-    });
-
-    orgDefaults.recommendedConnectorItems = [
-      { kind: 'recommendedConnector', serverKey: 'inactive' },
-    ];
-    const removedInactive = await updateOrgProjects(ADMIN, {
-      serverKey: 'inactive',
-      everyProject: false,
-      expectedEveryProject: true,
-      changes: [
-        { projectId: PROJECT, recommend: false, recommending: true },
-        { projectId: OTHER_PROJECT, recommend: false, recommending: true },
-      ],
-      idempotencyKey: 'org-rec-inactive-remove',
-    });
-    expect(removedInactive).toEqual({ item: null });
-
-    orgDefaults.recommendedConnectorItems = [
-      { kind: 'recommendedConnector', serverKey: 'slack' },
-    ];
-    Object.assign(orgProjects[0]!, {
-      recommendedConnectorSetup: {
-        added: [],
-        removed: Array.from({ length: 10 }, (_, index) => ({
-          kind: 'recommendedConnector' as const,
-          serverKey: `stale-${index}`,
-        })),
-      },
-    });
-    const prunedExclusion = await updateOrgProjects(ADMIN, {
-      serverKey: 'slack',
-      everyProject: true,
-      expectedEveryProject: true,
-      changes: [
-        {
-          projectId: PROJECT,
-          recommend: false,
-          recommending: true,
-        },
-      ],
-      idempotencyKey: 'org-rec-prune-stale-removed',
-    });
-    expect(prunedExclusion).toMatchObject({
-      item: {
-        serverKey: 'slack',
-        excludedProjects: [{ id: PROJECT, name: 'Alpha' }],
-      },
-    });
-
-    orgDefaults.recommendedConnectorItems = Array.from(
-      { length: 10 },
-      (_, index) => ({
-        kind: 'recommendedConnector' as const,
-        serverKey: `cap-${index}`,
-      }),
-    );
-    await expect(
-      updateOrgProjects(ADMIN, {
-        serverKey: 'linear',
-        everyProject: true,
-        expectedEveryProject: false,
-        changes: [],
-        idempotencyKey: 'org-rec-default-cap',
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.catalog.recommendedConnectors.tooMany',
-      },
-    });
-  });
-
-  test('replays keyed updates for admins, refuses demoted callers, and follows account connections availability', async () => {
-    const first = await updateOrgProjects(ADMIN, {
-      serverKey: 'slack',
-      everyProject: true,
-      expectedEveryProject: false,
-      changes: [],
-      idempotencyKey: 'org-rec-replay-key',
-    });
-    const replay = await updateOrgProjects(ADMIN, {
-      serverKey: 'slack',
-      everyProject: true,
-      expectedEveryProject: false,
-      changes: [],
-      idempotencyKey: 'org-rec-replay-key',
-    });
-    expect(replay).toEqual(first);
-
-    adminDemoted = true;
-    await expect(
-      updateOrgProjects(ADMIN, {
-        serverKey: 'slack',
-        everyProject: true,
-        expectedEveryProject: false,
-        changes: [],
-        idempotencyKey: 'org-rec-replay-key',
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'core.catalog.recommendedConnectors.notEditor',
-      },
-    });
-    adminDemoted = false;
-
-    expect(await listOp?.available?.(session(ADMIN))).toBe(true);
-    expect(await updateOp?.available?.(session(ADMIN))).toBe(true);
-    expect(await listOp?.available?.(guestSession(ADMIN))).toBe(false);
-    expect(await updateOp?.available?.(guestSession(ADMIN))).toBe(false);
-  });
-
-  test('paginates complete active project membership via serverKey/projectsCursor and guards removeEverywhere under the write lock', async () => {
-    orgDefaults.recommendedConnectorItems = [
-      { kind: 'recommendedConnector', serverKey: 'linear' },
-    ];
-    orgProjects = Array.from({ length: 2050 }, (_, index) => ({
-      id: index + 1,
-      externalId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
-      name: `Project ${String(index + 1).padStart(4, '0')}`,
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      recommendedConnectorSetup: { added: [], removed: [] },
-      capabilitySetupRevision: 0,
-    }));
-
-    const page1 =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN, { serverKey: 'linear' }),
-      );
-    expect(page1.organizationDefaultCount).toBe(1);
-    expect(page1.items).toHaveLength(1);
-    expect(page1.items[0]?.projects).toHaveLength(2048);
-    expect(page1.nextProjectsCursor).toMatch(/^2048:[0-9a-f]{64}$/);
-
-    const page2 =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN, {
-          serverKey: 'linear',
-          projectsCursor: page1.nextProjectsCursor ?? undefined,
-        }),
-      );
-    expect(page2.items).toHaveLength(1);
-    expect(page2.items[0]?.projects).toHaveLength(2);
-    expect(page2.nextProjectsCursor).toBeNull();
-
-    await expect(listOrg(ADMIN, { projectsCursor: '0' })).rejects.toMatchObject(
-      { payload: { kind: 'invalid_argument' } },
-    );
-    await expect(
-      listOrg(ADMIN, { serverKey: 'linear', projectsCursor: 'not-a-number' }),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-
-    orgProjects = [
-      {
-        id: 1,
-        externalId: PROJECT,
-        name: 'Alpha',
-        state: 'ACTIVE',
-        visibility: 'ORGANIZATION',
-        purpose: 'PROJECT',
-        recommendedConnectorSetup: { added: [], removed: [] },
-        capabilitySetupRevision: 0,
-      },
-      {
-        id: 2,
-        externalId: OTHER_PROJECT,
-        name: 'Beta',
-        state: 'ACTIVE',
-        visibility: 'ORGANIZATION',
-        purpose: 'PROJECT',
-        recommendedConnectorSetup: { added: [], removed: [] },
-        capabilitySetupRevision: 0,
-      },
-    ];
-
-    await expect(
-      updateOrgProjects(ADMIN, {
-        serverKey: 'linear',
-        everyProject: false,
-        expectedEveryProject: true,
-        changes: [{ projectId: PROJECT, recommend: false, recommending: true }],
-        removeEverywhere: true,
-        idempotencyKey: 'org-rec-remove-missing-beta',
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.catalog.recommendedConnectors.changed',
-      },
-    });
-
-    await expect(
-      updateOrgProjects(ADMIN, {
-        serverKey: 'linear',
-        everyProject: true,
-        expectedEveryProject: true,
-        changes: [],
-        removeEverywhere: true,
-        idempotencyKey: 'org-rec-remove-every-true',
-      }),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-
-    const removedAll = await updateOrgProjects(ADMIN, {
-      serverKey: 'linear',
-      everyProject: false,
-      expectedEveryProject: true,
-      changes: [
-        { projectId: PROJECT, recommend: false, recommending: true },
-        { projectId: OTHER_PROJECT, recommend: false, recommending: true },
-      ],
-      removeEverywhere: true,
-      idempotencyKey: 'org-rec-remove-all-confirmed',
-    });
-    expect(removedAll).toEqual({ item: null });
-  });
-
-  test('removes >2,048 affected projects by fingerprint, revalidates visible projects when enabling everyProject, and preserves private-project exclusions', async () => {
-    orgDefaults.recommendedConnectorItems = [
-      { kind: 'recommendedConnector', serverKey: 'linear' },
-    ];
-    orgProjects = Array.from({ length: 2050 }, (_, index) => ({
-      id: index + 1,
-      externalId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
-      name: `Project ${String(index + 1).padStart(4, '0')}`,
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      recommendedConnectorSetup: { added: [], removed: [] },
-      capabilitySetupRevision: 0,
-    }));
-
-    const listedLarge =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN),
-      );
-    const largeItem = listedLarge.items[0]!;
-    expect(largeItem.projectCount).toBe(2050);
-    expect(largeItem.projects).toHaveLength(2048);
-    expect(largeItem.affectedProjectsFingerprint).toEqual(expect.any(String));
-
-    orgProjects.push({
-      id: 2051,
-      externalId: '00000000-0000-4000-8000-000000002051',
-      name: 'Project 2051',
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      recommendedConnectorSetup: { added: [], removed: [] },
-      capabilitySetupRevision: 0,
-    });
-    await expect(
-      updateOrgProjects(ADMIN, {
-        serverKey: 'linear',
-        everyProject: false,
-        expectedEveryProject: true,
-        changes: [],
-        removeEverywhere: true,
-        expectedAffectedProjectsFingerprint:
-          largeItem.affectedProjectsFingerprint,
-        idempotencyKey: 'org-rec-large-remove-stale',
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.catalog.recommendedConnectors.changed',
-      },
-    });
-
-    const refreshedLarge =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN),
-      );
-    expect(refreshedLarge.items[0]?.projectCount).toBe(2051);
-    const removedLarge = await updateOrgProjects(ADMIN, {
-      serverKey: 'linear',
-      everyProject: false,
-      expectedEveryProject: true,
-      changes: [],
-      removeEverywhere: true,
-      expectedAffectedProjectsFingerprint:
-        refreshedLarge.items[0]?.affectedProjectsFingerprint,
-      idempotencyKey: 'org-rec-large-remove-ok',
-    });
-    expect(removedLarge).toEqual({ item: null });
-    expect(
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN),
-      ).items,
-    ).toEqual([]);
-
-    orgProjects = [
-      {
-        id: 1,
-        externalId: PROJECT,
-        name: 'Alpha',
-        state: 'ACTIVE',
-        visibility: 'ORGANIZATION',
-        purpose: 'PROJECT',
-        recommendedConnectorSetup: { added: [], removed: [] },
-        capabilitySetupRevision: 0,
-      },
-    ];
-    const snapshotBeforeNewProject =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN, { serverKey: 'linear' }),
-      );
-    expect(snapshotBeforeNewProject.visibleProjectsFingerprint).toEqual(
-      expect.any(String),
-    );
-
-    orgProjects.push({
-      id: 2,
-      externalId: OTHER_PROJECT,
-      name: 'Beta',
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      recommendedConnectorSetup: { added: [], removed: [] },
-      capabilitySetupRevision: 0,
-    });
-    await expect(
-      updateOrgProjects(ADMIN, {
-        serverKey: 'linear',
-        everyProject: true,
-        expectedEveryProject: false,
-        changes: [{ projectId: PROJECT, recommend: true, recommending: false }],
-        expectedVisibleProjectsFingerprint:
-          snapshotBeforeNewProject.visibleProjectsFingerprint,
-        idempotencyKey: 'org-rec-every-stale-visible',
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.catalog.recommendedConnectors.changed',
-      },
-    });
-
-    const snapshotAfterNewProject =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN, { serverKey: 'linear' }),
-      );
-    const enabledEvery =
-      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
-        await updateOrgProjects(ADMIN, {
-          serverKey: 'linear',
-          everyProject: true,
-          expectedEveryProject: false,
-          changes: [
-            { projectId: PROJECT, recommend: true, recommending: false },
-            { projectId: OTHER_PROJECT, recommend: true, recommending: false },
-          ],
-          expectedVisibleProjectsFingerprint:
-            snapshotAfterNewProject.visibleProjectsFingerprint,
-          idempotencyKey: 'org-rec-every-fresh-visible',
-        }),
-      );
-    expect(enabledEvery.item).toMatchObject({
-      organizationDefault: true,
-      excludedProjects: [],
-      projectCount: 2,
-    });
-
-    const existingPrivateRemoved = Array.from({ length: 10 }, (_, index) => ({
-      kind: 'recommendedConnector' as const,
-      serverKey: `private-opt-out-${index}`,
-    }));
-    orgProjects.push({
-      id: 3,
-      externalId: PRIVATE_PROJECT,
-      name: 'Secret',
-      state: 'ACTIVE',
-      visibility: 'PRIVATE',
-      purpose: 'PROJECT',
-      recommendedConnectorSetup: {
-        added: [],
-        removed: existingPrivateRemoved,
-      },
-      capabilitySetupRevision: 0,
-    });
-    const enabledWithPrivate =
-      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
-        await updateOrgProjects(ADMIN, {
-          serverKey: 'slack',
-          everyProject: true,
-          expectedEveryProject: false,
-          changes: [
-            { projectId: PROJECT, recommend: true, recommending: false },
-            { projectId: OTHER_PROJECT, recommend: true, recommending: false },
-          ],
-          idempotencyKey: 'org-rec-private-exclusions-untouched',
-        }),
-      );
-    expect(enabledWithPrivate.item?.organizationDefault).toBe(true);
-    const privateRow = orgProjects.find(
-      (project) => project.externalId === PRIVATE_PROJECT,
-    );
-    expect(privateRow?.recommendedConnectorSetup).toEqual({
-      added: [],
-      removed: existingPrivateRemoved,
-    });
-    expect(privateRow?.capabilitySetupRevision).toBe(0);
-  });
-
-  test('supports bulk every-project saves above 2,048 projects, snapshot-bound membership pagination, and overview pagination/search above 200 connectors', async () => {
-    orgProjects = Array.from({ length: 2050 }, (_, index) => ({
-      id: index + 1,
-      externalId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
-      name: `Project ${String(index + 1).padStart(4, '0')}`,
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      recommendedConnectorSetup: { added: [], removed: [] },
-      capabilitySetupRevision: 0,
-    }));
-    const excludedId = orgProjects[1]!.externalId;
-    const beforeBulk =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN, { serverKey: 'linear' }),
-      );
-    expect(beforeBulk.affectedProjectsFingerprint).toEqual(expect.any(String));
-
-    const savedBulk =
-      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
-        await updateOrgProjects(ADMIN, {
-          serverKey: 'linear',
-          everyProject: true,
-          expectedEveryProject: false,
-          applyEveryVisibleProject: true,
-          expectedVisibleProjectsFingerprint:
-            beforeBulk.visibleProjectsFingerprint,
-          expectedAffectedProjectsFingerprint:
-            beforeBulk.affectedProjectsFingerprint,
-          changes: [
-            { projectId: excludedId, recommend: false, recommending: false },
-          ],
-          idempotencyKey: 'org-rec-bulk-every-2050',
-        }),
-      );
-    expect(savedBulk.item).toMatchObject({
-      organizationDefault: true,
-      projectCount: 2049,
-      excludedProjects: [{ id: excludedId, name: 'Project 0002' }],
-    });
-
-    const page1 =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN, { serverKey: 'linear' }),
-      );
-    expect(page1.nextProjectsCursor).toMatch(/^2048:[0-9a-f]{64}$/);
-    Object.assign(orgProjects[0]!, { name: 'ZZZ Project 0001' });
-    await expect(
-      listOrg(ADMIN, {
-        serverKey: 'linear',
-        projectsCursor: page1.nextProjectsCursor ?? undefined,
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.catalog.recommendedConnectors.changed',
-      },
-    });
-    const afterRename =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN, { serverKey: 'linear' }),
-      );
-    expect(afterRename.affectedProjectsFingerprint).toBe(
-      page1.affectedProjectsFingerprint,
-    );
-    expect(afterRename.nextProjectsCursor).not.toBe(page1.nextProjectsCursor);
-    Object.assign(orgProjects[0]!, {
-      recommendedConnectorSetup: {
-        added: [],
-        removed: [{ kind: 'recommendedConnector', serverKey: 'linear' }],
-      },
-    });
-    await expect(
-      listOrg(ADMIN, {
-        serverKey: 'linear',
-        projectsCursor: afterRename.nextProjectsCursor ?? undefined,
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        code: 'core.catalog.recommendedConnectors.changed',
-      },
-    });
-
-    orgDefaults.recommendedConnectorItems = [];
-    orgProjects = Array.from({ length: 21 }, (_, pIdx) => ({
-      id: pIdx + 1,
-      externalId: `00000000-0000-4000-8000-${String(pIdx + 1).padStart(12, '0')}`,
-      name: `Org Project ${pIdx + 1}`,
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      recommendedConnectorSetup: {
-        added: Array.from({ length: 10 }, (_, cIdx) => ({
-          kind: 'recommendedConnector' as const,
-          serverKey: `conn-${String(pIdx * 10 + cIdx + 1).padStart(3, '0')}`,
-        })),
-        removed: [],
-      },
-      capabilitySetupRevision: 0,
-    }));
-
-    const overview1 =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN),
-      );
-    expect(overview1.totalCount).toBe(210);
-    expect(overview1.items).toHaveLength(200);
-    expect(overview1.nextCursor).toMatch(/^200:[0-9a-f]{64}$/);
-
-    const overview2 =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN, { cursor: overview1.nextCursor ?? undefined }),
-      );
-    expect(overview2.totalCount).toBe(210);
-    expect(overview2.items).toHaveLength(10);
-    expect(overview2.nextCursor).toBeNull();
-    expect(overview2.items[9]?.serverKey).toBe('conn-210');
-
-    const searched =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN, { query: 'conn-210' }),
-      );
-    expect(searched.totalCount).toBe(1);
-    expect(searched.items.map((item) => item.serverKey)).toEqual(['conn-210']);
-    expect(searched.nextCursor).toBeNull();
-  });
-
-  test('withOrganizationRecommendationWriteGate rejects overlapping same-org writes before opening a transaction', async () => {
-    let releaseFirst!: () => void;
-    const firstEntered = new Promise<void>((resolve) => {
-      void withOrganizationRecommendationWriteGate(ORG.externalId, async () => {
-        resolve();
-        await new Promise<void>((done) => {
-          releaseFirst = done;
-        });
+  describe('for a member to connect', () => {
+    const list = async (params: object = {}, userId = MEMBER) =>
+      CatalogRecommendedConnectorsListResultSchema.parse(
+        await call('recommendedConnectors.list', userId, params),
+      ).items;
+    const listed = async (params?: object, userId?: number) =>
+      (await list(params, userId)).map((item) => item.serverKey);
+    const inProject = { kind: 'project', projectId: PROJECT };
+    const everywhere = { kind: 'organization', ...inOrganization };
+    const dismiss = (
+      scope: object,
+      serverKey: string,
+      dismissed = true,
+      userId = MEMBER,
+    ) =>
+      call('recommendedConnectors.dismiss', userId, {
+        scope,
+        serverKey,
+        dismissed,
       });
+    const account = (
+      id: string,
+      status: McpConnectionStatusRow['status'],
+      change: Partial<McpConnectionStatusRow> = {},
+    ): McpConnectionStatusRow => ({
+      id,
+      kind: 'CURATED',
+      serverKey: 'slack',
+      configId: id,
+      status,
+      enabled: true,
+      brandExternalId: 'test-brand',
+      label: null,
+      displayName: 'Account',
+      isDefault: false,
+      ...change,
     });
-    await firstEntered;
+    const seed = (team: string[], added: string[], removed: string[] = []) => {
+      defaults.recommendedConnectorItems = team.map(service);
+      projects[0] = {
+        ...projects[0],
+        recommendedConnectorSetup: forProject(added, removed)
+          .recommendedConnectors,
+      };
+    };
 
-    let secondRan = false;
-    await expect(
-      withOrganizationRecommendationWriteGate(ORG.externalId, async () => {
-        secondRan = true;
-      }),
-    ).rejects.toMatchObject({
-      code: 'changed',
-    } satisfies Partial<OrganizationRecommendedConnectorError>);
-    expect(secondRan).toBe(false);
+    it('say who recommends each, and which of their accounts work', async () => {
+      seed(
+        ['slack', 'desktop', 'inactive', 'other-brand', 'retired'],
+        ['linear'],
+      );
+      accounts = [
+        account('a', 'CONNECTED'),
+        account('b', 'REAUTH_REQUIRED'),
+        account('c', 'PENDING'),
+        account('d', 'DISCONNECTED'),
+        account('e', 'CONNECTED', { enabled: false }),
+        account('f', 'CONNECTED', { brandExternalId: 'delisted' }),
+        account('g', 'CONNECTED', { serverKey: 'desktop' }),
+      ];
+      const items = await list();
+      expect(items.map(({ serverKey }) => serverKey)).toEqual([
+        'desktop',
+        'linear',
+        'slack',
+      ]);
+      const [desktop, linear, slack] = items;
+      expect(desktop).toMatchObject({
+        serverKey: 'desktop',
+        desktopOnly: true,
+        hasUsableAccount: false,
+        accounts: [{ state: 'unavailable' }],
+      });
+      expect(linear).toMatchObject({
+        serverKey: 'linear',
+        hasUsableAccount: false,
+        scopes: [
+          {
+            ...inProject,
+            projectName: 'Alpha',
+            organizationId: ORG.externalId,
+            dismissed: false,
+          },
+        ],
+      });
+      expect(slack).toMatchObject({
+        serverKey: 'slack',
+        hasUsableAccount: true,
+        scopes: [{ ...everywhere, organizationName: 'Acme', dismissed: false }],
+      });
+      expect(
+        slack.accounts.map((row) => `${row.connectionId} ${row.state}`),
+      ).toEqual([
+        'a connected',
+        'b needsSignIn',
+        'c needsSignIn',
+        'd needsSignIn',
+        'e disabled',
+        'f unavailable',
+      ]);
 
-    releaseFirst();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await expect(
-      withOrganizationRecommendationWriteGate(ORG.externalId, async () => 'ok'),
-    ).resolves.toBe('ok');
+      accounts = Array.from({ length: 70 }, (_, index) =>
+        account(`${index}`, index === 69 ? 'CONNECTED' : 'REAUTH_REQUIRED'),
+      );
+      const many = (await list()).find((item) => item.serverKey === 'slack');
+      expect(many).toMatchObject({ hasUsableAccount: true });
+      expect(many?.accounts).toHaveLength(64);
+      expect(many?.accounts[0]?.connectionId).toBe('69');
+    });
+
+    it('leave out what isn’t theirs, is switched off, or the project already shares', async () => {
+      seed(['slack', 'linear'], ['long-logo'], ['slack']);
+      expect(await listed()).toEqual(['linear', 'long-logo', 'slack']);
+      expect(await listed({ projectId: PROJECT })).toEqual([
+        'linear',
+        'long-logo',
+      ]);
+      await saveSetup(ADMIN, {
+        connectors: { added: [LINEAR], removed: [], limits: {} },
+      });
+      expect(await listed({ projectId: PROJECT })).toEqual(['long-logo']);
+      expect(await listed({ organizationId: 'another' })).toEqual([]);
+      expect(await listed({}, STRANGER)).toEqual([]);
+      projectUsers.clear();
+      expect(await listed({ projectId: PROJECT })).toEqual([]);
+      expect(await listed()).toEqual(['linear', 'slack']);
+    });
+
+    it('can be put off by each person, for the organization or one project', async () => {
+      seed(['slack'], ['slack']);
+      const putOff = async (params?: object, userId?: number) =>
+        (await list(params, userId))[0]?.scopes.map((row) => row.dismissed);
+      expect(await dismiss(everywhere, 'slack')).toMatchObject({
+        dismissed: true,
+      });
+      expect(await putOff()).toEqual([true, false]);
+      expect(await putOff({}, ADMIN)).toEqual([false]);
+      await dismiss(inProject, 'slack');
+      await dismiss(everywhere, 'slack', false);
+      expect(await putOff()).toEqual([false, true]);
+      seed(['slack'], []);
+      expect(await putOff({ projectId: PROJECT })).toEqual([true]);
+      expect(await putOff()).toEqual([false]);
+      expect(
+        await dismiss({ ...inProject, projectId: 'gone' }, 'slack', false),
+      ).toMatchObject({ dismissed: false });
+    });
+
+    it('can’t be put off where they aren’t in force or aren’t the person’s', async () => {
+      seed(['slack'], ['linear'], ['slack']);
+      await expect(
+        call('recommendedConnectors.dismiss', MEMBER, {
+          scope: everywhere,
+          serverKey: 'slack',
+          dismissed: true,
+          userId: ADMIN,
+        }),
+      ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+      const notInForce = ['invalid_argument', 'notInForce'];
+      expect(await refused(dismiss(everywhere, 'linear'))).toEqual(notInForce);
+      expect(await refused(dismiss(inProject, 'slack'))).toEqual(notInForce);
+      const notFound = ['not_found', 'notFound'];
+      projectUsers.clear();
+      expect(await refused(dismiss(inProject, 'linear'))).toEqual(notFound);
+      expect(
+        await refused(dismiss(everywhere, 'slack', true, STRANGER)),
+      ).toEqual(notFound);
+      expect(dismissals).toEqual([]);
+    });
+
+    const none = forProject([]).recommendedConnectors;
+    const adds = forProject(['slack']).recommendedConnectors;
+    const swapped = forProject([], ['slack']).recommendedConnectors;
+    const linearToo = forProject(['linear']).recommendedConnectors;
+    it.each([
+      ['the organization drops it', [1, 0], none, none, ['organization', 'p']],
+      ['a project still adds it', [1, 0], adds, adds, ['organization']],
+      ['a project switches it off', [1, 1], linearToo, swapped, ['p+linear']],
+      ['it is newly recommended', [0, 1], none, none, []],
+    ])('come back after %s', (_what, [was, is], before, after, cleared) => {
+      const team = (on: number) => (on ? [service('slack')] : []);
+      expect(
+        recommendationsLeaving({ before: team(was), after: team(is) }, [
+          { externalId: PROJECT, before, after },
+        ]).map(({ scopeKey, serverKeys }) =>
+          [scopeKey, ...serverKeys].join(' '),
+        ),
+      ).toEqual(
+        cleared.map((scope) =>
+          scope === 'organization'
+            ? 'organization slack'
+            : `project:${PROJECT} slack${scope === 'p' ? '' : ' linear'}`,
+        ),
+      );
+    });
+
+    it('come back in the same save that removes them, for this organization only', async () => {
+      const {
+        createPrismaCapabilitySetupStore,
+        createPrismaRecommendedConnectorsStore,
+      } =
+        jest.requireActual<typeof import('../prisma-store')>('../prisma-store');
+      const calls: unknown[] = [];
+      const cleared: unknown[] = [];
+      const trackers: unknown[] = [];
+      const wrote = async ({ data }: { data: Record<string, unknown> }) => {
+        calls.push('write');
+        trackers.push(data.issueTracker ?? data.capabilityIssueTracker);
+        return { count: 1 };
+      };
+      const db = standIn<
+        Parameters<typeof createPrismaCapabilitySetupStore>[0]
+      >({
+        $executeRaw: async (
+          sql: TemplateStringsArray,
+          ...values: unknown[]
+        ): Promise<number> => {
+          calls.push([
+            sql.join('?').match(/pg_advisory_xact_lock(?:_shared)?/)?.[0],
+            values[1],
+          ]);
+          return 1;
+        },
+        organizationCapabilityDefaults: {
+          findUnique: async () => ({
+            recommendedConnectorItems: [service('slack')],
+          }),
+          updateMany: wrote,
+        },
+        trackedWorkspace: {
+          findUnique: async () => ({
+            externalId: PROJECT,
+            ownerOrganizationId: ORG.id,
+            recommendedConnectorSetup: linearToo,
+          }),
+          findMany: async () => [
+            { externalId: PROJECT, recommendedConnectorSetup: linearToo },
+          ],
+          updateMany: wrote,
+        },
+        recommendedConnectorDismissal: {
+          deleteMany: async ({ where }: { where: unknown }) => {
+            cleared.push(where);
+          },
+          createMany: async (args: unknown): Promise<{ count: number }> => {
+            calls.push(args);
+            return { count: 1 };
+          },
+        },
+      });
+      const saving = createPrismaCapabilitySetupStore(db);
+      const empty = {
+        items: [],
+        connectorItems: [],
+        recommendedConnectorItems: [],
+        suggestedBotItems: [],
+        issueTracker: undefined,
+      };
+      await saving.writeDefaults(ORG.id, empty, 1, ADMIN);
+      const inScope = (scopeKey: string, key: string) => ({
+        organizationId: ORG.id,
+        scopeKey,
+        serverKey: { in: [key] },
+      });
+      expect(cleared.splice(0)).toEqual([
+        inScope('organization', 'slack'),
+        inScope(`project:${PROJECT}`, 'slack'),
+      ]);
+      const setup = {
+        version: 1 as const,
+        added: [],
+        removed: [],
+        dismissedRecommendations: [],
+      };
+      await saving.writeProjectSetup(100, setup, 1, none, undefined);
+      expect(cleared).toEqual([inScope(`project:${PROJECT}`, 'linear')]);
+
+      const chosen = { providerId: 'linear', site: null };
+      for (const issueTracker of [null, chosen]) {
+        await saving.writeDefaults(ORG.id, { ...empty, issueTracker }, 1, 10);
+        await saving.writeProjectSetup(100, setup, 1, none, issueTracker);
+      }
+      expect(trackers).toStrictEqual([
+        undefined,
+        undefined,
+        Prisma.DbNull,
+        Prisma.DbNull,
+        chosen,
+        chosen,
+      ]);
+      expect(calls.splice(0)).toEqual(
+        Array.from({ length: 6 }, () => [
+          ['pg_advisory_xact_lock', ORG.id],
+          'write',
+        ]).flat(),
+      );
+      const member = createPrismaRecommendedConnectorsStore(db);
+      const scope = {
+        organizationId: ORG.id,
+        scopeKey: 'organization',
+        serverKey: 'slack',
+      };
+      await member.lockScope(ORG.id);
+      await member.setDismissal(MEMBER, scope, null);
+      expect(calls).toEqual([
+        ['pg_advisory_xact_lock_shared', ORG.id],
+        {
+          data: [{ userId: MEMBER, ...scope, trackedWorkspaceId: null }],
+          skipDuplicates: true,
+        },
+      ]);
+    });
   });
 
-  test('reads organization defaults and project setups in one snapshot transaction', async () => {
-    orgDefaults = {
-      recommendedConnectorItems: [
-        { kind: 'recommendedConnector', serverKey: 'linear' },
-      ],
-      revision: 1,
-    };
-    let snapshotCalls = 0;
-    let outerReadCalled = false;
-    const baseStore = buildOrgStore();
-    setOrganizationRecommendedConnectorsStoreForTests({
-      ...baseStore,
-      readDefaults: async () => {
-        outerReadCalled = true;
-        return { recommendedConnectorItems: [], revision: 2 };
-      },
-      listProjects: async () => {
-        outerReadCalled = true;
-        return orgProjects;
-      },
-      snapshot: async (read) => {
-        snapshotCalls += 1;
-        const frozenDefaults = {
-          recommendedConnectorItems: [...orgDefaults.recommendedConnectorItems],
-          revision: orgDefaults.revision,
-        };
-        const frozenProjects = orgProjects.map((project) => ({ ...project }));
-        return read({
-          ...baseStore,
-          readDefaults: async () => {
-            orgDefaults = { recommendedConnectorItems: [], revision: 2 };
-            return frozenDefaults;
+  describe('managed for the whole organization', () => {
+    const list = async (userId: number, params: object = {}) =>
+      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
+        await call('recommendedConnectors.organization.list', userId, {
+          ...inOrganization,
+          ...params,
+        }),
+      );
+    const update = async (change: object, userId = ADMIN, key?: string) =>
+      CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
+        await call(
+          'recommendedConnectors.projects.update',
+          userId,
+          {
+            ...inOrganization,
+            serverKey: 'linear',
+            everyProject: false,
+            expectedEveryProject: false,
+            changes: [],
+            ...change,
           },
-          listProjects: async () => frozenProjects,
-        });
-      },
+          key,
+        ),
+      ).item;
+    const on = (projectId: string) => ({
+      projectId,
+      recommend: true,
+      recommending: false,
+    });
+    const off = (projectId: string, recommending = true) => ({
+      projectId,
+      recommend: false,
+      recommending,
+    });
+    const EVERY = { everyProject: true, expectedEveryProject: false };
+    const NOT_EVERY = { everyProject: false, expectedEveryProject: true };
+    const manyProjects = (count: number) => {
+      projects = Array.from({ length: count }, (_, index) => {
+        const number = String(index + 1).padStart(4, '0');
+        return projectRow(
+          index,
+          uuid(number.padStart(12, '0')),
+          `Project ${number}`,
+        );
+      });
+    };
+
+    it('is for organization owners and admins', async () => {
+      await update({ ...EVERY }, ADMIN, 'retried');
+      expect(await update({ ...EVERY }, ADMIN, 'retried')).toMatchObject({
+        organizationDefault: true,
+      });
+      expect(defaults.revision).toBe(1);
+      for (const userId of [MEMBER, CREATOR, STRANGER])
+        for (const attempt of [
+          list(userId),
+          update({ changes: [on(PROJECT)] }, userId),
+        ])
+          expect(await refused(attempt)).toEqual(
+            userId === STRANGER
+              ? ['not_found', 'notFound']
+              : ['permission_denied', 'notEditor'],
+          );
+      demotedAtLock = ADMIN;
+      expect((await refused(update({ ...NOT_EVERY })))[1]).toBe('notEditor');
+      demotedAtLock = null;
+      roles.set(ADMIN, 'MEMBER');
+      expect((await refused(update({ ...EVERY }, ADMIN, 'retried')))[1]).toBe(
+        'notEditor',
+      );
     });
 
-    const listed =
-      CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await listOrg(ADMIN),
+    it('covers chosen projects or all but some, and never touches a private or archived one', async () => {
+      const untouched = [
+        projectRow(102, PRIVATE_PROJECT, 'Secret', {
+          visibility: 'PRIVATE',
+          recommendedConnectorSetup: forProject(['slack'], ['linear'])
+            .recommendedConnectors,
+        }),
+        projectRow(103, ARCHIVED_PROJECT, 'Old', { state: 'ARCHIVED' }),
+        projectRow(104, uuid('0000000000b5'), 'Chats', { purpose: 'DEFAULT' }),
+      ];
+      projects.push(...untouched);
+      expect((await list(ADMIN)).items).toEqual([]);
+
+      const alpha = [{ id: PROJECT, name: 'Alpha' }];
+      const beta = [{ id: OTHER_PROJECT, name: 'Beta' }];
+      expect(await update({ changes: [on(PROJECT)] })).toMatchObject({
+        organizationDefault: false,
+        projects: alpha,
+        excludedProjects: [],
+      });
+      const everywhere = {
+        serverKey: 'linear',
+        organizationDefault: true,
+        projects: alpha,
+        excludedProjects: beta,
+        projectCount: 1,
+      };
+      expect(
+        await update({ ...EVERY, changes: [off(OTHER_PROJECT, false)] }),
+      ).toMatchObject(everywhere);
+      expect(await list(ADMIN)).toMatchObject({
+        items: [everywhere],
+        organizationDefaultCount: 1,
+        totalCount: 1,
+      });
+
+      const scopes = ['organization', `project:${PROJECT}`];
+      for (const scopeKey of scopes)
+        dismissals.push({
+          userId: MEMBER,
+          organizationId: ORG.id,
+          scopeKey,
+          serverKey: 'linear',
+        });
+      expect(
+        await update({ ...NOT_EVERY, changes: [off(PROJECT)] }),
+      ).toBeNull();
+      expect(dismissals).toEqual([]);
+      expect(projects.slice(2)).toEqual(untouched);
+      for (const row of untouched)
+        expect(
+          (await refused(update({ changes: [on(row.externalId)] })))[1],
+        ).toBe('notFound');
+    });
+
+    it.each([
+      ['another admin already turned it on', NOT_EVERY, CHANGED],
+      [
+        'a project has since changed',
+        { ...EVERY, changes: [off(PROJECT)] },
+        CHANGED,
+      ],
+      [
+        'the service can’t be connected here',
+        { ...EVERY, serverKey: 'inactive' },
+        ['invalid_argument', 'invalidServer'],
+      ],
+      [
+        'a project is listed twice',
+        { changes: [on(PROJECT), on(PROJECT)] },
+        ['invalid_argument'],
+      ],
+      [
+        'it asks for everywhere and nowhere',
+        { ...EVERY, removeEverywhere: true },
+        ['invalid_argument'],
+      ],
+      [
+        'it covers every project without saying which were seen',
+        { ...EVERY, applyEveryVisibleProject: true },
+        ['invalid_argument'],
+      ],
+    ])('refuses a change when %s', async (_what, change, expected) => {
+      expect((await refused(update(change))).slice(0, expected.length)).toEqual(
+        expected,
       );
-    expect(snapshotCalls).toBe(1);
-    expect(outerReadCalled).toBe(false);
-    expect(listed.items).toHaveLength(1);
-    expect(listed.items[0]).toMatchObject({
-      serverKey: 'linear',
-      organizationDefault: true,
-      projectCount: 2,
+      expect(defaults.revision).toBe(0);
+      expect(projects[0]?.capabilitySetupRevision).toBe(0);
+    });
+
+    it('keeps to ten a list, dropping switch-offs that no longer matter', async () => {
+      const ten = (prefix: string) =>
+        Array.from({ length: 10 }, (_, index) => `${prefix}-${index}`);
+      const switchedOff = (removed: string[]) => {
+        projects[0] = {
+          ...projects[0],
+          recommendedConnectorSetup: forProject([], removed)
+            .recommendedConnectors,
+        };
+      };
+      const both = [{ id: PROJECT }, { id: OTHER_PROJECT }];
+      switchedOff(ten('stale'));
+      expect(
+        await update({ ...EVERY, changes: [off(PROJECT, false)] }),
+      ).toMatchObject({ excludedProjects: both });
+
+      const tooMany = ['failed_precondition', 'tooMany'];
+      const slack = { ...EVERY, serverKey: 'slack' };
+      defaults.recommendedConnectorItems = ten('live').map(service);
+      expect(await refused(update(slack))).toEqual(tooMany);
+      defaults.recommendedConnectorItems = ten('live').slice(1).map(service);
+      switchedOff(ten('live').slice(1));
+      expect(
+        await update({ ...slack, changes: [off(PROJECT, false)] }),
+      ).toMatchObject({ excludedProjects: both });
+
+      defaults.recommendedConnectorItems = [service('inactive')];
+      expect(
+        await update({
+          ...NOT_EVERY,
+          serverKey: 'inactive',
+          changes: [off(PROJECT), off(OTHER_PROJECT)],
+        }),
+      ).toBeNull();
+    });
+
+    it('is removed everywhere only if the admin saw every project it was in', async () => {
+      await update({ ...EVERY, changes: [on(PROJECT), on(OTHER_PROJECT)] });
+      const removal = { ...NOT_EVERY, removeEverywhere: true };
+      expect(
+        await refused(update({ ...removal, changes: [off(PROJECT)] })),
+      ).toEqual(CHANGED);
+      expect(
+        await update({
+          ...removal,
+          changes: [off(PROJECT), off(OTHER_PROJECT)],
+        }),
+      ).toBeNull();
+    });
+
+    it('covers more projects than one page lists', async () => {
+      manyProjects(2050);
+      const lastId = projects[2049].externalId;
+      const seen = await list(ADMIN, { serverKey: 'linear' });
+      const bulk = {
+        ...EVERY,
+        applyEveryVisibleProject: true,
+        expectedVisibleProjectsFingerprint: seen.visibleProjectsFingerprint,
+        expectedAffectedProjectsFingerprint: seen.affectedProjectsFingerprint,
+        changes: [off(lastId, false)],
+      };
+      const late = projectRow(9999, PROJECT, 'Late');
+      projects.push(late);
+      expect(await refused(update(bulk))).toEqual(CHANGED);
+      projects.pop();
+      expect(await update(bulk)).toMatchObject({
+        organizationDefault: true,
+        projectCount: 2049,
+        excludedProjects: [{ id: lastId }],
+      });
+
+      const pageOf = async (projectsCursor?: string | null) => {
+        const page = await list(ADMIN, {
+          serverKey: 'linear',
+          ...(projectsCursor ? { projectsCursor } : {}),
+        });
+        return { ...page, projects: page.items[0]?.projects };
+      };
+      const first = await pageOf();
+      expect(first.projects).toHaveLength(2048);
+      const second = await pageOf(first.nextProjectsCursor);
+      expect(second.projects).toHaveLength(1);
+      expect(second.nextProjectsCursor).toBeNull();
+      projects[0] = { ...projects[0], name: 'ZZZ' };
+      expect(await refused(pageOf(first.nextProjectsCursor))).toEqual(CHANGED);
+      for (const params of [
+        { projectsCursor: '0' },
+        { serverKey: 'linear', projectsCursor: 'not-a-number' },
+      ])
+        expect((await refused(list(ADMIN, params)))[0]).toBe(
+          'invalid_argument',
+        );
+
+      const removal = {
+        ...NOT_EVERY,
+        removeEverywhere: true,
+        expectedAffectedProjectsFingerprint: (await list(ADMIN)).items[0]
+          ?.affectedProjectsFingerprint,
+      };
+      projects.push(late);
+      expect(await refused(update(removal))).toEqual(CHANGED);
+      projects.pop();
+      expect(await update(removal)).toBeNull();
+      expect((await list(ADMIN)).items).toEqual([]);
+    });
+
+    it('lists and searches past the first two hundred', async () => {
+      manyProjects(21);
+      projects = projects.map((row, index) => ({
+        ...row,
+        recommendedConnectorSetup: forProject(
+          Array.from(
+            { length: 10 },
+            (_, offset) =>
+              `conn-${String(index * 10 + offset + 1).padStart(3, '0')}`,
+          ),
+        ).recommendedConnectors,
+      }));
+      const first = await list(ADMIN);
+      expect(first.totalCount).toBe(210);
+      expect(first.items).toHaveLength(200);
+      const second = await list(ADMIN, { cursor: first.nextCursor });
+      expect(second.items).toHaveLength(10);
+      expect(second.nextCursor).toBeNull();
+      expect(await list(ADMIN, { query: 'CONN-210' })).toMatchObject({
+        items: [{ serverKey: 'conn-210' }],
+        totalCount: 1,
+      });
+      projects.pop();
+      expect(await refused(list(ADMIN, { cursor: first.nextCursor }))).toEqual(
+        CHANGED,
+      );
+    });
+
+    it('reads defaults and projects from one moment, and lets one save through at a time', async () => {
+      const recommended = [service('linear')];
+      setOrganizationRecommendedConnectorsStoreForTests({
+        ...organizationStore,
+        snapshot: (read) =>
+          read({
+            ...organizationStore,
+            readDefaults: async () => ({
+              recommendedConnectorItems: recommended,
+              revision: 1,
+            }),
+          }),
+      });
+      expect((await list(ADMIN)).items).toMatchObject([{ projectCount: 2 }]);
+
+      let finish = () => {};
+      const saving = withOrganizationRecommendationWriteGate(
+        ORG.externalId,
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const competing = jest.fn(async (): Promise<number> => 1);
+      const next = (): Promise<number> =>
+        withOrganizationRecommendationWriteGate(ORG.externalId, competing);
+      try {
+        await expect(next()).rejects.toMatchObject({ code: 'changed' });
+        expect(competing).not.toHaveBeenCalled();
+      } finally {
+        finish();
+        await saving;
+      }
+      expect(await next()).toBe(1);
     });
   });
 });

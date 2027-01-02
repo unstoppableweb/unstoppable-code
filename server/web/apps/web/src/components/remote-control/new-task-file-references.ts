@@ -4,6 +4,8 @@ import { WORKSPACE_ROOT_REPO_ID } from './remote-control-chat-selectors';
 import type { RemoteControlChatFileReference } from '@canopy/protocol/remote-control/shell';
 import type { RemoteControlPanelProps } from './remote-control-panel-stub';
 import { remoteFileReferencesForMessage } from '@/lib/remote-control/remote-file-references';
+import { RetryableNewTaskDeliveryError } from '@/lib/remote-control/new-task-attachment-stager';
+import { UnsupportedOperationError } from '@canopy/ipc-canopy-client';
 
 export interface RemoteControlReferenceScope {
   projectId: string;
@@ -46,21 +48,30 @@ export async function rebindNewTaskFileReferences(input: {
     throw new Error(
       'The source of these file references is unavailable. Select the files again.',
     );
-  const response = await input.sendCommand({
-    type: 'portal.editor.list_file_mentions',
-    target: {
-      workspaceLocalId: input.destination.projectId,
-      worktreeLocalId: input.destination.worktreeId,
-    },
-    payload: {
-      ...input.destination,
-      rebind: {
-        sourceProjectId: input.source.projectId,
-        sourceWorktreeId: input.source.worktreeId,
-        fileReferences: remoteFileReferencesForMessage(input.fileReferences),
+  const response = await input
+    .sendCommand({
+      type: 'portal.editor.list_file_mentions',
+      target: {
+        workspaceLocalId: input.destination.projectId,
+        worktreeLocalId: input.destination.worktreeId,
       },
-    },
-  });
+      payload: {
+        ...input.destination,
+        rebind: {
+          sourceProjectId: input.source.projectId,
+          sourceWorktreeId: input.source.worktreeId,
+          fileReferences: remoteFileReferencesForMessage(input.fileReferences),
+        },
+      },
+    })
+    .catch((error: unknown) => {
+      if (
+        !(error instanceof Error) ||
+        error instanceof UnsupportedOperationError
+      )
+        throw error;
+      throw new RetryableNewTaskDeliveryError(error.message, { cause: error });
+    });
   if (response.error) throw new Error(response.error);
   const references = response.result?.fileReferences;
   if (

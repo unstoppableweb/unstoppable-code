@@ -114,7 +114,6 @@ const TOOL_FAMILIES = [
   'claude',
   'watcher',
   'canopy',
-  'graph',
   'app-advisor',
   'pipeline-editor',
   'computer-use',

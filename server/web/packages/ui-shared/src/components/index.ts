@@ -33,7 +33,6 @@ export * from '../primitives/StatusLabel';
 export * from './McpRowHealth';
 export * from './ReadyStatusLine';
 export * from '../primitives/CopyDetailsButton';
-export * from './AutoRoutedModelPill';
 export * from './CapabilityTile';
 export * from './capability-tile-model';
 export * from './CanopyProxyErrorSummary';
@@ -509,7 +508,6 @@ export * from './GitHubRepositoryPicker';
 export * from './LinkTargetChip';
 export * from './ComposerHeroFrame';
 export * from './IssuePreviewCard';
-export * from './code-graph/CodeGraphSummaryView';
 export * from './WordBoundaryTruncatedText';
 export * from '../primitives/Skeleton';
 export * from '../primitives/CenteredLoadingSpinner';
@@ -576,8 +574,9 @@ export * from './settings/ProviderRowAction';
 export * from './AgentAliasModelFields';
 
 export * from './OrchestratorSettingsFooter';
+export * from './SettingsFieldButton';
 export * from './OrchestratorInstructionsPanel';
-export * from './OrchestratorRetentionCard';
+export * from './OrchestratorRetentionRows';
 
 export * from './DialogActionFooter';
 
@@ -598,9 +597,11 @@ export {
   BotGlyphControl,
   BotGlyphPicker,
   BotIdentityDirectoryProvider,
+  BotImagesWithheldProvider,
   botTintColor,
   createBotIdentityDirectory,
   useBotIdentity,
+  useBotImagesWithheld,
   useBotIdentityDirectory,
   type BotIdentity,
   type BotIdentityDirectory,

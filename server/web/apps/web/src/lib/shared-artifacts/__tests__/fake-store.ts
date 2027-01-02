@@ -1,65 +1,74 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- a schemaless fake of Prisma's dynamic delegate API */
 import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
 
 type Row = Record<string, any>;
 
-interface Tables {
-  user: Row[];
-  organization: Row[];
-  organizationConfig: Row[];
-  organizationUser: Row[];
-  organizationTeam: Row[];
-  organizationTeamUser: Row[];
-  sharedArtifact: Row[];
-  sharedArtifactRevision: Row[];
-  sharedArtifactUpload: Row[];
-  sharedArtifactRepublishGrant: Row[];
-  sharedArtifactReport: Row[];
-  sharedArtifactViewer: Row[];
-  shareEvent: Row[];
-  sharedArtifactObjectDeletion: Row[];
-  sharedArtifactLiveSource: Row[];
-  sharedArtifactLiveViewerSession: Row[];
-  sharedArtifactGrant: Row[];
-  sharedArtifactPendingInvite: Row[];
-  liveShareInviteAttempt: Row[];
-  userVerifiedEmail: Row[];
-}
+const ARTIFACT_CHILDREN = [
+  'sharedArtifactRevision',
+  'sharedArtifactUpload',
+  'sharedArtifactRepublishGrant',
+  'sharedArtifactReport',
+  'sharedArtifactViewer',
+  'sharedArtifactLiveSource',
+  'sharedArtifactLiveViewerSession',
+  'sharedArtifactGrant',
+  'sharedArtifactPendingInvite',
+] as const;
+const MODELS = [
+  ...ARTIFACT_CHILDREN,
+  'sharedArtifact',
+  'sharedArtifactObjectDeletion',
+  'user',
+  'organization',
+  'organizationConfig',
+  'organizationUser',
+  'organizationTeam',
+  'organizationTeamUser',
+  'shareEvent',
+  'liveShareInviteAttempt',
+  'userVerifiedEmail',
+] as const;
+type Model = (typeof MODELS)[number];
+type Tables = Record<Model, Row[]>;
+
+const NULLABLE: Partial<Record<Model, string>> = {
+  sharedArtifact:
+    'publishedAt unpublishedAt publishedByUserId takenDownAt takedownReason takedownNote takenDownByUserId takedownAuthority ownerUserId ownerOrganizationTeamId ownerOrganizationId governingOrganizationId',
+  sharedArtifactUpload:
+    'objectKey encryptedDataKey encryptionKeyVersion uploadedAt committedAt artifactId republishGrantId posterForUploadId sitePageCount',
+  sharedArtifactRevision:
+    'authorUserId republishGrantId automationLabel posterObjectKey posterEncryptedDataKey posterEncryptionKeyVersion posterHash posterByteLength posterMediaType pageCount',
+  sharedArtifactRepublishGrant: 'lastUsedAt revokedAt revokedByUserId',
+  sharedArtifactReport: 'reporterUserId detail',
+  sharedArtifactLiveSource:
+    'connectionId connectedAt presenceSeenAt lastConnectedAt publicLinkOffForInactivityAt',
+  sharedArtifactLiveViewerSession:
+    'viewerUserId redeemedAt lastCheckedAt endedAt',
+  sharedArtifactGrant: 'invitedByUserId acceptedAt lastNotifiedAt',
+  sharedArtifactPendingInvite: 'invitedByUserId lastNotifiedAt',
+  liveShareInviteAttempt: 'subjectId',
+};
+const DEFAULTS: Partial<Record<Model, Row>> = {
+  sharedArtifact: { isPublic: false, viewCount: 0, uniqueViewCount: 0 },
+  sharedArtifactUpload: { status: 'OPEN' },
+  sharedArtifactReport: { status: 'OPEN' },
+  liveShareInviteAttempt: { surface: 'LIVE_SHARE' },
+};
 
 function emptyTables(): Tables {
-  return {
-    user: [],
-    organization: [],
-    organizationConfig: [],
-    organizationUser: [],
-    organizationTeam: [],
-    organizationTeamUser: [],
-    sharedArtifact: [],
-    sharedArtifactRevision: [],
-    sharedArtifactUpload: [],
-    sharedArtifactRepublishGrant: [],
-    sharedArtifactReport: [],
-    sharedArtifactViewer: [],
-    shareEvent: [],
-    sharedArtifactObjectDeletion: [],
-    sharedArtifactLiveSource: [],
-    sharedArtifactLiveViewerSession: [],
-    sharedArtifactGrant: [],
-    sharedArtifactPendingInvite: [],
-    liveShareInviteAttempt: [],
-    userVerifiedEmail: [],
-  };
+  const tables: any = {};
+  for (const model of MODELS) tables[model] = [];
+  return tables;
 }
 
 export class FakeStore {
-  t: Tables = emptyTables();
+  t = emptyTables();
   private nextId = 1000;
-  raw: string[] = [];
   failViewWrites = false;
 
   reset(): void {
     this.t = emptyTables();
-    this.raw = [];
     this.failViewWrites = false;
   }
 
@@ -79,17 +88,17 @@ export class FakeStore {
     emailVerified?: boolean;
   }): Row {
     const row = {
-      id: input.id,
       externalId: uuidFor('u', input.id),
-      name: input.name ?? `User ${input.id}`,
-      email: input.email ?? `user${input.id}@example.com`,
-      role: input.role ?? 'DEVELOPER',
-      status: input.status ?? 'ACTIVE',
-      isAnonymous: input.isAnonymous ?? false,
-      isServiceAccount: input.isServiceAccount ?? false,
-      artifactShareEmailsEnabled: input.artifactShareEmailsEnabled ?? true,
-      emailVerified: input.emailVerified ?? true,
+      name: `User ${input.id}`,
+      email: `user${input.id}@example.com`,
+      role: 'DEVELOPER',
+      status: 'ACTIVE',
+      isAnonymous: false,
+      isServiceAccount: false,
+      artifactShareEmailsEnabled: true,
+      emailVerified: true,
       image: null,
+      ...input,
     };
     this.t.user.push(row);
     return row;
@@ -101,20 +110,21 @@ export class FakeStore {
     allowPublic?: boolean;
     deletedAt?: Date;
   }): Row {
+    const { id, allowPublic = false, ...rest } = input;
     const row = {
-      id: input.id,
-      externalId: uuidFor('o', input.id),
-      name: `Org ${input.id}`,
+      id,
+      externalId: uuidFor('o', id),
+      name: `Org ${id}`,
       createdAt: new Date(0),
       updatedAt: new Date(1000),
-      automaticPersonalProjectConversionExcluded: false,
-      deletedAt: input.deletedAt ?? null,
-      personalOwnerUserId: input.personalOwnerUserId ?? null,
+      deletedAt: null,
+      personalOwnerUserId: null,
+      ...rest,
     };
     this.t.organization.push(row);
     this.t.organizationConfig.push({
-      organizationId: input.id,
-      allowPublicArtifactSharing: input.allowPublic ?? false,
+      organizationId: id,
+      allowPublicArtifactSharing: allowPublic,
     });
     return row;
   }
@@ -132,67 +142,73 @@ export class FakeStore {
     organizationId: number;
     members: number[];
   }): Row {
+    const { id, organizationId, members } = input;
     const row = {
-      id: input.id,
-      externalId: uuidFor('t', input.id),
-      name: `Team ${input.id}`,
-      organizationId: input.organizationId,
+      id,
+      externalId: uuidFor('t', id),
+      name: `Team ${id}`,
+      organizationId,
     };
     this.t.organizationTeam.push(row);
-    for (const userId of input.members)
-      this.t.organizationTeamUser.push({
-        organizationTeamId: input.id,
-        userId,
-      });
+    for (const userId of members)
+      this.t.organizationTeamUser.push({ organizationTeamId: id, userId });
     return row;
   }
 
-  private user(id: number | null): Row | null {
-    return id === null ? null : (this.t.user.find((u) => u.id === id) ?? null);
+  private one(model: Model, id: number | null, field = 'id'): Row | null {
+    return id === null
+      ? null
+      : (this.t[model].find((row) => row[field] === id) ?? null);
+  }
+
+  private many(model: Model, field: string, id: number): Row[] {
+    return this.t[model]
+      .filter((row) => row[field] === id)
+      .map((row) => ({ ...row }));
   }
 
   private org(id: number | null): Row | null {
-    if (id === null) return null;
-    const org = this.t.organization.find((o) => o.id === id);
-    if (!org) return null;
-    const config =
-      this.t.organizationConfig.find((c) => c.organizationId === id) ?? null;
-    return { ...org, config: config ? { ...config } : null };
+    const org = this.one('organization', id);
+    return (
+      org && {
+        ...org,
+        config: this.one('organizationConfig', id, 'organizationId'),
+      }
+    );
   }
 
   private team(id: number | null): Row | null {
-    if (id === null) return null;
-    const team = this.t.organizationTeam.find((x) => x.id === id);
-    return team
-      ? { ...team, organization: this.org(team.organizationId) }
-      : null;
+    const team = this.one('organizationTeam', id);
+    return team && { ...team, organization: this.org(team.organizationId) };
   }
 
-  hydrate(model: keyof Tables, row: Row): Row {
+  hydrate(model: Model, row: Row): Row {
+    const artifact = () => this.one('sharedArtifact', row.artifactId);
     switch (model) {
       case 'user':
         return {
           ...row,
-          organizationUsers: this.t.organizationUser
-            .filter((m) => m.userId === row.id)
-            .map((m) => ({ ...m, organization: this.org(m.organizationId) })),
-          organizationTeamUsers: this.t.organizationTeamUser
-            .filter((m) => m.userId === row.id)
-            .map((m) => ({
-              ...m,
-              organizationTeam: this.team(m.organizationTeamId),
-            })),
-          verifiedEmails: this.t.userVerifiedEmail
-            .filter((v) => v.userId === row.id)
-            .map((v) => ({ ...v })),
+          organizationUsers: this.many(
+            'organizationUser',
+            'userId',
+            row.id,
+          ).map((m) => ({ ...m, organization: this.org(m.organizationId) })),
+          organizationTeamUsers: this.many(
+            'organizationTeamUser',
+            'userId',
+            row.id,
+          ).map((m) => ({
+            ...m,
+            organizationTeam: this.team(m.organizationTeamId),
+          })),
+          verifiedEmails: this.many('userVerifiedEmail', 'userId', row.id),
         };
       case 'organization':
         return {
           ...(this.org(row.id) ?? row),
           _count: {
-            users: this.t.organizationUser.filter(
-              (m) => m.organizationId === row.id,
-            ).length,
+            users: this.many('organizationUser', 'organizationId', row.id)
+              .length,
           },
         };
       case 'organizationUser':
@@ -200,13 +216,15 @@ export class FakeStore {
       case 'organizationTeam':
         return this.team(row.id) ?? row;
       case 'sharedArtifact': {
-        const revisions = this.t.sharedArtifactRevision
-          .filter((r) => r.artifactId === row.id)
-          .sort((a, b) => b.revisionNumber - a.revisionNumber);
+        const revisions = this.many(
+          'sharedArtifactRevision',
+          'artifactId',
+          row.id,
+        ).sort((a, b) => b.revisionNumber - a.revisionNumber);
         return {
           ...row,
-          createdByUser: this.user(row.createdByUserId),
-          ownerUser: this.user(row.ownerUserId),
+          createdByUser: this.one('user', row.createdByUserId),
+          ownerUser: this.one('user', row.ownerUserId),
           ownerOrganizationTeam: this.team(row.ownerOrganizationTeamId),
           ownerOrganization: this.org(row.ownerOrganizationId),
           governingOrganization: this.org(row.governingOrganizationId),
@@ -214,314 +232,185 @@ export class FakeStore {
             .slice(0, 1)
             .map((r) => this.hydrate('sharedArtifactRevision', r)),
           _count: { revisions: revisions.length },
-          liveSource:
-            this.t.sharedArtifactLiveSource.find(
-              (l) => l.artifactId === row.id,
-            ) ?? null,
-          peopleGrants: this.t.sharedArtifactGrant
-            .filter((g) => g.artifactId === row.id)
-            .map((g) => ({ ...g })),
-          peopleInvites: this.t.sharedArtifactPendingInvite
-            .filter((i) => i.artifactId === row.id)
-            .map((i) => ({ ...i })),
+          liveSource: this.one(
+            'sharedArtifactLiveSource',
+            row.id,
+            'artifactId',
+          ),
+          peopleGrants: this.many('sharedArtifactGrant', 'artifactId', row.id),
+          peopleInvites: this.many(
+            'sharedArtifactPendingInvite',
+            'artifactId',
+            row.id,
+          ),
         };
       }
       case 'sharedArtifactGrant':
       case 'sharedArtifactPendingInvite':
         return {
           ...row,
-          invitedByUser: this.user(row.invitedByUserId),
-          artifact:
-            this.t.sharedArtifact.find((a) => a.id === row.artifactId) ?? null,
+          invitedByUser: this.one('user', row.invitedByUserId),
+          artifact: artifact(),
         };
       case 'sharedArtifactLiveSource':
       case 'sharedArtifactLiveViewerSession':
-        return {
-          ...row,
-          artifact:
-            this.t.sharedArtifact.find((a) => a.id === row.artifactId) ?? null,
-        };
+        return { ...row, artifact: artifact() };
       case 'sharedArtifactRevision':
         return {
           ...row,
-          authorUser: this.user(row.authorUserId),
-          republishGrant:
-            row.republishGrantId === null
-              ? null
-              : (this.t.sharedArtifactRepublishGrant.find(
-                  (g) => g.id === row.republishGrantId,
-                ) ?? null),
+          authorUser: this.one('user', row.authorUserId),
+          republishGrant: this.one(
+            'sharedArtifactRepublishGrant',
+            row.republishGrantId,
+          ),
         };
       case 'sharedArtifactRepublishGrant':
         return {
           ...row,
           grantedByUser: this.hydrate(
             'user',
-            this.user(row.grantedByUserId) ?? {},
+            this.one('user', row.grantedByUserId) ?? {},
           ),
-          artifact:
-            this.t.sharedArtifact.find((a) => a.id === row.artifactId) ?? null,
+          artifact: artifact(),
         };
       default:
         return { ...row };
     }
   }
 
-  private matches(
-    model: keyof Tables,
-    row: Row,
-    where: Row | undefined,
-  ): boolean {
-    if (!where) return true;
-    const hydrated = this.hydrate(model, row);
-    return matchObject(hydrated, where);
+  private select(model: Model, where: Row = {}): Row[] {
+    return this.t[model].filter((row) =>
+      matchObject(this.hydrate(model, row), where),
+    );
   }
 
-  private enqueue(key: string | null): void {
-    if (key === null) return;
-    if (!this.t.sharedArtifactObjectDeletion.some((d) => d.objectKey === key))
-      this.t.sharedArtifactObjectDeletion.push({
-        id: this.id(),
-        objectKey: key,
-        status: 'PENDING',
-      });
+  private enqueue(objectKey: string | null): void {
+    const queue = this.t.sharedArtifactObjectDeletion;
+    if (objectKey !== null && !queue.some((d) => d.objectKey === objectKey))
+      queue.push({ id: this.id(), objectKey, status: 'PENDING' });
   }
 
-  private deleteRows(model: keyof Tables, rows: Row[]): void {
-    const set = new Set(rows);
-    this.t[model] = this.t[model].filter((r) => !set.has(r));
+  private deleteRows(model: Model, rows: Row[]): void {
+    const gone = new Set(rows);
+    this.t[model] = this.t[model].filter((row) => !gone.has(row));
     for (const row of rows) {
+      const cascade = (child: Model, field: string) =>
+        this.deleteRows(
+          child,
+          this.t[child].filter((c) => c[field] === row.id),
+        );
       if (model === 'sharedArtifactRevision') {
         this.enqueue(row.objectKey);
         this.enqueue(row.posterObjectKey ?? null);
       }
-      if (model === 'sharedArtifactUpload' && row.status !== 'COMMITTED')
-        this.enqueue(row.objectKey);
-      if (model === 'sharedArtifactUpload')
-        this.deleteRows(
-          'sharedArtifactUpload',
-          this.t.sharedArtifactUpload.filter(
-            (u) => u.posterForUploadId === row.id,
-          ),
-        );
-      if (model === 'sharedArtifact') {
-        for (const child of [
-          'sharedArtifactRevision',
-          'sharedArtifactUpload',
-          'sharedArtifactRepublishGrant',
-          'sharedArtifactReport',
-          'sharedArtifactViewer',
-          'sharedArtifactLiveSource',
-          'sharedArtifactLiveViewerSession',
-          'sharedArtifactGrant',
-          'sharedArtifactPendingInvite',
-        ] as const)
-          this.deleteRows(
-            child,
-            this.t[child].filter((c) => c.artifactId === row.id),
-          );
+      if (model === 'sharedArtifactUpload') {
+        if (row.status !== 'COMMITTED') this.enqueue(row.objectKey);
+        cascade('sharedArtifactUpload', 'posterForUploadId');
       }
-      if (model === 'sharedArtifactRepublishGrant') {
-        for (const r of this.t.sharedArtifactRevision)
-          if (r.republishGrantId === row.id) r.republishGrantId = null;
-        for (const u of this.t.sharedArtifactUpload)
-          if (u.republishGrantId === row.id) u.republishGrantId = null;
-      }
+      if (model === 'sharedArtifact')
+        for (const child of ARTIFACT_CHILDREN) cascade(child, 'artifactId');
+      if (model === 'sharedArtifactRepublishGrant')
+        for (const user of [
+          ...this.t.sharedArtifactRevision,
+          ...this.t.sharedArtifactUpload,
+        ])
+          if (user.republishGrantId === row.id) user.republishGrantId = null;
     }
   }
 
-  delegate(model: keyof Tables): Row {
+  delegate(model: Model): Row {
+    const shown = (row: Row | undefined) =>
+      row ? this.hydrate(model, row) : null;
+    const update = (row: Row, data: Row) => {
+      applyData(row, data);
+      return shown(row);
+    };
     return {
-      findUnique: async (args: Row) => this.findUnique(model, args.where),
+      findUnique: async ({ where }: Row) => shown(this.findRaw(model, where)),
       findFirst: async (args: Row = {}) =>
         this.findMany(model, { ...args, take: 1 })[0] ?? null,
       findMany: async (args: Row = {}) => this.findMany(model, args),
-      count: async (args: Row = {}) =>
-        this.t[model].filter((r) => this.matches(model, r, args.where)).length,
-      create: async (args: Row) =>
-        this.hydrate(model, this.create(model, args.data)),
-      createMany: async (args: Row) => {
-        for (const data of args.data) this.create(model, data);
-        return { count: args.data.length };
+      count: async ({ where }: Row = {}) => this.select(model, where).length,
+      create: async ({ data }: Row) => shown(this.create(model, data)),
+      createMany: async ({ data }: Row) => {
+        for (const row of data) this.create(model, row);
+        return { count: data.length };
       },
-      update: async (args: Row) => {
-        const row = this.findRaw(model, args.where);
+      update: async ({ where, data }: Row) => {
+        const row = this.findRaw(model, where);
         if (!row) throw new Error(`${model}.update: no row`);
-        applyData(row, args.data);
-        return this.hydrate(model, row);
+        return update(row, data);
       },
       upsert: async (args: Row) => {
         const row = this.findRaw(model, args.where);
-        if (!row) return this.hydrate(model, this.create(model, args.create));
-        applyData(row, args.update);
-        return this.hydrate(model, row);
+        return row
+          ? update(row, args.update)
+          : shown(this.create(model, args.create));
       },
-      updateMany: async (args: Row) => {
-        const rows = this.t[model].filter((r) =>
-          this.matches(model, r, args.where),
-        );
-        for (const row of rows) applyData(row, args.data);
+      updateMany: async ({ where, data }: Row) => {
+        const rows = this.select(model, where);
+        for (const row of rows) applyData(row, data);
         return { count: rows.length };
       },
-      deleteMany: async (args: Row = {}) => {
-        const rows = this.t[model].filter((r) =>
-          this.matches(model, r, args.where),
-        );
+      deleteMany: async ({ where }: Row = {}) => {
+        const rows = this.select(model, where);
         this.deleteRows(model, rows);
         return { count: rows.length };
       },
-      aggregate: async (args: Row) => {
-        const rows = this.t[model].filter((r) =>
-          this.matches(model, r, args.where),
-        );
-        const sum: Row = {};
-        for (const field of Object.keys(args._sum ?? {}))
-          sum[field] =
-            rows.length === 0
-              ? null
-              : rows.reduce((total, r) => total + Number(r[field]), 0);
-        return { _sum: sum };
+      aggregate: async ({ where, _sum = {} }: Row) => {
+        const rows = this.select(model, where);
+        const sum = (field: string) =>
+          rows.length === 0
+            ? null
+            : rows.reduce((total, row) => total + Number(row[field]), 0);
+        return {
+          _sum: Object.fromEntries(
+            Object.keys(_sum).map((field) => [field, sum(field)]),
+          ),
+        };
       },
     };
   }
 
-  private findRaw(model: keyof Tables, where: Row): Row | undefined {
-    const liveKey =
-      where.hostUserId_deviceId_workspaceKind_workspaceId_taskId_port;
-    if (liveKey) return this.t[model].find((r) => matchObject(r, liveKey));
-    if (where.artifactId_revisionNumber) {
-      const key = where.artifactId_revisionNumber;
-      return this.t[model].find(
-        (r) =>
-          r.artifactId === key.artifactId &&
-          r.revisionNumber === key.revisionNumber,
-      );
-    }
-    return this.t[model].find((r) => matchObject(r, where));
+  private findRaw(model: Model, where: Row): Row | undefined {
+    const fields: Row = {};
+    for (const [key, value] of Object.entries(where))
+      if (key.includes('_')) Object.assign(fields, value);
+      else fields[key] = value;
+    return this.t[model].find((row) => matchObject(row, fields));
   }
 
-  private findUnique(model: keyof Tables, where: Row): Row | null {
-    const row = this.findRaw(model, where);
-    return row ? this.hydrate(model, row) : null;
-  }
-
-  private findMany(model: keyof Tables, args: Row): Row[] {
-    let rows = this.t[model].filter((r) => this.matches(model, r, args.where));
-    const orders: Row[] =
-      args.orderBy === undefined
-        ? []
-        : Array.isArray(args.orderBy)
-          ? args.orderBy
-          : [args.orderBy];
-    rows = [...rows].sort((a, b) => {
-      for (const order of orders) {
-        const [field, direction] = Object.entries(order)[0] as [
-          string,
-          'asc' | 'desc',
-        ];
-        const left = a[field] instanceof Date ? a[field].getTime() : a[field];
-        const right = b[field] instanceof Date ? b[field].getTime() : b[field];
-        if (left < right) return direction === 'asc' ? -1 : 1;
-        if (left > right) return direction === 'asc' ? 1 : -1;
+  private findMany(
+    model: Model,
+    { where, orderBy = [], distinct, take }: Row,
+  ): Row[] {
+    const orders: [string, string][] = [orderBy]
+      .flat()
+      .flatMap((order: Row) => Object.entries(order).slice(0, 1));
+    let rows = this.select(model, where).sort((a, b) => {
+      for (const [field, direction] of orders) {
+        const order = compare(a[field], b[field]);
+        if (order !== 0) return direction === 'asc' ? order : -order;
       }
       return 0;
     });
-    if (args.distinct) {
-      const seen = new Set();
-      rows = rows.filter((r) => {
-        const key = args.distinct.map((f: string) => r[f]).join('|');
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
+    if (distinct) {
+      const key = (row: Row) => distinct.map((f: string) => row[f]).join('|');
+      const keys = rows.map(key);
+      rows = rows.filter((row, index) => keys.indexOf(key(row)) === index);
     }
-    if (args.take !== undefined) rows = rows.slice(0, args.take);
-    return rows.map((r) => this.hydrate(model, r));
+    return rows.slice(0, take).map((row) => this.hydrate(model, row));
   }
 
-  private create(model: keyof Tables, data: Row): Row {
+  private create(model: Model, data: Row): Row {
     const now = new Date();
     const { revisions, ...rest } = data;
-    const defaultsByModel: Partial<Record<keyof Tables, Row>> = {
-      sharedArtifact: {
-        isPublic: false,
-        publishedAt: null,
-        unpublishedAt: null,
-        publishedByUserId: null,
-        takenDownAt: null,
-        takedownReason: null,
-        takedownNote: null,
-        takenDownByUserId: null,
-        takedownAuthority: null,
-        viewCount: 0,
-        uniqueViewCount: 0,
-        ownerUserId: null,
-        ownerOrganizationTeamId: null,
-        ownerOrganizationId: null,
-        governingOrganizationId: null,
-        lastChangedAt: now,
-      },
-      sharedArtifactUpload: {
-        status: 'OPEN',
-        objectKey: null,
-        encryptedDataKey: null,
-        encryptionKeyVersion: null,
-        uploadedAt: null,
-        committedAt: null,
-        artifactId: null,
-        republishGrantId: null,
-        posterForUploadId: null,
-        sitePageCount: null,
-      },
-      sharedArtifactRevision: {
-        authorUserId: null,
-        republishGrantId: null,
-        automationLabel: null,
-        posterObjectKey: null,
-        posterEncryptedDataKey: null,
-        posterEncryptionKeyVersion: null,
-        posterHash: null,
-        posterByteLength: null,
-        posterMediaType: null,
-        pageCount: null,
-      },
-      sharedArtifactRepublishGrant: {
-        lastUsedAt: null,
-        revokedAt: null,
-        revokedByUserId: null,
-      },
-      sharedArtifactReport: {
-        reporterUserId: null,
-        detail: null,
-        status: 'OPEN',
-      },
-      sharedArtifactLiveSource: {
-        connectionId: null,
-        connectedAt: null,
-        presenceSeenAt: null,
-        lastConnectedAt: null,
-        publicLinkOffForInactivityAt: null,
-      },
-      sharedArtifactLiveViewerSession: {
-        viewerUserId: null,
-        redeemedAt: null,
-        lastCheckedAt: null,
-        endedAt: null,
-      },
-      sharedArtifactGrant: {
-        invitedByUserId: null,
-        acceptedAt: null,
-        lastNotifiedAt: null,
-      },
-      sharedArtifactPendingInvite: {
-        invitedByUserId: null,
-        lastNotifiedAt: null,
-      },
-      liveShareInviteAttempt: { surface: 'LIVE_SHARE', subjectId: null },
-    };
-    const defaults = defaultsByModel[model] ?? {};
     const row: Row = {
-      ...defaults,
+      ...Object.fromEntries(
+        (NULLABLE[model]?.split(' ') ?? []).map((field) => [field, null]),
+      ),
+      ...DEFAULTS[model],
+      ...(model === 'sharedArtifact' && { lastChangedAt: now }),
       id: this.id(),
       externalId: randomUUID(),
       createdAt: now,
@@ -537,94 +426,72 @@ export class FakeStore {
     return row;
   }
 
-  async queryRaw(text: string, values: unknown[]): Promise<Row[]> {
-    this.raw.push(text);
-    if (text.includes('SUM(bytes_used)')) {
-      const id = values[0];
-      const rows = text.includes('governing_organization_id')
-        ? this.t.sharedArtifact.filter((a) => a.governingOrganizationId === id)
-        : this.t.sharedArtifact.filter(
-            (a) => a.ownerType === 'USER' && a.ownerUserId === id,
-          );
-      return [
-        {
-          used:
-            rows.length === 0
-              ? null
-              : rows.reduce((s, a) => s + BigInt(a.bytesUsed), BigInt(0)),
-        },
-      ];
-    }
-    return [];
+  async queryRaw(text: string, [id]: unknown[]): Promise<Row[]> {
+    if (!text.includes('SUM(bytes_used)')) return [];
+    const rows = this.t.sharedArtifact.filter((a) =>
+      text.includes('governing_organization_id')
+        ? a.governingOrganizationId === id
+        : a.ownerType === 'USER' && a.ownerUserId === id,
+    );
+    const sum = (total: bigint, a: Row) => total + BigInt(a.bytesUsed);
+    return [{ used: rows.length === 0 ? null : rows.reduce(sum, BigInt(0)) }];
   }
 
   async executeRaw(text: string, values: unknown[]): Promise<number> {
-    this.raw.push(text);
+    const [first, second] = values;
     if (
-      text.includes('shared_artifact_viewers') ||
-      text.includes('UPDATE shared_artifacts')
-    ) {
-      if (this.failViewWrites) throw new Error('view write failed');
-    }
+      this.failViewWrites &&
+      /shared_artifact_viewers|UPDATE shared_artifacts/.test(text)
+    )
+      throw new Error('view write failed');
     if (text.includes('INSERT INTO shared_artifact_viewers')) {
-      const [artifactId, viewerKey] = values;
-      if (
-        this.t.sharedArtifactViewer.some(
-          (v) => v.artifactId === artifactId && v.viewerKey === viewerKey,
-        )
-      )
-        return 0;
-      this.t.sharedArtifactViewer.push({ artifactId, viewerKey });
+      const viewer = { artifactId: first, viewerKey: second };
+      const viewers = this.t.sharedArtifactViewer;
+      if (viewers.some((row) => matchObject(row, viewer))) return 0;
+      viewers.push(viewer);
       return 1;
     }
     if (text.includes('UPDATE shared_artifacts')) {
-      const [increment, id] = values;
-      const row = this.t.sharedArtifact.find((a) => a.id === id);
-      if (row) {
-        row.viewCount += 1;
-        row.uniqueViewCount += Number(increment);
-      }
-      return row ? 1 : 0;
+      const row = this.t.sharedArtifact.find((a) => a.id === second);
+      if (!row) return 0;
+      row.viewCount += 1;
+      row.uniqueViewCount += Number(first);
+      return 1;
     }
     if (text.includes('UPDATE "shared_artifact_grants"')) {
-      const [artifactId, recipientUserId] = values;
       const rows = this.t.sharedArtifactGrant.filter(
         (g) =>
-          g.artifactId === artifactId &&
-          g.recipientUserId === recipientUserId &&
+          g.artifactId === first &&
+          g.recipientUserId === second &&
           g.acceptedAt === null,
       );
       for (const row of rows) row.acceptedAt = new Date();
       return rows.length;
     }
     if (text.includes('INSERT INTO shared_artifact_object_deletions')) {
-      this.enqueue(String(values[0]));
+      this.enqueue(String(first));
       return 1;
     }
     return 0;
   }
 
   client(): any {
-    const client: Row = {};
-    for (const model of Object.keys(emptyTables()) as (keyof Tables)[])
-      client[model] = this.delegate(model);
-    client.$queryRaw = (first: any, ...rest: unknown[]) => {
-      const { text, values } = rawParts(first, rest);
-      return this.queryRaw(text, values);
+    const client: Row = {
+      $queryRaw: (first: any, ...rest: unknown[]) =>
+        this.queryRaw(...rawParts(first, rest)),
+      $executeRaw: (first: any, ...rest: unknown[]) =>
+        this.executeRaw(...rawParts(first, rest)),
+      $transaction: async (run: (tx: Row) => Promise<unknown>) => {
+        const snapshot = structuredClone(this.t);
+        try {
+          return await run(client);
+        } catch (error) {
+          this.t = snapshot;
+          throw error;
+        }
+      },
     };
-    client.$executeRaw = (first: any, ...rest: unknown[]) => {
-      const { text, values } = rawParts(first, rest);
-      return this.executeRaw(text, values);
-    };
-    client.$transaction = async (run: (tx: Row) => Promise<unknown>) => {
-      const snapshot = structuredClone(this.t);
-      try {
-        return await run(client);
-      } catch (error) {
-        this.t = snapshot;
-        throw error;
-      }
-    };
+    for (const model of MODELS) client[model] = this.delegate(model);
     return client;
   }
 }
@@ -632,12 +499,10 @@ export class FakeStore {
 function rawParts(
   first: any,
   rest: unknown[],
-): { text: string; values: unknown[] } {
-  if (Array.isArray(first) && 'raw' in first)
-    return { text: first.join('?'), values: rest };
-  if (first && Array.isArray(first.strings))
-    return { text: first.strings.join('?'), values: first.values };
-  return { text: String(first), values: rest };
+): [text: string, values: unknown[]] {
+  return Array.isArray(first)
+    ? [first.join('?'), rest]
+    : [first.strings.join('?'), first.values];
 }
 
 export function uuidFor(prefix: 'u' | 'o' | 't', id: number): string {
@@ -645,96 +510,59 @@ export function uuidFor(prefix: 'u' | 'o' | 't', id: number): string {
   return `${digit}0000000-0000-4000-8000-${String(id).padStart(12, '0')}`;
 }
 
-function isOperatorObject(value: Row): boolean {
-  return Object.keys(value).some((k) =>
-    ['in', 'notIn', 'not', 'lt', 'lte', 'gt', 'gte', 'equals'].includes(k),
-  );
-}
-
 function same(left: unknown, right: unknown): boolean {
   if (left instanceof Date && right instanceof Date)
     return left.getTime() === right.getTime();
-  if (typeof left === 'bigint' || typeof right === 'bigint')
-    return String(left) === String(right);
-  return left === right;
+  return typeof left === 'bigint' || typeof right === 'bigint'
+    ? String(left) === String(right)
+    : left === right;
 }
 
 function compare(left: any, right: any): number {
-  const l = left instanceof Date ? left.getTime() : left;
-  const r = right instanceof Date ? right.getTime() : right;
-  return l < r ? -1 : l > r ? 1 : 0;
+  return left < right ? -1 : left > right ? 1 : 0;
 }
+
+const listed = (actual: any, list: unknown[]) =>
+  list.some((value) => same(actual, value));
+const OPERATORS: Record<string, (actual: any, expected: any) => boolean> = {
+  in: listed,
+  notIn: (actual, list) => !listed(actual, list),
+  not: (actual, value) => actual !== null && !same(actual, value),
+  equals: same,
+  lt: (actual, value) => actual !== null && compare(actual, value) < 0,
+  lte: (actual, value) => actual !== null && compare(actual, value) <= 0,
+  gt: (actual, value) => actual !== null && compare(actual, value) > 0,
+  gte: (actual, value) => actual !== null && compare(actual, value) >= 0,
+};
 
 function matchValue(actual: any, expected: any): boolean {
   if (expected === null) return actual === null || actual === undefined;
   if (expected instanceof Date || typeof expected !== 'object')
     return same(actual, expected);
   if (Array.isArray(actual)) {
-    if ('none' in expected)
-      return !actual.some((item) => matchObject(item, expected.none));
-    if ('some' in expected)
-      return actual.some((item) => matchObject(item, expected.some));
-    if ('every' in expected)
-      return actual.every((item) => matchObject(item, expected.every));
+    const { none, some, every } = expected;
+    if (none) return !actual.some((item) => matchObject(item, none));
+    if (some) return actual.some((item) => matchObject(item, some));
+    if (every) return actual.every((item) => matchObject(item, every));
   }
-  if (isOperatorObject(expected)) {
-    if ('in' in expected && !expected.in.some((v: unknown) => same(actual, v)))
-      return false;
-    if (
-      'notIn' in expected &&
-      expected.notIn.some((v: unknown) => same(actual, v))
-    )
-      return false;
-    if ('not' in expected) {
-      if (
-        expected.not === null
-          ? actual === null
-          : actual === null || same(actual, expected.not)
-      )
-        return false;
-    }
-    if ('equals' in expected && !same(actual, expected.equals)) return false;
-    if (
-      'lt' in expected &&
-      !(actual !== null && compare(actual, expected.lt) < 0)
-    )
-      return false;
-    if (
-      'lte' in expected &&
-      !(actual !== null && compare(actual, expected.lte) <= 0)
-    )
-      return false;
-    if (
-      'gt' in expected &&
-      !(actual !== null && compare(actual, expected.gt) > 0)
-    )
-      return false;
-    if (
-      'gte' in expected &&
-      !(actual !== null && compare(actual, expected.gte) >= 0)
-    )
-      return false;
-    return true;
-  }
+  const checks = Object.entries(expected).flatMap(([name, value]) => {
+    const operator = OPERATORS[name];
+    return operator ? [operator(actual, value)] : [];
+  });
+  if (checks.length > 0) return checks.every(Boolean);
   if (actual === null || actual === undefined) return false;
   return matchObject(actual, expected);
 }
 
 export function matchObject(row: Row, where: Row): boolean {
-  for (const [key, expected] of Object.entries(where)) {
-    if (expected === undefined) continue;
-    if (key === 'AND') {
-      if (!(expected as Row[]).every((w) => matchObject(row, w))) return false;
-    } else if (key === 'OR') {
-      if (!(expected as Row[]).some((w) => matchObject(row, w))) return false;
-    } else if (key === 'NOT') {
-      const list = Array.isArray(expected) ? expected : [expected];
-      if (list.some((w: Row) => matchObject(row, w))) return false;
-    } else if (!matchValue(row[key], expected)) {
-      return false;
-    }
-  }
-  return true;
+  return Object.entries(where).every(([key, expected]) => {
+    if (expected === undefined) return true;
+    const matches = (part: Row) => matchObject(row, part);
+    if (key === 'AND') return expected.every(matches);
+    if (key === 'OR') return expected.some(matches);
+    if (key === 'NOT') return ![expected].flat().some(matches);
+    return matchValue(row[key], expected);
+  });
 }
 
 function applyData(row: Row, data: Row): void {
@@ -763,19 +591,17 @@ export class FakeBucket {
       },
       createReadStream: () => {
         this.reads += 1;
-        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded lazily inside the fake
-        const { Readable } = require('node:stream');
         const data = this.objects.get(key);
-        if (!data) {
-          return new Readable({
-            read() {
-              this.destroy(
-                Object.assign(new Error('No such object'), { code: 404 }),
-              );
-            },
-          });
-        }
-        return Readable.from([data]);
+        const missing = Object.assign(new Error('No such object'), {
+          code: 404,
+        });
+        return data
+          ? Readable.from([data])
+          : new Readable({
+              read() {
+                this.destroy(missing);
+              },
+            });
       },
       delete: async () => {
         this.objects.delete(key);

@@ -165,7 +165,11 @@ const RemoteControlSlateEditor = dynamic(
   { ssr: false, loading: ComposerEditorIsland },
 );
 
-let unclaimedSubmit: { readonly text: string } | null = null;
+let unclaimedSubmit: {
+  readonly text: string;
+  readonly workspaceLocalId: string | undefined;
+  readonly computer: string | null;
+} | null = null;
 
 function assignRef<T>(ref: ForwardedRef<T>, value: T | null): void {
   if (typeof ref === 'function') ref(value);
@@ -174,10 +178,17 @@ function assignRef<T>(ref: ForwardedRef<T>, value: T | null): void {
 
 interface RemoteControlComposerEditorProps extends RemoteControlSlateEditorProps {
   readonly draftText?: string;
+  readonly workspaceLocalId?: string;
+  readonly computer?: string | null;
 }
 
 function RemoteControlComposerEditorInner(
-  { draftText, ...props }: RemoteControlComposerEditorProps,
+  {
+    draftText,
+    workspaceLocalId,
+    computer = null,
+    ...props
+  }: RemoteControlComposerEditorProps,
   ref: ForwardedRef<RemoteControlSlateEditorHandle>,
 ): JSX.Element {
   const {
@@ -265,7 +276,20 @@ function RemoteControlComposerEditorInner(
   useLayoutEffect(() => {
     const handed = unclaimedSubmit;
     unclaimedSubmit = null;
-    if (handed !== null && handed.text === currentText.current) {
+    const sameProject =
+      handed?.workspaceLocalId === undefined ||
+      handed.workspaceLocalId === workspaceLocalId;
+    const otherComputer =
+      computer !== null &&
+      handed !== null &&
+      handed.computer !== null &&
+      handed.computer !== computer;
+    if (
+      handed !== null &&
+      sameProject &&
+      !otherComputer &&
+      handed.text === currentText.current
+    ) {
       submitRequestedAt.current = hostSyncRevision.current;
       submitRequestedText.current = handed.text;
       sendWaitingSubmit();
@@ -273,13 +297,17 @@ function RemoteControlComposerEditorInner(
     return (): void => {
       if (submitRequestedAt.current === null || editorHandle.current !== null)
         return;
-      const handoff = { text: submitRequestedText.current };
+      const handoff = {
+        text: submitRequestedText.current,
+        workspaceLocalId,
+        computer,
+      };
       unclaimedSubmit = handoff;
       queueMicrotask((): void => {
         if (unclaimedSubmit === handoff) unclaimedSubmit = null;
       });
     };
-  }, [sendWaitingSubmit]);
+  }, [sendWaitingSubmit, workspaceLocalId, computer]);
   useLayoutEffect(() => {
     if (disabled) submitRequestedAt.current = null;
   }, [disabled]);
