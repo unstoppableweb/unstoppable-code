@@ -5,7 +5,6 @@
 
 import '../frb_generated.dart';
 import 'core.dart';
-import 'live_share.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`
@@ -37,6 +36,41 @@ abstract class PreviewViewer implements RustOpaqueInterface {
   LiveShareProxyView? proxy();
 
   PreviewStatus status();
+}
+
+class LiveShareProxyView {
+  final String host;
+  final int port;
+  final String username;
+  final String password;
+  final String realm;
+
+  const LiveShareProxyView({
+    required this.host,
+    required this.port,
+    required this.username,
+    required this.password,
+    required this.realm,
+  });
+
+  @override
+  int get hashCode =>
+      host.hashCode ^
+      port.hashCode ^
+      username.hashCode ^
+      password.hashCode ^
+      realm.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LiveShareProxyView &&
+          runtimeType == other.runtimeType &&
+          host == other.host &&
+          port == other.port &&
+          username == other.username &&
+          password == other.password &&
+          realm == other.realm;
 }
 
 class PreviewPatternView {

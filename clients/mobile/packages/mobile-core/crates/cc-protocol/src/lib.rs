@@ -1,7 +1,6 @@
 pub mod desktop;
 pub mod dto;
 mod failure;
-pub mod live_share;
 pub mod relay;
 pub mod rpc;
 pub mod secure;

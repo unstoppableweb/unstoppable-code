@@ -113,14 +113,22 @@ String prettifyToolName(String name) {
 
 typedef ToolCallLabel = ({String title, String? detail});
 
-typedef ToolCallResult = ({String content, bool isError});
+typedef ToolCallResult = ({
+  String content,
+  bool isError,
+  ChatOutputRef? fullOutput,
+});
 
 ToolCallResult? embeddedToolResult(ChatPart part) {
   final result = part.data?['result'];
   if (result is! Map<String, dynamic>) return null;
   final content = result['output'] ?? result['content'] ?? result['text'];
   if (content is! String || content.trim().isEmpty) return null;
-  return (content: content, isError: result['isError'] == true);
+  return (
+    content: content,
+    isError: result['isError'] == true,
+    fullOutput: null,
+  );
 }
 
 String _truncate(String text, int max) =>
@@ -159,6 +167,7 @@ ChatPart agentPartOfSpawn(
   final parsed = _parsedInput(part);
   return ChatPart(
     kind: 'agent',
+    fullOutput: result?.fullOutput,
     data: {
       'toolUseId': ?part.toolUseId,
       'subagentType': ?_stringField(parsed, 'subagent_type'),

@@ -13,6 +13,8 @@ import 'package:mobile/ui/core/chat/view_models/response_action_target.dart';
 import 'package:mobile/ui/core/chat/visuals/chat_visual_row.dart';
 import 'package:mobile/ui/core/chat/widgets/response_actions.dart';
 import 'package:mobile/ui/core/chat/widgets/attachment_thumbnail_scope.dart';
+import 'package:mobile/ui/core/chat/content/chat_image.dart';
+import 'package:mobile/ui/core/chat/widgets/chat_notice.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_silent_turn_note.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_voice_turn.dart';
 import 'package:mobile/ui/core/chat/widgets/delivery_footer.dart';
@@ -345,7 +347,11 @@ class _MessageBubble extends StatelessWidget {
         child: content,
       );
     }
-    if (body == null && partRows.isEmpty) return const SizedBox.shrink();
+    final notices = _exhibits('notice', (part) => ChatNotice(part: part));
+    final images = _exhibits('image', (part) => ChatImage(part: part));
+    if (body == null && partRows.isEmpty && notices.isEmpty && images.isEmpty) {
+      return const SizedBox.shrink();
+    }
 
     return Padding(
       padding: EdgeInsets.only(top: isUser ? 12 : 4, bottom: 4),
@@ -353,24 +359,51 @@ class _MessageBubble extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (partRows.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: _textInset),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: partRows,
+          for (final rows in [partRows, notices])
+            if (rows.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: _textInset),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: rows,
+                ),
               ),
-            ),
           if (body != null)
             Padding(
               padding: EdgeInsets.only(top: partRows.isEmpty ? 0 : 4),
               child: body,
             ),
+          if (images.isNotEmpty)
+            Align(
+              alignment: isUser
+                  ? AlignmentDirectional.centerEnd
+                  : AlignmentDirectional.centerStart,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: _textInset),
+                child: Column(
+                  crossAxisAlignment: isUser
+                      ? CrossAxisAlignment.end
+                      : CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: images,
+                ),
+              ),
+            ),
         ],
       ),
     );
   }
+
+  List<Widget> _exhibits(String kind, Widget Function(ChatPart part) build) => [
+    if (showWords)
+      for (final (index, part) in message.parts.indexed)
+        if (part.kind == kind)
+          KeyedSubtree(
+            key: ValueKey('$kind-${message.messageId}-$index'),
+            child: build(part),
+          ),
+  ];
 
   List<Widget> _partRows() {
     if (!showParts) return const [];

@@ -46,6 +46,7 @@ import '../support/fake_artifact_page.dart';
 import '../support/fake_attachment_picker.dart';
 import '../support/fake_desktop_computer.dart';
 import '../support/fake_voice_call.dart';
+import '../support/plain_png.dart';
 import '../support/rust_test_computer.dart';
 
 void main() {
@@ -733,6 +734,63 @@ void main() {
           find.textContaining('Additional content is available'),
           findsNothing,
         );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets('shows everything the computer saved, and reads what it '
+          'keeps apart', (tester) async {
+        final saved = await buildDeviceChatHarness(
+          tester,
+          computer: _everythingComputer(),
+        );
+        addTearDown(saved.dispose);
+        await saved.open(tester, 'chat-all', mode: mode);
+        Future<void> tap(Finder finder) async {
+          await tester.ensureVisible(finder);
+          await tester.tap(finder);
+          await saved.settle(tester);
+        }
+
+        expect(
+          find.textContaining('Chat initiated by PR Merged hook at'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('on your computer'), findsNothing);
+        expect(find.byType(Image), findsOneWidget);
+        expect(find.text('The build passes.'), findsOneWidget);
+        expect(
+          find.textContaining('Woke up: Background task finished · npm test'),
+          findsOneWidget,
+        );
+        await tap(find.textContaining('Claude compacted this session'));
+        expect(find.text('Kept the plan.'), findsOneWidget);
+
+        await tap(find.byKey(const ValueKey('turn-steps-ask')));
+        expect(find.byType(Image), findsNWidgets(2));
+        expect(find.textContaining('delegate_review'), findsNothing);
+        expect(find.text('Cancelled'), findsOneWidget);
+        await tap(find.text('npm test'));
+        expect(find.text('first lines'), findsOneWidget);
+        await tap(find.text('Show more'));
+        expect(find.text('first lines\nmiddle'), findsOneWidget);
+        await tap(find.text('Show more'));
+        expect(find.text('last words'), findsOneWidget);
+        expect(find.text('Show more'), findsNothing);
+        await tap(find.text('ls'));
+        expect(find.text('README.md'), findsOneWidget);
+        await tap(find.text('ls'));
+
+        await tap(find.textContaining('Check the docs'));
+        expect(find.text('Reading the guide.'), findsOneWidget);
+        expect(find.text('guide.md'), findsOneWidget);
+        await tap(find.textContaining('Review the plan'));
+        expect(
+          find.text("This agent's steps aren't available on your phone."),
+          findsOneWidget,
+        );
+        await tap(find.text('Show result').last);
+        expect(find.text('Looks good.'), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
       });
@@ -1607,6 +1665,119 @@ Future<void> _settleVisuals(WidgetTester tester, {int rounds = 10}) async {
     );
     await tester.pump(const Duration(milliseconds: 100));
   }
+}
+
+FakeDesktopComputer _everythingComputer() {
+  final hash = 'a' * 64;
+  const pages = {
+    0: {'text': 'first lines\nmiddle\nlast ', 'nextOffset': 24},
+    24: {'text': 'words'},
+  };
+  Map<String, dynamic> tool(
+    String id,
+    String name,
+    Map<String, Object?> input,
+  ) => {'type': 'tool_use', 'toolUseId': id, 'name': name, 'input': input};
+  Map<String, dynamic> step(String id, Map<String, dynamic> block) => {
+    ...fakeMessage(id, 'assistant', [block]),
+    'parentToolUseId': 'agent-1',
+  };
+  return FakeDesktopComputer(
+    tabs: [fakeTab('chat-all', 'Everything')],
+    transcripts: {
+      'chat-all': [
+        fakeMessage('ask', 'user', [
+          {
+            'type': 'hook_info',
+            'triggerName': 'pr:merged',
+            'timestamp': 1767225600000,
+          },
+          fakeText('Check the build'),
+        ]),
+        fakeMessage('work', 'assistant', [
+          tool('tool-1', 'Bash', {'command': 'npm test'}),
+          tool('agent-1', 'Agent', {
+            'description': 'Check the docs',
+            'prompt': 'Read the guide',
+          }),
+          tool('tool-3', 'delegate_review', {'task': 'Review'}),
+          {
+            'type': 'image',
+            'path': '/tmp/step.png',
+            'dataUrl': 'data:image/png;base64,${base64Encode(plainPng(8, 8))}',
+          },
+        ]),
+        step('step-1', fakeText('Reading the guide.')),
+        step('step-2', tool('tool-2', 'Read', {'file_path': '/docs/guide.md'})),
+        fakeMessage('results', 'user', [
+          {
+            'type': 'tool_result',
+            'toolUseId': 'tool-1',
+            'output': 'first lines',
+            'fullOutputRef': {
+              'version': 1,
+              'artifactId': 'sha256-v1-$hash',
+              'byteLength': 29,
+              'sha256': hash,
+              'encoding': 'utf-8',
+              'mediaType': 'text/plain',
+            },
+          },
+          {'type': 'tool_result', 'toolUseId': 'agent-1', 'output': 'Done.'},
+        ]),
+        fakeMessage('more', 'assistant', [
+          tool('tool-4', 'Bash', {'command': 'ls'}),
+        ]),
+        fakeMessage('notes', 'assistant', [
+          {
+            'type': 'compaction_info',
+            'provider': 'claude',
+            'timestamp': 1767225600000,
+            'summary': 'Kept the plan.',
+          },
+          {'type': 'wake_boundary', 'turnId': 'turn-1'},
+          {'type': 'image', 'path': '/tmp/chart.png', 'alt': 'Chart'},
+          fakeText('The build passes.'),
+          {
+            'type': 'delegated_agent_call',
+            'agentBlockId': 'agent-2',
+            'parentToolCallId': 'tool-3',
+            'status': 'cancelled',
+            'description': 'Review the plan',
+            'finalText': 'Looks good.',
+          },
+        ]),
+        fakeMessage('woke', 'system', [
+          {
+            'type': 'turn_timer',
+            'turnId': 'turn-2',
+            'spawnedBy': {'toolUseId': 'tool-1'},
+            'startedAt': 1767225600000,
+            'completedAt': 1767225660000,
+          },
+        ]),
+        fakeMessage('late', 'user', [
+          {'type': 'tool_result', 'toolUseId': 'tool-4', 'output': 'README.md'},
+        ]),
+        fakeMessage('after', 'assistant', [fakeText('The tests passed.')]),
+      ],
+    },
+    answers: {
+      'chat:read-tool-output': (args) => switch (args) {
+        [{'messageId': 'results', 'offset': final int offset}] => {
+          ...pages[offset]!,
+          'byteLength': 29,
+        },
+        _ => throw ArgumentError.value(args),
+      },
+      'chat:read-image-block': (args) => switch (args) {
+        [{'messageId': 'notes', 'blockOrdinal': 2}] => {
+          'dataUrl': 'data:image/png;base64,${base64Encode(plainPng(8, 8))}',
+        },
+        _ => throw ArgumentError.value(args),
+      },
+    },
+  );
 }
 
 Map<String, Object?> _visualResult(String html, {required int index}) {

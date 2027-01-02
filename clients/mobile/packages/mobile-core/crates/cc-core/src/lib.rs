@@ -116,5 +116,4 @@ fn assemble(
         device_name: config.device_name,
         platform: config.platform,
     })
-    .with_live_share(connectors.live_share)
 }

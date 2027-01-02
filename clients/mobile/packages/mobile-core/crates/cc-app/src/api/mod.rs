@@ -4,12 +4,12 @@ mod bridge;
 mod chats;
 mod composer;
 mod computers;
+mod content;
 mod decisions;
 mod diagnostics;
 mod errors;
 mod files;
 mod home;
-pub(crate) mod live_share;
 mod orchestrator;
 mod overview;
 mod pipelines;
@@ -58,6 +58,9 @@ pub use computers::{
     AccountService, AccountView, AppLifecycle, ConnectionService, ConnectionView, CustomBotView,
     LinkPhase, Notice, NoticeCode, SavedComputerView, SetupRow, StatusTone, SwitcherRow,
 };
+pub use content::{
+    ChatContentService, ContentChatView, ContentProblem, ImageOutcome, OutputOutcome, OutputRefView,
+};
 pub use decisions::{
     DecisionAnswerEntryView, DecisionAnswerOutcome, DecisionAnswerRequest, DecisionAnswerView,
     DecisionArtifactView, DecisionDelivery, DecisionFileFormat, DecisionFileOutcome,
@@ -78,10 +81,6 @@ pub use home::{
     HomeProjectView, HomeService, HomeSettled, HomeView, HomeViews, HomeWorktreeView, LauncherView,
     NewTaskRequest, NewTaskView, NewTaskViews, ProviderAvailabilityView, SentAttachmentView,
     TaskFailure, TaskFailureKind, TaskModelView, TaskStep, TaskStepResult,
-};
-pub use live_share::{
-    LiveShareFileView, LiveSharePageKind, LiveSharePageView, LiveShareProxyView, LiveShareService,
-    LiveShareStatus, LiveShareViewState, LiveShareViewer,
 };
 pub use orchestrator::{
     OrchestratorEntryView, OrchestratorIntent, OrchestratorOutcome, OrchestratorPrimaryView,
@@ -109,7 +108,8 @@ pub use pipelines::{
     WorkDrawerViews, WorkGroup, WorkGroupCountView, WorkItemView, WorkKind, WorkTone,
 };
 pub use preview::{
-    PreviewPatternView, PreviewScriptView, PreviewService, PreviewStatus, PreviewViewer,
+    LiveShareProxyView, PreviewPatternView, PreviewScriptView, PreviewService, PreviewStatus,
+    PreviewViewer,
 };
 pub use projects::{
     ClonePhaseView, CloneRowView, ClonesView, ClonesViews, ProjectsIntent, ProjectsOutcome,
@@ -178,7 +178,6 @@ pub(crate) struct CoreInner {
     pub(crate) app: Arc<Inner>,
     account: OnceLock<crate::computers::Handle>,
     usage: OnceLock<crate::usage::Handle>,
-    live_share: OnceLock<Arc<dyn crate::ports::LiveShareConnector>>,
 }
 
 impl Drop for CoreInner {
@@ -195,7 +194,6 @@ impl CoreInner {
             app,
             account: OnceLock::new(),
             usage: OnceLock::new(),
-            live_share: OnceLock::new(),
         }
     }
     pub(crate) fn account(&self) -> &crate::computers::Handle {
@@ -300,13 +298,6 @@ impl Core {
     }
     pub fn diagnostics(&self) -> Diagnostics {
         Diagnostics::new(self.inner.clone())
-    }
-    pub fn live_share(&self) -> LiveShareService {
-        LiveShareService::new(self.inner.clone())
-    }
-    pub fn with_live_share(self, connector: Arc<dyn crate::ports::LiveShareConnector>) -> Self {
-        let _ = self.inner.live_share.set(connector);
-        self
     }
     pub async fn close(&self) {
         let app = self.inner.app.clone();

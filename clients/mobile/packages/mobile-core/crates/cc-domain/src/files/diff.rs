@@ -1,13 +1,142 @@
 use super::utf16_len;
+use std::collections::HashMap;
+use std::ops::Range;
 
 pub const MAX_LINES: usize = 5000;
 pub const MAX_CHARACTERS_PER_LINE: usize = 1000;
 const MAX_CELLS: usize = 1_000_000;
+const MAX_TOTAL_CELLS: usize = 20_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TooLarge;
+type Line<'a> = (&'a str, bool);
+type Edit<'a> = (char, Line<'a>);
 
-pub fn display_text_diff(before: &str, after: &str, context: usize) -> Result<String, TooLarge> {
+enum Work {
+    Compare(Range<usize>, Range<usize>),
+    Keep(Range<usize>),
+}
+
+fn anchors(a: &[Line], b: &[Line]) -> Vec<(usize, usize)> {
+    fn once<'a>(lines: &[Line<'a>]) -> HashMap<Line<'a>, Option<usize>> {
+        let mut seen = HashMap::with_capacity(lines.len());
+        for (at, line) in lines.iter().enumerate() {
+            seen.entry(*line)
+                .and_modify(|found| *found = None)
+                .or_insert(Some(at));
+        }
+        seen
+    }
+    let (left, right) = (once(a), once(b));
+    let mut pairs: Vec<(usize, usize)> = left
+        .iter()
+        .filter_map(|(line, at)| Some(((*at)?, (*right.get(line)?)?)))
+        .collect();
+    pairs.sort_unstable();
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous: Vec<Option<usize>> = Vec::with_capacity(pairs.len());
+    for (k, (_, j)) in pairs.iter().enumerate() {
+        let at = tails.partition_point(|&t| pairs[t].1 < *j);
+        previous.push(at.checked_sub(1).map(|p| tails[p]));
+        if at == tails.len() {
+            tails.push(k);
+        } else {
+            tails[at] = k;
+        }
+    }
+    let mut chain = Vec::with_capacity(tails.len());
+    let mut next = tails.last().copied();
+    while let Some(k) = next {
+        chain.push(pairs[k]);
+        next = previous[k];
+    }
+    chain.reverse();
+    chain
+}
+
+fn compare_by_table<'a>(a: &[Line<'a>], b: &[Line<'a>], edits: &mut Vec<Edit<'a>>) {
+    let (n, m) = (a.len(), b.len());
+    let width = m + 1;
+    let mut table = vec![0u32; (n + 1) * width];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i * width + j] = if a[i] == b[j] {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let at = |i: usize, j: usize| table[i * width + j];
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            edits.push((' ', a[i]));
+            i += 1;
+            j += 1;
+        } else if i < n && (j == m || at(i + 1, j) >= at(i, j + 1)) {
+            edits.push(('-', a[i]));
+            i += 1;
+        } else {
+            edits.push(('+', b[j]));
+            j += 1;
+        }
+    }
+}
+
+fn compare<'a>(a: &[Line<'a>], b: &[Line<'a>]) -> Vec<Edit<'a>> {
+    let mut edits = Vec::new();
+    let mut left_to_compare = MAX_TOTAL_CELLS;
+    let mut work = vec![Work::Compare(0..a.len(), 0..b.len())];
+    while let Some(next) = work.pop() {
+        let (left, right) = match next {
+            Work::Keep(kept) => {
+                edits.extend(a[kept].iter().map(|l| (' ', *l)));
+                continue;
+            }
+            Work::Compare(left, right) => (left, right),
+        };
+        let (x, y) = (&a[left.clone()], &b[right.clone()]);
+        let prefix = x.iter().zip(y).take_while(|(l, r)| l == r).count();
+        let suffix = x[prefix..]
+            .iter()
+            .rev()
+            .zip(y[prefix..].iter().rev())
+            .take_while(|(l, r)| l == r)
+            .count();
+        edits.extend(x[..prefix].iter().map(|l| (' ', *l)));
+        work.push(Work::Keep(left.end - suffix..left.end));
+        let (x, y) = (&x[prefix..x.len() - suffix], &y[prefix..y.len() - suffix]);
+        let cells = (x.len() + 1).saturating_mul(y.len() + 1);
+        if x.is_empty() || y.is_empty() || cells <= MAX_CELLS.min(left_to_compare) {
+            if x.is_empty() {
+                edits.extend(y.iter().map(|l| ('+', *l)));
+            } else if y.is_empty() {
+                edits.extend(x.iter().map(|l| ('-', *l)));
+            } else {
+                left_to_compare -= cells;
+                compare_by_table(x, y, &mut edits);
+            }
+            continue;
+        }
+        let shared = anchors(x, y);
+        if shared.is_empty() {
+            edits.extend(x.iter().map(|l| ('-', *l)));
+            edits.extend(y.iter().map(|l| ('+', *l)));
+            continue;
+        }
+        let (from, to) = (left.start + prefix, right.start + prefix);
+        let (mut i, mut j) = (from + x.len(), to + y.len());
+        for (p, q) in shared.into_iter().rev() {
+            let (p, q) = (from + p, to + q);
+            work.push(Work::Compare(p + 1..i, q + 1..j));
+            work.push(Work::Keep(p..p + 1));
+            (i, j) = (p, q);
+        }
+        work.push(Work::Compare(from..i, to..j));
+    }
+    edits
+}
+
+pub fn display_text_diff(before: &str, after: &str, context: usize) -> String {
     fn lines(text: &str) -> Vec<(&str, bool)> {
         if text.is_empty() {
             return Vec::new();
@@ -25,50 +154,10 @@ pub fn display_text_diff(before: &str, after: &str, context: usize) -> Result<St
             .collect()
     }
     let (a, b) = (lines(before), lines(after));
-    let shortest = a.len().min(b.len());
-    let mut prefix = 0;
-    while prefix < shortest && a[prefix] == b[prefix] {
-        prefix += 1;
+    if a == b {
+        return String::new();
     }
-    let mut suffix = 0;
-    while suffix < shortest - prefix && a[a.len() - suffix - 1] == b[b.len() - suffix - 1] {
-        suffix += 1;
-    }
-    let (n, m) = (a.len() - prefix - suffix, b.len() - prefix - suffix);
-    if n == 0 && m == 0 {
-        return Ok(String::new());
-    }
-    if (n + 1).saturating_mul(m + 1) > MAX_CELLS {
-        return Err(TooLarge);
-    }
-    let width = m + 1;
-    let mut table = vec![0u32; (n + 1) * width];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            table[i * width + j] = if a[prefix + i] == b[prefix + j] {
-                table[(i + 1) * width + j + 1] + 1
-            } else {
-                table[(i + 1) * width + j].max(table[i * width + j + 1])
-            };
-        }
-    }
-    let at = |i: usize, j: usize| table[i * width + j];
-    let mut edits: Vec<(char, (&str, bool))> = a[..prefix].iter().map(|l| (' ', *l)).collect();
-    let (mut i, mut j) = (0, 0);
-    while i < n || j < m {
-        if i < n && j < m && a[prefix + i] == b[prefix + j] {
-            edits.push((' ', a[prefix + i]));
-            i += 1;
-            j += 1;
-        } else if i < n && (j == m || at(i + 1, j) >= at(i, j + 1)) {
-            edits.push(('-', a[prefix + i]));
-            i += 1;
-        } else {
-            edits.push(('+', b[prefix + j]));
-            j += 1;
-        }
-    }
-    edits.extend(a[a.len() - suffix..].iter().map(|l| (' ', *l)));
+    let edits = compare(&a, &b);
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for (k, _) in edits.iter().enumerate().filter(|(_, e)| e.0 != ' ') {
         let (start, end) = (
@@ -104,7 +193,7 @@ pub fn display_text_diff(before: &str, after: &str, context: usize) -> Result<St
             }
         }
     }
-    Ok(patch)
+    patch
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

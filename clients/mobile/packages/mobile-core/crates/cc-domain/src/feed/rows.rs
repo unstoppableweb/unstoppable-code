@@ -1,5 +1,5 @@
 use super::turns::{self, StepCategory, Turn, TurnTimer};
-use super::{Part, Presented, Role, Status, VisualRef, silence};
+use super::{OutputRef, Part, Presented, Role, Status, VisualRef, silence, wakes};
 use std::collections::HashSet;
 pub const RECENT_STEPS: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7,6 +7,7 @@ pub struct ToolResult {
     pub tool_use_id: String,
     pub content: Option<String>,
     pub is_error: bool,
+    pub full_output: Option<OutputRef>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
@@ -98,6 +99,7 @@ fn tool_results(messages: &[&Presented], turn: &Turn) -> Vec<ToolResult> {
                 tool_use_id: id.to_owned(),
                 content: output.map(str::to_owned),
                 is_error: part.is_tool_error(),
+                full_output: part.full_output.clone(),
             };
             match out.iter_mut().find(|r| r.tool_use_id == id) {
                 Some(existing) => *existing = result,
@@ -107,6 +109,48 @@ fn tool_results(messages: &[&Presented], turn: &Turn) -> Vec<ToolResult> {
     }
     out
 }
+
+fn calls(messages: &[&Presented], turn: &Turn, id: &str) -> bool {
+    turn.assistant.iter().any(|&i| {
+        messages[i]
+            .parts
+            .iter()
+            .any(|p| p.kind == "tool_use" && p.tool_use_id() == Some(id))
+    })
+}
+
+fn return_late_results(
+    messages: &[&Presented],
+    turns: &[Turn],
+    results: &mut [(u64, Vec<ToolResult>)],
+) {
+    let mut root = 0;
+    for at in 0..turns.len() {
+        let continues = turns[at]
+            .user
+            .is_some_and(|i| messages[i].continues_turn || wakes::is_wake(messages[i]));
+        if !continues {
+            root = at;
+            continue;
+        }
+        for result in results[at].1.clone() {
+            let id = result.tool_use_id.as_str();
+            let Some(owner) = (root..=at)
+                .rev()
+                .find(|&turn| calls(messages, &turns[turn], id))
+                .filter(|&owner| owner != at)
+            else {
+                continue;
+            };
+            let owned = &mut results[owner].1;
+            match owned.iter_mut().find(|r| r.tool_use_id == id) {
+                Some(existing) => *existing = result,
+                None => owned.push(result),
+            }
+        }
+    }
+}
+
 fn is_break_tool(name: &str) -> bool {
     name == "ExitPlanMode" || super::is_ask_user_tool(name)
 }
@@ -127,6 +171,7 @@ fn is_break(part: &Part) -> bool {
 fn has_body(message: &Presented) -> bool {
     message.has_text()
         || !message.attachments.is_empty()
+        || message.has_exhibit()
         || silence::is_silent(message)
         || matches!(message.status, Status::Failed | Status::Cancelled)
 }
@@ -312,9 +357,11 @@ impl Context<'_> {
         let intermediate: Vec<&Presented> =
             turn.intermediate().iter().map(|&i| messages[i]).collect();
         let finals = turn.finals();
-        let timed: Vec<&Presented> = intermediate
+        let timed: Vec<&Presented> = turn
+            .user
             .iter()
-            .copied()
+            .map(|&i| messages[i])
+            .chain(intermediate.iter().copied())
             .chain(finals.iter().map(|&i| messages[i]))
             .collect();
         let timer = turns::newest_timer(&timed);
@@ -431,6 +478,7 @@ pub fn project(
             }
         }
     }
+    return_late_results(messages, &turns, &mut results);
     if turn_in_progress && newest_timer.is_none_or(|t| t.completed_at.is_some()) {
         rows.push(Row::Timer {
             turn_key: None,

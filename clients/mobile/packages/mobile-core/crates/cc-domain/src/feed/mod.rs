@@ -1,26 +1,27 @@
+mod agents;
 mod ask_user;
+mod output;
 pub mod rows;
 mod silence;
 mod turn_ends;
 pub mod turns;
 pub mod visual;
+mod wakes;
 
+pub use agents::{agent_steps, managed_calls};
 pub use ask_user::is_ask_user_tool;
+pub use output::OutputRef;
 pub use rows::{Projection, Row, ToolResult, project};
 pub use silence::{ReplyContext, reply_contexts};
 pub use turn_ends::end_reasons;
 pub use turns::{StepCategory, TurnTimer};
 pub use visual::VisualRef;
+pub use wakes::{continues_prompt, wakes};
 
 use std::collections::BTreeMap;
 
 use crate::chat::{Message, trim};
 use crate::dart::{Dv, DvMap};
-
-#[derive(Debug, Clone)]
-pub struct FeedText {
-    pub additional: String,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -56,6 +57,7 @@ pub struct Part {
     pub tool_family: Option<String>,
     pub data: Option<DvMap>,
     pub visual: Option<VisualRef>,
+    pub full_output: Option<OutputRef>,
 }
 
 impl Part {
@@ -65,6 +67,7 @@ impl Part {
             tool_family: tool_family.map(str::to_owned),
             data,
             visual: None,
+            full_output: None,
         }
     }
     fn field(&self, key: &str) -> &Dv {
@@ -120,6 +123,27 @@ impl Presented {
     pub fn has_text(&self) -> bool {
         !trim(&self.text).is_empty()
     }
+    pub fn has_exhibit(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p.kind.as_str(), "notice" | "image"))
+    }
+    pub(crate) fn has(&self, kind: &str) -> bool {
+        self.parts.iter().any(|p| p.kind == kind)
+    }
+    pub fn without_calls(mut self, calls: &[String]) -> Self {
+        self.parts.retain(|p| {
+            p.kind != "tool_use"
+                || !p
+                    .tool_use_id()
+                    .is_some_and(|id| calls.iter().any(|c| c == id))
+        });
+        self
+    }
+    pub fn woken(mut self, wake: Option<Part>) -> Self {
+        self.parts.extend(wake);
+        self
+    }
     pub fn without_visuals(mut self) -> Self {
         for part in &mut self.parts {
             part.visual = None;
@@ -162,22 +186,22 @@ fn message_text(blocks: &[&DvMap]) -> String {
         .join("\n\n")
 }
 
-const RENDERED: [&str; 8] = [
-    "text",
-    "voice_turn",
-    "thinking",
-    "tool_use",
-    "tool_result",
-    "turn_timer",
-    "file_references",
-    "image",
+const NOTICES: [&str; 14] = [
+    "hook_info",
+    "automation_info",
+    "live_share_comment",
+    "live_share_presence",
+    "compaction_info",
+    "claude_terminal_sync_warning",
+    "session_restart_info",
+    "account_proxy_switch",
+    "claude_mods_skipped",
+    "rebase_resolution_info",
+    "builtin_gh_chat_info",
+    "approval_resolution_info",
+    "approval_safety_denied_info",
+    "revert_info",
 ];
-
-fn has_reference(block: &DvMap) -> bool {
-    !block.get("textRef").is_null()
-        || !block.get("blocksRef").is_null()
-        || !block.get("fullOutputRef").is_null()
-}
 
 fn tool_family(name: &Dv) -> Option<&'static str> {
     let name = name.as_str()?;
@@ -212,9 +236,32 @@ fn map(entries: Vec<(&str, Dv)>) -> DvMap {
     out
 }
 
+fn image(message_id: &str, ordinal: usize, block: &DvMap) -> Part {
+    let name = block
+        .get("path")
+        .as_str()
+        .and_then(|path| path.rsplit(['/', '\\']).next());
+    let mut data = map(vec![
+        ("messageId", Dv::Str(message_id.to_owned())),
+        (
+            "ordinal",
+            Dv::Int(i64::try_from(ordinal).unwrap_or(i64::MAX)),
+        ),
+        ("alt", block.get("alt").clone()),
+    ]);
+    if let Some(name) = name {
+        data.insert("name".into(), Dv::Str(name.to_owned()));
+    }
+    if let Some(url) = block.get("dataUrl").as_str() {
+        data.insert("dataUrl".into(), Dv::Str(url.to_owned()));
+    }
+    Part::new("image", None, Some(data))
+}
+
 fn parts(
+    message_id: &str,
+    ordinal: usize,
     block: &DvMap,
-    text: &FeedText,
     end_reasons: &BTreeMap<String, String>,
     out: &mut Vec<Part>,
 ) {
@@ -249,6 +296,7 @@ fn parts(
         }
         Some("tool_result") => out.push(Part {
             visual: VisualRef::of_tool_result(block),
+            full_output: OutputRef::of_tool_result(message_id, block),
             ..Part::new(
                 "tool_result",
                 None,
@@ -290,7 +338,9 @@ fn parts(
             None,
             Some(map(vec![("references", block.get("references").clone())])),
         )),
-        Some("image") => out.push(Part::new("image", None, None)),
+        Some("image") => out.push(image(message_id, ordinal, block)),
+        Some("codex_agent_call") => out.extend(agents::codex(block)),
+        Some("delegated_agent_call") => out.push(agents::delegated(block)),
         Some("voice_turn") => {
             let speaker = block.get("speaker").as_str();
             let words = block.get("text").as_str().map(trim).unwrap_or_default();
@@ -308,37 +358,11 @@ fn parts(
                 ));
             }
         }
-        Some("text") => {}
-        other => out.push(Part::new(
-            other.unwrap_or("unknown"),
-            None,
-            Some(map(vec![("text", Dv::Str(text.additional.clone()))])),
-        )),
+        Some(notice) if NOTICES.contains(&notice) => {
+            out.push(Part::new("notice", None, Some(block.clone())));
+        }
+        _ => {}
     }
-    if has_reference(block) {
-        out.push(Part::new(
-            "content_reference",
-            None,
-            Some(map(vec![("text", Dv::Str(text.additional.clone()))])),
-        ));
-    }
-}
-
-fn visible_text(blocks: &[&DvMap], words: &str, text: &FeedText) -> String {
-    let additional = blocks.iter().any(|b| {
-        !b.get("type")
-            .as_str()
-            .is_some_and(|t| RENDERED.contains(&t))
-            || has_reference(b)
-    });
-    let mut out = Vec::new();
-    if !words.is_empty() {
-        out.push(words);
-    }
-    if additional {
-        out.push(text.additional.as_str());
-    }
-    out.join("\n\n")
 }
 
 fn watcher_fired(value: &Dv) -> Option<WatcherFired> {
@@ -422,9 +446,12 @@ fn continues_turn(role: &str, blocks: &[&DvMap]) -> bool {
             }))
 }
 
+pub(crate) fn starts_turn(raw: &DvMap) -> bool {
+    raw.get("role").is_str("user") && !continues_turn("user", &blocks(raw))
+}
+
 pub fn present(
     message: &Message,
-    text: &FeedText,
     end_reasons: &BTreeMap<String, String>,
     context: ReplyContext,
 ) -> Option<Presented> {
@@ -446,12 +473,12 @@ pub fn present(
         }
     };
     let mut out = Vec::new();
-    for block in &blocks {
-        parts(block, text, end_reasons, &mut out);
+    for (ordinal, block) in blocks.iter().enumerate() {
+        parts(&id, ordinal, block, end_reasons, &mut out);
     }
     let words = message_text(&blocks);
     let silenced = silence::silences(raw, &words, context);
-    let shown = if silenced { "" } else { words.as_str() };
+    let may_become_silent = silence::may_become_silent(raw, &words, context.bot_chat);
     if silenced {
         out.extend(silence::part(raw, context));
     }
@@ -465,7 +492,7 @@ pub fn present(
             _ => None,
         },
         status,
-        text: visible_text(&blocks, shown, text),
+        text: if silenced { String::new() } else { words },
         watcher_fired: watcher_fired(raw.get("watcherFired")),
         attachments: attachments(raw),
         #[allow(clippy::cast_possible_truncation)]
@@ -475,7 +502,7 @@ pub fn present(
             _ => None,
         },
         continues_turn: continues_turn(role, &blocks),
-        may_become_silent: silence::may_become_silent(raw, &words, context.bot_chat),
+        may_become_silent,
         silenced,
         parts: out,
     })

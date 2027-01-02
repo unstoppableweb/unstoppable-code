@@ -6,6 +6,7 @@
 import '../frb_generated.dart';
 import 'activity.dart';
 import 'composer.dart';
+import 'content.dart';
 import 'core.dart';
 import 'files.dart';
 import 'overview.dart';
@@ -20,45 +21,31 @@ part 'chats.freezed.dart';
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner< ChatsService>>
 abstract class ChatsService implements RustOpaqueInterface {
-  /// The computer's worktree activity and changed-file diffs (P6),
-  /// whose chat todos follow this read path's selection. Each lives
-  /// until its `ActivityIntent.close`.
   ActivityService activity();
 
-  /// The files this read path's chats have open (P6), read on its
-  /// surface: the Orchestrator chat's on `app-advisor`.
+  List<PartView> agentSteps({required String chatKey, required String agentId});
+
+  ChatContentService content();
+
   FilesService files();
 
-  /// The computer's pipelines and the work drawers of its mounted chats
-  /// (P7), whose feed panels and drawers follow this read path's chat.
-  /// Each lives until its `PipelinesIntent.close`.
   PipelinesService pipelines();
 
-  /// Queues `intent` and returns the ticket `settled` takes.
   int request({required ChatIntent intent});
 
-  /// Chat `chat_key` (`projectId/worktreeId/id`) as the phone saved it
-  /// when this read path started; none on the Orchestrator's surface.
   SavedTranscriptView? savedTranscript({
     required String chatKey,
     required bool visuals,
   });
 
-  /// Queues `intent`; its outcome is not reported.
   void send({required ChatIntent intent});
 
-  /// The outcome of a requested intent; frames from its `revision` on
-  /// show it. Fails when the core shut down, and `account_changed` once
-  /// the account the service was opened in was left, also while the
-  /// intent ran.
   Future<ChatSettled> settled({required int ticket});
 
   void showVisuals({required bool shown});
 
   VisualsService visuals();
 
-  /// The current state as a full frame, then changes, at most one frame
-  /// per 33 ms.
   Stream<ChatFrame> watch();
 }
 
@@ -90,10 +77,7 @@ class AttachmentView {
 sealed class BotColorView with _$BotColorView {
   const BotColorView._();
 
-  /// A theme color key (`neutral`, `categorical-1` to `categorical-6`).
   const factory BotColorView.theme({required String key}) = BotColorView_Theme;
-
-  /// Lowercase `#rrggbb`.
   const factory BotColorView.custom({required String hex}) =
       BotColorView_Custom;
 }
@@ -102,7 +86,6 @@ sealed class BotColorView with _$BotColorView {
 sealed class BotGlyphView with _$BotGlyphView {
   const BotGlyphView._();
 
-  /// The product's default mark.
   const factory BotGlyphView.default_() = BotGlyphView_Default;
   const factory BotGlyphView.icon({
     required String name,
@@ -112,20 +95,14 @@ sealed class BotGlyphView with _$BotGlyphView {
     required String emoji,
     required BotColorView color,
   }) = BotGlyphView_Emoji;
-
-  /// Standard base64 image bytes; a decode failure shows the default mark.
   const factory BotGlyphView.image({
     required String mediaType,
     required String data,
   }) = BotGlyphView_Image;
-
-  /// An image the cloud stores at this https URL (CAN-10020); while it
-  /// loads, or when it can't, the default mark shows.
   const factory BotGlyphView.imageUrl({required String url}) =
       BotGlyphView_ImageUrl;
 }
 
-/// The Bot a chat belongs to, display only.
 class BotIdentityView {
   final String botId;
   final String name;
@@ -150,12 +127,9 @@ class BotIdentityView {
           glyph == other.glyph;
 }
 
-/// A failure the host rethrows.
 class ChatFailure {
   final String message;
   final ChatFailureKind kind;
-
-  /// A refusal's desktop code.
   final String? code;
 
   const ChatFailure({required this.message, required this.kind, this.code});
@@ -173,27 +147,9 @@ class ChatFailure {
           code == other.code;
 }
 
-/// What the host rethrows a failure as.
-enum ChatFailureKind {
-  /// A `DeviceLinkException` with the message.
-  link,
+enum ChatFailureKind { link, refused, notSent, creationNotSent, other }
 
-  /// A `DesktopIpcRefusal`: the desktop refused.
-  refused,
-
-  /// A `DesktopIpcNotSent`: nothing reached the desktop.
-  notSent,
-
-  /// A `DeviceChatCreationNotSent`: no work entry was sent.
-  creationNotSent,
-
-  /// Another error; the host words it.
-  other,
-}
-
-/// One frame of the read path.
 class ChatFrame {
-  /// The snapshot revision this frame shows.
   final int revision;
   final int generation;
   final bool connected;
@@ -203,30 +159,14 @@ class ChatFrame {
   final bool hydrating;
   final bool ready;
   final String? error;
-
-  /// Bumped by every write of `error`, a clear included.
   final int errorRevision;
   final SelectionFrame? selected;
-
-  /// A send is in flight.
   final bool sending;
-
-  /// The unconfirmed send of this computer.
   final PendingSendView? pendingSend;
-
-  /// The last send accepted or confirmed.
   final PendingSendView? confirmedSend;
   final List<String> successfulTurns;
-
-  /// Drafts changed since this subscriber's previous frame (all on the
-  /// first frame).
   final List<DraftView> drafts;
-
-  /// The host's last `ChatIntent::SetDraft` `seq` applied.
   final int draftSeq;
-
-  /// The composer, when it changed since this subscriber's previous
-  /// frame (always on the first).
   final ComposerView? composer;
 
   const ChatFrame({
@@ -299,7 +239,6 @@ class ChatFrame {
           composer == other.composer;
 }
 
-/// The selected chat's header.
 class ChatHeaderView {
   final int revision;
   final int transcriptRevision;
@@ -314,8 +253,6 @@ class ChatHeaderView {
   final bool hasOlder;
   final int totalMessages;
   final List<ChatTabView> tabs;
-
-  /// The worktree's open file tabs, in tab order (P6).
   final List<FileTabView> fileTabs;
   final bool hasMessages;
   final String? model;
@@ -326,16 +263,8 @@ class ChatHeaderView {
   final int? pluginSelectionCount;
   final List<FeedbackTurnView> feedbackTurns;
   final List<FeedbackSeedView> feedbackSeeds;
-
-  /// The chat's pending questions (P5c).
   final List<QuestionView> questions;
-
-  /// The chat's Bot, display only; `None` outside a Bot or from a
-  /// computer that predates it.
   final BotIdentityView? bot;
-
-  /// The next prompt suggestion the empty composer offers as its
-  /// placeholder; `None` when there is none to offer.
   final String? promptSuggestion;
 
   const ChatHeaderView({
@@ -439,294 +368,114 @@ class ChatHeaderView {
 sealed class ChatIntent with _$ChatIntent {
   const ChatIntent._();
 
-  /// The session became usable or ended. `generation` is the host's
-  /// selection count after its own bump on disconnect.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.setConnected({
     required bool connected,
     required int generation,
   }) = ChatIntent_SetConnected;
-
-  /// Selects `chat` and reads its state and newest page; fails
-  /// ("Reconnect to your computer first.") when not connected.
-  ///
-  /// Resolves when settled: the reads finished, failed (with the
-  /// failure) or a newer selection superseded them.
   const factory ChatIntent.open({
     required ChatRefView chat,
     required int generation,
   }) = ChatIntent_Open;
-
-  /// Reads the page before the oldest message held.
-  ///
-  /// Resolves when settled: the page applied, failed (into `error`) or
-  /// was superseded; at once when there is nothing to read.
   const factory ChatIntent.loadOlder() = ChatIntent_LoadOlder;
-
-  /// Leaves the selected chat unless `expected` is set and differs from
-  /// the current generation; then clears the desktop's focus and scopes.
-  ///
-  /// Resolves when settled: after both writes (at once offline).
   const factory ChatIntent.leave({int? expected, required int generation}) =
       ChatIntent_Leave;
-
-  /// Opens or closes a turn or a step run in the feed.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.toggleTurn({required String key}) =
       ChatIntent_ToggleTurn;
-
-  /// The turns that get a footer row (the host's pipeline panels).
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.setFooterTurns({required List<String> keys}) =
       ChatIntent_SetFooterTurns;
-
-  /// Whether the visible chat may be marked read.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.setReadReceipts({required bool enabled}) =
       ChatIntent_SetReadReceipts;
-
-  /// Forgets pending and attempted read marks.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.invalidateReadReceipts() =
       ChatIntent_InvalidateReadReceipts;
-
-  /// Marks the visible chat read again, even at a revision tried before.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.retryReadReceipts() = ChatIntent_RetryReadReceipts;
-
-  /// Archives an open tab and reconciles the selected chat.
   const factory ChatIntent.closeTab({required String id}) = ChatIntent_CloseTab;
-
-  /// Re-reads the chat if it is still selected in this generation.
   const factory ChatIntent.refresh({
     required ChatRefView chat,
     required int generation,
   }) = ChatIntent_Refresh;
-
-  /// Rehydrates a retained selection after a successful catalog read,
-  /// then restores the composer and resumes activity and pipelines.
   const factory ChatIntent.restoreConnection({required bool catalogLoaded}) =
       ChatIntent_RestoreConnection;
-
-  /// Tracks successful turns while the host observes this chat.
   const factory ChatIntent.trackTurns({required bool enabled}) =
       ChatIntent_TrackTurns;
-
-  /// Stops this read path (the drafts are written first).
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.close() = ChatIntent_Close;
-
-  /// Sends `text` to the selected chat with the selected tab's settings,
-  /// or with `retry` the pending attempt again with its ids and files.
-  /// Fails, with nothing sent, when `chat` is given and another chat is
-  /// selected, the chat is not ready, the text is empty or too long,
-  /// another attempt is unconfirmed, or a retry is not of the pending
-  /// attempt. Sent once: an unanswered or refused send stays pending
-  /// (`Sent { accepted: false }`, its words in `error`); only a provider
-  /// sign-in refusal, or one that says for certain that the message was
-  /// not sent, drops it (a `Refused` failure).
-  ///
-  /// Resolves when settled: the desktop answered, the call failed, or the
-  /// transcript confirmed the attempt first.
   const factory ChatIntent.send({
-    /// The chat the send is for; none sends to the selected chat.
     ChatRefView? chat,
     required String text,
     required bool retry,
     required bool dictated,
     required List<String> attachmentPaths,
   }) = ChatIntent_Send;
-
-  /// Cancels the supplied chat’s turn if it is still selected.
-  /// The actor refreshes the selection after acknowledgement.
   const factory ChatIntent.stop({required ChatRefView chat}) = ChatIntent_Stop;
-
-  /// Creates a work entry in `workspace_id` (a catalog workspace) and its
-  /// starter chat, each sent once.
-  ///
-  /// Resolves when settled: both calls answered (`Created`: the host
-  /// opens it) or one failed; a `CreationNotSent` failure means no work
-  /// entry was sent.
   const factory ChatIntent.createChat({
     required String workspaceId,
     String? title,
   }) = ChatIntent_CreateChat;
-
-  /// Creates a chat tab in the worktree (sent once).
-  ///
-  /// Resolves when settled: the desktop answered (`Created`: the host
-  /// opens it; no outcome when the selection or session changed
-  /// meanwhile) or the call failed.
   const factory ChatIntent.createTab({
     required String projectId,
     required String worktreeId,
   }) = ChatIntent_CreateTab;
-
-  /// The catalog's chat workspaces, which `CreateChat` accepts.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.setWorkspaces({required List<String> ids}) =
       ChatIntent_SetWorkspaces;
-
-  /// The host's draft of `chat`; `seq` (increasing per host) orders its
-  /// writes, and frames echo the last one applied. Written to the
-  /// encrypted store 500 ms after the last change.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.setDraft({
     required ChatRefView chat,
     required String text,
     required int seq,
   }) = ChatIntent_SetDraft;
-
-  /// The host learned `text` was sent to `chat`: its draft is cleared
-  /// when it still equals `text`. (The core also does this whenever a
-  /// send is accepted or confirmed.)
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.clearSentDraft({
     required ChatRefView chat,
     required String text,
   }) = ChatIntent_ClearSentDraft;
-
-  /// Stores `bytes` as `filename` in `scope`'s attachments folder on the
-  /// computer: one file per request, sent once, with five minutes for the
-  /// reply.
-  ///
-  /// Resolves when settled: the computer stored it (`Stored`) or the
-  /// import failed.
   const factory ChatIntent.importAttachment({
     required ChatRefView scope,
     required String filename,
     required Uint8List bytes,
   }) = ChatIntent_ImportAttachment;
-
-  /// Deletes `filename` from `scope`'s attachments folder (sent once).
-  ///
-  /// Resolves when settled: the desktop answered or the call failed.
   const factory ChatIntent.deleteAttachment({
     required ChatRefView scope,
     required String filename,
   }) = ChatIntent_DeleteAttachment;
-
-  /// The host reads the composer from the core: the settings catalog is
-  /// read when the selected chat changes from now on.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.enableComposer() = ChatIntent_EnableComposer;
-
-  /// Reads the selected chat's settings catalog, or shares the read in
-  /// flight for it. With `report` the outcome shows as the catalog error
-  /// (`loadSettings`); without, the failure is returned
-  /// (`DeviceChatSettings.load`).
-  ///
-  /// Resolves when settled: the read finished (at once without a
-  /// selection).
   const factory ChatIntent.loadSettings({required bool report}) =
       ChatIntent_LoadSettings;
-
-  /// The host's listener ran with `chat` showing this model and harness
-  /// (bridge-form JSON) and running state (`_syncSettings`): a change
-  /// reads the catalog, unless a read for that chat was in flight when
-  /// the state showed.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.syncSettings({
     required ChatRefView chat,
     required String modelJson,
     required String harnessJson,
     required bool running,
   }) = ChatIntent_SyncSettings;
-
-  /// Forgets the catalog (offline).
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.invalidateSettings() = ChatIntent_InvalidateSettings;
-
-  /// Shows `pick` at once and saves it after the picks before it, each
-  /// with one `chat:command` (`Changed`: whether it was saved for the
-  /// shown chat).
-  ///
-  /// Resolves when settled: the desktop answered, the pick was dropped
-  /// (the chat or connection changed, or an earlier write was
-  /// uncertain) or refused.
   const factory ChatIntent.changeSetting({
     required ChatRefView chat,
     required SettingsPick pick,
   }) = ChatIntent_ChangeSetting;
-
-  /// Drops the queued picks (a new tab or selection).
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.invalidatePicks() = ChatIntent_InvalidatePicks;
-
-  /// `chat.set_model` once, after the catalog check (`Saved`).
-  ///
-  /// Resolves when settled: the desktop answered or the call failed.
   const factory ChatIntent.selectModel({
     required ChatRefView chat,
     required String id,
     required String provider,
     String? harness,
   }) = ChatIntent_SelectModel;
-
-  /// `chat.patch_tab_settings` once with `patch_json` (`Saved`).
-  ///
-  /// Resolves when settled: the desktop answered or the call failed.
   const factory ChatIntent.patchSettings({
     required ChatRefView chat,
     required String patchJson,
   }) = ChatIntent_PatchSettings;
-
-  /// Answers a pending question (`answers_json`: the answer maps), once.
-  ///
-  /// Resolves when settled: the desktop answered (`Saved`) or the call
-  /// failed.
   const factory ChatIntent.answer({
     required ChatRefView chat,
     required String requestId,
     required String answersJson,
   }) = ChatIntent_Answer;
-
-  /// Dismisses a pending question, once.
-  ///
-  /// Resolves when settled: the desktop answered (`Saved`) or the call
-  /// failed.
   const factory ChatIntent.dismissQuestion({
     required ChatRefView chat,
     required String requestId,
   }) = ChatIntent_DismissQuestion;
-
-  /// Forks `chat` at a message, with ids kept per `(chat, message)`
-  /// until the fork opens (`Forked`: the host opens it).
-  ///
-  /// Resolves when settled: the desktop confirmed the fork or the call
-  /// failed.
   const factory ChatIntent.fork({
     required ChatRefView chat,
     required String atMessageId,
   }) = ChatIntent_Fork;
-
-  /// The fork opened: the next fork at that message is a new one.
-  ///
-  /// Resolves when applied.
   const factory ChatIntent.forkOpened({
     required ChatRefView chat,
     required String atMessageId,
   }) = ChatIntent_ForkOpened;
-
-  /// Reads a composer catalog for the chat `scope` captured
-  /// (`Inventory`, `PluginCatalog` or `Selections`); fails when the
-  /// shown chat no longer matches it.
-  ///
-  /// Resolves when settled: the reads finished or failed.
   const factory ChatIntent.loadComposerSource({
     required ComposerSource source,
     required SourceScopeView scope,
@@ -737,55 +486,34 @@ sealed class ChatIntent with _$ChatIntent {
 sealed class ChatOutcome with _$ChatOutcome {
   const ChatOutcome._();
 
-  /// The requested selection survived its reads.
   const factory ChatOutcome.opened({
     required bool selected,
     required int generation,
   }) = ChatOutcome_Opened;
-
-  /// The computer accepted the send, or may have (`accepted: false`).
   const factory ChatOutcome.sent({required bool accepted}) = ChatOutcome_Sent;
-
-  /// A chat or tab was created; the host opens it.
   const factory ChatOutcome.created({required ChatRefView chat}) =
       ChatOutcome_Created;
-
-  /// The computer stored the file at `path`.
   const factory ChatOutcome.stored({
     required String filename,
     required String path,
     required int size,
   }) = ChatOutcome_Stored;
-
-  /// A settings pick was saved for the shown chat (`applied`) or not.
   const factory ChatOutcome.changed({required bool applied}) =
       ChatOutcome_Changed;
-
-  /// A settings command or a decision applied at `revision`.
   const factory ChatOutcome.saved({required int revision}) = ChatOutcome_Saved;
-
-  /// A fork was created; the host opens it.
   const factory ChatOutcome.forked({required ChatRefView chat}) =
       ChatOutcome_Forked;
-
-  /// The invocable rows; `unsettled` when a later load can change them.
   const factory ChatOutcome.inventory({
     required List<CommandRowView> commands,
     required bool unsettled,
   }) = ChatOutcome_Inventory;
-
-  /// The plugin picker's catalog, in bridge-form JSON
-  /// (`ComposerPluginCatalog.fromJson`'s input).
   const factory ChatOutcome.pluginCatalog({required String json}) =
       ChatOutcome_PluginCatalog;
-
-  /// The chat's plugin selections in bridge-form JSON, if any.
   const factory ChatOutcome.selections({String? json}) = ChatOutcome_Selections;
 }
 
 enum ChatRole { user, assistant, system }
 
-/// How a requested intent ended. Frames from `revision` on show it.
 class ChatSettled {
   final int revision;
   final ChatFailure? failure;
@@ -806,7 +534,6 @@ class ChatSettled {
           outcome == other.outcome;
 }
 
-/// A chat tab as the chat screen lists it.
 class ChatTabView {
   final String id;
   final String title;
@@ -842,9 +569,7 @@ class ChatTabView {
           needsInput == other.needsInput;
 }
 
-/// A draft as shown; `""` is none.
 class DraftView {
-  /// `"<project>/<worktree>/<chat>"`.
   final String key;
   final String text;
 
@@ -862,9 +587,6 @@ class DraftView {
           text == other.text;
 }
 
-/// The feed's changes since the subscriber's previous frame. On `reset`
-/// everything it held is replaced: `messages`, `order` and `results` are
-/// complete and `ops` upsert every row in order.
 class FeedFrame {
   final bool reset;
   final List<MessageView> messages;
@@ -900,8 +622,6 @@ class FeedFrame {
           const DeepCollectionEquality().equals(ops, other.ops);
 }
 
-/// A row and its feed key. `keyed` is false for a row Dart drew without a
-/// key; its feed key is a stand-in.
 class FeedItem {
   final String key;
   final bool keyed;
@@ -926,7 +646,6 @@ class FeedItem {
 sealed class FeedOp with _$FeedOp {
   const FeedOp._();
 
-  /// Inserts or replaces `item` after `after` (`None`: first).
   const factory FeedOp.upsert({String? after, required FeedItem item}) =
       FeedOp_Upsert;
   const factory FeedOp.remove({required String key}) = FeedOp_Remove;
@@ -1026,15 +745,11 @@ class FeedbackTurnView {
           turn == other.turn;
 }
 
-/// A presented message's place in the transcript, with what turn feedback
-/// reads of it whether or not a row materializes it.
 class MessageRef {
   final int uid;
   final String id;
   final ChatRole? role;
   final bool continuesTurn;
-
-  /// `hasRenderableContent`.
   final bool renderable;
 
   const MessageRef({
@@ -1067,8 +782,6 @@ class MessageRef {
 
 enum MessageStatus { streaming, complete, failed, cancelled }
 
-/// A presented message (`ChatMessage` of the selected chat). An entry never changes: a new
-/// version of a message is a new `uid`.
 class MessageView {
   final int uid;
   final String id;
@@ -1127,16 +840,25 @@ class MessageView {
           const DeepCollectionEquality().equals(parts, other.parts);
 }
 
-/// A message part; `data_json` is its payload in bridge form.
 class PartView {
   final String kind;
   final String? toolFamily;
   final String? dataJson;
+  final OutputRefView? fullOutput;
 
-  const PartView({required this.kind, this.toolFamily, this.dataJson});
+  const PartView({
+    required this.kind,
+    this.toolFamily,
+    this.dataJson,
+    this.fullOutput,
+  });
 
   @override
-  int get hashCode => kind.hashCode ^ toolFamily.hashCode ^ dataJson.hashCode;
+  int get hashCode =>
+      kind.hashCode ^
+      toolFamily.hashCode ^
+      dataJson.hashCode ^
+      fullOutput.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1145,10 +867,10 @@ class PartView {
           runtimeType == other.runtimeType &&
           kind == other.kind &&
           toolFamily == other.toolFamily &&
-          dataJson == other.dataJson;
+          dataJson == other.dataJson &&
+          fullOutput == other.fullOutput;
 }
 
-/// A send attempt (`DeviceChatPendingSend`).
 class PendingSendView {
   final ChatRefView chat;
   final String id;
@@ -1205,9 +927,6 @@ class ResultsRef {
           rev == other.rev;
 }
 
-/// A recent chat as the phone saved it: its newest messages as a full
-/// feed frame (`reset`), shown until the chat's live transcript replaces
-/// them.
 class SavedTranscriptView {
   final ChatRefView chat;
   final FeedFrame feed;
@@ -1226,11 +945,8 @@ class SavedTranscriptView {
           feed == other.feed;
 }
 
-/// The selection's part of a frame.
 class SelectionFrame {
   final ChatRefView chat;
-
-  /// A new selection: drop what was held.
   final bool reset;
   final ChatHeaderView header;
   final FeedFrame feed;
@@ -1366,15 +1082,21 @@ class ToolResultView {
   final String toolUseId;
   final String content;
   final bool isError;
+  final OutputRefView? fullOutput;
 
   const ToolResultView({
     required this.toolUseId,
     required this.content,
     required this.isError,
+    this.fullOutput,
   });
 
   @override
-  int get hashCode => toolUseId.hashCode ^ content.hashCode ^ isError.hashCode;
+  int get hashCode =>
+      toolUseId.hashCode ^
+      content.hashCode ^
+      isError.hashCode ^
+      fullOutput.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1383,10 +1105,10 @@ class ToolResultView {
           runtimeType == other.runtimeType &&
           toolUseId == other.toolUseId &&
           content == other.content &&
-          isError == other.isError;
+          isError == other.isError &&
+          fullOutput == other.fullOutput;
 }
 
-/// One turn's tool results; rows name them by `turn` and `rev`.
 class ToolResultsView {
   final int turn;
   final int rev;

@@ -3,7 +3,6 @@ mod app_auth_http;
 mod auth;
 mod error;
 mod http;
-mod live_share;
 mod preview;
 mod relay;
 mod session;
@@ -20,7 +19,7 @@ pub use store::{Store, identity::Identity};
 #[cfg(target_os = "android")]
 pub use tls::android_init;
 
-use cc_app::ports::{AuthPort, LiveShareConnector, RelayConnector, StorePort};
+use cc_app::ports::{AuthPort, RelayConnector, StorePort};
 use cc_protocol::{RpcFailure, secure};
 use std::sync::Arc;
 
@@ -28,7 +27,6 @@ pub struct Connectors {
     pub auth: Arc<dyn AuthPort>,
     pub store: Arc<dyn StorePort>,
     pub relays: Arc<dyn RelayConnector>,
-    pub live_share: Arc<dyn LiveShareConnector>,
 }
 
 fn required(value: &str) -> Result<&str, RpcFailure> {
@@ -58,10 +56,6 @@ pub fn open(
         store: store.clone(),
     });
     Ok(Connectors {
-        live_share: Arc::new(live_share::LiveShareViewers {
-            auth: auth.clone(),
-            store: store.clone(),
-        }),
         auth,
         store,
         relays: Arc::new(adapters::WebSocketRelays::default()),

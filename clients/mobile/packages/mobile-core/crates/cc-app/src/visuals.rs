@@ -42,7 +42,7 @@ impl Default for Reader {
     }
 }
 
-fn refusal(error: &Error) -> Problem {
+pub(crate) fn refusal(error: &Error) -> Problem {
     match error.kind {
         FailureKind::Refused if error.code == "remote_channel_unavailable" => Problem::OutdatedHost,
         FailureKind::Refused => Problem::Unavailable,

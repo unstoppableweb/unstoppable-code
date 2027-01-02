@@ -651,62 +651,6 @@ async fn dev_server(listener: TcpListener) {
     }
 }
 
-async fn token_route(
-    listener: TcpListener,
-    claims: Value,
-    relay_port: u16,
-    bodies: mpsc::UnboundedSender<Value>,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    loop {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
-        };
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let body = loop {
-            let read = socket.read(&mut chunk).await.unwrap_or(0);
-            if read == 0 {
-                break None;
-            }
-            raw.extend_from_slice(&chunk[..read]);
-            let text = String::from_utf8_lossy(&raw).into_owned();
-            if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                let length: usize = head
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(|n| n.trim().parse().unwrap_or(0))
-                    })
-                    .unwrap_or(0);
-                if body.len() >= length {
-                    break serde_json::from_str::<Value>(body).ok();
-                }
-            }
-        };
-        let _ = bodies.send(body.unwrap_or(Value::Null));
-        let token = format!(
-            "{}.signature",
-            base64::Engine::encode(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                claims.to_string()
-            )
-        );
-        let answer =
-            json!({"token": token, "relayUrl": format!("ws://127.0.0.1:{relay_port}")}).to_string();
-        let _ = socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                    answer.len()
-                )
-                .as_bytes(),
-            )
-            .await;
-    }
-}
-
 fn event(name: &str, payload: Value) -> Value {
     json!({"kind": "event", "name": name, "payload": payload})
 }
@@ -714,7 +658,6 @@ fn event(name: &str, payload: Value) -> Value {
 async fn owner(
     mut seen: mpsc::UnboundedReceiver<Value>,
     answers: mpsc::UnboundedSender<Value>,
-    layout: Value,
     dev_port: u16,
     observed: mpsc::UnboundedSender<Value>,
     mut limited: usize,
@@ -736,26 +679,6 @@ async fn owner(
             message["method"].as_str(),
             message["name"].as_str(),
         ) {
-            (Some("request"), Some("liveShare.hello"), _) => {
-                let _ = observed.send(json!({"hello": message["params"]}));
-                respond(
-                    &message["id"],
-                    json!({"kind": "worktree", "title": "Fixture worktree", "entryName": "fixture",
-                        "serves": ["layout", "tunnel"], "viewing": 2}),
-                );
-            }
-            (Some("request"), Some("liveShare.subscribe"), _) => {
-                let _ = observed.send(json!({"subscribe": message["params"]}));
-                respond(&message["id"], Value::Null);
-                let _ = answers.send(event(
-                    "liveShare.frame",
-                    json!({"subscriptionId": message["params"]["subscriptionId"], "frame": {"layout": layout}}),
-                ));
-            }
-            (Some("request"), Some("liveShare.follow"), _) => {
-                let _ = observed.send(json!({"follow": message["params"]["following"]}));
-                respond(&message["id"], Value::Null);
-            }
             (Some("request"), Some("tunnel.open"), _) => {
                 let params = &message["params"];
                 let _ = observed.send(json!({"open": params}));
@@ -865,326 +788,6 @@ fn basic(username: &str, password: &str) -> String {
     )
 }
 
-async fn next_signal(
-    signals: &mut mpsc::UnboundedReceiver<cc_app::ports::LiveShareSignal>,
-    wanted: impl Fn(&cc_app::ports::LiveShareSignal) -> bool,
-) -> cc_app::ports::LiveShareSignal {
-    loop {
-        let signal = timeout(WAIT, signals.recv())
-            .await
-            .expect("signal in time")
-            .expect("view running");
-        if wanted(&signal) {
-            return signal;
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_live_share_view_follows_the_owners_pages_through_its_own_proxy() {
-    use cc_app::ports::{LiveShareEnd, LiveShareLink, LiveShareOpen, LiveShareSignal};
-
-    let dev = TcpListener::bind("127.0.0.1:0").await.expect("dev listen");
-    let dev_port = dev.local_addr().expect("port").port();
-    tokio::spawn(dev_server(dev));
-
-    let relay_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("relay listen");
-    let relay_port = relay_listener.local_addr().expect("port").port();
-    let desktop_key = secure::encode(
-        &SigningKey::from_bytes(&DESKTOP_SEED)
-            .verifying_key()
-            .to_bytes(),
-    );
-    let desktop_id = secure::device_id(&desktop_key).expect("device id");
-    let (seen_tx, seen) = mpsc::unbounded_channel();
-    let (answers, answers_rx) = mpsc::unbounded_channel();
-    let server = tokio::spawn(desktop(relay_listener, desktop_key, seen_tx, answers_rx));
-    let layout = json!({
-        "revision": 3,
-        "root": {"type": "branch", "size": 1, "children": [
-            {"type": "leaf", "groupId": "g1", "size": 0.5, "activeTabId": "docs",
-                "tabs": [{"tabId": "docs", "kind": "browser", "target": {"kind": "external", "url": "https://example.com/docs"}},
-                         {"tabId": "chat", "kind": "chat", "chatId": "c1"}]},
-            {"type": "leaf", "groupId": "g2", "size": 0.5, "activeTabId": "app",
-                "tabs": [{"tabId": "app", "kind": "browser", "target": {"kind": "dev-server", "url": format!("http://localhost:{dev_port}/"), "port": dev_port}}]}
-        ]},
-        "orientation": 0,
-        "activeGroupId": "g2",
-        "maximizedGroupId": null
-    });
-    let (observed_tx, mut observed) = mpsc::unbounded_channel();
-    tokio::spawn(owner(
-        seen,
-        answers.clone(),
-        layout,
-        dev_port,
-        observed_tx,
-        0,
-    ));
-
-    let dir = std::env::temp_dir().join(format!(
-        "cc-session-golden-live-share-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let web = TcpListener::bind("127.0.0.1:0").await.expect("web listen");
-    let web_port = web.local_addr().expect("port").port();
-    let connectors = cc_infra::open(
-        &format!("http://127.0.0.1:{web_port}"),
-        dir.join("core.sqlite").to_str().expect("path"),
-        &secure::encode(&[0x12; 32]),
-        None,
-        None,
-    )
-    .expect("connectors");
-    connectors
-        .auth
-        .adopt_app_session("phone-session", None, "viewer-1")
-        .expect("signed in");
-    let phone_id = connectors.store.identity().expect("identity").device_id;
-    let claims = json!({"v": 2, "userId": "viewer-1", "deviceId": phone_id, "expiresAt": 4_102_444_800_000u64,
-        "kind": "desktop", "liveShare": {"grantId": "grant-1", "hostUserId": "owner-1", "hostDeviceId": desktop_id}});
-    let (bodies_tx, mut bodies) = mpsc::unbounded_channel();
-    tokio::spawn(token_route(web, claims, relay_port, bodies_tx));
-
-    let (signals_tx, mut signals) = mpsc::unbounded_channel();
-    let view = connectors
-        .live_share
-        .open(
-            LiveShareOpen {
-                grant_id: "grant-1".into(),
-                host_device_id: desktop_id.clone(),
-                name: "Fixture Phone".into(),
-                platform: "darwin".into(),
-            },
-            Arc::new(move |signal| {
-                let _ = signals_tx.send(signal);
-            }),
-        )
-        .await
-        .expect("view opens");
-    view.follow(true);
-
-    let body = timeout(WAIT, bodies.recv())
-        .await
-        .expect("token asked")
-        .expect("body");
-    assert_eq!(
-        body,
-        json!({"deviceId": phone_id, "kind": "mobile", "liveShare": {"grantId": "grant-1"}})
-    );
-    let relay_hello = timeout(WAIT, observed.recv())
-        .await
-        .expect("relay hello")
-        .expect("owner");
-    assert_eq!(relay_hello["relayHello"]["device"]["kind"], "desktop");
-    assert_eq!(
-        relay_hello["relayHello"]["device"]["acceptsRemoteControl"],
-        false
-    );
-    assert!(relay_hello["relayHello"].get("features").is_none());
-
-    let hello = timeout(WAIT, observed.recv())
-        .await
-        .expect("hello")
-        .expect("owner");
-    let asked: Vec<&str> = hello["hello"]["features"]
-        .as_array()
-        .expect("features")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    assert!(asked.contains(&"serves") && asked.contains(&"layout") && asked.contains(&"tunnel"));
-    let LiveShareSignal::Hello(hello) =
-        next_signal(&mut signals, |s| matches!(s, LiveShareSignal::Hello(_))).await
-    else {
-        unreachable!()
-    };
-    assert_eq!(hello.title, "Fixture worktree");
-    next_signal(&mut signals, |s| {
-        matches!(s, LiveShareSignal::Link(LiveShareLink::Connected))
-    })
-    .await;
-    let subscribe = timeout(WAIT, observed.recv())
-        .await
-        .expect("subscribe")
-        .expect("owner");
-    assert_eq!(
-        subscribe["subscribe"]["operation"],
-        "core.liveShareHost.layout.watch"
-    );
-    let follow = timeout(WAIT, observed.recv())
-        .await
-        .expect("follow")
-        .expect("owner");
-    assert_eq!(follow["follow"], true);
-    let LiveShareSignal::Layout(layout) =
-        next_signal(&mut signals, |s| matches!(s, LiveShareSignal::Layout(_))).await
-    else {
-        unreachable!()
-    };
-    assert_eq!(layout.revision, 3);
-    assert_eq!(
-        layout
-            .tabs
-            .iter()
-            .map(|t| t.tab_id.as_str())
-            .collect::<Vec<_>>(),
-        ["docs", "app"],
-        "browser pages only, in the grid's order"
-    );
-    assert_eq!(
-        layout.followed.as_deref(),
-        Some("app"),
-        "the active group's page"
-    );
-
-    let proxy = view.proxy();
-    let auth = basic(&proxy.username, &proxy.password);
-    let page = through_proxy(
-        proxy.port,
-        &format!(
-            "GET http://localhost:{dev_port}/index.html?x=1 HTTP/1.1\r\nHost: localhost:{dev_port}\r\nProxy-Authorization: Basic {auth}\r\nProxy-Connection: keep-alive\r\n\r\n"
-        ),
-    )
-    .await;
-    assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
-    assert!(page.contains("Connection: close"), "{page}");
-    assert!(
-        page.ends_with(&format!(
-            "owner page /index.html?x=1 for localhost:{dev_port}"
-        )),
-        "{page}"
-    );
-    let big = through_proxy(
-        proxy.port,
-        &format!(
-            "GET http://localhost:{dev_port}/big HTTP/1.1\r\nHost: localhost:{dev_port}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
-        ),
-    )
-    .await;
-    let (head, body) = big.split_once("\r\n\r\n").expect("a response");
-    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
-    assert_eq!(body.len(), 1024 * 1024);
-    assert!(body.bytes().all(|b| b == b'x'));
-    let open = timeout(WAIT, observed.recv())
-        .await
-        .expect("open")
-        .expect("owner");
-    assert_eq!(open["open"]["host"], "localhost");
-    assert_eq!(open["open"]["class"], "loopback");
-
-    let tunneled = through_proxy(
-        proxy.port,
-        &format!(
-            "CONNECT 127.0.0.1:{dev_port} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\nGET /ws HTTP/1.1\r\nHost: 127.0.0.1:{dev_port}\r\nConnection: close\r\n\r\n"
-        ),
-    )
-    .await;
-    assert!(
-        tunneled.starts_with("HTTP/1.1 200 Connection Established\r\n\r\nHTTP/1.1 200 OK"),
-        "{tunneled}"
-    );
-    assert!(
-        tunneled.contains(&format!("owner page /ws for 127.0.0.1:{dev_port}")),
-        "{tunneled}"
-    );
-
-    let form = through_proxy(
-        proxy.port,
-        &format!(
-            "POST http://localhost:{dev_port}/form HTTP/1.1\r\nHost: localhost:{dev_port}\r\nProxy-Authorization: Basic {auth}\r\nContent-Length: 3\r\n\r\na=1GET http://localhost:{dev_port}/next HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
-        ),
-    )
-    .await;
-    assert!(form.starts_with("HTTP/1.1 200 OK"), "{form}");
-    assert!(form.ends_with("form a=1 then 0"), "{form}");
-
-    let warm = through_proxy(
-        proxy.port,
-        &format!(
-            "CONNECT proxy-warm-up.invalid:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
-        ),
-    )
-    .await;
-    assert!(warm.starts_with("HTTP/1.1 204"), "{warm}");
-
-    let anonymous = through_proxy(
-        proxy.port,
-        &format!("GET http://localhost:{dev_port}/ HTTP/1.1\r\nHost: localhost:{dev_port}\r\n\r\n"),
-    )
-    .await;
-    assert!(anonymous.starts_with("HTTP/1.1 407"), "{anonymous}");
-    assert!(proxy.realm.starts_with("Live share ") && proxy.realm.len() > 20);
-    assert!(
-        anonymous.contains(&format!(
-            "Proxy-Authenticate: Basic realm=\"{}\"",
-            proxy.realm
-        )),
-        "{anonymous}"
-    );
-    let wrong = through_proxy(
-        proxy.port,
-        &format!(
-            "GET http://localhost:{dev_port}/ HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
-            basic(&proxy.username, "not-the-password")
-        ),
-    )
-    .await;
-    assert!(wrong.starts_with("HTTP/1.1 407"), "{wrong}");
-    let private = through_proxy(
-        proxy.port,
-        &format!("GET http://192.168.1.10/ HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"),
-    )
-    .await;
-    assert!(private.starts_with("HTTP/1.1 403"), "{private}");
-    assert!(
-        private.contains("not addresses on a local network"),
-        "{private}"
-    );
-    let other_port = if dev_port == 65535 {
-        dev_port - 1
-    } else {
-        dev_port + 1
-    };
-    let hidden = through_proxy(
-        proxy.port,
-        &format!(
-            "CONNECT localhost:{other_port} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
-        ),
-    )
-    .await;
-    assert!(hidden.starts_with("HTTP/1.1 403"), "{hidden}");
-
-    answers
-        .send(event("liveShare.ended", json!({"reason": "removed"})))
-        .expect("ended");
-    next_signal(&mut signals, |s| {
-        matches!(s, LiveShareSignal::Ended(LiveShareEnd::Removed))
-    })
-    .await;
-    view.close();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    if let Ok(mut socket) = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port)).await {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let request = format!(
-            "GET http://localhost:{dev_port}/ HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
-        );
-        let _ = socket.write_all(request.as_bytes()).await;
-        let mut answer = Vec::new();
-        let _ = timeout(WAIT, socket.read_to_end(&mut answer)).await;
-        assert!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
-    }
-
-    drop(view);
-    drop(connectors);
-    let _ = timeout(WAIT, server).await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 async fn one_answer(socket: &mut tokio::net::TcpStream, request: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     socket.write_all(request.as_bytes()).await.expect("request");
@@ -1230,7 +833,7 @@ async fn a_preview_loads_the_computers_localhost_through_its_own_proxy() {
         dir,
     } = connect("preview").await;
     let (observed_tx, mut observed) = mpsc::unbounded_channel();
-    tokio::spawn(owner(seen, answers, Value::Null, dev_port, observed_tx, 3));
+    tokio::spawn(owner(seen, answers, dev_port, observed_tx, 3));
     let (commands, rx) = mpsc::unbounded_channel();
     let run = tokio::spawn(session.run(7, rx));
 
@@ -1275,6 +878,7 @@ async fn a_preview_loads_the_computers_localhost_through_its_own_proxy() {
         page.ends_with(&format!("owner page /app?x=1 for localhost:{dev_port}")),
         "{page}"
     );
+    assert!(page.contains("Connection: close"), "{page}");
     let open = loop {
         let message = timeout(WAIT, observed.recv())
             .await
@@ -1384,6 +988,62 @@ async fn a_preview_loads_the_computers_localhost_through_its_own_proxy() {
         opened_hosts.iter().all(|h| h == "localhost"),
         "only loopback reached the computer: {opened_hosts:?}"
     );
+
+    let big = through_proxy(
+        proxy.port,
+        &format!(
+            "GET http://localhost:{dev_port}/big HTTP/1.1\r\nHost: localhost:{dev_port}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        ),
+    )
+    .await;
+    let (head, body) = big.split_once("\r\n\r\n").expect("a response");
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert_eq!(body.len(), 1024 * 1024);
+    assert!(body.bytes().all(|b| b == b'x'));
+    let tunneled = through_proxy(
+        proxy.port,
+        &format!(
+            "CONNECT 127.0.0.1:{dev_port} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\nGET /ws HTTP/1.1\r\nHost: 127.0.0.1:{dev_port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        tunneled.starts_with("HTTP/1.1 200 Connection Established\r\n\r\nHTTP/1.1 200 OK"),
+        "{tunneled}"
+    );
+    assert!(
+        tunneled.contains(&format!("owner page /ws for 127.0.0.1:{dev_port}")),
+        "{tunneled}"
+    );
+
+    let form = through_proxy(
+        proxy.port,
+        &format!(
+            "POST http://localhost:{dev_port}/form HTTP/1.1\r\nHost: localhost:{dev_port}\r\nProxy-Authorization: Basic {auth}\r\nContent-Length: 3\r\n\r\na=1GET http://localhost:{dev_port}/next HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(form.starts_with("HTTP/1.1 200 OK"), "{form}");
+    assert!(form.ends_with("form a=1 then 0"), "{form}");
+
+    let warm = through_proxy(
+        proxy.port,
+        &format!(
+            "CONNECT proxy-warm-up.invalid:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(warm.starts_with("HTTP/1.1 204"), "{warm}");
+
+    let wrong = through_proxy(
+        proxy.port,
+        &format!(
+            "GET http://localhost:{dev_port}/ HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            basic(&proxy.username, "not-the-password")
+        ),
+    )
+    .await;
+    assert!(wrong.starts_with("HTTP/1.1 407"), "{wrong}");
 
     commands
         .send(Command::Close {

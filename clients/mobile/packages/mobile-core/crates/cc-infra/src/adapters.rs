@@ -109,16 +109,6 @@ impl AuthPort for HostedAuth {
     fn relay_token<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, Result<Value>> {
         Box::pin(self.auth.relay_token(&self.store, device_id))
     }
-    fn live_share_relay_token<'a>(
-        &'a self,
-        device_id: &'a str,
-        grant_id: &'a str,
-    ) -> BoxFuture<'a, Result<Value>> {
-        Box::pin(
-            self.auth
-                .live_share_relay_token(&self.store, device_id, grant_id),
-        )
-    }
     fn http_request<'a>(&'a self, request: &'a Value) -> BoxFuture<'a, Result<Value>> {
         Box::pin(self.auth.http_request(&self.store, request))
     }

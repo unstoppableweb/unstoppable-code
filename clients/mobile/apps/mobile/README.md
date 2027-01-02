@@ -50,8 +50,8 @@ separate from the file viewer, whose scripts stay off. Keep every one of these:
 - The webview has no JavaScript bridge, cookies, storage, file access or session
   token. The app fetches the bytes, checks their size and SHA-256, hands them in,
   and reads the page's state back by asking for it.
-- Android's private mode (`incognito`) deletes every page's cookies, live shares
-  and web previews included, so artifacts use it on iOS only. On Android their
+- Android's private mode (`incognito`) deletes every page's cookies,
+  web previews included, so artifacts use it on iOS only. On Android their
   requests carry and keep no cookies, because third-party ones are off and every
   artifact frame counts as one. Downloads there reach the shared web cache, which
   the app clears when access ends.
@@ -74,7 +74,7 @@ separate from the file viewer, whose scripts stay off. Keep every one of these:
   visuals also need a block on the platform. iOS uses content rules. Android has
   one proxy setting for every web view: `WebPageRoutes` points it at a dead
   address, with the three hosts exempt, while visuals run. Artifacts with `https:`
-  access and live shares need another setting, so `WebPageRoutes` closes the
+  access and web previews need another setting, so `WebPageRoutes` closes the
   visuals first and waits until Android has really ended them. A web preview's
   route and saved data stay until its own page has ended. Every new web view that
   needs the network on Android must hold a route there.

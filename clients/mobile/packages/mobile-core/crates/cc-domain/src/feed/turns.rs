@@ -1,4 +1,4 @@
-use super::{Part, Presented, Role, Status, silence};
+use super::{Part, Presented, Role, Status, silence, wakes};
 use crate::dart::Dv;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,29 +51,42 @@ pub fn group(messages: &[&Presented]) -> Vec<Turn> {
     let mut turns = Vec::new();
     let mut user: Option<usize> = None;
     let mut assistant: Option<Vec<usize>> = None;
-    let flush =
-        |turns: &mut Vec<Turn>, user: &mut Option<usize>, assistant: &mut Option<Vec<usize>>| {
-            let Some(rows) = assistant.take() else {
-                return;
-            };
-            let final_at = rows
-                .iter()
-                .rposition(|&i| messages[i].has_text() || silence::is_silent(messages[i]));
-            let kept = rows
-                .iter()
-                .enumerate()
-                .filter(|&(_, &i)| is_voice_turn(messages[i]))
-                .map(|(at, _)| at)
-                .collect();
-            turns.push(Turn {
-                user: user.take(),
-                assistant: rows,
-                final_at,
-                kept,
-            });
+    let flush = |turns: &mut Vec<Turn>,
+                 user: &mut Option<usize>,
+                 assistant: &mut Option<Vec<usize>>| {
+        let Some(rows) = assistant.take() else {
+            return;
         };
+        let final_at = rows
+            .iter()
+            .rposition(|&i| messages[i].has_text() || silence::is_silent(messages[i]));
+        let kept_from = |closing: usize| {
+            rows.iter()
+                .enumerate()
+                .filter(|&(at, &i)| {
+                    let message = messages[i];
+                    is_voice_turn(message)
+                        || message.has("notice")
+                        || (at >= closing && message.has("image"))
+                })
+                .map(|(at, _)| at)
+                .collect()
+        };
+        let mut turn = Turn {
+            user: user.take(),
+            kept: kept_from(closing_run(messages, &rows)),
+            assistant: rows.clone(),
+            final_at,
+        };
+        let folded: Vec<&Presented> = turn.intermediate().iter().map(|&i| messages[i]).collect();
+        if summarize(&folded).is_empty() {
+            turn.kept = kept_from(0);
+        }
+        turns.push(turn);
+    };
     for (i, message) in messages.iter().enumerate() {
-        if message.role == Some(Role::User) {
+        let opens = message.role == Some(Role::User) && !only_tool_results(message);
+        if opens || wakes::is_wake(message) {
             flush(&mut turns, &mut user, &mut assistant);
             user = Some(i);
             assistant = Some(Vec::new());
@@ -85,12 +98,51 @@ pub fn group(messages: &[&Presented]) -> Vec<Turn> {
     turns
 }
 
+fn closing_run(messages: &[&Presented], rows: &[usize]) -> usize {
+    let answers = |i: usize| {
+        let message = messages[i];
+        message.has_text()
+            || message.has("image")
+            || message
+                .parts
+                .iter()
+                .any(|p| p.tool_name() == Some("ExitPlanMode"))
+    };
+    let Some(last) = rows.iter().rposition(|&i| answers(i)) else {
+        return rows.len();
+    };
+    rows[..last]
+        .iter()
+        .rposition(|&i| {
+            !answers(i) && !messages[i].has("notice") && !summarizes_as_tasks(messages[i])
+        })
+        .map_or(0, |at| at + 1)
+}
+
+fn summarizes_as_tasks(message: &Presented) -> bool {
+    summarize(&[message])
+        .iter()
+        .all(|(category, _)| *category == StepCategory::Tasks)
+}
+
+pub fn only_tool_results(message: &Presented) -> bool {
+    message.continues_turn
+        && !message.has_text()
+        && message.attachments.is_empty()
+        && !message.parts.is_empty()
+        && message.parts.iter().all(|p| p.kind == "tool_result")
+}
+
 pub fn is_voice_turn(message: &Presented) -> bool {
     message.role == Some(Role::System) && message.parts.iter().any(|p| p.kind == "voice_turn")
 }
 
 pub fn renderable(message: &Presented) -> bool {
-    if message.has_text() || !message.attachments.is_empty() || silence::is_silent(message) {
+    if message.has_text()
+        || !message.attachments.is_empty()
+        || message.has_exhibit()
+        || silence::is_silent(message)
+    {
         return true;
     }
     if message.role == Some(Role::User) && message.watcher_fired.is_some() {
@@ -108,6 +160,15 @@ pub fn renderable(message: &Presented) -> bool {
             "tool_use" | "thinking" | "agent" | "voice_turn"
         )
     })
+}
+
+pub fn only_notices(message: &Presented) -> bool {
+    !message.has_text()
+        && message.has("notice")
+        && message
+            .parts
+            .iter()
+            .all(|p| matches!(p.kind.as_str(), "notice" | "turn_timer"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

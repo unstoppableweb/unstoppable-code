@@ -96,14 +96,6 @@ pub trait AuthPort: Send + Sync {
     fn email_action<'a>(&'a self, action: &'a str, body: &'a Value)
     -> BoxFuture<'a, Result<Value>>;
     fn relay_token<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, Result<Value>>;
-    fn live_share_relay_token<'a>(
-        &'a self,
-        device_id: &'a str,
-        grant_id: &'a str,
-    ) -> BoxFuture<'a, Result<Value>> {
-        let _ = (device_id, grant_id);
-        Box::pin(async { Err(cc_protocol::RpcFailure::new("capability_unavailable")) })
-    }
     fn http_request<'a>(&'a self, request: &'a Value) -> BoxFuture<'a, Result<Value>>;
     fn cleanup_legacy_key<'a>(&'a self, account: &'a str) -> BoxFuture<'a, Result<Value>>;
 }
@@ -296,39 +288,6 @@ pub trait PreviewView: Send + Sync {
     fn close(&self);
 }
 
-#[derive(Debug, Clone)]
-pub struct LiveShareOpen {
-    pub grant_id: String,
-    pub host_device_id: String,
-    pub name: String,
-    pub platform: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LiveShareLink {
-    Connecting,
-    Connected,
-    Reconnecting,
-    Offline,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LiveShareEnd {
-    Removed,
-    Unavailable,
-    Unsupported,
-}
-
-#[derive(Debug, Clone)]
-pub enum LiveShareSignal {
-    Link(LiveShareLink),
-    Hello(cc_protocol::live_share::Hello),
-    Layout(cc_protocol::live_share::Layout),
-    Ended(LiveShareEnd),
-}
-
-pub type LiveShareNotify = Arc<dyn Fn(LiveShareSignal) + Send + Sync>;
-
 #[derive(Clone)]
 pub struct LiveShareProxy {
     pub port: u16,
@@ -346,23 +305,4 @@ impl std::fmt::Debug for LiveShareProxy {
             .field("realm", &self.realm)
             .finish()
     }
-}
-
-pub trait LiveShareConnector: Send + Sync {
-    fn open(
-        &self,
-        request: LiveShareOpen,
-        notify: LiveShareNotify,
-    ) -> BoxFuture<'_, Result<Arc<dyn LiveShareView>>>;
-}
-
-pub trait LiveShareView: Send + Sync {
-    fn follow(&self, following: bool);
-    fn proxy(&self) -> LiveShareProxy;
-    fn read_file(
-        &self,
-        file_root_id: String,
-        relative_path: String,
-    ) -> BoxFuture<'_, Result<Value>>;
-    fn close(&self);
 }

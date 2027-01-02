@@ -4,7 +4,7 @@ use cc_domain::{
         send::{PendingSend, drop_refused},
     },
     dart::{Dv, DvMap},
-    feed::{FeedText, ReplyContext, Row, StepCategory, present, project, reply_contexts, turns},
+    feed::{ReplyContext, Row, StepCategory, present, project, reply_contexts, turns},
     work::{self, WorkAction},
 };
 use serde_json::{Map, Number, Value, json};
@@ -302,13 +302,10 @@ fn canopy_question_case(tool: &str) -> (Value, Value) {
 const STEPS_ONLY: usize = 1;
 
 fn question_feed(state: &ChatState) -> (Vec<(StepCategory, u32)>, usize) {
-    let text = FeedText {
-        additional: String::new(),
-    };
     let presented: Vec<_> = state
         .messages
         .iter()
-        .filter_map(|m| present(m, &text, &BTreeMap::new(), ReplyContext::default()))
+        .filter_map(|m| present(m, &BTreeMap::new(), ReplyContext::default()))
         .collect();
     let messages: Vec<_> = presented.iter().collect();
     let rows = project(&messages, true, &HashSet::new(), &HashSet::new()).rows;
@@ -590,13 +587,10 @@ fn projected(messages: &[Value], streaming: bool, expanded: bool) -> Vec<Row> {
             &mut Uids::default(),
         )
         .expect("hydrates");
-    let text = FeedText {
-        additional: String::new(),
-    };
     let presented: Vec<_> = state
         .messages
         .iter()
-        .filter_map(|m| present(m, &text, &BTreeMap::new(), ReplyContext::default()))
+        .filter_map(|m| present(m, &BTreeMap::new(), ReplyContext::default()))
         .collect();
     let messages: Vec<_> = presented.iter().collect();
     let open = if expanded {
@@ -739,14 +733,11 @@ fn silence_feed_after(
             &mut Uids::default(),
         )
         .expect("hydrates");
-    let text = FeedText {
-        additional: "More on your computer.".into(),
-    };
     let presented: Vec<_> = state
         .messages
         .iter()
         .zip(reply_contexts(&state.messages, bot_chat, running))
-        .filter_map(|(m, context)| present(m, &text, &BTreeMap::new(), context))
+        .filter_map(|(m, context)| present(m, &BTreeMap::new(), context))
         .collect();
     let messages: Vec<_> = presented.iter().collect();
     let mut shown = Vec::new();
@@ -873,11 +864,8 @@ fn a_silent_turn_never_shows_the_silence_token() {
         );
         assert_eq!(
             silence_feed(&[message], false, true),
-            (
-                vec!["silent:personMore on your computer.".to_owned()],
-                vec![]
-            ),
-            "a notice beside the note is nothing to copy"
+            (vec!["silent:person".to_owned()], vec![]),
+            "a shortened thought beside the note adds nothing to it"
         );
     }
 

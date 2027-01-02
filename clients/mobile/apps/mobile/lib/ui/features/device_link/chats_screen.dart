@@ -633,6 +633,7 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                         Positioned.fill(
                           child: ComputerChatVisuals(
                             feed: model.feed,
+                            chat: state.ref,
                             online: model.online && model.chats.ready,
                             child: AttachmentThumbnailScope(
                               thumbnails: model.attachmentThumbnails,

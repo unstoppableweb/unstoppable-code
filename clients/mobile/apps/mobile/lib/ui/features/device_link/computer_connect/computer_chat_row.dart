@@ -263,6 +263,7 @@ final class ComputerChatRows {
         }
         return ComputerChatVisuals(
           feed: feed,
+          chat: ref,
           online: owner.chats.online && owner.chats.chats.ready,
           child: saved
               ? SavedChatTranscript(rows: transcript.rows)

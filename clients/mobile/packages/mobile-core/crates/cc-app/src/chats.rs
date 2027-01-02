@@ -23,7 +23,7 @@ use cc_domain::{
         suggestion::{self, Suggestions},
     },
     dart::{Dv, DvMap},
-    feed::{self, FeedText, Presented, Row, ToolResult},
+    feed::{self, Presented, Row, ToolResult},
 };
 use cc_protocol::dto;
 pub(crate) use composer::{
@@ -573,6 +573,8 @@ impl Handle {
     }
 }
 
+type Shown = (feed::ReplyContext, Option<feed::Part>, Vec<String>);
+
 #[derive(Default)]
 struct Shared {
     reads: AtomicU64,
@@ -752,7 +754,6 @@ struct Actor {
     inner: Weak<Inner>,
     inbox: mpsc::UnboundedSender<Msg>,
     peer: Peer,
-    text: FeedText,
     pushes: Option<push::Subscription>,
     bot_read: (bool, bool),
     shared: Arc<Shared>,
@@ -786,7 +787,7 @@ struct Actor {
     footers: HashSet<String>,
     inputs: FeedInputs,
     feed: Arc<FeedSnapshot>,
-    presented: HashMap<u64, (feed::ReplyContext, Option<Arc<Presented>>)>,
+    presented: HashMap<u64, (Shown, Option<Arc<Presented>>)>,
     results: HashMap<u64, (u64, Arc<Vec<ToolResult>>)>,
     results_revs: u64,
     sending: bool,
@@ -809,7 +810,6 @@ impl Actor {
             inner,
             inbox,
             peer,
-            text: copy::feed_text(),
             pushes: None,
             bot_read: (false, false),
             shared: Arc::default(),
@@ -1994,18 +1994,23 @@ impl Actor {
         if inputs.end_reasons != self.inputs.end_reasons || inputs.visuals != self.inputs.visuals {
             self.presented.clear();
         }
-        let text = &self.text;
         let end_reasons = &inputs.end_reasons;
         let contexts = feed::reply_contexts(&state.messages, inputs.bot_chat, inputs.running);
+        let wakes = feed::wakes(&state.messages);
+        let managed = feed::managed_calls(&state.messages);
         let presented = &mut self.presented;
         let uids = &mut self.uids;
         let order: Vec<Arc<Presented>> = state
             .messages
             .iter()
-            .zip(contexts)
-            .filter_map(|(m, context)| {
+            .zip(contexts.into_iter().zip(wakes).zip(managed))
+            .filter_map(|(m, ((reply, wake), managed))| {
+                let context = (reply, wake, managed);
                 let show = || {
-                    let message = feed::present(m, text, end_reasons, context)?;
+                    let (reply, wake, managed) = &context;
+                    let message = feed::present(m, end_reasons, *reply)?
+                        .without_calls(managed)
+                        .woken(wake.clone());
                     Some(if inputs.visuals {
                         message
                     } else {
@@ -2014,9 +2019,9 @@ impl Actor {
                 };
                 let (shown_in, shown) = presented
                     .entry(m.uid)
-                    .or_insert_with(|| (context, show().map(Arc::new)));
+                    .or_insert_with(|| (context.clone(), show().map(Arc::new)));
                 if *shown_in != context {
-                    *shown_in = context;
+                    *shown_in = context.clone();
                     if let (Some(old), Some(mut new)) = (shown.as_mut(), show()) {
                         new.uid = old.uid;
                         if new != **old {

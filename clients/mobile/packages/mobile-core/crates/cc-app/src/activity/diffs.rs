@@ -3,10 +3,7 @@ use crate::{
     copy::activity::{self as copy, CopyKey},
     error::Result,
 };
-use cc_domain::{
-    chat::object,
-    files::{TooLarge, display_text_diff},
-};
+use cc_domain::{chat::object, files::display_text_diff};
 use cc_protocol::dto::desktop_value;
 use serde_json::{Map, Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -345,10 +342,7 @@ impl Actor {
             let (Ok(before), Ok(after)) = (text("oldValue"), text("newValue")) else {
                 return failed(self, copy::text(CopyKey::DiffFailed).into());
             };
-            match display_text_diff(&before, &after, 3) {
-                Ok(patch) => patch,
-                Err(TooLarge) => return failed(self, copy::text(CopyKey::DiffTooLarge).into()),
-            }
+            display_text_diff(&before, &after, 3)
         };
         let empty = patch.is_empty();
         self.diffs.lru.put(

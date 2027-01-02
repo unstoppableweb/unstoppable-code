@@ -59,7 +59,7 @@ impl VisualRef {
     }
 }
 
-fn whole(value: &Dv) -> Option<u64> {
+pub(super) fn whole(value: &Dv) -> Option<u64> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     match value {
         Dv::Int(n) => u64::try_from(*n).ok(),
@@ -75,7 +75,7 @@ fn is_hex(text: &str) -> bool {
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn is_sha256(text: &str) -> bool {
+pub(super) fn is_sha256(text: &str) -> bool {
     text.len() == 64 && is_hex(text)
 }
 

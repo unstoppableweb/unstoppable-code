@@ -42,14 +42,29 @@ enum ChatMessageStatus {
 
 enum ChatDelivery { notSent, uncertain }
 
+typedef ChatOutputRef = ({
+  String toolUseId,
+  String messageId,
+  int byteLength,
+  String sha256,
+  String encoding,
+});
+
 class ChatPart {
-  const ChatPart({required this.kind, this.toolFamily, this.data});
+  const ChatPart({
+    required this.kind,
+    this.toolFamily,
+    this.data,
+    this.fullOutput,
+  });
 
   final String kind;
 
   final String? toolFamily;
 
   final Map<String, dynamic>? data;
+
+  final ChatOutputRef? fullOutput;
 
   factory ChatPart.fromJson(Map<String, dynamic> json) {
     final rawData = json['data'];

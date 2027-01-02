@@ -1,6 +1,6 @@
 use crate::{
     error::{Error, Kind, Result},
-    live_share::tunnel::Outgoing,
+    preview::tunnel::Outgoing,
     preview::{self, Tunnels},
     relay::{Inbound, Socket},
 };
@@ -38,11 +38,11 @@ enum SendError {
     End(End),
 }
 
-pub(crate) enum Wire {
+enum Wire {
     Inbound(Option<Inbound>),
     Keepalive,
 }
-pub(crate) enum Received {
+enum Received {
     Nothing,
     Response { id: u64, result: Result<Value> },
     Tunnel { name: String, payload: Value },
@@ -58,7 +58,7 @@ struct Secure {
 
 pub(crate) struct Session {
     peer: String,
-    public: Option<String>,
+    public: String,
     seed: [u8; 32],
     socket: Socket,
     secure: Option<Secure>,
@@ -76,21 +76,9 @@ impl Session {
         seed: [u8; 32],
         emit: Emit,
     ) -> Self {
-        Self::with_key(socket, peer, Some(public.into()), seed, emit)
-    }
-    pub(crate) fn unpinned(socket: Socket, peer: &str, seed: [u8; 32], emit: Emit) -> Self {
-        Self::with_key(socket, peer, None, seed, emit)
-    }
-    fn with_key(
-        socket: Socket,
-        peer: &str,
-        public: Option<String>,
-        seed: [u8; 32],
-        emit: Emit,
-    ) -> Self {
         Self {
             peer: peer.into(),
-            public,
+            public: public.into(),
             seed,
             socket,
             secure: None,
@@ -126,11 +114,8 @@ impl Session {
             });
         }
         self.secure = None;
-        let mut handshake = match &self.public {
-            Some(public) => Handshake::new(self.seed, &self.peer, public, purpose),
-            None => Handshake::unpinned(self.seed, &self.peer, purpose),
-        }
-        .map_err(|_| unfinished("peer_identity"))?;
+        let mut handshake = Handshake::new(self.seed, &self.peer, &self.public, purpose)
+            .map_err(|_| unfinished("peer_identity"))?;
         let hello = handshake.start()?;
         let result = timeout(Duration::from_secs(15), async {
             let frame = envelope(
@@ -232,31 +217,7 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn send_value(
-        &mut self,
-        value: &Value,
-    ) -> std::result::Result<(), Option<End>> {
-        match self.send(value).await {
-            Ok(()) => Ok(()),
-            Err(SendError::Encode) => Err(None),
-            Err(SendError::End(end)) => {
-                self.end = Some(end.clone());
-                Err(Some(end))
-            }
-        }
-    }
-
-    pub(crate) async fn step(&mut self, wire: Wire) -> Received {
-        self.process(wire).await
-    }
-
-    pub(crate) fn next_request_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    pub(crate) async fn wait(&mut self) -> Wire {
+    async fn wait(&mut self) -> Wire {
         match self.secure.as_mut() {
             Some(secure) => tokio::select! {
                 inbound = self.socket.next() => Wire::Inbound(inbound),

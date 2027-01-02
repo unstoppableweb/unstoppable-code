@@ -884,24 +884,6 @@ impl Auth {
     }
 
     pub(crate) async fn relay_token(&self, store: &Store, device_id: &str) -> Result<Value> {
-        self.mint_relay_token(store, &json!({"deviceId": device_id, "kind": "mobile"}))
-            .await
-    }
-
-    pub(crate) async fn live_share_relay_token(
-        &self,
-        store: &Store,
-        device_id: &str,
-        grant_id: &str,
-    ) -> Result<Value> {
-        self.mint_relay_token(
-            store,
-            &json!({"deviceId": device_id, "kind": "mobile", "liveShare": {"grantId": grant_id}}),
-        )
-        .await
-    }
-
-    async fn mint_relay_token(&self, store: &Store, body: &Value) -> Result<Value> {
         let credentials = self.credentials(store)?;
         if credentials.token.is_none() {
             return Err(Error::http(401, "unauthorized"));
@@ -914,7 +896,7 @@ impl Auth {
                 Call {
                     method: Method::POST,
                     path: "/api/v1/device-relay/token",
-                    body: Some(body),
+                    body: Some(&json!({"deviceId": device_id, "kind": "mobile"})),
                     profile: Profile::RelayToken,
                     timeout: Some(RELAY_TIMEOUT),
                     chunk_timeout: None,

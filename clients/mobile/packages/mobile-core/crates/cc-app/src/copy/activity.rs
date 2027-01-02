@@ -27,7 +27,6 @@ pub(crate) enum CopyKey {
     InvalidPrState,
     DiffReconnect,
     BinaryDiffers,
-    DiffTooLarge,
     DiffFailed,
     DiffStale,
     DiffPartial,
@@ -70,14 +69,9 @@ pub(crate) fn text(key: CopyKey) -> &'static str {
         CopyKey::InvalidPrState => "The computer sent invalid pull request state.",
         CopyKey::DiffReconnect => "Reconnect to your computer to update this diff.",
         CopyKey::BinaryDiffers => "Binary files differ",
-        CopyKey::DiffTooLarge => {
-            "This diff is too large to compare on this device. Open it on your computer."
-        }
         CopyKey::DiffFailed => "Could not load the diff.",
         CopyKey::DiffStale => "Showing the previously loaded diff.",
-        CopyKey::DiffPartial => {
-            "The computer returned a partial diff. Open it on your computer to see all changes."
-        }
+        CopyKey::DiffPartial => "This diff is too large to show in full. Showing the beginning.",
         CopyKey::DiffLeftBranch => "These changes are no longer on this branch.",
         CopyKey::DiffCommitted => "These changes were committed or discarded on your computer.",
         CopyKey::ChecksHeader => "Checks ({passed}/{total} passed)",

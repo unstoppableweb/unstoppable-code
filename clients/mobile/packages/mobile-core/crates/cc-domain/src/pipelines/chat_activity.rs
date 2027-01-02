@@ -1,7 +1,7 @@
 use super::run::{Run, compare_recency};
 use crate::chat::{ChatRef, Message};
 use crate::dart::{Dv, DvMap};
-use crate::feed::{FeedText, ReplyContext, Role, hidden, present};
+use crate::feed::{hidden, starts_turn};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnRuns {
@@ -63,16 +63,12 @@ pub fn chat_activity<'a>(
             }
         }
     }
-    let text = FeedText {
-        additional: String::new(),
-    };
-    let context = ReplyContext::default();
     let mut owners: Vec<(String, String)> = Vec::new();
     let mut turn: Option<String> = None;
     for raw in messages.iter().filter(|m| !hidden(&m.raw)) {
-        let message = present(raw, &text, &Default::default(), context)?;
-        if message.role == Some(Role::User) && !message.continues_turn {
-            turn = Some(message.id.clone());
+        let id = raw.id().ok()?;
+        if starts_turn(&raw.raw) {
+            turn = Some(id.to_owned());
         }
         for block in blocks(&raw.raw) {
             let Some(tool) = block.get("toolUseId").as_str().filter(|t| !t.is_empty()) else {

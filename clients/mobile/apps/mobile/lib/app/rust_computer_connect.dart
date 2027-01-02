@@ -7,7 +7,6 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:mobile/data/models/computer_recent_order.dart';
 import 'package:mobile/device_link/rust_core/account_link.dart';
-import 'package:mobile/app/rust_live_share.dart';
 import 'package:mobile/device_link/rust_core/failures.dart';
 import 'package:mobile/device_link/store.dart';
 import 'package:mobile/services/analytics/product_analytics.dart';
@@ -133,14 +132,6 @@ final class RustComputerConnectTransport implements ComputerConnectTransport {
       createUsage: (account) =>
           RustProviderUsageSource(open: core, account: account),
       orderRecents: rustRecentOrder,
-      openLiveShare: (grantId, hostDeviceId) async {
-        await link.client.adoptSession();
-        final viewer = await link.client.run(
-          (core) =>
-              core.liveShare.open(grantId: grantId, hostDeviceId: hostDeviceId),
-        );
-        return RustLiveShareViewHandle(viewer);
-      },
     );
   }
 

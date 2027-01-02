@@ -2,7 +2,7 @@ use crate::{FailureKind as Kind, Result, RpcFailure as Error, desktop::Unreadabl
 use serde_json::{Value, json};
 
 pub const MIN_PROTOCOL: u64 = 7;
-pub const TESTED_PROTOCOL: u64 = 38;
+pub const TESTED_PROTOCOL: u64 = 40;
 pub const APP_VERSION: &str = "mobile-prototype";
 pub const ENDED: &str = "The connection to the computer ended.";
 pub const LOCAL_CLOSE: &str = "Closed by this device.";

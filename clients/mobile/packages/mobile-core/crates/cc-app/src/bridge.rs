@@ -360,9 +360,6 @@ enum Queued {
 }
 
 impl Inner {
-    pub(crate) fn device(&self) -> (&str, &str) {
-        (&self.name, &self.platform)
-    }
     pub(crate) fn new(
         auth: Arc<dyn AuthPort>,
         store: Arc<dyn StorePort>,

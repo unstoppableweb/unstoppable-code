@@ -6,6 +6,7 @@ mod bridge;
 mod cache;
 mod chats;
 mod computers;
+mod content;
 mod copy;
 mod error;
 mod failures;

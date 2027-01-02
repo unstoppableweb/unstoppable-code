@@ -1,4 +1,4 @@
-use super::{Part, Presented, blocks, continues_turn, has_reference, hidden, map, message_text};
+use super::{Part, Presented, blocks, continues_turn, hidden, map, message_text};
 use crate::chat::{Message, trim};
 use crate::dart::{Dv, DvMap};
 
@@ -64,7 +64,7 @@ fn completes_turn(raw: &DvMap, opened_at: Option<i64>) -> bool {
         .any(|end| opened_at.is_none_or(|opened| end > opened))
 }
 
-fn opens_turn(raw: &DvMap) -> bool {
+pub(super) fn opens_turn(raw: &DvMap) -> bool {
     let nested = raw.get("parentBlockId").as_str().is_some()
         || raw.get("parentToolUseId").as_str().is_some();
     raw.get("role").is_str("user") && !nested && !continues_turn("user", &blocks(raw))
@@ -77,7 +77,7 @@ fn answers(raw: &DvMap) -> bool {
         && (!trim(&message_text(&blocks)).is_empty()
             || blocks
                 .iter()
-                .any(|b| b.get("type").is_str("text") && has_reference(b)))
+                .any(|b| b.get("type").is_str("text") && !b.get("textRef").is_null()))
 }
 
 fn sent_by_person(raw: &DvMap) -> bool {

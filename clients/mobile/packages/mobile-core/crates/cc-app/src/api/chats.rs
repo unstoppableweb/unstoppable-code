@@ -4,7 +4,7 @@ use crate::chats::{self, FeedEntry, FeedSnapshot, Handle, Published};
 use crate::copy::chats::{self as copy, CopyKey};
 use cc_domain::{
     chat::{ChatRef, send::PendingSend},
-    feed::{self, Presented, Row, StepCategory, ToolResult, TurnTimer},
+    feed::{self, Part, Presented, Row, StepCategory, ToolResult, TurnTimer},
 };
 use cc_protocol::dto;
 use std::{
@@ -364,6 +364,7 @@ pub struct PartView {
     pub kind: String,
     pub tool_family: Option<String>,
     pub data_json: Option<String>,
+    pub full_output: Option<super::OutputRefView>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageView {
@@ -392,6 +393,7 @@ pub struct ToolResultView {
     pub tool_use_id: String,
     pub content: String,
     pub is_error: bool,
+    pub full_output: Option<super::OutputRefView>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResultsView {
@@ -928,6 +930,19 @@ impl ChatsService {
     }
     pub fn visuals(&self) -> super::VisualsService {
         super::VisualsService::new(self.inner.clone(), self.handle.peer().clone())
+    }
+    pub fn content(&self) -> super::ChatContentService {
+        super::ChatContentService::new(self.inner.clone(), self.handle.peer().clone())
+    }
+    pub fn agent_steps(&self, chat_key: String, agent_id: String) -> Vec<PartView> {
+        let shown = self.handle.view().current();
+        let steps = shown
+            .as_ref()
+            .and_then(|shown| shown.selected.as_ref())
+            .filter(|selected| selected.chat.key() == chat_key)
+            .map(|selected| feed::agent_steps(&selected.state.messages, &agent_id))
+            .unwrap_or_default();
+        steps.iter().map(part_view).collect()
     }
     pub fn saved_transcript(&self, chat_key: String, visuals: bool) -> Option<SavedTranscriptView> {
         let saved = self.handle.saved(&chat_key, visuals)?;
@@ -1482,6 +1497,7 @@ fn result_view(r: &ToolResult) -> ToolResultView {
             .clone()
             .unwrap_or_else(|| copy::text(CopyKey::ToolError).into()),
         is_error: r.is_error,
+        full_output: r.full_output.as_ref().map(Into::into),
     }
 }
 
@@ -1527,14 +1543,15 @@ fn message_view(m: &Presented) -> MessageView {
             .collect(),
         occurred_at_ms: m.occurred_at_ms,
         continues_turn: m.continues_turn,
-        parts: m
-            .parts
-            .iter()
-            .map(|p| PartView {
-                kind: p.kind.clone(),
-                tool_family: p.tool_family.clone(),
-                data_json: p.data.as_ref().map(|d| dto::bridge_map(d).to_string()),
-            })
-            .collect(),
+        parts: m.parts.iter().map(part_view).collect(),
+    }
+}
+
+fn part_view(p: &Part) -> PartView {
+    PartView {
+        kind: p.kind.clone(),
+        tool_family: p.tool_family.clone(),
+        data_json: p.data.as_ref().map(|d| dto::bridge_map(d).to_string()),
+        full_output: p.full_output.as_ref().map(Into::into),
     }
 }

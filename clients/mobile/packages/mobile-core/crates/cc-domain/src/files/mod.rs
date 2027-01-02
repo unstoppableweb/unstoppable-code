@@ -5,8 +5,8 @@ mod rooted;
 mod tabs;
 
 pub use diff::{
-    DiffLine, DiffLineKind, Displayed, MAX_CHARACTERS_PER_LINE, MAX_LINES, TooLarge,
-    classify_bounded, display_lines, display_text_diff, strip_file_headers,
+    DiffLine, DiffLineKind, Displayed, MAX_CHARACTERS_PER_LINE, MAX_LINES, classify_bounded,
+    display_lines, display_text_diff, strip_file_headers,
 };
 pub use grouping::{
     DirectoryGroup, Summary, compare_directories_like_desktop, group_by_directory, summarize,

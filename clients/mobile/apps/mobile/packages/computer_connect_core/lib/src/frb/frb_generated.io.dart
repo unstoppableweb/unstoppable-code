@@ -10,12 +10,12 @@ import 'api/bridge.dart';
 import 'api/chats.dart';
 import 'api/composer.dart';
 import 'api/computers.dart';
+import 'api/content.dart';
 import 'api/core.dart';
 import 'api/decisions.dart';
 import 'api/diagnostics.dart';
 import 'api/files.dart';
 import 'api/home.dart';
-import 'api/live_share.dart';
 import 'api/orchestrator.dart';
 import 'api/overview.dart';
 import 'api/pipelines.dart';
@@ -56,6 +56,10 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
       ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerAuthServicePtr;
 
   CrossPlatformFinalizerArg
+  get rust_arc_decrement_strong_count_ChatContentServicePtr => wire
+      ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentServicePtr;
+
+  CrossPlatformFinalizerArg
   get rust_arc_decrement_strong_count_ChatsServicePtr => wire
       ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsServicePtr;
 
@@ -89,14 +93,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   CrossPlatformFinalizerArg
   get rust_arc_decrement_strong_count_HomeServicePtr => wire
       ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeServicePtr;
-
-  CrossPlatformFinalizerArg
-  get rust_arc_decrement_strong_count_LiveShareServicePtr => wire
-      ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareServicePtr;
-
-  CrossPlatformFinalizerArg
-  get rust_arc_decrement_strong_count_LiveShareViewerPtr => wire
-      ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewerPtr;
 
   CrossPlatformFinalizerArg
   get rust_arc_decrement_strong_count_OrchestratorServicePtr => wire
@@ -178,6 +174,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  ChatContentService
+  dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    dynamic raw,
+  );
+
+  @protected
   ChatsService
   dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     dynamic raw,
@@ -228,18 +230,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   HomeService
   dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService(
-    dynamic raw,
-  );
-
-  @protected
-  LiveShareService
-  dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    dynamic raw,
-  );
-
-  @protected
-  LiveShareViewer
-  dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
     dynamic raw,
   );
 
@@ -346,6 +336,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  ChatContentService
+  dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    dynamic raw,
+  );
+
+  @protected
   ChatsService
   dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     dynamic raw,
@@ -396,18 +392,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   HomeService
   dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService(
-    dynamic raw,
-  );
-
-  @protected
-  LiveShareService
-  dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    dynamic raw,
-  );
-
-  @protected
-  LiveShareViewer
-  dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
     dynamic raw,
   );
 
@@ -530,6 +514,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  ChatContentService
+  dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    dynamic raw,
+  );
+
+  @protected
   ChatsService
   dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     dynamic raw,
@@ -580,18 +570,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   HomeService
   dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService(
-    dynamic raw,
-  );
-
-  @protected
-  LiveShareService
-  dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    dynamic raw,
-  );
-
-  @protected
-  LiveShareViewer
-  dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
     dynamic raw,
   );
 
@@ -706,10 +684,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   RustStreamSink<HomeView> dco_decode_StreamSink_home_view_Sse(dynamic raw);
-
-  @protected
-  RustStreamSink<LiveShareViewState>
-  dco_decode_StreamSink_live_share_view_state_Sse(dynamic raw);
 
   @protected
   RustStreamSink<NewTaskView> dco_decode_StreamSink_new_task_view_Sse(
@@ -884,6 +858,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   ComposerView dco_decode_box_autoadd_composer_view(dynamic raw);
 
   @protected
+  ContentChatView dco_decode_box_autoadd_content_chat_view(dynamic raw);
+
+  @protected
   CoreConfig dco_decode_box_autoadd_core_config(dynamic raw);
 
   @protected
@@ -952,9 +929,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   IdentityImport dco_decode_box_autoadd_identity_import(dynamic raw);
 
   @protected
-  LiveSharePageView dco_decode_box_autoadd_live_share_page_view(dynamic raw);
-
-  @protected
   LiveShareProxyView dco_decode_box_autoadd_live_share_proxy_view(dynamic raw);
 
   @protected
@@ -987,6 +961,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   OrchestratorPrimaryView dco_decode_box_autoadd_orchestrator_primary_view(
     dynamic raw,
   );
+
+  @protected
+  OutputRefView dco_decode_box_autoadd_output_ref_view(dynamic raw);
 
   @protected
   OwnerView dco_decode_box_autoadd_owner_view(dynamic raw);
@@ -1226,6 +1203,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   ConnectionView dco_decode_connection_view(dynamic raw);
+
+  @protected
+  ContentChatView dco_decode_content_chat_view(dynamic raw);
+
+  @protected
+  ContentProblem dco_decode_content_problem(dynamic raw);
 
   @protected
   ContextScopeView dco_decode_context_scope_view(dynamic raw);
@@ -1474,6 +1457,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   IdentityImported dco_decode_identity_imported(dynamic raw);
 
   @protected
+  ImageOutcome dco_decode_image_outcome(dynamic raw);
+
+  @protected
   PlatformInt64 dco_decode_isize(dynamic raw);
 
   @protected
@@ -1630,9 +1616,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<List<RecentOrderKey>> dco_decode_list_list_recent_order_key(dynamic raw);
-
-  @protected
-  List<LiveSharePageView> dco_decode_list_live_share_page_view(dynamic raw);
 
   @protected
   List<MessageRef> dco_decode_list_message_ref(dynamic raw);
@@ -1883,22 +1866,7 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   List<WorktreeView> dco_decode_list_worktree_view(dynamic raw);
 
   @protected
-  LiveShareFileView dco_decode_live_share_file_view(dynamic raw);
-
-  @protected
-  LiveSharePageKind dco_decode_live_share_page_kind(dynamic raw);
-
-  @protected
-  LiveSharePageView dco_decode_live_share_page_view(dynamic raw);
-
-  @protected
   LiveShareProxyView dco_decode_live_share_proxy_view(dynamic raw);
-
-  @protected
-  LiveShareStatus dco_decode_live_share_status(dynamic raw);
-
-  @protected
-  LiveShareViewState dco_decode_live_share_view_state(dynamic raw);
 
   @protected
   LocateOutcome dco_decode_locate_outcome(dynamic raw);
@@ -2026,11 +1994,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  LiveSharePageView? dco_decode_opt_box_autoadd_live_share_page_view(
-    dynamic raw,
-  );
-
-  @protected
   LiveShareProxyView? dco_decode_opt_box_autoadd_live_share_proxy_view(
     dynamic raw,
   );
@@ -2059,6 +2022,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   OrchestratorPrimaryView? dco_decode_opt_box_autoadd_orchestrator_primary_view(
     dynamic raw,
   );
+
+  @protected
+  OutputRefView? dco_decode_opt_box_autoadd_output_ref_view(dynamic raw);
 
   @protected
   OwnerView? dco_decode_opt_box_autoadd_owner_view(dynamic raw);
@@ -2226,6 +2192,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   OrchestratorView dco_decode_orchestrator_view(dynamic raw);
+
+  @protected
+  OutputOutcome dco_decode_output_outcome(dynamic raw);
+
+  @protected
+  OutputRefView dco_decode_output_ref_view(dynamic raw);
 
   @protected
   OverviewView dco_decode_overview_view(dynamic raw);
@@ -2762,6 +2734,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  ChatContentService
+  sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ChatsService
   sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     SseDeserializer deserializer,
@@ -2812,18 +2790,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   HomeService
   sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  LiveShareService
-  sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  LiveShareViewer
-  sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
     SseDeserializer deserializer,
   );
 
@@ -2930,6 +2896,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  ChatContentService
+  sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ChatsService
   sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     SseDeserializer deserializer,
@@ -2980,18 +2952,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   HomeService
   sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  LiveShareService
-  sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  LiveShareViewer
-  sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
     SseDeserializer deserializer,
   );
 
@@ -3112,6 +3072,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  ChatContentService
+  sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ChatsService
   sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     SseDeserializer deserializer,
@@ -3162,18 +3128,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   HomeService
   sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  LiveShareService
-  sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  LiveShareViewer
-  sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
     SseDeserializer deserializer,
   );
 
@@ -3294,10 +3248,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   RustStreamSink<HomeView> sse_decode_StreamSink_home_view_Sse(
     SseDeserializer deserializer,
   );
-
-  @protected
-  RustStreamSink<LiveShareViewState>
-  sse_decode_StreamSink_live_share_view_state_Sse(SseDeserializer deserializer);
 
   @protected
   RustStreamSink<NewTaskView> sse_decode_StreamSink_new_task_view_Sse(
@@ -3502,6 +3452,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  ContentChatView sse_decode_box_autoadd_content_chat_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   CoreConfig sse_decode_box_autoadd_core_config(SseDeserializer deserializer);
 
   @protected
@@ -3598,11 +3553,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  LiveSharePageView sse_decode_box_autoadd_live_share_page_view(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   LiveShareProxyView sse_decode_box_autoadd_live_share_proxy_view(
     SseDeserializer deserializer,
   );
@@ -3647,6 +3597,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   OrchestratorPrimaryView sse_decode_box_autoadd_orchestrator_primary_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  OutputRefView sse_decode_box_autoadd_output_ref_view(
     SseDeserializer deserializer,
   );
 
@@ -3958,6 +3913,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   ConnectionView sse_decode_connection_view(SseDeserializer deserializer);
 
   @protected
+  ContentChatView sse_decode_content_chat_view(SseDeserializer deserializer);
+
+  @protected
+  ContentProblem sse_decode_content_problem(SseDeserializer deserializer);
+
+  @protected
   ContextScopeView sse_decode_context_scope_view(SseDeserializer deserializer);
 
   @protected
@@ -4238,6 +4199,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   IdentityImported sse_decode_identity_imported(SseDeserializer deserializer);
 
   @protected
+  ImageOutcome sse_decode_image_outcome(SseDeserializer deserializer);
+
+  @protected
   PlatformInt64 sse_decode_isize(SseDeserializer deserializer);
 
   @protected
@@ -4456,11 +4420,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<List<RecentOrderKey>> sse_decode_list_list_recent_order_key(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<LiveSharePageView> sse_decode_list_live_share_page_view(
     SseDeserializer deserializer,
   );
 
@@ -4817,30 +4776,7 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  LiveShareFileView sse_decode_live_share_file_view(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  LiveSharePageKind sse_decode_live_share_page_kind(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  LiveSharePageView sse_decode_live_share_page_view(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   LiveShareProxyView sse_decode_live_share_proxy_view(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  LiveShareStatus sse_decode_live_share_status(SseDeserializer deserializer);
-
-  @protected
-  LiveShareViewState sse_decode_live_share_view_state(
     SseDeserializer deserializer,
   );
 
@@ -4998,11 +4934,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  LiveSharePageView? sse_decode_opt_box_autoadd_live_share_page_view(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   LiveShareProxyView? sse_decode_opt_box_autoadd_live_share_proxy_view(
     SseDeserializer deserializer,
   );
@@ -5037,6 +4968,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   OrchestratorPrimaryView? sse_decode_opt_box_autoadd_orchestrator_primary_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  OutputRefView? sse_decode_opt_box_autoadd_output_ref_view(
     SseDeserializer deserializer,
   );
 
@@ -5280,6 +5216,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   OrchestratorView sse_decode_orchestrator_view(SseDeserializer deserializer);
+
+  @protected
+  OutputOutcome sse_decode_output_outcome(SseDeserializer deserializer);
+
+  @protected
+  OutputRefView sse_decode_output_ref_view(SseDeserializer deserializer);
 
   @protected
   OverviewView sse_decode_overview_view(SseDeserializer deserializer);
@@ -5906,6 +5848,13 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void
+  sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    ChatContentService self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
   sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     ChatsService self,
     SseSerializer serializer,
@@ -5964,20 +5913,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void
   sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService(
     HomeService self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void
-  sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    LiveShareService self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void
-  sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
-    LiveShareViewer self,
     SseSerializer serializer,
   );
 
@@ -6102,6 +6037,13 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void
+  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    ChatContentService self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
   sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     ChatsService self,
     SseSerializer serializer,
@@ -6160,20 +6102,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void
   sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService(
     HomeService self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void
-  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    LiveShareService self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void
-  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
-    LiveShareViewer self,
     SseSerializer serializer,
   );
 
@@ -6319,6 +6247,13 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void
+  sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    ChatContentService self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
   sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     ChatsService self,
     SseSerializer serializer,
@@ -6377,20 +6312,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void
   sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService(
     HomeService self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void
-  sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    LiveShareService self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void
-  sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
-    LiveShareViewer self,
     SseSerializer serializer,
   );
 
@@ -6530,12 +6451,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_StreamSink_home_view_Sse(
     RustStreamSink<HomeView> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_StreamSink_live_share_view_state_Sse(
-    RustStreamSink<LiveShareViewState> self,
     SseSerializer serializer,
   );
 
@@ -6816,6 +6731,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_content_chat_view(
+    ContentChatView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_core_config(
     CoreConfig self,
     SseSerializer serializer,
@@ -6945,12 +6866,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_live_share_page_view(
-    LiveSharePageView self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_live_share_proxy_view(
     LiveShareProxyView self,
     SseSerializer serializer,
@@ -7004,6 +6919,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_box_autoadd_orchestrator_primary_view(
     OrchestratorPrimaryView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_output_ref_view(
+    OutputRefView self,
     SseSerializer serializer,
   );
 
@@ -7416,6 +7337,18 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_content_chat_view(
+    ContentChatView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_content_problem(
+    ContentProblem self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_context_scope_view(
     ContextScopeView self,
     SseSerializer serializer,
@@ -7791,6 +7724,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_image_outcome(ImageOutcome self, SseSerializer serializer);
+
+  @protected
   void sse_encode_isize(PlatformInt64 self, SseSerializer serializer);
 
   @protected
@@ -8063,12 +7999,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_list_list_recent_order_key(
     List<List<RecentOrderKey>> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_live_share_page_view(
-    List<LiveSharePageView> self,
     SseSerializer serializer,
   );
 
@@ -8523,38 +8453,8 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  void sse_encode_live_share_file_view(
-    LiveShareFileView self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_live_share_page_kind(
-    LiveSharePageKind self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_live_share_page_view(
-    LiveSharePageView self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_live_share_proxy_view(
     LiveShareProxyView self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_live_share_status(
-    LiveShareStatus self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_live_share_view_state(
-    LiveShareViewState self,
     SseSerializer serializer,
   );
 
@@ -8751,12 +8651,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_live_share_page_view(
-    LiveSharePageView? self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_opt_box_autoadd_live_share_proxy_view(
     LiveShareProxyView? self,
     SseSerializer serializer,
@@ -8801,6 +8695,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_opt_box_autoadd_orchestrator_primary_view(
     OrchestratorPrimaryView? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_output_ref_view(
+    OutputRefView? self,
     SseSerializer serializer,
   );
 
@@ -9094,6 +8994,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
     OrchestratorView self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_output_outcome(OutputOutcome self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_output_ref_view(OutputRefView self, SseSerializer serializer);
 
   @protected
   void sse_encode_overview_view(OverviewView self, SseSerializer serializer);
@@ -10036,6 +9942,40 @@ class CoreBridgeWire implements BaseWire {
           .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
 
   void
+  rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    ffi.Pointer<ffi.Void> ptr,
+  ) {
+    return _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+      ptr,
+    );
+  }
+
+  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentServicePtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
+        'frbgen_computer_connect_core_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService',
+      );
+  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService =
+      _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentServicePtr
+          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
+
+  void
+  rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+    ffi.Pointer<ffi.Void> ptr,
+  ) {
+    return _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService(
+      ptr,
+    );
+  }
+
+  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentServicePtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
+        'frbgen_computer_connect_core_rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService',
+      );
+  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentService =
+      _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatContentServicePtr
+          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
+
+  void
   rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerChatsService(
     ffi.Pointer<ffi.Void> ptr,
   ) {
@@ -10339,74 +10279,6 @@ class CoreBridgeWire implements BaseWire {
       );
   late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeService =
       _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerHomeServicePtr
-          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
-
-  void
-  rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    ffi.Pointer<ffi.Void> ptr,
-  ) {
-    return _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-      ptr,
-    );
-  }
-
-  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareServicePtr =
-      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
-        'frbgen_computer_connect_core_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService',
-      );
-  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService =
-      _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareServicePtr
-          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
-
-  void
-  rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-    ffi.Pointer<ffi.Void> ptr,
-  ) {
-    return _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService(
-      ptr,
-    );
-  }
-
-  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareServicePtr =
-      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
-        'frbgen_computer_connect_core_rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService',
-      );
-  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareService =
-      _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareServicePtr
-          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
-
-  void
-  rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
-    ffi.Pointer<ffi.Void> ptr,
-  ) {
-    return _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
-      ptr,
-    );
-  }
-
-  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewerPtr =
-      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
-        'frbgen_computer_connect_core_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer',
-      );
-  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer =
-      _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewerPtr
-          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
-
-  void
-  rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
-    ffi.Pointer<ffi.Void> ptr,
-  ) {
-    return _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer(
-      ptr,
-    );
-  }
-
-  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewerPtr =
-      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
-        'frbgen_computer_connect_core_rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer',
-      );
-  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewer =
-      _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveShareViewerPtr
           .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
 
   void

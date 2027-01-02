@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:computer_connect_core/computer_connect_core.dart' as core;
+import 'package:flutter/foundation.dart';
+import 'package:mobile/data/models/chat_content.dart';
 import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/data/models/chat_visual.dart';
 import 'package:mobile/data/models/turn_timer.dart';
@@ -21,6 +23,7 @@ import 'package:mobile/ui/core/chat/view_models/transcript_projection.dart';
 import 'package:mobile/ui/core/chat/view_models/turn_grouping.dart';
 
 import '../chat_feed_model.dart';
+import 'rust_chat_content.dart';
 import 'rust_chat_visuals.dart';
 import 'same_name.dart';
 import 'view_revisions.dart';
@@ -354,6 +357,26 @@ final class RustChatFeed implements ComputerChatFeed {
   @override
   late final ChatVisualSource visuals = RustChatVisuals(service.visuals());
 
+  final _changes = ValueNotifier(0);
+  final _images = RustChatImages();
+  RustChatContent? _content;
+  String? _contentKey;
+
+  @override
+  ChatContentSource content(DeviceChatRef chat) {
+    if (_content case final content? when _contentKey == chat.key) {
+      return content;
+    }
+    _contentKey = chat.key;
+    return _content = RustChatContent(
+      service,
+      chat,
+      _images,
+      _part,
+      changes: _changes,
+    );
+  }
+
   final _messages = <int, ChatMessage>{};
   List<ChatMessage> _order = const [];
   final _items = <core.FeedItem>[];
@@ -459,6 +482,7 @@ final class RustChatFeed implements ComputerChatFeed {
       ..[chat.key] = (messages: _order, rows: _rows);
     if (_shown.length > _cachedChats) _shown.remove(_shown.keys.first);
     if (_rows.isNotEmpty) _shownLive.add(chat.key);
+    _changes.value++;
   }
 
   void _build(core.FeedFrame frame, String chatId) {
@@ -470,7 +494,11 @@ final class RustChatFeed implements ComputerChatFeed {
         results.rev,
         {
           for (final r in results.results)
-            r.toolUseId: (content: r.content, isError: r.isError),
+            r.toolUseId: (
+              content: r.content,
+              isError: r.isError,
+              fullOutput: rustOutputRef(r.toolUseId, r.fullOutput),
+            ),
         },
       );
     }
@@ -519,6 +547,22 @@ final class RustChatFeed implements ComputerChatFeed {
     text: '',
   );
 
+  ChatPart _part(core.PartView p) {
+    final data = switch (p.dataJson) {
+      final json? => _object(json),
+      null => null,
+    };
+    return ChatPart(
+      kind: p.kind,
+      toolFamily: p.toolFamily,
+      data: data,
+      fullOutput: rustOutputRef(switch (data?['toolUseId']) {
+        final String id => id,
+        _ => null,
+      }, p.fullOutput),
+    );
+  }
+
   ChatMessage _message(core.MessageView m, String chatId) => ChatMessage(
     messageId: m.id,
     chatId: chatId,
@@ -528,17 +572,7 @@ final class RustChatFeed implements ComputerChatFeed {
     },
     status: sameName(ChatMessageStatus.values, m.status),
     text: m.text,
-    parts: [
-      for (final p in m.parts)
-        ChatPart(
-          kind: p.kind,
-          toolFamily: p.toolFamily,
-          data: switch (p.dataJson) {
-            final json? => _object(json),
-            null => null,
-          },
-        ),
-    ],
+    parts: [for (final p in m.parts) _part(p)],
     occurredAt: switch (m.occurredAtMs) {
       final ms? => DateTime.fromMillisecondsSinceEpoch(ms),
       null => null,
@@ -672,5 +706,5 @@ final class RustChatFeed implements ComputerChatFeed {
   };
 
   @override
-  void dispose() {}
+  void dispose() => _changes.dispose();
 }

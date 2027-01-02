@@ -1,19 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use tokio::net::{UdpSocket, lookup_host};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Destination {
-    Tunnel { host: String, port: u16 },
-    Direct(Vec<SocketAddr>),
-    Refused(Refusal),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    LocalNetwork,
-    NotAllowed,
-    NotFound,
-}
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AddressKind {
@@ -148,68 +133,4 @@ pub(crate) fn loopback_host(host: &str) -> Option<String> {
         },
         None => is_loopback_name(host).then(|| without_trailing_dots(host)),
     }
-}
-
-fn refusal(ip: IpAddr) -> Refusal {
-    match classify(ip) {
-        AddressKind::Private | AddressKind::Public => Refusal::LocalNetwork,
-        _ => Refusal::NotAllowed,
-    }
-}
-
-async fn source_for(ip: IpAddr) -> Option<IpAddr> {
-    let bind: SocketAddr = match ip {
-        IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-        IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    let socket = UdpSocket::bind(bind).await.ok()?;
-    socket.connect((ip, 9)).await.ok()?;
-    socket.local_addr().ok().map(|a| a.ip())
-}
-
-pub(crate) fn same_network(ip: IpAddr, source: IpAddr) -> bool {
-    match (ip, source) {
-        (IpAddr::V4(ip), IpAddr::V4(source)) => in_v4(ip, source.octets(), 24),
-        (IpAddr::V6(ip), IpAddr::V6(source)) => in_v6(ip, source, 48),
-        _ => false,
-    }
-}
-
-async fn public_and_off_network(ip: IpAddr) -> bool {
-    if classify(ip) != AddressKind::Public {
-        return false;
-    }
-    match source_for(ip).await {
-        Some(source) => !same_network(ip, source),
-        None => true,
-    }
-}
-
-pub(crate) async fn classify_destination(host: &str, port: u16) -> Destination {
-    if let Some(host) = loopback_host(host) {
-        return Destination::Tunnel { host, port };
-    }
-    if let Some(ip) = literal(host) {
-        if public_and_off_network(ip).await {
-            return Destination::Direct(vec![SocketAddr::new(ip, port)]);
-        }
-        return Destination::Refused(refusal(ip));
-    }
-    let name = without_trailing_dots(host);
-    if name.is_empty() || !name.contains('.') || name.ends_with(".local") {
-        return Destination::Refused(Refusal::LocalNetwork);
-    }
-    let Ok(answers) = lookup_host((name.as_str(), port)).await else {
-        return Destination::Refused(Refusal::NotFound);
-    };
-    let answers: Vec<SocketAddr> = answers.collect();
-    if answers.is_empty() {
-        return Destination::Refused(Refusal::NotFound);
-    }
-    for answer in &answers {
-        if !public_and_off_network(answer.ip()).await {
-            return Destination::Refused(refusal(answer.ip()));
-        }
-    }
-    Destination::Direct(answers)
 }

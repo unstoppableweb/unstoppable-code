@@ -1,4 +1,4 @@
-use super::{CoreFailure, CoreInner, LiveShareProxyView};
+use super::{CoreFailure, CoreInner};
 use crate::{chats::Peer, ports::PreviewView};
 use cc_domain::dart::{Dv, DvMap};
 use cc_protocol::{dto::desktop_value, rpc};
@@ -8,6 +8,27 @@ use std::sync::Arc;
 const OUTPUT_LINES: u64 = 500;
 const MAX_PATTERNS: usize = 8;
 const MAX_PATTERN_LENGTH: usize = 1000;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LiveShareProxyView {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub realm: String,
+}
+
+impl std::fmt::Debug for LiveShareProxyView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveShareProxyView")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("realm", &self.realm)
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewStatus {

@@ -8,7 +8,6 @@ import 'auth.dart';
 import 'bridge.dart';
 import 'computers.dart';
 import 'diagnostics.dart';
-import 'live_share.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'usage.dart';
 
@@ -29,9 +28,6 @@ abstract class Core implements RustOpaqueInterface {
   Future<void> close();
 
   Diagnostics diagnostics();
-
-  /// Live-share views of shares someone gave this account.
-  LiveShareService liveShare();
 
   /// Opens the store and starts the core. The bridge's message stream is
   /// subscribed here, so no reply or event is lost before Dart listens.

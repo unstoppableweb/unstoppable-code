@@ -203,18 +203,6 @@ impl Relay {
         notify: Notify,
         replacement: Replacement,
     ) -> Result<Self> {
-        Self::open_as(token, seed, name, platform, notify, replacement, false).await
-    }
-
-    pub(crate) async fn open_as(
-        token: &Value,
-        seed: [u8; 32],
-        name: &str,
-        platform: &str,
-        notify: Notify,
-        replacement: Replacement,
-        live_share: bool,
-    ) -> Result<Self> {
         let opening = || Error::local("relay_connect", "Could not open the device relay.");
         let mut url = secure_url(field(token, "relayUrl")?, true)
             .map_err(|_| Error::local("invalid_relay", "Invalid relay URL."))?;
@@ -262,11 +250,7 @@ impl Relay {
                     .to_bytes(),
             );
             let id = secure::device_id(&key)?;
-            let hello = if live_share {
-                cc_protocol::relay::live_share_hello(&id, &key, name, platform)
-            } else {
-                cc_protocol::relay::hello(&id, &key, name, platform)
-            };
+            let hello = cc_protocol::relay::hello(&id, &key, name, platform);
             timeout(
                 Duration::from_secs(15),
                 socket.send(Message::Text(hello.to_string().into())),

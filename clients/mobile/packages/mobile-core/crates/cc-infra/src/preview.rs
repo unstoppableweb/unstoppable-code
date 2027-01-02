@@ -1,6 +1,10 @@
-use crate::live_share::{
-    proxy::{OpenRequest, PROXY_USER, Proxy, Reach},
-    tunnel::{self, Mux, Outgoing, StreamCommand, StreamKey},
+mod destination;
+mod proxy;
+pub(crate) mod tunnel;
+
+use self::{
+    proxy::{OpenRequest, PROXY_USER, Proxy},
+    tunnel::{Mux, Outgoing, StreamCommand, StreamKey},
 };
 use cc_app::ports::{LiveShareProxy, PreviewView};
 use cc_protocol::{Result, RpcFailure, v8};
@@ -87,7 +91,7 @@ impl Tunnels {
     }
 
     pub(crate) async fn preview(&mut self) -> Result<Arc<dyn PreviewView>> {
-        let proxy = Proxy::start(self.opens_tx.clone(), Reach::Loopback)
+        let proxy = Proxy::start(self.opens_tx.clone())
             .await
             .map_err(|_| RpcFailure::local("proxy_failed", "The preview could not start."))?;
         let id = self.next_preview;

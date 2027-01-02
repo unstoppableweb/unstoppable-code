@@ -17,10 +17,6 @@ pub fn hello(device_id: &str, public_key: &str, name: &str, platform: &str) -> V
     json!({"type":"hello","device":{"deviceId":device_id,"publicKey":public_key,"name":name,"platform":platform,"kind":"mobile","appVersion":APP_VERSION,"acceptsRemoteControl":false}})
 }
 
-pub fn live_share_hello(device_id: &str, public_key: &str, name: &str, platform: &str) -> Value {
-    json!({"type":"hello","device":{"deviceId":device_id,"publicKey":public_key,"name":name,"platform":platform,"kind":"desktop","appVersion":APP_VERSION,"acceptsRemoteControl":false}})
-}
-
 pub fn frame_peer(b: &[u8]) -> std::result::Result<&str, &'static str> {
     if b.len() < 41 || b.len() > 65536 || b[..2] != [1, 22] {
         return Err("Invalid device frame.");

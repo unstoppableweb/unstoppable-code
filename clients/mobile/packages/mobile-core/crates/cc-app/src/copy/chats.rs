@@ -1,5 +1,3 @@
-use cc_domain::feed::FeedText;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CopyKey {
     ReconnectFirst,
@@ -8,7 +6,6 @@ pub(crate) enum CopyKey {
     HistoryChanged,
     CommandRefused,
     ToolError,
-    AdditionalContent,
     ChatFallback,
     SendNotReady,
     SendTooLong,
@@ -36,7 +33,6 @@ pub(crate) fn text(key: CopyKey) -> &'static str {
             "The computer could not complete this action. Refresh and try again."
         }
         CopyKey::ToolError => "Error",
-        CopyKey::AdditionalContent => "Additional content is available on your computer.",
         CopyKey::ChatFallback => "Chat",
         CopyKey::SendNotReady => "Wait for this chat to be ready.",
         CopyKey::SendTooLong => "Enter a message shorter than 32,000 characters.",
@@ -63,10 +59,4 @@ pub(crate) fn text(key: CopyKey) -> &'static str {
 
 pub(crate) fn render(key: CopyKey, reason: &str) -> String {
     text(key).replace("{reason}", reason)
-}
-
-pub(crate) fn feed_text() -> FeedText {
-    FeedText {
-        additional: text(CopyKey::AdditionalContent).into(),
-    }
 }

@@ -7,6 +7,7 @@ import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/core/design-system/shimmer/shimmer_text.dart';
+import 'package:mobile/ui/core/chat/content/chat_output_text.dart';
 import 'package:mobile/ui/core/chat/widgets/step_chevron.dart';
 import 'package:mobile/ui/core/chat/widgets/step_words.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
@@ -188,6 +189,7 @@ class _ToolCallRowState extends State<ToolCallRow> {
                         ),
                         _DetailText(
                           text: result.content,
+                          full: result.fullOutput,
                           color: result.isError ? status.destructive : null,
                         ),
                       ],
@@ -230,85 +232,22 @@ class _StatusTile extends StatelessWidget {
   );
 }
 
-class _DetailText extends StatefulWidget {
-  const _DetailText({required this.text, this.color});
+class _DetailText extends StatelessWidget {
+  const _DetailText({required this.text, this.color, this.full});
 
   final String text;
   final Color? color;
+  final ChatOutputRef? full;
 
   @override
-  State<_DetailText> createState() => _DetailTextState();
-}
-
-class _DetailTextState extends State<_DetailText> {
-  static const int _collapsedMaxLines = 16;
-
-  bool _showAll = false;
-  late bool _overflows;
-
-  @override
-  void initState() {
-    super.initState();
-    _overflows = _computeOverflows();
-  }
-
-  @override
-  void didUpdateWidget(_DetailText oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text) {
-      _overflows = _computeOverflows();
-      _showAll = false;
-    }
-  }
-
-  bool _computeOverflows() =>
-      widget.text.length > 1200 ||
-      '\n'.allMatches(widget.text).length + 1 > _collapsedMaxLines;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: double.infinity,
-            child: Text(
-              widget.text,
-              maxLines: _showAll ? null : _collapsedMaxLines,
-              overflow: _showAll ? null : TextOverflow.ellipsis,
-              style: AppTypography.code.copyWith(
-                color: widget.color ?? theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-          if (_overflows && !_showAll)
-            Semantics(
-              button: true,
-              child: InkWell(
-                onTap: () => setState(() => _showAll = true),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 44),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      'Show more',
-                      key: const ValueKey('tool-call-show-more'),
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.primary,
-                        fontWeight: AppTypography.emphasisWeight,
-                        fontVariations: AppTypography.emphasisVariations,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+    child: ChatOutputText(
+      text: text,
+      full: full,
+      style: AppTypography.code.copyWith(
+        color: color ?? Theme.of(context).colorScheme.onSurfaceVariant,
       ),
-    );
-  }
+    ),
+  );
 }

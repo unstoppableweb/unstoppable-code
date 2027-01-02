@@ -106,7 +106,6 @@ final class _Transport implements ComputerConnectTransport {
     },
     createUsage: (_) => _NoUsage(),
     orderRecents: rustRecentOrder,
-    openLiveShare: (_, _) => throw UnimplementedError(),
   );
 
   @override

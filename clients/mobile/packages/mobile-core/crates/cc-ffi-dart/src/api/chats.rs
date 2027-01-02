@@ -345,6 +345,7 @@ pub struct PartView {
     pub kind: String,
     pub tool_family: Option<String>,
     pub data_json: Option<String>,
+    pub full_output: Option<super::content::OutputRefView>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageView {
@@ -373,6 +374,7 @@ pub struct ToolResultView {
     pub tool_use_id: String,
     pub content: String,
     pub is_error: bool,
+    pub full_output: Option<super::content::OutputRefView>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResultsView {
@@ -716,6 +718,7 @@ impl From<cc_core::PartView> for PartView {
             kind: v.kind,
             tool_family: v.tool_family,
             data_json: v.data_json,
+            full_output: v.full_output.map(Into::into),
         }
     }
 }
@@ -755,6 +758,7 @@ impl From<cc_core::ToolResultView> for ToolResultView {
             tool_use_id: v.tool_use_id,
             content: v.content,
             is_error: v.is_error,
+            full_output: v.full_output.map(Into::into),
         }
     }
 }
@@ -1204,6 +1208,18 @@ impl ChatsService {
     #[frb(sync)]
     pub fn visuals(&self) -> super::visuals::VisualsService {
         super::visuals::VisualsService::new(self.inner.visuals())
+    }
+    #[frb(sync)]
+    pub fn content(&self) -> super::content::ChatContentService {
+        super::content::ChatContentService::new(self.inner.content())
+    }
+    #[frb(sync)]
+    pub fn agent_steps(&self, chat_key: String, agent_id: String) -> Vec<PartView> {
+        self.inner
+            .agent_steps(chat_key, agent_id)
+            .into_iter()
+            .map(Into::into)
+            .collect()
     }
     #[frb(sync)]
     pub fn saved_transcript(&self, chat_key: String, visuals: bool) -> Option<SavedTranscriptView> {

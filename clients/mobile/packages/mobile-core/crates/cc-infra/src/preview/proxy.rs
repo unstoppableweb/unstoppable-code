@@ -1,4 +1,4 @@
-use super::destination::{Destination, Refusal, classify_destination, loopback_host};
+use super::destination::loopback_host;
 use super::tunnel::{MAX_CHUNK, Stream, StreamEvent};
 use base64::{
     Engine,
@@ -22,12 +22,10 @@ use tokio::{
 };
 
 pub(crate) const PROXY_USER: &str = "preview";
-const REALM: &str = "Live share";
 const PREVIEW_REALM: &str = "Preview";
 pub(crate) const WARM_UP_HOST: &str = "proxy-warm-up.invalid";
 const MAX_HEAD: usize = 64 * 1024;
 const HEAD_LIMIT: Duration = Duration::from_secs(10);
-const DIAL_LIMIT: Duration = Duration::from_secs(10);
 const OPEN_LIMIT: Duration = Duration::from_secs(30);
 const LIMIT_WAIT: Duration = Duration::from_secs(10);
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
@@ -46,12 +44,6 @@ const HOP_BY_HOP: [&str; 8] = [
     "upgrade",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reach {
-    Shared,
-    Loopback,
-}
-
 pub(crate) struct OpenRequest {
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -65,18 +57,14 @@ pub(crate) struct Proxy {
     closed: watch::Sender<bool>,
 }
 
-trait Upstream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Upstream for T {}
-
 enum Failure {
-    Refused(Refusal),
+    Refused,
     Open(&'static str),
     Unreachable,
     BadRequest,
 }
 
 struct Shared {
-    reach: Reach,
     expected: Vec<u8>,
     challenge: Vec<u8>,
     opens: mpsc::UnboundedSender<OpenRequest>,
@@ -86,24 +74,16 @@ struct Shared {
 }
 
 impl Proxy {
-    pub(crate) async fn start(
-        opens: mpsc::UnboundedSender<OpenRequest>,
-        reach: Reach,
-    ) -> std::io::Result<Self> {
+    pub(crate) async fn start(opens: mpsc::UnboundedSender<OpenRequest>) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let password = URL_SAFE.encode(cc_protocol::secure::random::<24>());
-        let prefix = match reach {
-            Reach::Shared => REALM,
-            Reach::Loopback => PREVIEW_REALM,
-        };
         let realm = format!(
-            "{prefix} {}",
+            "{PREVIEW_REALM} {}",
             URL_SAFE.encode(cc_protocol::secure::random::<12>())
         );
         let (closed_tx, closed) = watch::channel(false);
         let shared = Arc::new(Shared {
-            reach,
             expected: format!(
                 "Basic {}",
                 STANDARD.encode(format!("{PROXY_USER}:{password}"))
@@ -337,7 +317,7 @@ async fn connect(mut socket: TcpStream, head: Head, shared: &Shared) {
         Ok(upstream) => Active::new(upstream, activity.clone()),
         Err(failure) => {
             let (status, reason) = match failure {
-                Failure::Refused(_) | Failure::Open("policy") => (403, "Forbidden"),
+                Failure::Refused | Failure::Open("policy") => (403, "Forbidden"),
                 _ => (502, "Bad Gateway"),
             };
             reject(&mut socket, status, reason).await;
@@ -368,13 +348,13 @@ async fn forward(mut socket: TcpStream, head: Head, shared: &Shared) {
             && u.host_str().is_some()
     });
     let Some(url) = url else {
-        respond_failure(&mut socket, Failure::BadRequest, None, shared.reach).await;
+        respond_failure(&mut socket, Failure::BadRequest, None).await;
         return;
     };
     let upgrade = head.tokens("connection").iter().any(|t| t == "upgrade")
         && head.header("upgrade").is_some();
     let Some(body) = request_body(&head.headers) else {
-        respond_failure(&mut socket, Failure::BadRequest, None, shared.reach).await;
+        respond_failure(&mut socket, Failure::BadRequest, None).await;
         return;
     };
     let Some(continues) = expects_continue(&head.headers) else {
@@ -387,12 +367,12 @@ async fn forward(mut socket: TcpStream, head: Head, shared: &Shared) {
     let upstream = match dial(&host, port, shared).await {
         Ok(upstream) => Active::new(upstream, activity.clone()),
         Err(failure) => {
-            respond_failure(&mut socket, failure, Some(port), shared.reach).await;
+            respond_failure(&mut socket, failure, Some(port)).await;
             return;
         }
     };
     tokio::select! {
-        () = relay(socket, upstream, Ask { head: &head, url: &url, body, continues, upgrade }, shared.reach) => {}
+        () = relay(socket, upstream, Ask { head: &head, url: &url, body, continues, upgrade }) => {}
         () = activity.idle() => {}
     }
 }
@@ -405,12 +385,7 @@ struct Ask<'a> {
     upgrade: bool,
 }
 
-async fn relay(
-    mut socket: TcpStream,
-    mut upstream: Active<Box<dyn Upstream>>,
-    ask: Ask<'_>,
-    reach: Reach,
-) {
+async fn relay(mut socket: TcpStream, mut upstream: Active<DuplexStream>, ask: Ask<'_>) {
     let Ask {
         head,
         url,
@@ -440,7 +415,7 @@ async fn relay(
     };
     request.extend_from_slice(&head.rest[..sent]);
     if upstream.write_all(&request).await.is_err() {
-        respond_failure(&mut socket, Failure::Unreachable, Some(port), reach).await;
+        respond_failure(&mut socket, Failure::Unreachable, Some(port)).await;
         return;
     }
     if continues
@@ -639,36 +614,17 @@ fn response_head(code: u16, reason: &str, headers: &[httparse::Header<'_>]) -> V
     out
 }
 
-async fn dial(host: &str, port: u16, shared: &Shared) -> Result<Box<dyn Upstream>, Failure> {
-    let destination = match shared.reach {
-        Reach::Shared => classify_destination(host, port).await,
-        Reach::Loopback => match loopback_host(host) {
-            Some(host) => Destination::Tunnel { host, port },
-            None => Destination::Refused(Refusal::NotAllowed),
-        },
-    };
-    match destination {
-        Destination::Refused(refusal) => Err(Failure::Refused(refusal)),
-        Destination::Tunnel { host, port } => {
-            let started = Instant::now();
-            let mut pause = FIRST_PAUSE;
-            loop {
-                match open(&host, port, shared).await {
-                    Err(Failure::Open("limit")) if started.elapsed() + pause < LIMIT_WAIT => {
-                        sleep(jittered(pause)).await;
-                        pause = (pause * 2).min(LONGEST_PAUSE);
-                    }
-                    opened => return opened,
-                }
+async fn dial(host: &str, port: u16, shared: &Shared) -> Result<DuplexStream, Failure> {
+    let host = loopback_host(host).ok_or(Failure::Refused)?;
+    let started = Instant::now();
+    let mut pause = FIRST_PAUSE;
+    loop {
+        match open(&host, port, shared).await {
+            Err(Failure::Open("limit")) if started.elapsed() + pause < LIMIT_WAIT => {
+                sleep(jittered(pause)).await;
+                pause = (pause * 2).min(LONGEST_PAUSE);
             }
-        }
-        Destination::Direct(addresses) => {
-            for address in addresses {
-                if let Ok(Ok(socket)) = timeout(DIAL_LIMIT, TcpStream::connect(address)).await {
-                    return Ok(Box::new(socket));
-                }
-            }
-            Err(Failure::Unreachable)
+            opened => return opened,
         }
     }
 }
@@ -678,7 +634,7 @@ fn jittered(pause: Duration) -> Duration {
     pause.mul_f64(0.75 + f64::from(spread) / 510.0)
 }
 
-async fn open(host: &str, port: u16, shared: &Shared) -> Result<Box<dyn Upstream>, Failure> {
+async fn open(host: &str, port: u16, shared: &Shared) -> Result<DuplexStream, Failure> {
     let (reply, answer) = oneshot::channel();
     shared
         .opens
@@ -689,7 +645,7 @@ async fn open(host: &str, port: u16, shared: &Shared) -> Result<Box<dyn Upstream
         })
         .map_err(|_| Failure::Open("unavailable"))?;
     match timeout(OPEN_LIMIT, answer).await {
-        Ok(Ok(Ok(stream))) => Ok(Box::new(bridge(stream))),
+        Ok(Ok(Ok(stream))) => Ok(bridge(stream)),
         Ok(Ok(Err(code))) => Err(Failure::Open(code)),
         _ => Err(Failure::Open("unavailable")),
     }
@@ -755,51 +711,32 @@ async fn reject(socket: &mut TcpStream, status: u16, reason: &str) {
         .await;
 }
 
-fn failure_message(failure: &Failure, port: Option<u16>, reach: Reach) -> String {
+fn failure_message(failure: &Failure, port: Option<u16>) -> String {
     let port = port.map(|p| p.to_string()).unwrap_or_default();
-    if reach == Reach::Loopback {
-        return match failure {
-            Failure::Refused(_) | Failure::BadRequest => {
-                "Preview opens your computer's localhost pages only.".into()
-            }
-            Failure::Open("refused" | "unreachable") => {
-                format!("Nothing is listening on port {port} on your computer.")
-            }
-            Failure::Open("policy") => format!("Your computer doesn't share port {port}."),
-            Failure::Open("limit") => {
-                "Your computer is limiting traffic right now. Try again in a moment.".into()
-            }
-            Failure::Open(_) => "Your computer isn't sharing previews right now.".into(),
-            Failure::Unreachable => "This address didn't answer.".into(),
-        };
-    }
     match failure {
-        Failure::Refused(Refusal::LocalNetwork) => {
-            "Live share opens the owner's localhost pages and internet addresses only, not addresses on a local network.".into()
+        Failure::Refused | Failure::BadRequest => {
+            "Preview opens your computer's localhost pages only.".into()
         }
-        Failure::Refused(Refusal::NotFound) => "This address couldn't be found.".into(),
-        Failure::Refused(Refusal::NotAllowed) | Failure::BadRequest => "Live share can't open this address.".into(),
-        Failure::Open("refused" | "unreachable") => format!("Nothing is listening on port {port} on the owner's computer."),
-        Failure::Open("policy") => format!("The owner's computer doesn't share port {port}."),
-        Failure::Open("limit") => "The owner's computer is limiting traffic right now. Try again in a moment.".into(),
-        Failure::Open(_) => "The owner's computer isn't connected right now.".into(),
+        Failure::Open("refused" | "unreachable") => {
+            format!("Nothing is listening on port {port} on your computer.")
+        }
+        Failure::Open("policy") => format!("Your computer doesn't share port {port}."),
+        Failure::Open("limit") => {
+            "Your computer is limiting traffic right now. Try again in a moment.".into()
+        }
+        Failure::Open(_) => "Your computer isn't sharing previews right now.".into(),
         Failure::Unreachable => "This address didn't answer.".into(),
     }
 }
 
-async fn respond_failure(
-    socket: &mut TcpStream,
-    failure: Failure,
-    port: Option<u16>,
-    reach: Reach,
-) {
+async fn respond_failure(socket: &mut TcpStream, failure: Failure, port: Option<u16>) {
     let body = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Couldn't open this page</title><meta name=\"color-scheme\" content=\"light dark\"><style>body{{font:15px system-ui,sans-serif;margin:48px auto;max-width:520px;padding:0 16px;line-height:1.5}}h1{{font-size:18px;font-weight:600}}</style></head><body><h1>Couldn't open this page</h1><p>{}</p></body></html>",
-        failure_message(&failure, port, reach)
+        failure_message(&failure, port)
     );
     let status = match failure {
         Failure::BadRequest => "400 Bad Request",
-        Failure::Refused(_) | Failure::Open("policy") => "403 Forbidden",
+        Failure::Refused | Failure::Open("policy") => "403 Forbidden",
         _ => "502 Bad Gateway",
     };
     let _ = socket

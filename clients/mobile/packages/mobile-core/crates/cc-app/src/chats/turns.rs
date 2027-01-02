@@ -107,11 +107,14 @@ pub(super) fn feedback_footers(
                 opener = Some(message.id.clone());
                 footer = opener.clone();
                 has_output = false;
-            } else if opener.is_some() {
+            } else if opener.is_some() && !feed::turns::only_tool_results(message) {
                 footer = Some(message.id.clone());
             }
         } else if opener.is_some() && feed::turns::renderable(message) {
-            has_output = true;
+            has_output |= !feed::turns::only_notices(message);
+            if feed::continues_prompt(message) {
+                footer = Some(message.id.clone());
+            }
         }
     }
     if !running

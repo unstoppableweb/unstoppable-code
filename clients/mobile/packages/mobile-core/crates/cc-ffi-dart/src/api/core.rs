@@ -1,6 +1,6 @@
 use super::{
     auth::AuthService, bridge::TransportBridge, computers::AccountService,
-    diagnostics::Diagnostics, live_share::LiveShareService, usage::ProviderUsageService,
+    diagnostics::Diagnostics, usage::ProviderUsageService,
 };
 use flutter_rust_bridge::{DartFnFuture, frb};
 use std::sync::{Arc, Mutex};
@@ -179,10 +179,6 @@ impl Core {
     #[frb(sync)]
     pub fn usage(&self) -> ProviderUsageService {
         ProviderUsageService::new(self.core.usage())
-    }
-    #[frb(sync)]
-    pub fn live_share(&self) -> LiveShareService {
-        LiveShareService::new(self.core.live_share())
     }
     #[frb(sync)]
     pub fn transport_bridge(&self) -> TransportBridge {

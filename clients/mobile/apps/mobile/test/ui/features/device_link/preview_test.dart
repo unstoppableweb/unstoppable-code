@@ -4,16 +4,13 @@ import 'package:computer_connect_core/computer_connect_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/app/proxied_page_web_data.dart';
-import 'package:mobile/data/models/live_share.dart';
 import 'package:mobile/ui/core/proxied_page/proxied_page_policy.dart';
 import 'package:mobile/ui/core/proxied_page/proxied_page_storage.dart';
-import 'package:mobile/ui/features/live_share/live_share_ports.dart';
 import 'package:mobile/ui/core/theme.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/preview/preview_model.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/preview/preview_ports.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/preview/preview_screen.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/preview/preview_servers.dart';
-import 'package:mobile/ui/features/live_share/live_share_viewer_model.dart';
 
 import '../../../support/fake_artifact_page.dart';
 
@@ -22,31 +19,8 @@ LiveShareProxyView proxyFor(String realm, int port) => LiveShareProxyView(
   port: port,
   username: 'preview',
   password: 'secret',
-  realm: 'Live share $realm',
+  realm: 'Preview $realm',
 );
-
-final class ScriptedView implements LiveShareViewHandle {
-  ScriptedView(this._proxy);
-
-  final LiveShareProxyView _proxy;
-  final states$ = StreamController<LiveShareViewState>();
-  final calls = <String>[];
-  bool closed = false;
-
-  @override
-  Stream<LiveShareViewState> states() => states$.stream;
-  @override
-  void follow() => calls.add('follow');
-  @override
-  void show(String tabId) => calls.add('show $tabId');
-  @override
-  LiveShareProxyView proxy() => _proxy;
-  @override
-  Future<LiveShareFileView> readPage(String tabId) async =>
-      const LiveShareFileView(name: 'a.html', content: '', truncated: false);
-  @override
-  void close() => closed = true;
-}
 
 final class ScriptedWebData implements ProxiedPageWebData {
   ScriptedWebData({this.isSupported = true, this.routeFails = false});
@@ -84,42 +58,6 @@ final class MemoryRouteMarker implements ProxiedPageRouteMarker {
   Future<void> set(bool value) async => this.value = value;
 }
 
-LiveShareViewState viewState(
-  LiveShareStatus status, {
-  List<LiveSharePageView> pages = const [],
-  LiveSharePageView? shown,
-}) => LiveShareViewState(
-  status: status,
-  title: 'Fixture',
-  entryName: null,
-  viewing: 1,
-  greeted: true,
-  follows: true,
-  following: true,
-  pages: pages,
-  shown: shown,
-  revision: 1,
-);
-
-const webPage = LiveSharePageView(
-  tabId: 'tab-1',
-  kind: LiveSharePageKind.web,
-  url: 'http://localhost:5173/',
-  fileRootId: null,
-  relativePath: null,
-  label: 'localhost:5173',
-  available: true,
-);
-
-const share = SharedLiveShare(
-  grantId: 'grant-1',
-  title: 'Fixture worktree',
-  ownerName: 'Owner',
-  organizationName: null,
-  hostDeviceId: 'host-1',
-  cowork: false,
-);
-
 void main() {
   test('the page view stays on the web and answers only its proxy', () {
     final proxy = proxyFor('r4nd0m', 4567);
@@ -145,51 +83,11 @@ void main() {
           previousFailures: failures,
           proxy: proxy,
         );
-    expect(answers('127.0.0.1', 'Live share r4nd0m'), isTrue);
-    expect(answers('127.0.0.1', 'Live share r4nd0m', 3), isFalse);
-    expect(answers('127.0.0.1', 'Live share other'), isFalse);
+    expect(answers('127.0.0.1', 'Preview r4nd0m'), isTrue);
+    expect(answers('127.0.0.1', 'Preview r4nd0m', 3), isFalse);
+    expect(answers('127.0.0.1', 'Preview other'), isFalse);
     expect(answers('127.0.0.1', null), isFalse);
-    expect(answers('example.com', 'Live share r4nd0m'), isFalse);
-  });
-
-  test('an ended share keeps its route on the closed proxy until the view '
-      'goes, then nothing is left', () async {
-    final data = ScriptedWebData();
-    final marker = MemoryRouteMarker();
-    final storage = SharedProxiedPageStorage(data, marker);
-    final view = ScriptedView(proxyFor('first', 4567));
-    final model = LiveShareViewerModel(
-      share: share,
-      open: (grantId, hostDeviceId) async {
-        expect((grantId, hostDeviceId), ('grant-1', 'host-1'));
-        return view;
-      },
-      storage: storage,
-    );
-
-    await model.start();
-    expect(data.log, ['clear data', 'route 4567']);
-    expect(model.proxy, isNull, reason: 'no page before the first state');
-
-    view.states$.add(
-      viewState(LiveShareStatus.connected, pages: [webPage], shown: webPage),
-    );
-    await pumpEventQueue();
-    expect(model.proxy?.port, 4567);
-
-    view.states$.add(viewState(LiveShareStatus.removed));
-    await pumpEventQueue();
-    expect(view.closed, isTrue);
-    expect(model.proxy, isNull);
-    expect(model.ended, isTrue);
-    expect(data.route?.port, 4567, reason: 'the route stays on the dead port');
-    expect(data.log.last, 'clear data');
-
-    model.dispose();
-    await pumpEventQueue();
-    expect(data.route, isNull);
-    expect(data.log.sublist(data.log.length - 2), ['unroute', 'clear data']);
-    expect(marker.value, isFalse, reason: 'nothing left for the next launch');
+    expect(answers('example.com', 'Preview r4nd0m'), isFalse);
   });
 
   test('only a view the app was killed during is cleared at the next '
@@ -218,13 +116,16 @@ void main() {
       'data but leaves the route to the view that owns it', () async {
     final data = ScriptedWebData();
     final storage = SharedProxiedPageStorage(data, MemoryRouteMarker());
-    final first = ScriptedView(proxyFor('first', 4567));
-    final second = ScriptedView(proxyFor('second', 5678));
+    final first = ScriptedPreview(PreviewStatus.open, proxyFor('first', 4567));
+    final second = ScriptedPreview(
+      PreviewStatus.open,
+      proxyFor('second', 5678),
+    );
     final views = [first, second];
-    LiveShareViewerModel open() => LiveShareViewerModel(
-      share: share,
-      open: (_, _) async => views.removeAt(0),
-      storage: storage,
+    ComputerPreviewModel open() => ComputerPreviewModel(
+      preview: ScriptedComputerPreview(storage, views.removeAt(0)),
+      projectId: 'p1',
+      worktreeId: 'w1',
     );
 
     final a = open();
@@ -248,26 +149,6 @@ void main() {
 
     await storage.clear();
     expect(data.log.sublist(data.log.length - 2), ['unroute', 'clear data']);
-  });
-
-  test('a phone that cannot route its page view shows no page', () async {
-    final data = ScriptedWebData(isSupported: false);
-    final view = ScriptedView(proxyFor('first', 4567));
-    final model = LiveShareViewerModel(
-      share: share,
-      open: (_, _) async => view,
-      storage: SharedProxiedPageStorage(data, MemoryRouteMarker()),
-    );
-    await model.start();
-    view.states$.add(
-      viewState(LiveShareStatus.connected, pages: [webPage], shown: webPage),
-    );
-    await pumpEventQueue();
-    expect(model.proxy, isNull);
-    expect(data.log, isEmpty);
-    expect(model.browserUnsupported, isTrue);
-    model.dispose();
-    expect(view.closed, isTrue);
   });
 
   group('a web preview of the computer\'s dev servers', () {
@@ -371,7 +252,7 @@ void main() {
       final marker = MemoryRouteMarker();
       final preview = ScriptedComputerPreview(
         SharedProxiedPageStorage(data, marker),
-        ScriptedPreview(PreviewStatus.open, proxyFor('Preview r4nd0m', 6000)),
+        ScriptedPreview(PreviewStatus.open, proxyFor('r4nd0m', 6000)),
       );
       final model = ComputerPreviewModel(
         preview: preview,
@@ -435,7 +316,7 @@ void main() {
       final unrouted = ScriptedWebData(isSupported: false);
       final unsupported = ScriptedComputerPreview(
         SharedProxiedPageStorage(unrouted, MemoryRouteMarker()),
-        ScriptedPreview(PreviewStatus.open, proxyFor('Preview a', 6001)),
+        ScriptedPreview(PreviewStatus.open, proxyFor('a', 6001)),
       );
       final unsupportedModel = ComputerPreviewModel(
         preview: unsupported,
@@ -453,7 +334,7 @@ void main() {
       final storage = SharedProxiedPageStorage(refused, marker);
       final failing = ScriptedComputerPreview(
         storage,
-        ScriptedPreview(PreviewStatus.open, proxyFor('Preview b', 6002)),
+        ScriptedPreview(PreviewStatus.open, proxyFor('b', 6002)),
       );
       final failingModel = ComputerPreviewModel(
         preview: failing,
@@ -469,8 +350,8 @@ void main() {
       failingModel.dispose();
       await pumpEventQueue();
       refused.routeFails = false;
-      await storage.route(proxyFor('Preview c', 6003));
-      await storage.wipe(proxyFor('Preview b', 6002));
+      await storage.route(proxyFor('c', 6003));
+      await storage.wipe(proxyFor('b', 6002));
       expect(
         refused.log.last,
         'route 6003',
@@ -488,7 +369,7 @@ void main() {
           PlatformProxiedPageWebData(pages.routes),
           marker,
         ),
-        ScriptedPreview(PreviewStatus.open, proxyFor('Preview e', 6005)),
+        ScriptedPreview(PreviewStatus.open, proxyFor('e', 6005)),
       );
       await tester.pumpWidget(
         pages.provide(
@@ -576,7 +457,7 @@ void main() {
 
       final none = ScriptedComputerPreview(
         SharedProxiedPageStorage(ScriptedWebData(), MemoryRouteMarker()),
-        ScriptedPreview(PreviewStatus.open, proxyFor('Preview d', 6004)),
+        ScriptedPreview(PreviewStatus.open, proxyFor('d', 6004)),
         scripts: const [],
       );
       await show(none);

@@ -10,7 +10,6 @@ import 'src/frb/api/bridge.dart';
 import 'src/frb/api/computers.dart';
 import 'src/frb/api/core.dart';
 import 'src/frb/api/diagnostics.dart';
-import 'src/frb/api/live_share.dart';
 import 'src/frb/api/usage.dart';
 import 'src/frb/frb_generated.dart';
 import 'src/native_loader.dart';
@@ -24,12 +23,12 @@ export 'src/frb/api/bridge.dart';
 export 'src/frb/api/chats.dart';
 export 'src/frb/api/composer.dart';
 export 'src/frb/api/computers.dart';
+export 'src/frb/api/content.dart';
 export 'src/frb/api/core.dart' show CoreFailure, FailureKind, TestDesktop;
 export 'src/frb/api/decisions.dart';
 export 'src/frb/api/diagnostics.dart';
 export 'src/frb/api/files.dart';
 export 'src/frb/api/home.dart';
-export 'src/frb/api/live_share.dart';
 export 'src/frb/api/orchestrator.dart';
 export 'src/frb/api/overview.dart';
 export 'src/frb/api/pipelines.dart';
@@ -64,7 +63,6 @@ final class ComputerConnectCore {
     : auth = _core.auth(),
       account = _core.account(),
       usage = _core.usage(),
-      liveShare = _core.liveShare(),
       bridge = _core.transportBridge(),
       diagnostics = _core.diagnostics() {
     _messages = bridge.messages().listen(
@@ -82,7 +80,6 @@ final class ComputerConnectCore {
 
   final ProviderUsageService usage;
 
-  final LiveShareService liveShare;
   final TransportBridge bridge;
   final Diagnostics diagnostics;
   late final StreamSubscription<BridgeMessage> _messages;

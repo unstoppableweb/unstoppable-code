@@ -1,5 +1,14 @@
-use super::{core::CoreFailure, live_share::LiveShareProxyView};
+use super::core::CoreFailure;
 use flutter_rust_bridge::frb;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LiveShareProxyView {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub realm: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewStatus {
